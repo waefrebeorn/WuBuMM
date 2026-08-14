@@ -8,3 +8,4 @@ logs/
 *.exe
 *.o
 *.log
+tools/vulkan/bin/

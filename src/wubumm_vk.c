@@ -10,6 +10,8 @@
  * Pure C Vulkan API. Self-contained.
  */
 #include "wubumm_vk.h"
+#include "gemm_shader.h"
+#include "gemv_shader.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -190,6 +192,36 @@ wubumm_vk_ctx_t *wubumm_vk_create(void){
         fprintf(stderr, "VK: failed to create pipeline layout\n"); goto fail;
     }
 
+    /* Create shader modules and compute pipelines */
+    {
+        VkShaderModule gemm_mod = create_shader(ctx, gemm_spirv, gemm_spirv_size);
+        VkShaderModule gemv_mod = create_shader(ctx, gemv_spirv, gemv_spirv_size);
+        if (!gemm_mod || !gemv_mod){
+            fprintf(stderr, "VK: failed to create shader modules\n"); goto fail;
+        }
+
+        VkComputePipelineCreateInfo cp_info = {0};
+        cp_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cp_info.layout = ctx->gemm_layout;
+        cp_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cp_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cp_info.stage.module = gemm_mod;
+        cp_info.stage.pName = "main";
+        if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &ctx->gemm_pipeline) != VK_SUCCESS){
+            fprintf(stderr, "VK: failed to create GEMM pipeline\n"); goto fail;
+        }
+
+        /* Gemv uses the same layout (3 storage buffers + push constants) */
+        cp_info.stage.module = gemv_mod;
+        cp_info.stage.pName = "main";
+        if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &ctx->gemv_pipeline) != VK_SUCCESS){
+            fprintf(stderr, "VK: failed to create GEMV pipeline\n"); goto fail;
+        }
+
+        /* Shader modules can be destroyed after pipeline creation */
+        vkDestroyShaderModule(ctx->device, gemm_mod, NULL);
+        vkDestroyShaderModule(ctx->device, gemv_mod, NULL);
+    }
     fprintf(stderr, "VK: context created OK\n");
     return ctx;
 fail:
@@ -393,8 +425,10 @@ int wubumm_vk_gemm(wubumm_vk_ctx_t *ctx,
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds, 0, NULL);
     uint32_t push[6] = {(uint32_t)M, (uint32_t)N, (uint32_t)K, 0, 0, 0};
     vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
-    uint32_t gx = (K + TILE_N - 1) / TILE_N;
-    uint32_t gy = (M + TILE_M - 1) / TILE_M;
+    /* Shader: row = tid.x (M dim), col = tid.y (K dim) */
+    /* So gx = ceil(M/16), gy = ceil(K/16) */
+    uint32_t gx = (M + TILE_M - 1) / TILE_M;
+    uint32_t gy = (K + TILE_N - 1) / TILE_N;
     vkCmdDispatch(cmd, gx, gy, 1);
     vkEndCommandBuffer(cmd);
 
@@ -411,6 +445,53 @@ int wubumm_vk_gemm(wubumm_vk_ctx_t *ctx,
 int wubumm_vk_gemv(wubumm_vk_ctx_t *ctx,
                    wubumm_vk_buf_t *w_buf, wubumm_vk_buf_t *x_buf, wubumm_vk_buf_t *y_buf,
                    int M, int K){
-    /* Gemv = GEMM with K_out=1. For now, just use the GEMM path. */
-    return wubumm_vk_gemm(ctx, w_buf, x_buf, y_buf, M, K, 1);
+    if (!ctx || !w_buf || !x_buf || !y_buf) return -1;
+    if (!ctx->gemv_pipeline){ fprintf(stderr, "VK: no GEMV pipeline\n"); return -1; }
+
+    VkDescriptorSetAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = ctx->desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &ctx->set_layout;
+    VkDescriptorSet ds;
+    if (vkAllocateDescriptorSets(ctx->device, &ai, &ds) != VK_SUCCESS) return -1;
+
+    VkDescriptorBufferInfo bi[3];
+    VkWriteDescriptorSet wr[3];
+    memset(bi, 0, sizeof(bi)); memset(wr, 0, sizeof(wr));
+    bi[0].buffer = w_buf->buffer; bi[0].range = VK_WHOLE_SIZE;
+    bi[1].buffer = x_buf->buffer; bi[1].range = VK_WHOLE_SIZE;
+    bi[2].buffer = y_buf->buffer; bi[2].range = VK_WHOLE_SIZE;
+    for (int i = 0; i < 3; i++){
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = i;
+        wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &bi[i];
+    }
+    vkUpdateDescriptorSets(ctx->device, 3, wr, 0, NULL);
+
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo cbi = {0};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &cbi);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemv_pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds, 0, NULL);
+    uint32_t push[4] = {(uint32_t)M, (uint32_t)K, 0, 0};
+    vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    uint32_t gx = (M + 255) / 256;
+    vkCmdDispatch(cmd, gx, 1, 1);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->queue);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return 0;
 }

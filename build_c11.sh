@@ -55,6 +55,9 @@ if echo "$target" | grep -q real; then
     echo "== flowmodel synthetic forward (full 36-block architecture) =="
     gcc $CFLAGS tools/test_flowmodel_link.c src/wubumm_flowmodel.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/test_flowmodel.exe
     ./build/test_flowmodel.exe
+    echo "== Music3 E2E denoise loop =="
+    gcc $CFLAGS tools/test_music3_e2e.c src/wubumm_sampler.c $LDLIBS -o build/test_music3_e2e.exe
+    ./build/test_music3_e2e.exe
 fi
 
 if echo "$target" | grep -q test; then
@@ -67,6 +70,9 @@ if echo "$target" | grep -q test; then
     echo "== Vulkan context test =="
     gcc $CFLAGS tools/test_vk.c src/wubumm_vk.c -lvulkan-1 $LDLIBS -o build/test_vk.exe
     ./build/test_vk.exe
+    echo "== Vulkan GEMM benchmark =="
+    gcc $CFLAGS tools/test_vk_gemm.c src/wubumm_vk.c -lvulkan-1 $LDLIBS -o build/test_vk_gemm.exe
+    ./build/test_vk_gemm.exe
 fi
 
 echo "== done =="
