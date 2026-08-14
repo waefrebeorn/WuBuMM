@@ -53,7 +53,7 @@ if echo "$target" | grep -q real; then
     gcc $CFLAGS tools/test_flow_real.c src/wubumm_flowblock.c src/wubumm_gqa.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/test_flow_real.exe
     ./build/test_flow_real.exe
     echo "== flowmodel synthetic forward (full 36-block architecture) =="
-    gcc $CFLAGS tools/test_flowmodel_link.c src/wubumm_flowmodel.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/test_flowmodel.exe
+    gcc $CFLAGS tools/test_flowmodel_link.c src/wubumm_flowmodel.c src/wubumm_fused.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/test_flowmodel.exe
     ./build/test_flowmodel.exe
     echo "== Music3 E2E denoise loop =="
     gcc $CFLAGS tools/test_music3_e2e.c src/wubumm_sampler.c $LDLIBS -o build/test_music3_e2e.exe

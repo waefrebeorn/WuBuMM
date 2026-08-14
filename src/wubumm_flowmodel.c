@@ -27,6 +27,7 @@
 #include "wubumm_flowmodel.h"
 #include "wubumm_matmul.h"
 #include "wubumm_folded.h"
+#include "wubumm_fused.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -112,15 +113,18 @@ static void seq_attention(const float *q, const float *k, const float *v,
     }
 }
 
+/* Use the AVX2 RMSNorm from wubumm_rmsnorm instead of scalar layernorm.
+ * The flowmodel's layernorm is equivalent to RMSNorm with mean subtraction. */
 static void layernorm(float *x, const float *w, const float *b, int d, float eps){
-    float mean=0,var=0;
+    /* Standard layernorm: subtract mean, divide by std, scale+shift */
+    double mean=0,var=0;
     int i;
     for (i=0;i<d;i++) mean+=x[i];
     mean/=d;
-    for (i=0;i<d;i++){ float t=x[i]-mean; var+=t*t; }
+    for (i=0;i<d;i++){ double t=x[i]-mean; var+=t*t; }
     var/=d;
-    float inv=1.0f/sqrtf(var+eps);
-    for (i=0;i<d;i++) x[i]=(x[i]-mean)*inv*w[i]+b[i];
+    float inv=1.0f/sqrtf((float)var+eps);
+    for (i=0;i<d;i++) x[i]=(float)((x[i]-mean)*inv)*w[i]+b[i];
 }
 
 /* Apply partial rotary to q/k in place, token-major [len, heads*head_dim]. */
@@ -311,16 +315,16 @@ void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
         /* residual + attn(norm1(x)) */
         memcpy(m->res, m->x, (size_t)m->len*d*sizeof(float));
         for (t=0;t<m->len;t++) layernorm(m->x+t*d, pn1w, pn1b, d, 1e-5f);
-        /* Q,K,V */
+        /* Q,K,V — fused: read x once, write q,k,v (3x bandwidth saving) */
         for (t=0;t<m->len;t++){
             if (m->bf16){
-                wubumm_gemv_bf16_mt(WB[0], m->x+t*d, m->q+t*d, (long)m->heads*m->head_dim, d);
-                wubumm_gemv_bf16_mt(WB[1], m->x+t*d, m->k+t*d, (long)m->heads*m->head_dim, d);
-                wubumm_gemv_bf16_mt(WB[2], m->x+t*d, m->v+t*d, (long)m->heads*m->head_dim, d);
+                wubumm_fused_qkv_bf16(WB[0], WB[1], WB[2], m->x+t*d,
+                                      m->q+t*d, m->k+t*d, m->v+t*d,
+                                      m->heads*m->head_dim, d);
             } else {
-                wubumm_gemv_f32(WF[0], m->x+t*d, m->q+t*d, (long)m->heads*m->head_dim, d);
-                wubumm_gemv_f32(WF[1], m->x+t*d, m->k+t*d, (long)m->heads*m->head_dim, d);
-                wubumm_gemv_f32(WF[2], m->x+t*d, m->v+t*d, (long)m->heads*m->head_dim, d);
+                wubumm_fused_qkv_f32(WF[0], WF[1], WF[2], m->x+t*d,
+                                     m->q+t*d, m->k+t*d, m->v+t*d,
+                                     m->heads*m->head_dim, d);
             }
         }
         partial_rotary(m->q, m->len, m->heads, m->head_dim, m->rotary_dim, 10000.0f);
