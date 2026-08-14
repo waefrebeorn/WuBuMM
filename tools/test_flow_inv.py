@@ -1,79 +1,57 @@
-# Check bijectivity: does z_out uniquely determine z_in?
+# Flow inverse with damping: z_in^{k+1} = alpha*(z_out - f(z_in^k)) + (1-alpha)*z_in^k
 import torch
 import torch.nn.functional as F
 
 def load_dav(path='D:/1aivoice/WuBuMM/models/MiniMax-Music3/dav.pth'):
     return torch.load(path, map_location='cpu', weights_only=True)
 
-def flow_fwd(z, dav):
-    for fidx in [0, 2, 4, 6]:
-        z = torch.cat([flow_step_fwd(z[:,:32,:], dav, fidx),
-                       flow_step_fwd(z[:,32:,:], dav, fidx)], dim=1)
-    return z
+def flow_step_fwd(z_in, dav, fi, li):
+    """Single flow step forward."""
+    pre = F.conv1d(z_in.unsqueeze(0), dav[f'flow_flows_{fi}_pre_weight'],
+                   dav[f'flow_flows_{fi}_pre_bias']).squeeze(0)
+    pre = torch.sigmoid(pre)
+    h = pre
+    for layer in range(4):
+        tmp = F.conv1d(h.unsqueeze(0), dav[f'flow_flows_{fi}_enc_ffn_layers_{layer}_conv_1_weight'],
+                      dav[f'flow_flows_{fi}_enc_ffn_layers_{layer}_conv_1_bias'], padding=2).squeeze(0)
+        tmp = torch.sigmoid(tmp)
+        h = F.conv1d(tmp.unsqueeze(0), dav[f'flow_flows_{fi}_enc_ffn_layers_{layer}_conv_2_weight'],
+                    dav[f'flow_flows_{fi}_enc_ffn_layers_{layer}_conv_2_bias'], padding=2).squeeze(0)
+        h = F.layer_norm(h, [256], dav[f'flow_flows_{fi}_enc_norm_layers_1_{layer}_gamma'],
+                        dav[f'flow_flows_{fi}_enc_norm_layers_1_{layer}_beta'])
+        h = F.layer_norm(h, [256], dav[f'flow_flows_{fi}_enc_norm_layers_2_{layer}_gamma'],
+                        dav[f'flow_flows_{fi}_enc_norm_layers_2_{layer}_beta'])
+    post = F.conv1d(h.unsqueeze(0), dav[f'flow_flows_{fi}_post_weight'],
+                   dav[f'flow_flows_{fi}_post_bias']).squeeze(0)
+    return z_in + post
 
-def flow_step_fwd(zg, dav, fidx):
-    pre_w = dav[f'flow.flows.{fidx}.pre.weight']
-    pre_b = dav[f'flow.flows.{fidx}.pre.bias']
-    post_w = dav[f'flow.flows.{fidx}.post.weight']
-    post_b = dav[f'flow.flows.{fidx}.post.bias']
-    h = F.silu(F.conv1d(zg, pre_w, pre_b))
-    for li in range(4):
-        ffn1_w = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_1.weight']
-        ffn1_b = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_1.bias']
-        ffn2_w = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_2.weight']
-        ffn2_b = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_2.bias']
-        h = h + F.conv1d(F.silu(F.conv1d(h, ffn1_w, ffn1_b, padding=2)), ffn2_w, ffn2_b, padding=2)
-        for ni in [1, 2]:
-            g = dav[f'flow.flows.{fidx}.enc.norm_layers_{ni}.{li}.gamma']
-            b_n = dav[f'flow.flows.{fidx}.enc.norm_layers_{ni}.{li}.beta']
-            h = g[None,:,None] * (h - h.mean(dim=-1,keepdim=True)) / (h.std(dim=-1,keepdim=True)+1e-5) + b_n[None,:,None]
-    return zg + F.conv1d(h, post_w, post_b)
+def flow_step_inv(z_out, dav, fi, alpha=0.5, n_iter=20):
+    """Single flow step inverse with damping."""
+    z_in = z_out.clone()
+    for _ in range(n_iter):
+        f_z = flow_step_fwd(z_in, dav, fi, 0) - z_in  # f(z_in)
+        z_in = alpha * (z_out - f_z) + (1 - alpha) * z_in
+    return z_in
 
-dav = load_dav()
+def main():
+    dav = load_dav()
+    
+    # Create test input
+    T = 2
+    z_in_orig = torch.randn(32, T)
+    
+    # Forward
+    z_out = flow_step_fwd(z_in_orig, dav, 0, 0)
+    print(f"Forward: z_in range [{z_in_orig.min():.3f}, {z_in_orig.max():.3f}]")
+    print(f"Forward: z_out range [{z_out.min():.3f}, {z_out.max():.3f}]")
+    print(f"Forward: delta = {(z_out - z_in_orig).abs().mean():.4f}")
+    
+    # Inverse with different alphas
+    for alpha in [0.1, 0.2, 0.3, 0.5, 0.8]:
+        z_recovered = flow_step_inv(z_out, dav, 0, alpha=alpha, n_iter=30)
+        err = (z_recovered - z_in_orig).abs().mean()
+        residual = (flow_step_fwd(z_recovered, dav, 0, 0) - z_out).abs().mean()
+        print(f"alpha={alpha:.1f}: recovery err={err:.4f}, residual={residual:.4f}")
 
-# Test: two different z_in should produce two different z_out
-torch.manual_seed(42)
-z1 = torch.randn(1, 64, 4)
-z2 = torch.randn(1, 64, 4)
-z1_out = flow_fwd(z1, dav)
-z2_out = flow_fwd(z2, dav)
-print(f"||z1 - z2|| = {(z1-z2).abs().mean():.4f}")
-print(f"||z1_out - z2_out|| = {(z1_out-z2_out).abs().mean():.4f}")
-print(f"Ratio: {(z1_out-z2_out).abs().mean() / (z1-z2).abs().mean():.4f}")
-
-# Test: same z_in always produces same z_out (deterministic)
-z3_out_1 = flow_fwd(z1, dav)
-z3_out_2 = flow_fwd(z1, dav)
-print(f"Deterministic: {(z3_out_1 - z3_out_2).abs().max():.8f}")
-
-# Test: can we use least-squares to invert?
-# z_out = z_in + f(z_in)
-# z_out - z_in = f(z_in)
-# If we approximate f(z_in) ≈ f(z_out) (first-order), then:
-# z_in ≈ z_out - f(z_out)
-def flow_step_func(zg, dav, fidx):
-    pre_w = dav[f'flow.flows.{fidx}.pre.weight']
-    pre_b = dav[f'flow.flows.{fidx}.pre.bias']
-    post_w = dav[f'flow.flows.{fidx}.post.weight']
-    post_b = dav[f'flow.flows.{fidx}.post.bias']
-    h = F.silu(F.conv1d(zg, pre_w, pre_b))
-    for li in range(4):
-        ffn1_w = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_1.weight']
-        ffn1_b = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_1.bias']
-        ffn2_w = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_2.weight']
-        ffn2_b = dav[f'flow.flows.{fidx}.enc.ffn_layers.{li}.conv_2.bias']
-        h = h + F.conv1d(F.silu(F.conv1d(h, ffn1_w, ffn1_b, padding=2)), ffn2_w, ffn2_b, padding=2)
-        for ni in [1, 2]:
-            g = dav[f'flow.flows.{fidx}.enc.norm_layers_{ni}.{li}.gamma']
-            b_n = dav[f'flow.flows.{fidx}.enc.norm_layers_{ni}.{li}.beta']
-            h = g[None,:,None] * (h - h.mean(dim=-1,keepdim=True)) / (h.std(dim=-1,keepdim=True)+1e-5) + b_n[None,:,None]
-    return F.conv1d(h, post_w, post_b)
-
-# First-order approximation
-z_approx = z1_out.clone()
-for fidx in [6, 4, 2, 0]:
-    z_approx[:,:32,:] -= flow_step_func(z_approx[:,:32,:], dav, fidx)
-    z_approx[:,32:,:] -= flow_step_func(z_approx[:,32:,:], dav, fidx)
-err_approx = (z1 - z_approx).abs().mean()
-print(f"\nFirst-order approx error: {err_approx:.6f}")
-print(f"Forward delta: {(z1_out-z1).abs().mean():.4f}")
+if __name__ == "__main__":
+    main()
