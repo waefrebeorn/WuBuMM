@@ -9,3 +9,4 @@ logs/
 *.o
 *.log
 tools/vulkan/bin/
+tools/vulkan/
