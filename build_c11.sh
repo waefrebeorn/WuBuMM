@@ -17,7 +17,7 @@ mkdir -p build/tmp
 CFLAGS="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
 LDLIBS="-lm -fopenmp"
 
-SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c"
+SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c"
 
 echo "== building kernels to .o =="
 for f in $SRC; do
@@ -55,6 +55,18 @@ if echo "$target" | grep -q real; then
     echo "== flowmodel synthetic forward (full 36-block architecture) =="
     gcc $CFLAGS tools/test_flowmodel_link.c src/wubumm_flowmodel.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/test_flowmodel.exe
     ./build/test_flowmodel.exe
+fi
+
+if echo "$target" | grep -q test; then
+    echo "== sampler test =="
+    gcc $CFLAGS tools/test_sampler.c src/wubumm_sampler.c $LDLIBS -o build/test_sampler.exe
+    ./build/test_sampler.exe
+    echo "== H3 block test =="
+    gcc $CFLAGS tools/test_h3block.c src/wubumm_h3block.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/test_h3block.exe
+    ./build/test_h3block.exe
+    echo "== Vulkan context test =="
+    gcc $CFLAGS tools/test_vk.c src/wubumm_vk.c -lvulkan-1 $LDLIBS -o build/test_vk.exe
+    ./build/test_vk.exe
 fi
 
 echo "== done =="
