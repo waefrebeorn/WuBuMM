@@ -17,7 +17,7 @@ mkdir -p build/tmp
 CFLAGS="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
 LDLIBS="-lm -fopenmp"
 
-SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_music3.c src/wubumm_vocoder.c src/wubumm_q2k_fast.c src/wubumm_gguf.c"
+SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_music3.c src/wubumm_vocoder.c src/wubumm_q2k_fast.c src/wubumm_gguf.c src/wubumm_dav.c"
 
 echo "== building kernels to .o =="
 for f in $SRC; do
@@ -88,6 +88,9 @@ if echo "$target" | grep -q test; then
     echo "== GGUF reader (H3 model) =="
     gcc $CFLAGS tools/test_gguf.c src/wubumm_gguf.c $LDLIBS -o build/test_gguf.exe
     ./build/test_gguf.exe
+    echo "== DAV tokenizer C11 encoder =="
+    gcc $CFLAGS tools/test_dav.c src/wubumm_dav.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/test_dav.exe
+    ./build/test_dav.exe
 fi
 
 echo "== done =="
