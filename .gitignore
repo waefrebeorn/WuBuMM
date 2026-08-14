@@ -1,0 +1,10 @@
+# WuBuMM — never commit weights/venv/build
+.venv_wubumm/
+build/
+models/
+out/
+__pycache__/
+logs/
+*.exe
+*.o
+*.log
