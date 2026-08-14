@@ -17,7 +17,7 @@ mkdir -p build/tmp
 CFLAGS="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
 LDLIBS="-lm -fopenmp"
 
-SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_music3.c src/wubumm_vocoder.c"
+SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_music3.c src/wubumm_vocoder.c src/wubumm_q2k_fast.c"
 
 echo "== building kernels to .o =="
 for f in $SRC; do
@@ -82,6 +82,9 @@ if echo "$target" | grep -q test; then
     echo "== Q2_K native GEMV =="
     gcc $CFLAGS tools/test_q2k.c src/wubumm_q2k.c $LDLIBS -o build/test_q2k.exe
     ./build/test_q2k.exe
+    echo "== Q2_K quantized GEMV (stays in quantized space) =="
+    gcc $CFLAGS tools/test_q2k_fast.c src/wubumm_q2k_fast.c src/wubumm_q2k.c $LDLIBS -o build/test_q2k_fast.exe
+    ./build/test_q2k_fast.exe
 fi
 
 echo "== done =="
