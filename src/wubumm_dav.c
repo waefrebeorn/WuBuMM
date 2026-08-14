@@ -1,6 +1,8 @@
 /*
- * wubumm_dav.c — WuBuMM engine: DAV (Discrete Audio VAE) tokenizer.
- * C11 implementation. Encoder + decoder. Loads raw binary weights.
+ * wubumm_dav.c - WuBuMM engine: DAV (Discrete Audio VAE) tokenizer.
+ * C11 implementation. Encoder with correct flow architecture.
+ * Flow: 4 steps, each processes 2 groups of 32ch independently.
+ *   pre(32->256) -> silu -> 4x(FFN(256->1024->256) + 2x norm) -> post(256->32) -> residual
  */
 #include "wubumm_dav.h"
 #include "wubumm_snake.h"
@@ -24,84 +26,62 @@ static void conv1d(const float *x, const float *w, const float *b,
             double sum = 0;
             for (int ic = 0; ic < in_ch; ic++)
                 for (int ki = 0; ki < k; ki++)
-                    sum += (double)w[oc * in_ch * k + ic * k + ki] * (double)x[ic * T + t * stride + ki];
-            y[oc * out_T + t] = (float)(sum + (b ? b[oc] : 0.0f));
+                    sum += (double)w[oc*in_ch*k+ic*k+ki] * (double)x[ic*T+t*stride+ki];
+            y[oc*out_T+t] = (float)(sum + (b ? b[oc] : 0.0f));
         }
 }
 
-static void conv1d_depthwise(const float *x, const float *w, float *y,
-                              int ch, int k, int stride, int T) {
+static void conv1d_dw(const float *x, const float *w, float *y,
+                      int ch, int k, int stride, int T) {
     int out_T = (T - k) / stride + 1;
     for (int c = 0; c < ch; c++)
         for (int t = 0; t < out_T; t++) {
             double sum = 0;
             for (int ki = 0; ki < k; ki++)
-                sum += (double)w[c * k + ki] * (double)x[c * T + t * stride + ki];
-            y[c * out_T + t] = (float)sum;
+                sum += (double)w[c*k+ki] * (double)x[c*T+t*stride+ki];
+            y[c*out_T+t] = (float)sum;
         }
 }
 
-static void conv1d_grouped(const float *x, const float *w, float *y,
-                           int in_ch, int out_ch, int k, int groups, int stride, int T) {
-    int out_T = (T - k) / stride + 1;
-    int in_per = in_ch / groups, out_per = out_ch / groups;
+static void conv1d_g(const float *x, const float *w, float *y,
+                     int in_ch, int out_ch, int k, int groups, int stride, int T) {
+    int out_T = (T - k) / stride + 1, ip = in_ch/groups, op = out_ch/groups;
     for (int g = 0; g < groups; g++)
-        for (int oc = 0; oc < out_per; oc++)
+        for (int oc = 0; oc < op; oc++)
             for (int t = 0; t < out_T; t++) {
                 double sum = 0;
-                for (int ic = 0; ic < in_per; ic++)
+                for (int ic = 0; ic < ip; ic++)
                     for (int ki = 0; ki < k; ki++)
-                        sum += (double)w[(g * out_per + oc) * in_per * k + ic * k + ki] *
-                               (double)x[(g * in_per + ic) * T + t * stride + ki];
-                y[(g * out_per + oc) * out_T + t] = (float)sum;
+                        sum += (double)w[(g*op+oc)*ip*k+ic*k+ki] * (double)x[(g*ip+ic)*T+t*stride+ki];
+                y[(g*op+oc)*out_T+t] = (float)sum;
             }
 }
 
 static void gated_conv(const float *x, const float *wv, const float *wg,
-                       const float *b, float *y, float *scratch,
+                       const float *b, float *y, float *sc,
                        int in_ch, int out_ch, int k, int stride, int T) {
     int out_T = (T - k) / stride + 1;
     conv1d(x, wv, b, y, in_ch, out_ch, k, stride, T);
-    if (in_ch == out_ch)
-        conv1d_depthwise(x, wg, scratch, in_ch, 1, 1, T);
-    else
-        conv1d_grouped(x, wg, scratch, in_ch, out_ch, 1, in_ch, 1, T);
+    if (in_ch == out_ch) conv1d_dw(x, wg, sc, in_ch, 1, 1, T);
+    else conv1d_g(x, wg, sc, in_ch, out_ch, 1, in_ch, 1, T);
     for (int c = 0; c < out_ch; c++)
         for (int t = 0; t < out_T; t++) {
-            float gv = scratch[c * T + t];
-            y[c * out_T + t] *= gv / (1.0f + expf(-gv));
+            float gv = sc[c*T+t];
+            y[c*out_T+t] *= gv / (1.0f + expf(-gv));
         }
 }
 
 static void downsample_conv(const float *x, const float *wv, const float *wg,
-                            const float *b, float *y, float *scratch,
+                            const float *b, float *y, float *sc,
                             int in_ch, int out_ch, int k, int stride, int T) {
     int out_T = (T - k) / stride + 1;
     conv1d(x, wv, b, y, in_ch, out_ch, k, stride, T);
-    conv1d_grouped(x, wg, scratch, in_ch, out_ch, 1, in_ch, stride, T);
+    conv1d_g(x, wg, sc, in_ch, out_ch, 1, in_ch, stride, T);
     for (int c = 0; c < out_ch; c++)
         for (int t = 0; t < out_T; t++) {
-            float gv = scratch[c * out_T + t];
-            y[c * out_T + t] *= gv / (1.0f + expf(-gv));
+            float gv = sc[c*out_T+t];
+            y[c*out_T+t] *= gv / (1.0f + expf(-gv));
         }
-}
-
-static void conv_transpose1d(const float *x, const float *w, const float *b,
-                             float *y, int in_ch, int out_ch, int k, int stride, int T) {
-    int out_T = T * stride + k - stride;
-    memset(y, 0, (size_t)out_ch * out_T * sizeof(float));
-    for (int ic = 0; ic < in_ch; ic++)
-        for (int t = 0; t < T; t++)
-            for (int ki = 0; ki < k; ki++) {
-                int out_t = t * stride + ki;
-                if (out_t < out_T)
-                    for (int oc = 0; oc < out_ch; oc++)
-                        y[oc * out_T + out_t] += w[oc * in_ch * k + ic * k + ki] * x[ic * T + t];
-            }
-    if (b)
-        for (int oc = 0; oc < out_ch; oc++)
-            for (int t = 0; t < out_T; t++)
-                y[oc * out_T + t] += b[oc];
 }
 
 static float *load_w(const char *dir, const char *name, size_t n) {
@@ -128,10 +108,10 @@ struct dav_weights {
               const float *c1_wv[3], *c1_wg[3], *c1_b[3];
               const float *c2_wv[3], *c2_wg[3], *c2_b[3];
               const float *mid_snake_a, *down_wv, *down_wg, *down_b; } enc[4];
+    /* Flow: pre[256,32,1] post[32,256,1] ffn1[1024,256,5] ffn2[256,1024,5] norm[256] */
     struct { const float *pre_w, *pre_b, *post_w, *post_b;
-              struct { int is_attn; const float *q_w, *q_b, *k_w, *k_b, *v_w, *v_b, *o_w, *o_b;
-                        const float *ffn1_w, *ffn1_b, *ffn2_w, *ffn2_b;
-                        const float *gamma, *beta; } layers[4]; } flow[4];
+              struct { const float *ffn1_w, *ffn1_b, *ffn2_w, *ffn2_b;
+                        const float *n1g, *n1b, *n2g, *n2b; } layers[4]; } flow[4];
 };
 
 struct wubumm_dav {
@@ -166,80 +146,64 @@ wubumm_dav_t *wubumm_dav_create(const char *weight_dir, int max_samples) {
         int C = enc_ch[blk], C_out = enc_ch[blk+1], stride = enc_stride[blk];
         dav->w.enc[blk].in_ch = C; dav->w.enc[blk].out_ch = C_out; dav->w.enc[blk].stride = stride;
         for (int u = 0; u < 3; u++) {
-            char name[256];
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_0_alpha.bin", blk+1, u);
-            dav->w.enc[blk].snake1_a[u] = load_w(weight_dir, name, C);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_1_weight_v.bin", blk+1, u);
-            dav->w.enc[blk].c1_wv[u] = load_w(weight_dir, name, C*C*7);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_1_weight_g.bin", blk+1, u);
-            dav->w.enc[blk].c1_wg[u] = load_w(weight_dir, name, C);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_1_bias.bin", blk+1, u);
-            dav->w.enc[blk].c1_b[u] = load_w(weight_dir, name, C);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_2_alpha.bin", blk+1, u);
-            dav->w.enc[blk].snake2_a[u] = load_w(weight_dir, name, C);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_3_weight_v.bin", blk+1, u);
-            dav->w.enc[blk].c2_wv[u] = load_w(weight_dir, name, C*C);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_3_weight_g.bin", blk+1, u);
-            dav->w.enc[blk].c2_wg[u] = load_w(weight_dir, name, C);
-            snprintf(name, sizeof(name), "encoder_block_%d_block_%d_block_3_bias.bin", blk+1, u);
-            dav->w.enc[blk].c2_b[u] = load_w(weight_dir, name, C);
+            char nm[256];
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_0_alpha.bin", blk+1, u);
+            dav->w.enc[blk].snake1_a[u] = load_w(weight_dir, nm, C);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_1_weight_v.bin", blk+1, u);
+            dav->w.enc[blk].c1_wv[u] = load_w(weight_dir, nm, C*C*7);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_1_weight_g.bin", blk+1, u);
+            dav->w.enc[blk].c1_wg[u] = load_w(weight_dir, nm, C);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_1_bias.bin", blk+1, u);
+            dav->w.enc[blk].c1_b[u] = load_w(weight_dir, nm, C);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_2_alpha.bin", blk+1, u);
+            dav->w.enc[blk].snake2_a[u] = load_w(weight_dir, nm, C);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_3_weight_v.bin", blk+1, u);
+            dav->w.enc[blk].c2_wv[u] = load_w(weight_dir, nm, C*C);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_3_weight_g.bin", blk+1, u);
+            dav->w.enc[blk].c2_wg[u] = load_w(weight_dir, nm, C);
+            snprintf(nm, sizeof(nm), "encoder_block_%d_block_%d_block_3_bias.bin", blk+1, u);
+            dav->w.enc[blk].c2_b[u] = load_w(weight_dir, nm, C);
         }
-        char name[256];
-        snprintf(name, sizeof(name), "encoder_block_%d_block_3_alpha.bin", blk+1);
-        dav->w.enc[blk].mid_snake_a = load_w(weight_dir, name, C);
-        snprintf(name, sizeof(name), "encoder_block_%d_block_4_weight_v.bin", blk+1);
-        dav->w.enc[blk].down_wv = load_w(weight_dir, name, C_out*C*stride);
-        snprintf(name, sizeof(name), "encoder_block_%d_block_4_weight_g.bin", blk+1);
-        dav->w.enc[blk].down_wg = load_w(weight_dir, name, C_out);
-        snprintf(name, sizeof(name), "encoder_block_%d_block_4_bias.bin", blk+1);
-        dav->w.enc[blk].down_b = load_w(weight_dir, name, C_out);
+        char nm[256];
+        snprintf(nm, sizeof(nm), "encoder_block_%d_block_3_alpha.bin", blk+1);
+        dav->w.enc[blk].mid_snake_a = load_w(weight_dir, nm, C);
+        snprintf(nm, sizeof(nm), "encoder_block_%d_block_4_weight_v.bin", blk+1);
+        dav->w.enc[blk].down_wv = load_w(weight_dir, nm, C_out*C*stride);
+        snprintf(nm, sizeof(nm), "encoder_block_%d_block_4_weight_g.bin", blk+1);
+        dav->w.enc[blk].down_wg = load_w(weight_dir, nm, C_out);
+        snprintf(nm, sizeof(nm), "encoder_block_%d_block_4_bias.bin", blk+1);
+        dav->w.enc[blk].down_b = load_w(weight_dir, nm, C_out);
     }
 
+    /* Flow weights */
     for (int fi = 0; fi < 4; fi++) {
         int fidx = fi * 2;
-        char name[256];
-        snprintf(name, sizeof(name), "flow_flows_%d_pre_weight.bin", fidx);
-        dav->w.flow[fi].pre_w = load_w(weight_dir, name, 256*32);
-        snprintf(name, sizeof(name), "flow_flows_%d_pre_bias.bin", fidx);
-        dav->w.flow[fi].pre_b = load_w(weight_dir, name, 256);
-        snprintf(name, sizeof(name), "flow_flows_%d_post_weight.bin", fidx);
-        dav->w.flow[fi].post_w = load_w(weight_dir, name, 32*256);
-        snprintf(name, sizeof(name), "flow_flows_%d_post_bias.bin", fidx);
-        dav->w.flow[fi].post_b = load_w(weight_dir, name, 32);
+        char nm[256];
+        snprintf(nm, sizeof(nm), "flow_flows_%d_pre_weight.bin", fidx);
+        dav->w.flow[fi].pre_w = load_w(weight_dir, nm, 256*32);
+        snprintf(nm, sizeof(nm), "flow_flows_%d_pre_bias.bin", fidx);
+        dav->w.flow[fi].pre_b = load_w(weight_dir, nm, 256);
+        snprintf(nm, sizeof(nm), "flow_flows_%d_post_weight.bin", fidx);
+        dav->w.flow[fi].post_w = load_w(weight_dir, nm, 32*256);
+        snprintf(nm, sizeof(nm), "flow_flows_%d_post_bias.bin", fidx);
+        dav->w.flow[fi].post_b = load_w(weight_dir, nm, 32);
         for (int li = 0; li < 4; li++) {
-            snprintf(name, sizeof(name), "flow_flows_%d_enc_attn_layers_%d_conv_q_weight.bin", fidx, li);
-            float *qw = load_w(weight_dir, name, 256*256);
-            if (qw) {
-                dav->w.flow[fi].layers[li].is_attn = 1;
-                dav->w.flow[fi].layers[li].q_w = qw;
-                snprintf(name, sizeof(name), "flow_flows_%d_enc_attn_layers_%d_conv_o_weight.bin", fidx, li);
-                dav->w.flow[fi].layers[li].o_w = load_w(weight_dir, name, 256*256);
-                snprintf(name, sizeof(name), "flow_flows_%d_enc_attn_layers_%d_conv_o_bias.bin", fidx, li);
-                dav->w.flow[fi].layers[li].o_b = load_w(weight_dir, name, 256);
-                dav->w.flow[fi].layers[li].k_w = NULL; /* unused */
-                dav->w.flow[fi].layers[li].k_b = NULL;
-                dav->w.flow[fi].layers[li].v_w = NULL;
-                dav->w.flow[fi].layers[li].v_b = NULL;
-                dav->w.flow[fi].layers[li].q_b = NULL;
-            } else {
-                dav->w.flow[fi].layers[li].is_attn = 0;
-                snprintf(name, sizeof(name), "flow_flows_%d_enc_ffn_layers_%d_conv_1_weight.bin", fidx, li);
-                dav->w.flow[fi].layers[li].ffn1_w = load_w(weight_dir, name, 256*256*5);
-                snprintf(name, sizeof(name), "flow_flows_%d_enc_ffn_layers_%d_conv_1_bias.bin", fidx, li);
-                dav->w.flow[fi].layers[li].ffn1_b = load_w(weight_dir, name, 256);
-                snprintf(name, sizeof(name), "flow_flows_%d_enc_ffn_layers_%d_conv_2_weight.bin", fidx, li);
-                dav->w.flow[fi].layers[li].ffn2_w = load_w(weight_dir, name, 256*256*5);
-                snprintf(name, sizeof(name), "flow_flows_%d_enc_ffn_layers_%d_conv_2_bias.bin", fidx, li);
-                dav->w.flow[fi].layers[li].ffn2_b = load_w(weight_dir, name, 256);
-                dav->w.flow[fi].layers[li].q_w = NULL; dav->w.flow[fi].layers[li].q_b = NULL;
-                dav->w.flow[fi].layers[li].k_w = NULL; dav->w.flow[fi].layers[li].k_b = NULL;
-                dav->w.flow[fi].layers[li].v_w = NULL; dav->w.flow[fi].layers[li].v_b = NULL;
-                dav->w.flow[fi].layers[li].o_w = NULL; dav->w.flow[fi].layers[li].o_b = NULL;
-            }
-            snprintf(name, sizeof(name), "flow_flows_%d_enc_norm_layers_2_%d_gamma.bin", fidx, li);
-            dav->w.flow[fi].layers[li].gamma = load_w(weight_dir, name, 256);
-            snprintf(name, sizeof(name), "flow_flows_%d_enc_norm_layers_2_%d_beta.bin", fidx, li);
-            dav->w.flow[fi].layers[li].beta = load_w(weight_dir, name, 256);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_ffn_layers_%d_conv_1_weight.bin", fidx, li);
+            dav->w.flow[fi].layers[li].ffn1_w = load_w(weight_dir, nm, 1024*256*5);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_ffn_layers_%d_conv_1_bias.bin", fidx, li);
+            dav->w.flow[fi].layers[li].ffn1_b = load_w(weight_dir, nm, 1024);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_ffn_layers_%d_conv_2_weight.bin", fidx, li);
+            dav->w.flow[fi].layers[li].ffn2_w = load_w(weight_dir, nm, 256*1024*5);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_ffn_layers_%d_conv_2_bias.bin", fidx, li);
+            dav->w.flow[fi].layers[li].ffn2_b = load_w(weight_dir, nm, 256);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_norm_layers_1_%d_gamma.bin", fidx, li);
+            dav->w.flow[fi].layers[li].n1g = load_w(weight_dir, nm, 256);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_norm_layers_1_%d_beta.bin", fidx, li);
+            dav->w.flow[fi].layers[li].n1b = load_w(weight_dir, nm, 256);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_norm_layers_2_%d_gamma.bin", fidx, li);
+            dav->w.flow[fi].layers[li].n2g = load_w(weight_dir, nm, 256);
+            snprintf(nm, sizeof(nm), "flow_flows_%d_enc_norm_layers_2_%d_beta.bin", fidx, li);
+            dav->w.flow[fi].layers[li].n2b = load_w(weight_dir, nm, 256);
         }
     }
 
@@ -247,9 +211,46 @@ wubumm_dav_t *wubumm_dav_create(const char *weight_dir, int max_samples) {
     dav->ws2 = (float *)calloc((size_t)max_samples * 1024, sizeof(float));
     dav->ws3 = (float *)calloc((size_t)max_samples * 1024, sizeof(float));
     if (!dav->ws1 || !dav->ws2 || !dav->ws3) { wubumm_dav_destroy(dav); return NULL; }
-
     printf("dav: loaded all weights OK\n");
     return dav;
+}
+
+/* ---- layer norm on 256 channels ---- */
+static void layernorm(float *h, const float *gamma, const float *beta, int C, int T) {
+    for (int c = 0; c < C; c++) {
+        double m = 0, s = 0;
+        for (int t = 0; t < T; t++) m += h[c*T+t];
+        m /= T;
+        for (int t = 0; t < T; t++) { float d = h[c*T+t] - (float)m; s += d*d; }
+        s = sqrtf((float)(s/T)) + 1e-5f;
+        for (int t = 0; t < T; t++)
+            h[c*T+t] = gamma[c] * (h[c*T+t] - (float)m) / s + beta[c];
+    }
+}
+
+/* ---- flow step forward for one group of 32 channels ---- */
+static void flow_step(float *zg, float *h, float *tmp, int T,
+                       const void *step_v) {
+    const struct { const float *pre_w, *pre_b, *post_w, *post_b;
+              struct { const float *ffn1_w, *ffn1_b, *ffn2_w, *ffn2_b;
+                        const float *n1g, *n1b, *n2g, *n2b; } layers[4]; } *step = step_v;
+    /* Pre: 32 -> 256 */
+    conv1d(zg, step->pre_w, step->pre_b, h, 32, 256, 1, 1, T);
+    for (int i = 0; i < 256*T; i++) h[i] /= (1.0f + expf(-h[i]));  /* silu */
+    /* 4 FFN + norm layers */
+    for (int li = 0; li < 4; li++) {
+        /* FFN1: 256 -> 1024, k=5 */
+        conv1d(h, step->layers[li].ffn1_w, step->layers[li].ffn1_b, tmp, 256, 1024, 5, 1, T);
+        for (int i = 0; i < 1024*T; i++) tmp[i] /= (1.0f + expf(-tmp[i]));  /* silu */
+        /* FFN2: 1024 -> 256, k=5 */
+        conv1d(tmp, step->layers[li].ffn2_w, step->layers[li].ffn2_b, h, 1024, 256, 5, 1, T);
+        /* Two layer norms */
+        layernorm(h, step->layers[li].n1g, step->layers[li].n1b, 256, T);
+        layernorm(h, step->layers[li].n2g, step->layers[li].n2b, 256, T);
+    }
+    /* Post: 256 -> 32, residual add */
+    conv1d(h, step->post_w, step->post_b, tmp, 256, 32, 1, 1, T);
+    for (int i = 0; i < 32*T; i++) zg[i] += tmp[i];
 }
 
 int wubumm_dav_encode(wubumm_dav_t *dav, const float *audio, float *latent, int num_samples) {
@@ -289,51 +290,21 @@ int wubumm_dav_encode(wubumm_dav_t *dav, const float *audio, float *latent, int 
     conv1d(x, dav->w.mean_w, dav->w.mean_b, mean, 1024, 64, 1, 1, T);
     conv1d(x, dav->w.logs_w, dav->w.logs_b, logs, 1024, 64, 1, 1, T);
     float *z = x;
-    for (int i = 0; i < 64 * T; i++) {
-        float eps = ((float)(rand() % 1000) / 1000.0f - 0.5f) * 2.0f;
+    for (int i = 0; i < 64*T; i++) {
+        float eps = ((float)(rand()%1000)/1000.0f - 0.5f) * 2.0f;
         z[i] = mean[i] + expf(0.5f * logs[i]) * eps;
     }
 
+    /* Flow: 4 steps, each processes 2 groups of 32 */
     for (int fi = 0; fi < 4; fi++) {
-        float *h = tmp;
-        for (int g = 0; g < 2; g++)
-            conv1d(z + g * 32 * T, dav->w.flow[fi].pre_w, dav->w.flow[fi].pre_b,
-                   h + g * 128 * T, 32, 128, 1, 1, T);
-        for (int i = 0; i < 256 * T; i++) h[i] = h[i] / (1.0f + expf(-h[i]));
-        for (int li = 0; li < 4; li++) {
-            if (dav->w.flow[fi].layers[li].is_attn) {
-                conv1d(h, dav->w.flow[fi].layers[li].o_w, dav->w.flow[fi].layers[li].o_b, tmp2, 256, 256, 1, 1, T);
-                for (int i = 0; i < 256 * T; i++) h[i] += tmp2[i];
-            } else {
-                float *hin = tmp2;
-                memcpy(hin, h, (size_t)256 * T * sizeof(float));
-                conv1d(hin, dav->w.flow[fi].layers[li].ffn1_w, dav->w.flow[fi].layers[li].ffn1_b, h, 256, 256, 5, 1, T);
-                for (int i = 0; i < 256 * T; i++) h[i] = h[i] / (1.0f + expf(-h[i]));
-                conv1d(h, dav->w.flow[fi].layers[li].ffn2_w, dav->w.flow[fi].layers[li].ffn2_b, tmp2, 256, 256, 5, 1, T);
-                for (int i = 0; i < 256 * T; i++) h[i] += tmp2[i];
-            }
-            const float *gamma = dav->w.flow[fi].layers[li].gamma;
-            const float *beta = dav->w.flow[fi].layers[li].beta;
-            for (int c = 0; c < 256; c++) {
-                double m = 0, s = 0;
-                for (int t2 = 0; t2 < T; t2++) m += h[c * T + t2];
-                m /= T;
-                for (int t2 = 0; t2 < T; t2++) { float d = h[c * T + t2] - m; s += d * d; }
-                s = sqrtf((float)(s / T)) + 1e-5f;
-                for (int t2 = 0; t2 < T; t2++)
-                    h[c * T + t2] = gamma[c] * (h[c * T + t2] - (float)m) / s + beta[c];
-            }
+        for (int g = 0; g < 2; g++) {
+            float *zg = z + g*32*T;
+            float *hg = tmp + g*256*T;
+            flow_step(zg, hg, tmp2, T, (const void *)&dav->w.flow[fi]);
         }
-        float *post = tmp2;
-        conv1d(h, dav->w.flow[fi].post_w, dav->w.flow[fi].post_b, post, 256, 32, 1, 1, T);
-        for (int t2 = 0; t2 < T; t2++)
-            for (int c = 0; c < 32; c++) {
-                z[c * T + t2] += post[c * T + t2];
-                z[(c + 32) * T + t2] += post[c * T + t2];
-            }
     }
 
-    memcpy(latent, z, (size_t)64 * T * sizeof(float));
+    memcpy(latent, z, (size_t)64*T * sizeof(float));
     return T;
 }
 
