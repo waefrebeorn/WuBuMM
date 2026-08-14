@@ -403,9 +403,10 @@ static void test_flowblock(void) {
     float to_q[NH*HD*D], to_k[KV*HD*D], to_v[KV*HD*D], to_out[D*NH*HD];
     float ff_in[2*INNER*D], ff_out[D*INNER];
     float n1w[D], n1b[D], n2w[D], n2b[D];
+    float fib[2*INNER], fob[D];   /* FFN biases */
     memset(to_q,0,sizeof to_q); memset(to_k,0,sizeof to_k); memset(to_v,0,sizeof to_v);
     memset(to_out,0,sizeof to_out); memset(ff_in,0,sizeof ff_in); memset(ff_out,0,sizeof ff_out);
-    for (int i=0;i<D;i++){ n1w[i]=1.0f; n1b[i]=0.0f; n2w[i]=1.0f; n2b[i]=0.0f; }
+    for (int i=0;i<D;i++){ n1w[i]=1.0f; n1b[i]=0.0f; n2w[i]=1.0f; n2b[i]=0.0f; fib[i]=0.0f; fib[INNER+i]=0.0f; fob[i]=0.0f; }
     /* identity-ish projections */
     for (int h=0;h<NH;h++) for (int d=0;d<HD;d++) to_q[(h*HD+d)*D + (h*HD+d)] = 1.0f;
     for (int d=0;d<HD;d++){ to_k[d*D+d]=1.0f; to_v[d*D+d]=1.0f; }
@@ -415,7 +416,7 @@ static void test_flowblock(void) {
     for (int i=0;i<D;i++) for (int f=0;f<INNER;f++) ff_out[i*INNER+f] = (f%D==i)?1.0f:0.0f;
 
     wubumm_flowblock_t *b = wubumm_flowblock_init(D, INNER, NH, KV, HD, 8, MC,
-        to_q,to_k,to_v,to_out, ff_in,ff_out, n1w,n1b,n2w,n2b, kc,vc);
+        to_q,to_k,to_v,to_out, ff_in,ff_out, fib,fob, n1w,n1b,n2w,n2b, kc,vc);
     CHECK(b != NULL, "flowblock init");
     float x[D]; for (int i=0;i<D;i++) x[i]=(float)(i+1);
     float t[D]; for (int i=0;i<D;i++) t[i]=0.01f;
@@ -433,15 +434,16 @@ static void test_flowblock(void) {
 
     /* BF16 path matches F32 */
     uint16_t q16[NH*HD*D],k16[KV*HD*D],v16[KV*HD*D],o16[D*NH*HD],fi16[2*INNER*D],fo16[D*INNER];
-    uint16_t n1w16[D],n1b16[D],n2w16[D],n2b16[D];
+    uint16_t n1w16[D],n1b16[D],n2w16[D],n2b16[D],fib16[2*INNER],fob16[D];
     wubumm_f32_to_bf16(to_q,q16,NH*HD*D); wubumm_f32_to_bf16(to_k,k16,KV*HD*D);
     wubumm_f32_to_bf16(to_v,v16,KV*HD*D); wubumm_f32_to_bf16(to_out,o16,D*NH*HD);
     wubumm_f32_to_bf16(ff_in,fi16,2*INNER*D); wubumm_f32_to_bf16(ff_out,fo16,D*INNER);
     wubumm_f32_to_bf16(n1w,n1w16,D); wubumm_f32_to_bf16(n1b,n1b16,D);
     wubumm_f32_to_bf16(n2w,n2w16,D); wubumm_f32_to_bf16(n2b,n2b16,D);
+    wubumm_f32_to_bf16(fib,fib16,2*INNER); wubumm_f32_to_bf16(fob,fob16,D);
     float kbf[KV*MC*HD], vbf[KV*MC*HD]; memset(kbf,0,sizeof kbf); memset(vbf,0,sizeof vbf);
     wubumm_flowblock_t *bb = wubumm_flowblock_init_bf16(D, INNER, NH, KV, HD, 8, MC,
-        q16,k16,v16,o16, fi16,fo16, n1w16,n1b16,n2w16,n2b16, kbf,vbf);
+        q16,k16,v16,o16, fi16,fo16, fib16,fob16, n1w16,n1b16,n2w16,n2b16, kbf,vbf);
     CHECK(bb != NULL, "flowblock BF16 init");
     float xb[D]; for (int i=0;i<D;i++) xb[i]=(float)(i+1);
     wubumm_flowblock_forward(bb, xb, t, D, 0);
@@ -449,7 +451,7 @@ static void test_flowblock(void) {
     float xf[D]; for (int i=0;i<D;i++) xf[i]=(float)(i+1);
     float kf2[KV*MC*HD], vf2[KV*MC*HD]; memset(kf2,0,sizeof kf2); memset(vf2,0,sizeof vf2);
     wubumm_flowblock_t *b2 = wubumm_flowblock_init(D, INNER, NH, KV, HD, 8, MC,
-        to_q,to_k,to_v,to_out, ff_in,ff_out, n1w,n1b,n2w,n2b, kf2,vf2);
+        to_q,to_k,to_v,to_out, ff_in,ff_out, fib,fob, n1w,n1b,n2w,n2b, kf2,vf2);
     wubumm_flowblock_forward(b2, xf, t, D, 0);
     float maxd=0; for (int i=0;i<D;i++){ float dd=fabsf(xb[i]-xf[i]); if(dd>maxd)maxd=dd; }
     CHECK(maxd < 0.5f, "flowblock BF16 close to F32");

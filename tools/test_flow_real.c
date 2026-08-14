@@ -47,9 +47,11 @@ int main(void) {
     float *n1b = load_f32("transformer_blocks.0.norm1.bias", &n);
     float *n2w = load_f32("transformer_blocks.0.norm2.weight", &n);
     float *n2b = load_f32("transformer_blocks.0.norm2.bias", &n);
+    float *fib = load_f32("transformer_blocks.0.ff_in.bias", &n);
+    float *fob = load_f32("transformer_blocks.0.ff_out.bias", &n);
     float *t1 = load_f32("time_embed.linear_1.weight", &n);
     if (!to_q || !to_k || !to_v || !to_out || !ff_in || !ff_out ||
-        !n1w || !n1b || !n2w || !n2b || !t1) {
+        !n1w || !n1b || !n2w || !n2b || !fib || !fob || !t1) {
         printf("  FAIL: weight load\n"); return 1;
     }
     printf("  loaded block-0 weights (to_q n=%llu, ff_in n=%llu)\n",
@@ -58,7 +60,7 @@ int main(void) {
     float *kc = (float*)calloc((size_t)KV*MC*HD, sizeof(float));
     float *vc = (float*)calloc((size_t)KV*MC*HD, sizeof(float));
     wubumm_flowblock_t *b = wubumm_flowblock_init(D, INNER, NH, KV, HD, 32, MC,
-        to_q,to_k,to_v,to_out, ff_in,ff_out, n1w,n1b,n2w,n2b, kc,vc);
+        to_q,to_k,to_v,to_out, ff_in,ff_out, fib,fob, n1w,n1b,n2w,n2b, kc,vc);
     if (!b) { printf("  FAIL: flowblock init\n"); return 1; }
 
     /* synthetic latent frame + time embedding */

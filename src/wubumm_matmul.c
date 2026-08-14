@@ -1,7 +1,6 @@
 /*
- * wubumm_matmul.c — AVX2 quantized/F32 matmul for WuBuMM.
- *
- * Self-contained C11. AVX2+FMA path guarded by __AVX2__ (set by -mavx2);
+ * AVX2 FMA + OpenMP GEMV: W[M,K]·x[K] -> y[M]. BF16, NF4, F32 paths.
+ * BF16 uses wubumm_gemv_bf16_mt; if compiled without AVX2 the code falls back to
  * otherwise scalar fallback. Bit-exact accumulation in float, same order
  * as the scalar reference so A/B tests are meaningful.
  */

@@ -33,6 +33,7 @@ typedef struct wubumm_flowblock wubumm_flowblock_t;
 /* Create a flow block. F32 weights (caller-owned). Weight layout (row-major):
  *   to_q/to_k/to_v [d, d], to_out [d, d],
  *   ff_in [2*inner, d], ff_out [d, inner],
+ *   ff_in_bias [2*inner] (gate+up bias), ff_out_bias [d],
  *   norm1_w/norm1_b/norm2_w/norm2_b [d]
  * k_cache/v_cache [n_kv_heads, max_ctx, head_dim]. */
 wubumm_flowblock_t *wubumm_flowblock_init(
@@ -40,6 +41,7 @@ wubumm_flowblock_t *wubumm_flowblock_init(
     int rotary_dim, int max_ctx,
     const float *to_q, const float *to_k, const float *to_v, const float *to_out,
     const float *ff_in, const float *ff_out,
+    const float *ff_in_bias, const float *ff_out_bias,
     const float *norm1_w, const float *norm1_b,
     const float *norm2_w, const float *norm2_b,
     float *k_cache, float *v_cache);
@@ -50,6 +52,7 @@ wubumm_flowblock_t *wubumm_flowblock_init_bf16(
     int rotary_dim, int max_ctx,
     const uint16_t *to_q, const uint16_t *to_k, const uint16_t *to_v, const uint16_t *to_out,
     const uint16_t *ff_in, const uint16_t *ff_out,
+    const uint16_t *ff_in_bias, const uint16_t *ff_out_bias,
     const uint16_t *norm1_w, const uint16_t *norm1_b,
     const uint16_t *norm2_w, const uint16_t *norm2_b,
     float *k_cache, float *v_cache);
