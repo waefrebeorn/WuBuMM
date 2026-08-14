@@ -5,16 +5,17 @@
 #include "wubumm_dav.h"
 
 int main() {
-    wubumm_dav_t *dav = wubumm_dav_create("build/dav_weights", 24000);
+    int num_samples = 48000; /* 2 seconds at 24kHz — minimum for encoder */
+    wubumm_dav_t *dav = wubumm_dav_create("build/dav_weights", num_samples);
     if (!dav) { fprintf(stderr, "FAIL\n"); return 1; }
 
-    float audio[24000];
-    for (int i = 0; i < 24000; i++)
+    float *audio = (float *)malloc((size_t)num_samples * sizeof(float));
+    for (int i = 0; i < num_samples; i++)
         audio[i] = sinf(2.0f * 3.14159265f * 440.0f * i / 24000.0f);
 
-    float latent[64 * 100];
+    float *latent = (float *)malloc((size_t)64 * 100 * sizeof(float));
     fprintf(stderr, "Calling encode...\n");
-    int frames = wubumm_dav_encode(dav, audio, latent, 24000);
+    int frames = wubumm_dav_encode(dav, audio, latent, num_samples);
     fprintf(stderr, "Frames: %d\n", frames);
 
     if (frames > 0) {
@@ -23,6 +24,8 @@ int main() {
         fprintf(stderr, "\n");
     }
 
+    free(audio);
+    free(latent);
     wubumm_dav_destroy(dav);
     return 0;
 }
