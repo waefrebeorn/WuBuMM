@@ -68,3 +68,29 @@
 ## Cross-repo debt
 - wubuwizard `wubu_h3_norm.c` tanf→tanhf bug (fixed in WuBuMM, flagged to main dev).
 - WuBuRVC Vulkan re-uploads 110MB weights per chunk — device-local staging is the fix.
+
+## DAV Tokenizer (dav.pth) — reverse-engineered 2026-08-14
+
+The `dav.pth` file (480MB) contains the COMPLETE audio tokenizer that MiniMax
+didn't document separately. Architecture reverse-engineered from weight shapes:
+
+**Encoder** (audio → latent, stride=8192):
+- gated_conv(1→64, k=7) → 3×res_snake(64) + downsample(64→128, s=4) →
+- 3×res_snake(128) + downsample(128→256, s=8) →
+- 3×res_snake(256) + downsample(256→512, s=16) →
+- 3×res_snake(512) + downsample(512→1024, s=16) →
+- Snake(1024) → gated_conv(1024→1024, k=3)
+
+**Flow** (4 steps, normalizes latent distribution):
+- Each: pre(64→256, groups=2) → 4×(attn/FFN + layer_norm) → post(256→32, symmetric)
+
+**Key discoveries**:
+- Gated conv: depthwise 1×1 gate (groups=C_in), NOT channel-wise scaling
+- Flow: groups=2 processes 64ch latent as 2×32ch groups
+- Post: symmetric — same 32ch output added to both halves of z
+- Res units: 3 per block (not 4!), with a standalone Snake at block.3
+- Downsample: conv1d stride > 1 (NOT transposed conv)
+
+**Verification**: 96000 samples (4s × 24kHz) → 8 frames × 64-dim latent ✅
+
+This enables: fine-tuning on custom music, teacher forcing, audio→latent→audio.
