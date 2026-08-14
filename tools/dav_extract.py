@@ -30,8 +30,10 @@ def main():
     manifest = {}
     for name, tensor in dav.items():
         arr = tensor.detach().numpy().astype(np.float32)
+        # Replace dots with underscores for filename
         fname = name.replace(".", "_") + ".bin"
-        arr.tofile(os.path.join(OUT_DIR, fname))
+        fpath = os.path.join(OUT_DIR, fname)
+        arr.tofile(fpath)
         manifest[name] = {"file": fname, "shape": list(arr.shape), "size": arr.nbytes}
 
     with open(os.path.join(OUT_DIR, "manifest.json"), "w") as f:
