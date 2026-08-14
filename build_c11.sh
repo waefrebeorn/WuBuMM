@@ -17,7 +17,7 @@ mkdir -p build/tmp
 CFLAGS="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
 LDLIBS="-lm -fopenmp"
 
-SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c"
+SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c"
 
 echo "== building kernels to .o =="
 for f in $SRC; do
@@ -73,6 +73,9 @@ if echo "$target" | grep -q test; then
     echo "== Vulkan GEMM benchmark =="
     gcc $CFLAGS tools/test_vk_gemm.c src/wubumm_vk.c -lvulkan-1 $LDLIBS -o build/test_vk_gemm.exe
     ./build/test_vk_gemm.exe
+    echo "== Q2_K native GEMV =="
+    gcc $CFLAGS tools/test_q2k.c src/wubumm_q2k.c $LDLIBS -o build/test_q2k.exe
+    ./build/test_q2k.exe
 fi
 
 echo "== done =="

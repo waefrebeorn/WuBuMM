@@ -10,8 +10,8 @@
  * Pure C Vulkan API. Self-contained.
  */
 #include "wubumm_vk.h"
-#include "gemm_shader.h"
-#include "gemv_shader.h"
+#include "vulkan/gemm_shader.h"
+#include "vulkan/gemv_shader.h"
 
 #include <stdlib.h>
 #include <string.h>
