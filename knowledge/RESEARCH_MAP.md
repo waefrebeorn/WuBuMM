@@ -30,6 +30,7 @@
 | `wubumm_music3.c` | ✅ | — | Full E2E pipeline: LLM → flow matching → TeaCache → latent |
 | `wubumm_vocoder.c` | ✅ | — | Conv-upsampling vocoder (RVQ→44.1kHz audio) |
 | `wubumm_speculate.c` | ✅ | unit | Speculative decoding for Qwen3 8B (1.5-2x token gen) |
+| `wubumm_gguf.c` | ✅ | 1+real | **GGUF reader**: opens 7.6GB H3 file, Q2_K dequant, 532 tensors |
 
 ## Research files (knowledge/)
 
