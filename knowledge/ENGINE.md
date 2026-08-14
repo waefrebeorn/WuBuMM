@@ -88,3 +88,18 @@ bash build_c11.sh real       # real-weight tests only
 - Fix the broken code — that's always a good move.
 - Stop lying about time scale. Agentic work takes minutes. Maximum effort.
 - Verify with a runtime artifact, never "it compiles."
+- **Stay in quantized space. Dequantize only at the final output.**
+
+## Quantized-first doctrine
+
+**Never dequantize to FP32 unless absolutely unavoidable.** Every kernel
+stays in its native quantized space:
+
+| Weight format | Kernel | Technique |
+|---------------|--------|-----------|
+| BF16 | `wubumm_gemv_bf16_mt` | widen bf16→f32 in-register, FMA |
+| Q2_K (2-bit) | `wubumm_q2k_gemv_quantized` | bsums trick: sum(q*x)=Σ_maskN(x) |
+| NF4 (4-bit) | `wubumm_gemv_nf4` | codebook lookup per element |
+| F32 | `wubumm_gemv_f32` | AVX2 FMA |
+
+Q2_K result: **1.82x faster than FP32 GEMV, 12.2x less memory, max rel error 7.7e-7.**

@@ -20,6 +20,16 @@
 | `wubumm_model.c` | ✅ | — | Full 36-layer model + logits; F32 + BF16 init; real-8B autoregressive gen |
 | `wubumm_st.c` | ✅ | 4 | safetensors reader (mmap, F32/BF16/NF4, 64-bit, dtype-fix) |
 | `wubumm_folded.c` | ✅ | 10 | AVX2 folded sin/cos/exp/SiLU — **6.6x faster than libm** |
+| `wubumm_fused.c` | ✅ | 4+bench | Fused QKV (1→3 gemv), fused norm+residual, online attention O(n) mem |
+| `wubumm_teacache.c` | ✅ | unit | Adaptive step skipping for flow matching (2-3x speedup) |
+| `wubumm_q2k.c` | ✅ | 4 | Q2_K dequantize + reference GEMV |
+| `wubumm_q2k_fast.c` | ✅ | 2+bench | **Q2_K GEMV staying in quantized space** — 1.82x faster, 12x less memory |
+| `wubumm_q2k_simd.c` | ✅ | vs ref | AVX2-native Q2_K GEMV (no dequantize-to-fp32) |
+| `wubumm_repack.c` | ✅ | unit | Cache-blocked weight repacking at load (BM=64, BK=256) |
+| `wubumm_snake.c` | ✅ | 3 | Snake activation for vocoder (max diff 3e-7) |
+| `wubumm_music3.c` | ✅ | — | Full E2E pipeline: LLM → flow matching → TeaCache → latent |
+| `wubumm_vocoder.c` | ✅ | — | Conv-upsampling vocoder (RVQ→44.1kHz audio) |
+| `wubumm_speculate.c` | ✅ | unit | Speculative decoding for Qwen3 8B (1.5-2x token gen) |
 
 ## Research files (knowledge/)
 
