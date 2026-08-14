@@ -10,7 +10,7 @@
 
 int main(int argc, char **argv) {
     const char *weight_dir = argc > 1 ? argv[1] : "build/dav_weights";
-    int max_samples = 24000;  /* 1 second at 24kHz */
+    int max_samples = 48000;  /* 2 seconds at 24kHz — minimum for encoder */
 
     printf("=== DAV Tokenizer C11 Test ===\n");
     printf("Weight dir: %s\n", weight_dir);
@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     printf("DAV created OK, encoding...\n");
 
     /* Generate test audio: 440 Hz sine wave, 4 seconds */
-    int num_samples = 24000;
+    int num_samples = 48000;
     float *audio = (float *)malloc((size_t)num_samples * sizeof(float));
     float *latent = (float *)malloc((size_t)64 * 100 * sizeof(float));  /* max 100 frames */
     if (!audio || !latent) { fprintf(stderr, "FAIL: malloc\n"); return 1; }
