@@ -12,9 +12,11 @@ export PATH="/c/msys64/mingw64/bin:/c/msys64/usr/bin:$PATH"
 export TMP="$(pwd)/build/tmp" TEMP="$(pwd)/build/tmp" TMPDIR="$(pwd)/build/tmp"
 mkdir -p build/tmp
 
-# Zen 2 (Ryzen 5 3600): AVX2 256-bit, NO AVX-512, -O2 optimal (measured).
-# -march=znver2/-mprefer-vector-width=256 were SLOWER on bandwidth gemv (reverted).
-CFLAGS="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
+# Zen 2 (Ryzen 5 3600): AVX2 256-bit, NO AVX-512.
+# NOTE: -mavx2 -mfma causes NaN in DAV encoder (FMA state corruption on Windows MSYS2).
+# Use -O2 without AVX2 for DAV, AVX2 for other kernels.
+CFLAGS="-Wall -Wextra -std=c11 -O2 -fopenmp -I src -g"
+CFLAGS_AVX2="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
 LDLIBS="-lm -fopenmp"
 
 SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_music3.c src/wubumm_vocoder.c src/wubumm_q2k_fast.c src/wubumm_gguf.c src/wubumm_dav.c"
