@@ -31,12 +31,28 @@
 | `HARDWARE_TRUTH_OPTIMIZATION.md` | Zen 2 / Turing hardware-truth tuning (measured: BF16, OpenMP, vector-width, FP16-not-BF16 on GPU) |
 | `KEVIN_BACON_25_MORE.md` | 7-step cascade → 29 more improvements (devil's-advocated) |
 
+## New modules (2026-08-14 wave)
+
+| File | Status | Tests | Notes |
+|------|--------|-------|-------|
+| `wubumm_fused.c` | ✅ | 4/4 + bench | Fused QKV (1 gemv→3), fused norm+residual, online attention (O(n) mem) |
+| `wubumm_teacache.c` | ✅ | unit | Adaptive step skipping for flow matching (2-3x speedup) |
+| `wubumm_q2k_simd.c` | ✅ | vs ref | AVX2-native Q2_K GEMV (no dequantize-to-fp32) |
+| `wubumm_repack.c` | ✅ | unit | Cache-blocked weight repacking at load time (BM=64, BK=256) |
+| `wubumm_speculate.c` | ✅ | unit | Speculative decoding for Qwen3 8B (1.5-2x token gen) |
+| `wubumm_music3.c` | 🔨 | — | Full E2E pipeline: LLM → flow matching → TeaCache → latent |
+
 ## Priority (P0 = fastest win)
-1. **Full 36-block transformer assembly** — all 36 flow blocks + proj_in/preprocess_conv + time_embed (the denoiser end-to-end).
-2. **Flow-matching sampling** — Euler steps over the latent (noise conditioning).
-3. **AVX2 folded sin/cos/exp** — vocoder + scheduler + snake hot path. Biggest scalar win.
-4. **Qwen3 GQA attention** — the 8B LLM is the Music3 bottleneck (single-threaded still; needs the OpenMP treatment on the FFN).
-5. **Flow-VAE decoder (vocoder)** — final 32kHz WAV out.
+1. ~~**Full 36-block transformer assembly**~~ ✅ DONE
+2. ~~**Flow-matching sampling**~~ ✅ DONE (wubumm_sampler)
+3. ~~**AVX2 folded sin/cos/exp**~~ ✅ DONE (wubumm_folded, 6.6x)
+4. ~~**Qwen3 GQA attention**~~ ✅ DONE (wubumm_gqa + OpenMP)
+5. **Flow-VAE decoder (vocoder)** — final 32kHz WAV out. NEXT.
+6. **Fused QKV in flowmodel** — replace 3x gemv with wubumm_fused_qkv_bf16
+7. **Online attention in flowmodel** — replace O(n²) scores with wubumm_fused_online_attention
+8. **TeaCache integration** — plug into Music3 E2E pipeline
+9. **Q2_K SIMD for H3** — use wubumm_q2k_gemv_simd for the 7.6GB H3 model
+10. **Weight repacking** — repack all BF16 weights at load for cache efficiency
 
 ## Cross-repo debt
 - wubuwizard `wubu_h3_norm.c` tanf→tanhf bug (fixed in WuBuMM, flagged to main dev).
