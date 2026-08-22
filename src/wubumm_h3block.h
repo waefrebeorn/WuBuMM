@@ -48,7 +48,7 @@ wubumm_h3block_t *wubumm_h3block_init(
  * adaln_indices [seq_len] per-row index into the AdaLN table.
  * rotary_cos [seq_len, rotary_dim], rotary_sin [seq_len, rotary_dim].
  * rotary_dim = 2 * 3 * rope_freq_dim (channels that rotate per head).
- * scratch must be at least (seq_len * inner_dim * 3 + seq_len*seq_len*heads) floats. */
+ * scratch must be at least (seq_len * inner_dim * 4 + seq_len*seq_len*heads) floats. */
 void wubumm_h3block_forward(wubumm_h3block_t *b, float *x,
                             const float *temb, const int *adaln_indices,
                             const float *rotary_cos, const float *rotary_sin,

@@ -63,6 +63,20 @@ int wubumm_music3_generate(wubumm_music3_t *m,
                            float *output,
                            int num_frames);
 
+/* Set the vocoder (128-dim latent -> audio). Call before
+ * wubumm_music3_generate_audio. Pipeline references it (caller-owned). */
+void wubumm_music3_set_vocoder(wubumm_music3_t *m, void *vocoder);
+
+/* Full E2E: denoise 128-dim latent then decode to stereo audio via the vocoder.
+ * audio_out: caller-alloc'd, >= 2 * num_frames * wubumm_vocoder_total_stride() floats
+ * audio_len: filled with produced interleaved stereo sample count (0 on error)
+ * Returns: 0 ok, -1 bad args, -2 no vocoder wired */
+int wubumm_music3_generate_audio(wubumm_music3_t *m,
+                                 const char *prompt, const char *lyrics,
+                                 const char *negative_prompt,
+                                 int num_steps, float cfg_scale, uint64_t seed,
+                                 float *audio_out, int *audio_len, int num_frames);
+
 /* Get the number of denoising steps actually used (after TeaCache skipping) */
 int wubumm_music3_actual_steps(const wubumm_music3_t *m);
 

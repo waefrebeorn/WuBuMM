@@ -1,0 +1,91 @@
+/*
+ * wubumm_vk2.h — WuBuMM engine: Vulkan multi-pipeline compute engine.
+ */
+#ifndef WUBUMM_VK2_H
+#define WUBUMM_VK2_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+#include <vulkan/vulkan.h>
+
+typedef struct wubumm_vk_ctx wubumm_vk_ctx_t;
+typedef struct wubumm_vk_buf wubumm_vk_buf_t;
+
+/* Full buffer struct (shared so callers can sub-allocate via offset). */
+struct wubumm_vk_buf {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    size_t size;
+    void *mapped;
+    size_t offset;   /* sub-allocation offset within an arena (0 for standalone) */
+    size_t arena_cursor;  /* valid only on the arena root: running sub-alloc offset */
+    int is_arena;
+};
+
+wubumm_vk_ctx_t *wubumm_vk2_create(void);
+void wubumm_vk2_destroy(wubumm_vk_ctx_t *ctx);
+const char *wubumm_vk_device_name(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_wait(wubumm_vk_ctx_t *ctx);
+
+/* Buffers */
+wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int host_visible);
+void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *data, size_t size);
+void wubumm_vk_buf_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf);
+
+/* Generic dispatch */
+int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
+                       wubumm_vk_buf_t **buffers, int n_buffers,
+                       const uint32_t *push_constants, uint32_t push_count,
+                       uint32_t gx, uint32_t gy, uint32_t gz);
+
+/* ---- Persistent arena pool (zero vkAllocateMemory per sub-allocation) ---- */
+/* Create a reusable device-local arena. wubumm_vk_arena_suballoc() hands out
+ * offset ranges within it; get_arena_buf() wraps one as a wubumm_vk_buf_t.
+ * No Vulkan allocation happens after create — only offset bookkeeping. */
+wubumm_vk_buf_t *wubumm_vk_arena_create(wubumm_vk_ctx_t *ctx, size_t size, int host_visible);
+wubumm_vk_buf_t *wubumm_vk_arena_suballoc(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *arena,
+                                          size_t size, size_t align);
+void wubumm_vk_arena_slice_free(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *slice);
+void wubumm_vk_arena_reset(wubumm_vk_buf_t *arena);
+void wubumm_vk_arena_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *arena);
+
+/* ---- Batched dispatch recorder (one command buffer, many dispatches, ONE submit) ----
+ * Records N dispatches into a single command buffer and submits once.
+ * Massively cuts per-kernel API overhead (the real flow-model bottleneck). */
+typedef struct wubumm_vk_batch wubumm_vk_batch_t;
+wubumm_vk_batch_t *wubumm_vk_batch_begin(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
+                         wubumm_vk_buf_t **buffers, int n_buffers,
+                         const uint32_t *push_constants, uint32_t push_count,
+                         uint32_t gx, uint32_t gy, uint32_t gz);
+int wubumm_vk_batch_submit(wubumm_vk_batch_t *b);  /* submits + waits + frees */
+void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
+
+/* Shader IDs */
+#define VK_SHADER_GEMM 0
+#define VK_SHADER_GEMV 1
+#define VK_SHADER_CONV1D 2
+#define VK_SHADER_CONV_TRANSPOSE1D 3
+#define VK_SHADER_RMSNORM 4
+#define VK_SHADER_SOFTMAX 5
+#define VK_SHADER_SNAKE 6
+#define VK_SHADER_SILU 7
+#define VK_SHADER_ELEMENTWISE_MUL 8
+#define VK_SHADER_ELEMENTWISE_ADD 9
+#define VK_SHADER_LAYERNORM 10
+#define VK_SHADER_BF16_READ 11
+#define VK_SHADER_ROTARY 12
+#define VK_SHADER_ADD_BIAS 13
+#define VK_SHADER_ATTENTION 14
+#define VK_SHADER_GEMM_BF16 15
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

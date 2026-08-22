@@ -1,49 +1,37 @@
 /*
- * wubumm_vocoder.h — WuBuMM engine: RVQ depth decoder (vocoder) for Music3.
+ * wubumm_vocoder.h — WuBuMM engine: MiniMax Music 3 Vocoder (DAC-style decoder).
  *
- * The MiniMaxMusic3RVQDepthDecoder converts denoised latents into actual
- * audio waveforms. It uses:
- *   - 8 codebooks (RVQ layers), each with vocab size 1024
- *   - 4 transformer layers (hidden=4096, heads=16, intermediate=6144)
- *   - Cross-attention between codebook predictions
- *   - Final projection to audio samples
- *
- * This is the LAST stage: latent [128, frames] → audio [samples].
- *
- * Pure C11, self-contained.
+ * Decodes 128-channel flow-matched latents into stereo audio at 44.1kHz.
+ * Architecture: DAC-style with weight-normalized convolutions, Snake activation,
+ * dilated residual units (1,3,9), and tanh output.
  */
 #ifndef WUBUMM_VOCODER_H
 #define WUBUMM_VOCODER_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define VOCODER_VOCAB_SIZE   1024
-#define VOCODER_NUM_CODEBOOKS 8
-#define VOCODER_HIDDEN       4096
-#define VOCODER_HEADS        16
-#define VOCODER_HEAD_DIM     256
-#define VOCODER_FFN          6144
-#define VOCODER_LAYERS       4
-#define VOCODER_MAX_POS      16
-
 typedef struct wubumm_vocoder wubumm_vocoder_t;
 
-/* Create vocoder.
- * weights: pointer to packed weight array (see weight layout doc)
- * max_seq: maximum sequence length */
-wubumm_vocoder_t *wubumm_vocoder_create(const float *weights, int max_seq);
+/* Create vocoder from a directory of raw binary weight files */
+wubumm_vocoder_t *wubumm_vocoder_create(const char *weight_dir, int max_samples);
 
-/* Decode latent to audio.
- * latent: [128, frames] denoised latent from flow matching
- * audio: output audio samples [frames * hop_length]
- * frames: number of frames in the latent
- * Returns: number of audio samples written */
-int wubumm_vocoder_decode(wubumm_vocoder_t *v, const float *latent,
-                          float *audio, int frames);
+/* Decode latent → audio.
+ * latent: [128 * num_frames] flow-matched latents (row-major: channel-major, i.e. [ch][t])
+ * audio: [num_samples] output mono PCM float32 (range [-1, 1])
+ * num_frames: number of latent frames
+ * Returns: number of samples produced (0 on error) */
+int wubumm_vocoder_decode(wubumm_vocoder_t *v, const float *latent, float *audio, int num_frames);
+
+/* Get total stride (samples per frame) */
+int wubumm_vocoder_total_stride(void);
+
+/* Get sampling rate */
+int wubumm_vocoder_sampling_rate(void);
 
 void wubumm_vocoder_destroy(wubumm_vocoder_t *v);
 

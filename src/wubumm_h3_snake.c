@@ -162,7 +162,7 @@ void h3_downsample(const float *x, float *y, int ch, int T, int ratio, int kerne
     }
 }
 
-/* ---- Alias-free activation: upsample -> activate -> downsample ---- */
+/* ---- anti-aliased activation: upsample -> activate -> downsample ---- */
 void h3_alias_free_activation(const float *x, float *y, int ch, int T,
                               const float *alpha, const float *beta,
                               int ratio, int kernel_size) {
@@ -179,7 +179,3 @@ void h3_alias_free_activation(const float *x, float *y, int ch, int T,
 }
 
 /* ---- sinc helper ---- */
-static float sincf(float x) {
-    if (fabsf(x) < 1e-8f) return 1.0f;
-    return sinf((float)M_PI * x) / ((float)M_PI * x);
-}

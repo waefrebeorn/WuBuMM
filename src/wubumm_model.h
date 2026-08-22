@@ -46,6 +46,9 @@ wubumm_model_t *wubumm_model_init_bf16(
 /* Forward one token: x [hidden] in/out. pos is the token position. */
 void wubumm_model_forward(wubumm_model_t *ctx, float *x, int pos);
 
+/* Embedding lookup: copy embedding for token ID into x[hidden] */
+void wubumm_model_embed(wubumm_model_t *ctx, float *x, int token_id);
+
 /* After the last block: apply final norm + lm_head -> logits [vocab].
  * Reuses ctx's internal buffer (returns pointer into ctx, valid until next call). */
 float *wubumm_model_logits(wubumm_model_t *ctx, const float *x);

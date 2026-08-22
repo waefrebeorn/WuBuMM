@@ -29,14 +29,16 @@ wubumm_dav_t *wubumm_dav_create(const char *weight_dir, int max_samples);
 
 /* Encode audio → latent.
  * audio: [num_samples] mono PCM float32, range [-1, 1]
- * latent: [num_frames * 64] output latent codes (row-major)
+ * latent: [num_frames * 64] output POST-flow latent codes (row-major)
  * num_samples: length of audio
+ * preflow_latent: if non-NULL, [num_frames * 64] output PRE-flow latent codes.
+ *                 Use this for decoding (the decoder expects pre-flow latent).
  * Returns: number of frames produced (0 on error) */
 int wubumm_dav_encode(wubumm_dav_t *dav, const float *audio,
-                       float *latent, int num_samples);
+                       float *latent, int num_samples, float *preflow_latent);
 
 /* Decode latent → audio.
- * latent: [num_frames * 64] latent codes
+ * latent: [num_frames * 64] PRE-flow latent codes (use preflow_latent from encode)
  * audio: [num_samples] output PCM float32
  * num_frames: number of latent frames
  * Returns: number of samples produced (0 on error) */

@@ -12,6 +12,7 @@
 #include "wubumm_qwen3.h"
 #include "wubumm_matmul.h"
 #include "wubumm_rmsnorm.h"
+#include "wubumm_gpu.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -47,17 +48,25 @@ static int model_build_blocks(wubumm_model_t *ctx, int bf16)
 {
     int H=ctx->hidden, nq=ctx->n_q_heads, kv=ctx->n_kv_heads, hd=ctx->head_dim,
         ff=ctx->ffn, mc=ctx->max_ctx;
+    /* Each layer needs its OWN KV cache band: k_cache is a flat buffer of
+     * [layers][kv][max_ctx][hd]. GQA addresses k_cache[kvh*max_ctx+pos] with no
+     * layer term, so we must offset the base per layer or every layer clobbers
+     * the others' cached keys → cross-layer attention corruption (the 36-layer
+     * prefill explosion: norm 95240 vs ref 66). */
+    size_t stride = (size_t)kv * mc * hd;
     for (int l = 0; l < ctx->layers; l++) {
+        float *kc = ctx->k_cache + (size_t)l * stride;
+        float *vc = ctx->v_cache + (size_t)l * stride;
         if (bf16) {
             const uint16_t **w = ctx->w.b.block_w + (size_t)l * 9;
             ctx->blocks[l] = wubumm_qwen3_init_bf16(H, nq, kv, hd, ff, mc,
                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8],
-                ctx->k_cache, ctx->v_cache);
+                kc, vc);
         } else {
             const float **w = ctx->w.f.block_w + (size_t)l * 9;
             ctx->blocks[l] = wubumm_qwen3_init(H, nq, kv, hd, ff, mc,
                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8],
-                ctx->k_cache, ctx->v_cache);
+                kc, vc);
         }
         if (!ctx->blocks[l]) return 0;
     }
@@ -110,9 +119,27 @@ wubumm_model_t *wubumm_model_init_bf16(
     return ctx;
 }
 
+void wubumm_model_embed(wubumm_model_t *ctx, float *x, int token_id)
+{
+    if (!ctx || !x) return;
+    if (token_id < 0) token_id = 0;
+    if (token_id >= ctx->vocab) token_id = ctx->vocab - 1;
+    const float *emb = ctx->bf16 ? ctx->emb_f32 : ctx->w.f.emb;
+    memcpy(x, emb + (size_t)token_id * ctx->hidden, (size_t)ctx->hidden * sizeof(float));
+}
+
 void wubumm_model_forward(wubumm_model_t *ctx, float *x, int pos)
 {
     if (!ctx || !x || pos < 0) return;
+    /* GPU path: when enabled, route each block through the GPU forward (falls
+     * back to CPU inside wubumm_qwen3_forward_gpu if GPU unavailable). */
+    if (wubumm_qwen3_gpu_enabled()) {
+        static int gpu_bound = 0;
+        if (!gpu_bound) { wubumm_qwen3_gpu_set_gpu(wubumm_gpu_create()); gpu_bound = 1; }
+        for (int l = 0; l < ctx->layers; l++)
+            wubumm_qwen3_forward_gpu(ctx->blocks[l], x, pos);
+        return;
+    }
     for (int l = 0; l < ctx->layers; l++) {
         wubumm_qwen3_forward(ctx->blocks[l], x, pos);
     }

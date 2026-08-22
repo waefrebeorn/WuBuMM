@@ -32,46 +32,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdio.h>
+#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-
-struct wubumm_flowmodel {
-    /* geometry */
-    int in_channels, cond, d, layers, heads, head_dim, ff_inner, rotary_dim;
-    int max_len;
-    int bf16;
-
-    /* structural weights — ALWAYS F32 */
-    const float *pre_conv;      /* [concat,concat]  (concat = 2*ic+cond) */
-    const float *proj_in;       /* [d,concat] */
-    const float *time_proj;     /* [fourier/2, 1] */
-    const float *time_w1, *time_b1, *time_w2, *time_b2; /* time_embed */
-    const float *proj_out;      /* [in_channels, d] */
-    const float *post_conv;     /* [in_channels, in_channels] */
-
-    /* per-block weights — F32 or BF16 depending on bf16 flag */
-    union {
-        struct {
-            const float **blk;   /* [layers][6]: to_q,to_k,to_v,to_out,ff_in,ff_out */
-            const float **norms; /* [layers][4]: n1w,n1b,n2w,n2b */
-            const float **fbias; /* [layers][2]: ff_in_bias,ff_out_bias */
-        } f;
-        struct {
-            const uint16_t **blk;
-            const uint16_t **norms;
-            const uint16_t **fbias;
-        } b;
-    } w;
-
-    /* workspaces */
-    float *x, *q, *k, *v;        /* [max_len, d] */
-    float *scores;               /* [heads, max_len, max_len] */
-    float *ff_gate, *ff_up;      /* [ff_inner] */
-    float *res;                  /* [max_len, d] */
-    int len;
-};
 
 /* ---- helpers ---- */
 
@@ -173,14 +139,14 @@ wubumm_flowmodel_t *wubumm_flowmodel_init(
     m->time_w2=time_w2; m->time_b2=time_b2; m->time_proj=time_proj;
     m->proj_out=proj_out; m->post_conv=post_conv;
     m->w.f.blk=blk; m->w.f.norms=norms; m->w.f.fbias=fbias;
-    m->x=(float*)malloc((size_t)(max_len+1)*d*sizeof(float));  /* +1 for prepended time token */
+    m->x=(float*)malloc((size_t)(max_len+2)*d*sizeof(float));  /* +1 time token +1 headroom (block writes (t+1)*d) */
     m->q=(float*)calloc((size_t)(max_len+1)*heads*head_dim,sizeof(float));
     m->k=(float*)calloc((size_t)(max_len+1)*heads*head_dim,sizeof(float));
     m->v=(float*)calloc((size_t)(max_len+1)*heads*head_dim,sizeof(float));
     m->scores=(float*)malloc((size_t)heads*(max_len+1)*(max_len+1)*sizeof(float));
     m->ff_gate=(float*)malloc((size_t)ff_inner*sizeof(float));
     m->ff_up=(float*)malloc((size_t)ff_inner*sizeof(float));
-    m->res=(float*)malloc((size_t)(max_len+1)*d*sizeof(float));
+    m->res=(float*)malloc((size_t)(max_len+2)*d*sizeof(float));
     if (!m->x||!m->q||!m->k||!m->v||!m->scores||!m->ff_gate||!m->ff_up||!m->res){
         wubumm_flowmodel_close(m); return NULL;
     }
@@ -207,14 +173,14 @@ wubumm_flowmodel_t *wubumm_flowmodel_init_bf16(
     m->time_w2=time_w2; m->time_b2=time_b2; m->time_proj=time_proj;
     m->proj_out=proj_out; m->post_conv=post_conv;
     m->w.b.blk=blk; m->w.b.norms=norms; m->w.b.fbias=fbias;
-    m->x=(float*)malloc((size_t)(max_len+1)*d*sizeof(float));  /* +1 for prepended time token */
+    m->x=(float*)malloc((size_t)(max_len+2)*d*sizeof(float));  /* +1 time token +1 headroom (block writes (t+1)*d) */
     m->q=(float*)calloc((size_t)(max_len+1)*heads*head_dim,sizeof(float));
     m->k=(float*)calloc((size_t)(max_len+1)*heads*head_dim,sizeof(float));
     m->v=(float*)calloc((size_t)(max_len+1)*heads*head_dim,sizeof(float));
     m->scores=(float*)malloc((size_t)heads*(max_len+1)*(max_len+1)*sizeof(float));
     m->ff_gate=(float*)malloc((size_t)ff_inner*sizeof(float));
     m->ff_up=(float*)malloc((size_t)ff_inner*sizeof(float));
-    m->res=(float*)malloc((size_t)(max_len+1)*d*sizeof(float));
+    m->res=(float*)malloc((size_t)(max_len+2)*d*sizeof(float));
     if (!m->x||!m->q||!m->k||!m->v||!m->scores||!m->ff_gate||!m->ff_up||!m->res){
         wubumm_flowmodel_close(m); return NULL;
     }
@@ -225,10 +191,10 @@ wubumm_flowmodel_t *wubumm_flowmodel_init_bf16(
 
 /* latent [in_channels, len] (column-major: latent[c*len + t]); condition [cond, len].
  * timestep in [0,1]. out [in_channels, len] written to `latent` in place. */
-void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
-                              const float *condition, float timestep)
+/* Forward pass — CPU implementation. GPU dispatch is in wubumm_flowmodel_gpu.c */
+void wubumm_flowmodel_forward_cpu(wubumm_flowmodel_t *m, float *latent,
+                                   const float *condition, float timestep)
 {
-    if (!m || !latent || !condition) return;
     int L = m->max_len, ic=m->in_channels, cd=m->cond, d=m->d;
     int concat = 2*ic + cd;
     int c, t, c2, i;
@@ -289,7 +255,11 @@ void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
 
     /* 7. transformer blocks */
     float scale = 1.0f/sqrtf((float)m->head_dim);
-    for (int bl=0; bl<m->layers; bl++){
+    int max_layer = m->layers;
+    if (getenv("FLOW_LAYER_LIMIT")) max_layer = atoi(getenv("FLOW_LAYER_LIMIT"));
+    double t_total = 0, t_gemm = 0, t_norm = 0, t_ffn = 0, t_attn = 0;
+    for (int bl=0; bl<max_layer; bl++){
+        double t0 = clock() / (double)CLOCKS_PER_SEC;
         const float **WF = m->w.f.blk + (size_t)bl*6;
         const uint16_t **WB = m->w.b.blk + (size_t)bl*6;
         const float **NF = m->w.f.norms + (size_t)bl*4;
@@ -315,52 +285,89 @@ void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
         /* residual + attn(norm1(x)) */
         memcpy(m->res, m->x, (size_t)m->len*d*sizeof(float));
         for (t=0;t<m->len;t++) layernorm(m->x+t*d, pn1w, pn1b, d, 1e-5f);
-        /* Q,K,V — fused: read x once, write q,k,v (3x bandwidth saving) */
-        for (t=0;t<m->len;t++){
-            if (m->bf16){
-                wubumm_fused_qkv_bf16(WB[0], WB[1], WB[2], m->x+t*d,
-                                      m->q+t*d, m->k+t*d, m->v+t*d,
-                                      m->heads*m->head_dim, d);
-            } else {
+        /* Q,K,V — batched GEMM (all tokens at once for efficiency) */
+        double t_qkv = clock();
+        if (m->bf16) {
+            /* Q = x @ WQ^T: [len, d] x [d, hd] -> [len, hd] */
+            wubumm_gemm_bf16(m->x, WB[0], m->q, m->len, d, d);
+            wubumm_gemm_bf16(m->x, WB[1], m->k, m->len, d, d);
+            wubumm_gemm_bf16(m->x, WB[2], m->v, m->len, d, d);
+        } else {
+            for (t=0;t<m->len;t++){
                 wubumm_fused_qkv_f32(WF[0], WF[1], WF[2], m->x+t*d,
                                      m->q+t*d, m->k+t*d, m->v+t*d,
                                      m->heads*m->head_dim, d);
             }
         }
+        t_qkv = (clock() - t_qkv) / (double)CLOCKS_PER_SEC;
+        if (bl == 0) fprintf(stderr, "  QKV: %.3f s\n", t_qkv);
         partial_rotary(m->q, m->len, m->heads, m->head_dim, m->rotary_dim, 10000.0f);
         partial_rotary(m->k, m->len, m->heads, m->head_dim, m->rotary_dim, 10000.0f);
         memset(m->x, 0, (size_t)m->len*d*sizeof(float));
         seq_attention(m->q, m->k, m->v, m->scores, m->x, m->len, m->heads, m->head_dim, scale);
-        /* to_out + residual */
+        /* to_out + residual — batched GEMM */
         float *ao=(float*)malloc((size_t)m->len*d*sizeof(float));
-        for (t=0;t<m->len;t++){
-            if (m->bf16) wubumm_gemv_bf16_mt(WB[3], m->x+t*d, ao+t*d, d, (long)m->heads*m->head_dim);
-            else wubumm_gemv_f32(WF[3], m->x+t*d, ao+t*d, d, (long)m->heads*m->head_dim);
+        if (m->bf16)
+            wubumm_gemm_bf16(m->x, WB[3], ao, m->len, (long)m->heads*m->head_dim, d);
+        else {
+            for (t=0;t<m->len;t++)
+                wubumm_gemv_f32(WF[3], m->x+t*d, ao+t*d, d, (long)m->heads*m->head_dim);
         }
         for (i=0;i<m->len*d;i++) m->x[i]=m->res[i]+ao[i];
         free(ao);
 
-        /* residual + gated FFN(norm2(x)) */
+        /* residual + gated FFN(norm2(x)) — batched GEMM */
         memcpy(m->res, m->x, (size_t)m->len*d*sizeof(float));
         for (t=0;t<m->len;t++) layernorm(m->x+t*d, pn2w, pn2b, d, 1e-5f);
-        for (t=0;t<m->len;t++){
-            if (m->bf16){
-                wubumm_gemv_bf16_mt(WB[4], m->x+t*d, m->ff_gate, m->ff_inner, d);
-                wubumm_gemv_bf16_mt(WB[4]+(size_t)m->ff_inner*d, m->x+t*d, m->ff_up, m->ff_inner, d);
-            } else {
+        double t_ffn_start = clock();
+        if (m->bf16) {
+            fprintf(stderr, "  FFN batched: len=%d ff=%d d=%d\n", m->len, m->ff_inner, d);
+            /* gate = x @ W1^T: [len, d] x [ff, d] -> [len, ff] */
+            /* Store in a contiguous buffer */
+            float *gate_buf = (float*)malloc((size_t)m->len * m->ff_inner * sizeof(float));
+            float *up_buf = (float*)malloc((size_t)m->len * m->ff_inner * sizeof(float));
+            wubumm_gemm_bf16(m->x, WB[4], gate_buf, m->len, d, m->ff_inner);
+            wubumm_gemm_bf16(m->x, WB[4]+(size_t)m->ff_inner*d, up_buf, m->len, d, m->ff_inner);
+            /* SiLU(gate) * up + bias, then batched down projection */
+            for (t=0;t<m->len;t++){
+                for (i=0;i<m->ff_inner;i++){
+                    float g = gate_buf[t*m->ff_inner+i] + pfbi[i];
+                    float u = up_buf[t*m->ff_inner+i] + pfbi[m->ff_inner+i];
+                    gate_buf[t*m->ff_inner+i] = g * wubumm_silu_folded(u);
+                }
+            }
+            /* Batched down projection: [len, ff] x [ff, d] -> [len, d] */
+            float *ffn_out = (float*)malloc((size_t)m->len * d * sizeof(float));
+            wubumm_gemm_bf16(gate_buf, WB[5], ffn_out, m->len, m->ff_inner, d);
+            /* Add bias + residual */
+            for (t=0;t<m->len;t++){
+                float *out = m->x + (size_t)t*d;
+                for (i=0;i<d;i++) out[i] = ffn_out[t*d+i] + pfbo[i] + m->res[t*d+i];
+            }
+            free(ffn_out);
+            free(gate_buf); free(up_buf);
+        } else {
+            for (t=0;t<m->len;t++){
                 wubumm_gemv_f32(WF[4], m->x+t*d, m->ff_gate, m->ff_inner, d);
                 wubumm_gemv_f32(WF[4]+(size_t)m->ff_inner*d, m->x+t*d, m->ff_up, m->ff_inner, d);
+                for (i=0;i<m->ff_inner;i++){ m->ff_gate[i]+=pfbi[i]; m->ff_up[i]+=pfbi[m->ff_inner+i]; }
+                for (i=0;i<m->ff_inner;i++) m->ff_gate[i] *= wubumm_silu_folded(m->ff_up[i]);
+                float *out = m->x + (size_t)t*d;
+                wubumm_gemv_f32(WF[5], m->ff_gate, out, d, m->ff_inner);
+                for (i=0;i<d;i++) out[i] = out[i] + pfbo[i] + m->res[t*d+i];
             }
-            for (i=0;i<m->ff_inner;i++){ m->ff_gate[i]+=pfbi[i]; m->ff_up[i]+=pfbi[m->ff_inner+i]; }
-            for (i=0;i<m->ff_inner;i++) m->ff_gate[i] *= wubumm_silu_folded(m->ff_up[i]);
-            float *out = m->x + (size_t)t*d;
-            if (m->bf16) wubumm_gemv_bf16_mt(WB[5], m->ff_gate, out, d, m->ff_inner);
-            else wubumm_gemv_f32(WF[5], m->ff_gate, out, d, m->ff_inner);
-            for (i=0;i<d;i++) out[i] = out[i] + pfbo[i] + m->res[t*d+i];
         }
-        memcpy(m->x, m->res, (size_t)m->len*d*sizeof(float));
+        double t_ffn = (clock() - t_ffn_start) / (double)CLOCKS_PER_SEC;
+        if (bl == 0) fprintf(stderr, "  FFN: %.3f s\n", t_ffn);
+        /* x now contains ffn_out + bias + residual (correct) */
+        /* (line 325 removed — it was discarding the FFN output!) */
         free(n1w);free(n1b);free(n2w);free(n2b);free(fbi);free(fbo);
+        double t1 = clock() / (double)CLOCKS_PER_SEC;
+        t_total += t1 - t0;
+        if (bl == 0 || bl == 35)
+            fprintf(stderr, "  layer %d: %.3f s\n", bl, t1 - t0);
     }
+    fprintf(stderr, "  ALL LAYERS: %.2f s (%.3f s/layer)\n", t_total, t_total / m->layers);
 
     /* 8. drop time token -> proj_out [d->in_channels] */
     float *proj=(float*)malloc((size_t)L*m->in_channels*sizeof(float));
@@ -378,7 +385,29 @@ void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
     free(proj);
 }
 
-void wubumm_flowmodel_close(wubumm_flowmodel_t *m){
+/* Exported for the GPU forward path to match CPU exactly. */
+void wubumm_apply_partial_rotary(float *qk, int len, int heads, int head_dim,
+                                 int rotary_dim, float theta) {
+    partial_rotary(qk, len, heads, head_dim, rotary_dim, theta);
+}
+
+/* Forward declaration for CPU forward. */
+void wubumm_flowmodel_forward_cpu(wubumm_flowmodel_t *m, float *latent,
+                                   const float *condition, float timestep);
+
+/* wubumm_flowmodel_forward: dispatches to CPU (GPU not compiled in).
+ * Weak: when wubumm_flowmodel_gpu.c is linked, its strong definition of the
+ * same name (real GPU dispatch) overrides this fallback. Standalone builds
+ * (no GPU TU) keep using this. */
+#ifndef WUBUMM_HAVE_GPU_FWD
+__attribute__((weak)) void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
+                              const float *condition, float timestep) {
+    wubumm_flowmodel_forward_cpu(m, latent, condition, timestep);
+}
+#endif
+
+/* Destroy a flow transformer and free its workspaces. */
+void wubumm_flowmodel_close(wubumm_flowmodel_t *m) {
     if (!m) return;
     free(m->x); free(m->q); free(m->k); free(m->v); free(m->scores);
     free(m->ff_gate); free(m->ff_up); free(m->res);

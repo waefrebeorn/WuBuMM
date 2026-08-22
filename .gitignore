@@ -1,6 +1,7 @@
 # WuBuMM — never commit weights/venv/build
 .venv_wubumm/
 build/
+build_tmp/
 models/
 out/
 __pycache__/
@@ -10,3 +11,15 @@ logs/
 *.log
 tools/vulkan/bin/
 tools/vulkan/
+
+# Vendored reference mirrors (full clones live elsewhere; these are not our source)
+reference/
+
+# Stray agent artifacts that prior runs dropped into the repo
+eng_final
+.hermes/knowledge/media_index.json
+.hermes/knowledge/media_index.csv
+.hermes/knowledge/audio_training_manifest.json
+
+# Per-language model cache (not source)
+tools/__pycache__/

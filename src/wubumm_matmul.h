@@ -46,6 +46,13 @@ void wubumm_bf16_to_f32_row(const uint16_t *src, float *dst, long n);
 void wubumm_gemv_bf16_mt(const uint16_t *Wbf16, const float *x, float *y,
                          long M, long K);
 
+/* Batched BF16 GEMM: C[M,N] = A[M,K] * B[N,K]^T where B is BF16.
+ * A is F32 row-major, B is BF16 row-major, C is F32 row-major.
+ * This is the batched version: processes all M rows with OpenMP.
+ * Much more efficient than M separate GEMV calls. */
+void wubumm_gemm_bf16(const float *A, const uint16_t *B_bf16, float *C,
+                      long M, long K, long N);
+
 #ifdef __cplusplus
 }
 #endif

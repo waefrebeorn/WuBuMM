@@ -194,8 +194,8 @@ wubumm_vk_ctx_t *wubumm_vk_create(void){
 
     /* Create shader modules and compute pipelines */
     {
-        VkShaderModule gemm_mod = create_shader(ctx, gemm_spirv, gemm_spirv_size);
-        VkShaderModule gemv_mod = create_shader(ctx, gemv_spirv, gemv_spirv_size);
+        VkShaderModule gemm_mod = create_shader(ctx, gemm_shader, gemm_shader_size);
+        VkShaderModule gemv_mod = create_shader(ctx, gemv_shader, gemv_shader_size);
         if (!gemm_mod || !gemv_mod){
             fprintf(stderr, "VK: failed to create shader modules\n"); goto fail;
         }
@@ -425,10 +425,10 @@ int wubumm_vk_gemm(wubumm_vk_ctx_t *ctx,
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds, 0, NULL);
     uint32_t push[6] = {(uint32_t)M, (uint32_t)N, (uint32_t)K, 0, 0, 0};
     vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
-    /* Shader: row = tid.x (M dim), col = tid.y (K dim) */
-    /* So gx = ceil(M/16), gy = ceil(K/16) */
-    uint32_t gx = (M + TILE_M - 1) / TILE_M;
-    uint32_t gy = (K + TILE_N - 1) / TILE_N;
+    /* Dispatch — must tile the M and N (output) dims; the shader contracts
+       over K internally. Matches production wubumm_gpu_gemm_dev tiling. */
+    uint32_t gx = (M + 7) / 8;
+    uint32_t gy = (N + 7) / 8;
     vkCmdDispatch(cmd, gx, gy, 1);
     vkEndCommandBuffer(cmd);
 

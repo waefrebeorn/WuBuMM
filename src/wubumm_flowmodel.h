@@ -19,6 +19,43 @@ extern "C" {
 
 typedef struct wubumm_flowmodel wubumm_flowmodel_t;
 
+/* Full struct definition (needed by GPU implementation) */
+struct wubumm_flowmodel {
+    /* geometry */
+    int in_channels, cond, d, layers, heads, head_dim, ff_inner, rotary_dim;
+    int max_len;
+    int bf16;
+
+    /* structural weights — ALWAYS F32 */
+    const float *pre_conv;      /* [concat,concat]  (concat = 2*ic+cond) */
+    const float *proj_in;       /* [d,concat] */
+    const float *time_proj;     /* [fourier/2, 1] */
+    const float *time_w1, *time_b1, *time_w2, *time_b2; /* time_embed */
+    const float *proj_out;      /* [in_channels, d] */
+    const float *post_conv;     /* [in_channels, in_channels] */
+
+    /* per-block weights — F32 or BF16 depending on bf16 flag */
+    union {
+        struct {
+            const float **blk;   /* [layers][6]: to_q,to_k,to_v,to_out,ff_in,ff_out */
+            const float **norms; /* [layers][4]: n1w,n1b,n2w,n2b */
+            const float **fbias; /* [layers][2]: ff_in_bias,ff_out_bias */
+        } f;
+        struct {
+            const uint16_t **blk;
+            const uint16_t **norms;
+            const uint16_t **fbias;
+        } b;
+    } w;
+
+    /* workspaces */
+    float *x, *q, *k, *v;        /* [max_len, d] */
+    float *scores;               /* [heads, max_len, max_len] */
+    float *ff_gate, *ff_up;      /* [ff_inner] */
+    float *res;                  /* [max_len, d] */
+    int len;
+};
+
 /* Create the full flow transformer. F32 weights (caller-owned).
  * Geometry from transformer/config.json: in_channels=128, cond=2048, d=2048,
  * layers=36, heads=32, head_dim=64, ff_inner=8192, rotary_dim=32.
@@ -53,6 +90,25 @@ wubumm_flowmodel_t *wubumm_flowmodel_init_bf16(
  * timestep in [0,1] (0=noise, 1=data). Predicts flow velocity, same shape. */
 void wubumm_flowmodel_forward(wubumm_flowmodel_t *m, float *latent,
                               const float *condition, float timestep);
+
+/* CPU implementation (for fallback) */
+void wubumm_flowmodel_forward_cpu(wubumm_flowmodel_t *m, float *latent,
+                                   const float *condition, float timestep);
+
+/* Set GPU context for acceleration */
+void wubumm_flowmodel_set_gpu(void *gpu);
+/* Limit GPU forward to N block layers (0 = all). Useful for staged cosine-sim debugging. */
+void wubumm_flowmodel_gpu_set_nlayers(int n);
+
+/* GPU flow-model: upload per-block weights once into VRAM (call after load). */
+int wubumm_flowmodel_gpu_upload_weights(wubumm_flowmodel_t *m);
+
+/* Load the full flow transformer from F32 .bin weights on disk (BF16 block weights). */
+wubumm_flowmodel_t *wubumm_flowmodel_load(const char *weight_dir, int max_len);
+
+/* Export the partial rotary helper so the GPU path can match the CPU exactly. */
+void wubumm_apply_partial_rotary(float *qk, int len, int heads, int head_dim,
+                                 int rotary_dim, float theta);
 
 void wubumm_flowmodel_close(wubumm_flowmodel_t *m);
 

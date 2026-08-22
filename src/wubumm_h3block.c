@@ -94,8 +94,9 @@ void wubumm_h3block_forward(wubumm_h3block_t *b, float *x,
     memcpy(res, x, (size_t)seq_len * H * sizeof(float));
     for (int s = 0; s < seq_len; s++){
         int idx = adaln_indices[s];
-        const float *smsa = adaln + (size_t)idx * 6 * H;
-        const float *gmsa = adaln + (size_t)idx * 6 * H + 2*H;
+        const float *smsa  = adaln + (size_t)idx * 6 * H;       /* shift_msa  (0) */
+        const float *gmsa  = adaln + (size_t)idx * 6 * H + 1*H; /* scale_msa  (1) */
+        /* gate_msa (2) is applied at the to_out+residual step below */
         float *xi = x + (size_t)s * H;
         double ss = 0;
         for (int h = 0; h < H; h++) ss += (double)xi[h] * xi[h];
@@ -184,8 +185,9 @@ void wubumm_h3block_forward(wubumm_h3block_t *b, float *x,
         float *gate_buf = (float*)malloc((size_t)FD * sizeof(float));
         for (int s = 0; s < seq_len; s++){
             int idx = adaln_indices[s];
-            const float *smlp = adaln + (size_t)idx * 6 * H + 3*H;
-            const float *gmlp = adaln + (size_t)idx * 6 * H + 5*H;
+            const float *smlp    = adaln + (size_t)idx * 6 * H + 3*H; /* shift_mlp  (3) */
+            const float *gmlp    = adaln + (size_t)idx * 6 * H + 4*H; /* scale_mlp  (4) */
+            const float *gmlp_gate = adaln + (size_t)idx * 6 * H + 5*H; /* gate_mlp (5) */
             float *xi = x + (size_t)s * H;
             double ss = 0;
             for (int h = 0; h < H; h++) ss += (double)xi[h] * xi[h];
@@ -206,7 +208,7 @@ void wubumm_h3block_forward(wubumm_h3block_t *b, float *x,
             /* ff2: out = w2 * (SiLU(gate)*up) -> norm_x as output */
             wubumm_gemv_f32(b->ff2, up, norm_x + (size_t)s * H, H, FD);
             for (int h = 0; h < H; h++){
-                x[(size_t)s*H+h] = res[(size_t)s*H+h] + gmlp[h] * norm_x[(size_t)s*H+h];
+                x[(size_t)s*H+h] = res[(size_t)s*H+h] + gmlp_gate[h] * norm_x[(size_t)s*H+h];
             }
         }
         free(gate_buf);

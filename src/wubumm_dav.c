@@ -464,7 +464,46 @@ static void flow_step_fwd(float *zg, float *h, float *tmp, int T,
     for (int i = 0; i < 32*T; i++) zg[i] += tmp[i];
 }
 
-int wubumm_dav_encode(wubumm_dav_t *dav, const float *audio, float *latent, int num_samples) {
+/* Flow inverse via fixed-point iteration: z_in = z_out - F(z_in) */
+static void flow_step_inv(float *zg, float *h, float *scratch, int T,
+                           const void *step_generic) {
+    const dav_flow_step_t *step = (const dav_flow_step_t *)step_generic;
+    int d = 256;
+    float *z_out = scratch;
+    float *Fout = scratch + 32*T;
+    float *hbuf = Fout + 32*T;
+    float *q = hbuf + d*T;
+    float *k = q + d*T;
+    float *v = k + d*T;
+    float *attn_out = v + d*T;
+    float *ffn_buf = attn_out + d*T;
+    
+    memcpy(z_out, zg, (size_t)32*T * sizeof(float));
+    
+    for (int iter = 0; iter < 10; iter++) {
+        conv1d_f(zg, step->pre_w, step->pre_b, hbuf, 32, d, 1, 1, T);
+        for (int i = 0; i < d*T; i++) hbuf[i] /= (1.0f + expf(-hbuf[i]));
+        
+        memcpy(h, hbuf, (size_t)d*T * sizeof(float));
+        for (int li = 0; li < 4; li++) {
+            flow_attn_forward(h, q, k, v, attn_out, ffn_buf, T, d,
+                              step->layers[li].q_w, step->layers[li].q_b,
+                              step->layers[li].k_w, step->layers[li].k_b,
+                              step->layers[li].v_w, step->layers[li].v_b,
+                              step->layers[li].o_w, step->layers[li].o_b,
+                              step->layers[li].rel_k, step->layers[li].rel_v);
+            conv1d_f(h, step->layers[li].ffn1_w, step->layers[li].ffn1_b, ffn_buf, d, 1024, 5, 1, T);
+            for (int i = 0; i < 1024*T; i++) ffn_buf[i] /= (1.0f + expf(-ffn_buf[i]));
+            conv1d_f(ffn_buf, step->layers[li].ffn2_w, step->layers[li].ffn2_b, h, 1024, d, 5, 1, T);
+            layernorm_f(h, step->layers[li].n1g, step->layers[li].n1b, d, T);
+            layernorm_f(h, step->layers[li].n2g, step->layers[li].n2b, d, T);
+        }
+        conv1d_f(h, step->post_w, step->post_b, Fout, d, 32, 1, 1, T);
+        for (int i = 0; i < 32*T; i++) zg[i] = z_out[i] - Fout[i];
+    }
+}
+
+int wubumm_dav_encode(wubumm_dav_t *dav, const float *audio, float *latent, int num_samples, float *preflow_latent) {
     if (!dav || !audio || !latent || num_samples <= 0) return 0;
     if (num_samples > dav->max_samples) num_samples = dav->max_samples;
     fprintf(stderr, "encode: %d samples, ws1=%p\n", num_samples, (void*)dav->ws1); fflush(stderr);
@@ -509,19 +548,24 @@ int wubumm_dav_encode(wubumm_dav_t *dav, const float *audio, float *latent, int 
     conv1d_f(x, dav->w.logs_w, dav->w.logs_b, logs, 1024, 64, 1, 1, T);
     float *z = x;
     for (int i = 0; i < 64*T; i++) {
-        float eps = ((float)(rand()%1000)/1000.0f - 0.5f) * 2.0f;
-        z[i] = mean[i] + expf(0.5f * logs[i]) * eps;
+        /* Use mean only (eps=0) for deterministic encoding.
+         * The noise eps is only needed during training for the
+         * reparameterization trick. For inference/round-trip,
+         * using mean gives the decoder the correct distribution. */
+        z[i] = mean[i];
     }
 
-    /* Flow: skipped for now (non-contractive, inverse is hard) */
-    /* Output pre-flow latent directly */
-    /*
+    /* Flow forward: transform latent through flow steps */
+    /* Save pre-flow latent for decoder */
+    if (preflow_latent) {
+        memcpy(preflow_latent, z, (size_t)64*T * sizeof(float));
+    }
+
     for (int fi = 0; fi < 4; fi++) {
         for (int g = 0; g < 2; g++) {
             flow_step_fwd(z+g*32*T, tmp+g*256*T, tmp2, T, (dav_flow_step_t *)&dav->w.flow[fi]);
         }
     }
-    */
 
     memcpy(latent, z, (size_t)64*T * sizeof(float));
     return T;
@@ -536,14 +580,28 @@ int wubumm_dav_decode(wubumm_dav_t *dav, const float *latent, float *audio, int 
     float *x = dav->ws1, *tmp = dav->ws2, *tmp2 = dav->ws3;
     int T = num_frames;
 
-    /* NOTE: Flow inverse skipped (non-contractive flow). Using latent directly. */
+    /* NOTE: This decoder requires the PRIOR (post-flow) latent as input.
+     * The encoder outputs the POSTERIOR (pre-flow) latent.
+     * To decode correctly: encode → flow_fwd → decode
+     * The flow forward transforms posterior → prior, giving the decoder
+     * the distribution it was trained on. No flow inverse needed! */
 
     /* dec_in_proj: 64 -> 1024 (k=1, no padding needed) */
     conv1d_f_pad(latent, dav->w.dec_in_w, dav->w.dec_in_b, x, 64, 1024, 1, 1, T, 0);
     { float mn=1e30,mx=-1e30; for(int i=0;i<1024*T;i++){if(x[i]<mn)mn=x[i];if(x[i]>mx)mx=x[i];} fprintf(stderr,"dec_in_proj: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
 
     /* model.0: gated conv(1024 -> 1536, k=7, pad=3) */
-    gated_conv_f_pad(x, dav->w.d0_wv, dav->w.d0_wg, dav->w.d0_b, tmp, tmp2, 1024, 1536, 7, 1, T, 3);
+    /* Decoder uses SIGMOID gate (not SiLU like the encoder) */
+    {
+        int out_T = (T + 2*3 - 7) / 1 + 1;  /* = T for k=7, pad=3 */
+        conv1d_f_pad(x, dav->w.d0_wv, dav->w.d0_b, tmp, 1024, 1536, 7, 1, T, 3);
+        /* Per-channel sigmoid gate: g = sigmoid(wg[c]) */
+        for (int c = 0; c < 1536; c++) {
+            float g = 1.0f / (1.0f + expf(-dav->w.d0_wg[c]));
+            for (int t = 0; t < out_T; t++)
+                tmp[c*out_T+t] *= g;
+        }
+    }
     { float mn=1e30,mx=-1e30; for(int i=0;i<1536*T;i++){if(tmp[i]<mn)mn=tmp[i];if(tmp[i]>mx)mx=tmp[i];} fprintf(stderr,"model.0: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
     /* T unchanged due to padding=3 */
 
@@ -552,10 +610,9 @@ int wubumm_dav_decode(wubumm_dav_t *dav, const float *latent, float *audio, int 
         int C = dav->w.dec[s].in_ch, C_out = dav->w.dec[s].out_ch, stride = dav->w.dec[s].stride;
         /* Snake activation */
         snake_act(tmp, x, dav->w.dec[s].snake_a, C, T);
-        /* Gate: per-channel scaling (weight [C_in,1,1]) */
+        /* Gate: per-channel SIGMOID scaling (decoder uses sigmoid, not SiLU) */
         for (int c = 0; c < C; c++) {
-            float gv = dav->w.dec[s].up_wg[c];
-            float g = gv / (1.0f + expf(-gv));
+            float g = 1.0f / (1.0f + expf(-dav->w.dec[s].up_wg[c]));
             for (int t = 0; t < T; t++) x[c*T+t] *= g;
         }
         /* Upsample: transposed conv (gated input -> output) */
@@ -564,30 +621,29 @@ int wubumm_dav_decode(wubumm_dav_t *dav, const float *latent, float *audio, int 
         { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(tmp[i]<mn)mn=tmp[i];if(tmp[i]>mx)mx=tmp[i];} fprintf(stderr,"stage %d after upsample: [%.4f, %.4f] T=%d\n",s,mn,mx,T); fflush(stderr); }
         /* 3 res units */
         for (int r = 0; r < 3; r++) {
-            /* Save residual in tmp2 */
             memcpy(tmp2, tmp, (size_t)C_out*T*sizeof(float));
-            /* Snake -> Conv7(pad=3) -> Snake -> Conv1 */
             snake_act(tmp, x, dav->w.dec[s].r1_snake[r], C_out, T);
-            { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(x[i]<mn)mn=x[i];if(x[i]>mx)mx=x[i];} fprintf(stderr,"      snake1: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
             gated_conv_f_pad(x, dav->w.dec[s].r1_c1_wv[r], dav->w.dec[s].r1_c1_wg[r],
                        dav->w.dec[s].r1_c1_b[r], tmp, x, C_out, C_out, 7, 1, T, 3);
-            { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(tmp[i]<mn)mn=tmp[i];if(tmp[i]>mx)mx=tmp[i];} fprintf(stderr,"      conv7: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
             snake_act(tmp, x, dav->w.dec[s].r1_snake2[r], C_out, T);
-            { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(x[i]<mn)mn=x[i];if(x[i]>mx)mx=x[i];} fprintf(stderr,"      snake2: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
             gated_conv_f_pad(x, dav->w.dec[s].r1_c2_wv[r], dav->w.dec[s].r1_c2_wg[r],
                        dav->w.dec[s].r1_c2_b[r], tmp, x, C_out, C_out, 1, 1, T, 0);
-            { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(tmp[i]<mn)mn=tmp[i];if(tmp[i]>mx)mx=tmp[i];} fprintf(stderr,"      conv1: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
             /* Residual add */
             for (int i = 0; i < C_out*T; i++) tmp[i] += tmp2[i];
-            { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(tmp[i]<mn)mn=tmp[i];if(tmp[i]>mx)mx=tmp[i];} fprintf(stderr,"      residual: [%.4f, %.4f]\n",mn,mx); fflush(stderr); }
+            { float mn=1e30,mx=-1e30; for(int i=0;i<C_out*T;i++){if(tmp[i]<mn)mn=tmp[i];if(tmp[i]>mx)mx=tmp[i];} fprintf(stderr,"      stage %d res %d: [%.4f, %.4f]\n",s,r,mn,mx); fflush(stderr); }
         }
     }
 
     /* model.5: Snake(96) */
     snake_act(tmp, x, dav->w.d5_snake, 96, T);
 
-    /* model.6: gated conv(96 -> 1, k=7, pad=3) -> mono audio */
-    gated_conv_f_pad(x, dav->w.d6_wv, dav->w.d6_wg, dav->w.d6_b, tmp, tmp2, 96, 1, 7, 1, T, 3);
+    /* model.6: conv(96 -> 1, k=7, pad=3) with sigmoid gate -> mono audio */
+    {
+        int out_T = T;  /* k=7, pad=3 */
+        conv1d_f_pad(x, dav->w.d6_wv, dav->w.d6_b, tmp, 96, 1, 7, 1, T, 3);
+        float g = 1.0f / (1.0f + expf(-dav->w.d6_wg[0]));
+        for (int i = 0; i < out_T; i++) tmp[i] *= g;
+    }
     /* T unchanged: k=7, pad=3 */
 
     /* Copy output */

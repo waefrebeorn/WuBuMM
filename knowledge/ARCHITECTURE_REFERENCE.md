@@ -1,31 +1,55 @@
 # WuBuMM ARCHITECTURE REFERENCE
 
 > Precise map of both MiniMax models for the native C11/Vulkan port.
-> Sources: model cards, modular_model_index.json, config.json, safetensors shapes.
-> Status: 2026-08-14.
+> Sources: model cards, modular_model_index.json, config.json, safetensors shapes,
+> AND official MiniMax-AI/MiniMax-Music3 GitHub + minimax.io blog + MLX port benchmarks
+> (verified 2026-08-16).
+> Status: 2026-08-16.
 
-## MiniMax-Music3 (song generator, 32 kHz stereo, up to 5 min)
+## MiniMax-Music3 (song generator, up to 5 min)
 
 **Repo path:** `D:\1aivoice\WuBuMM\models\MiniMax-Music3`
+
+> NOTE on sample rate: official docs say **32 kHz, 16-bit stereo** output, but the
+> weights on disk (condition_encoder `output_sampling_rate=44100`, vocoder
+> `sampling_rate=44100`) are a **44.1 kHz variant**. Our port targets the on-disk
+> weights (44.1 kHz) — keep it that way; the 44.1 vs 32 split is a release-vs-weights
+> mismatch, not a porting bug.
 
 Pipeline (`modular_model_index.json`, `MiniMaxMusic3ModularPipeline`):
 
 | Component | Class | Weights | Role |
 |-----------|-------|---------|------|
-| `condition_encoder` | `MiniMaxMusic3ConditionEncoder` | 1 safetensors | text/lyrics → conditioning |
-| `language_model` | `Qwen3ForCausalLM` | 4 shards (~17GB) | the 8B Global LLM + 0.6B Local (fused into one Qwen3 arch) |
+| `condition_encoder` | `MiniMaxMusic3ConditionEncoder` | 1 safetensors | text/lyrics → conditioning (24k in → 44.1k out) |
+| `language_model` | `Qwen3ForCausalLM` | 4 shards (~17GB) | 8B Global LLM (init from Qwen3-8B) + 0.6B Local LLM (random init), fused into one Qwen3 arch |
 | `rvq_depth_decoder` | `MiniMaxMusic3RVQDepthDecoder` | 1 safetensors (1.29GB) | 8-codebook RVQ + depth |
 | `transformer` | `MiniMaxMusic3Transformer1DModel` | 2 shards (9.7GB) | the 2.4B Flow-Matching denoiser |
-| `vocoder` | `MiniMaxMusic3Vocoder` | 1 safetensors (0.22GB) | the 123M Flow-VAE decoder → 32kHz audio |
+| `vocoder` | `MiniMaxMusic3Vocoder` | 1 safetensors (0.22GB) | the 123M Flow-VAE decoder (DAV-derived) → audio |
 | `scheduler` | `FlowMatchEulerDiscreteScheduler` | config | Euler flow-matching steps |
 | `tokenizer` | `Qwen2Tokenizer` | tokenizer.json | lyrics/prompt → tokens |
 
 **Generation path:**
 1. condition_encoder encodes lyrics + prompt (text → conditioning tokens)
-2. Global LLM (8B) predicts the FIRST RVQ codebook frame-by-frame
-3. Local LLM (0.6B) predicts the remaining acoustic codebooks within each frame
+2. Global LLM (8B, from Qwen3-8B) predicts the FIRST RVQ codebook frame-by-frame
+3. Local LLM (0.6B, randomly initialized) predicts the remaining 7 codebooks within each frame
 4. Fused Global+Local hidden states → Flow-Matching (2.4B) → Flow-VAE latent
-5. Flow-VAE Decoder (123M vocoder) → 32kHz 16-bit stereo WAV
+5. Flow-VAE Decoder (123M vocoder) → 44.1 kHz 16-bit stereo WAV
+
+**RVQ codebooks (verified):** codebook 1 = **16,384** entries (semantics/structure);
+codebooks 2–8 = **1,024** each (acoustic residuals). Staged training: codebook 1 first,
+then all jointly.
+
+**Two-GPU serving split (official):** GPU0 = Qwen3 + 8-codebook RVQ AR generation;
+GPU1 = Flow Matching + DAV waveform decoding.
+
+**Bottleneck validation (MLX port, Apple M4 Pro, 30s audio, 30 steps):**
+| Stage | Share | Notes |
+|-------|-------|-------|
+| flow-matching transformer | 74.6% | 2 passes/step (CFG) = compute-bound |
+| RVQ depth decoder | 16.0% | 7 sequential steps/frame |
+| vocoder | 2.6% | |
+| condition encoder | 0.1% | |
+→ Confirms our priority: **flow transformer + RVQ decoder dominate**; vocoder is cheap.
 
 **Tokenizer:** Qwen2Tokenizer, 5000-token text cap, 9000-frame audio cap, 25 fps.
 

@@ -177,3 +177,39 @@ void wubumm_gemv_bf16_mt(const uint16_t *Wbf16, const float *x, float *y,
     wubumm_gemv_bf16(Wbf16, x, y, M, K);
 }
 #endif
+
+/* Batched BF16 GEMM: C[M,N] = A[M,K] * B[N,K]^T (B is BF16) */
+void wubumm_gemm_bf16(const float *A, const uint16_t *B_bf16, float *C,
+                      long M, long K, long N) {
+    #pragma omp parallel for schedule(static)
+    for (long m = 0; m < M; m++) {
+        const float *a_row = A + (size_t)m * K;
+        float *c_row = C + (size_t)m * N;
+        for (long n = 0; n < N; n++) {
+            const uint16_t *b_row = B_bf16 + (size_t)n * K;
+            float sum = 0.0f;
+            #ifdef __AVX2__
+            __m256 acc = _mm256_setzero_ps();
+            long k = 0;
+            for (; k + 8 <= K; k += 8) {
+                __m128i b = _mm_loadu_si128((const __m128i *)(b_row + k));
+                __m256i w = _mm256_cvtepu16_epi32(b);
+                w = _mm256_slli_epi32(w, 16);
+                __m256 wv = _mm256_castsi256_ps(w);
+                __m256 xv = _mm256_loadu_ps(a_row + k);
+                acc = _mm256_fmadd_ps(wv, xv, acc);
+            }
+            __m128 lo = _mm256_castps256_ps128(acc);
+            __m128 hi = _mm256_extractf128_ps(acc, 1);
+            __m128 s = _mm_add_ps(lo, hi);
+            s = _mm_hadd_ps(s, s);
+            s = _mm_hadd_ps(s, s);
+            sum = _mm_cvtss_f32(s);
+            for (; k < K; k++) sum += a_row[k] * wubumm_bf16_to_f32(b_row[k]);
+            #else
+            for (long k = 0; k < K; k++) sum += a_row[k] * wubumm_bf16_to_f32(b_row[k]);
+            #endif
+            c_row[n] = sum;
+        }
+    }
+}
