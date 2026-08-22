@@ -28,24 +28,26 @@ def main():
     if torch.cuda.is_available():
         print(f"[wubumm] device={torch.cuda.get_device_name(0)} vram={torch.cuda.get_device_properties(0).total_memory/1e9:.1f}GB", flush=True)
 
-    # Import inside so the user sees the above even if import fails.
+    # Use generic ModularPipeline, not the broken minimax-specific subclass
     from diffusers import ComponentsManager, ModularPipeline
-
     manager = ComponentsManager()
     manager.enable_auto_cpu_offload(device="cuda")
     pipe = ModularPipeline.from_pretrained(args.model, components_manager=manager)
     pipe.load_components(dtype=torch.bfloat16)
 
+    # Patch tokenizer if needed
+    if pipe.tokenizer is None:
+        from transformers import Qwen2Tokenizer
+        pipe.tokenizer = Qwen2Tokenizer.from_pretrained(f"{args.model}/tokenizer")
+
     if args.lowvram:
         from diffusers.hooks import apply_group_offloading
-        # language_model is exposed via the components dict, not a direct attr
-        lm = pipe.components.get("language_model") or getattr(pipe, "language_model", None)
-        if lm is None:
-            raise RuntimeError("language_model component not found after load_components")
-        apply_group_offloading(
-            lm, onload_device=torch.device("cuda"),
-            offload_type="leaf_level", use_stream=True,
-        )
+        lm = pipe.components.get("language_model")
+        if lm is not None:
+            apply_group_offloading(
+                lm, onload_device=torch.device("cuda"),
+                offload_type="leaf_level", use_stream=True,
+            )
     print(f"[wubumm] model loaded in {time.time()-t0:.1f}s", flush=True)
 
     gen = torch.Generator("cuda").manual_seed(args.seed)

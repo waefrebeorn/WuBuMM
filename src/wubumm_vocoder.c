@@ -272,11 +272,6 @@ int wubumm_vocoder_decode(wubumm_vocoder_t *v, const float *latent, float *audio
     conv1d(x, v->conv_out_w, v->conv_out_b, tmp, 96, 1, 7, 1, T, 3, 1);
 
     /* Tanh and copy to output */
-    if (getenv("WUBUMM_VOC_DEBUG")) {
-        float mn=1e30, mx=-1e30, ss=0; long n=T;
-        for (int i=0;i<T;i++){ float v=tmp[i]; if(v<mn)mn=v; if(v>mx)mx=v; ss+=v*v; }
-        fprintf(stderr, "[voc] pre-tanh min=%.3f max=%.3f std=%.3f\n", mn, mx, sqrt(ss/n));
-    }
     for (int i = 0; i < T && i < v->max_samples; i++) {
         audio[i] = tanhf(tmp[i]);
     }

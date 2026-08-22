@@ -32,9 +32,10 @@ int main(void){
     /* --- CPU reference --- */
     float *C_cpu = calloc(M*K, sizeof(float));
     double t0 = now_s();
+    /* GPU shader computes C = A * B^T (B stored row-major [N,K]); match it. */
     for (int m = 0; m < M; m++) for (int k = 0; k < K; k++){
         float sum = 0;
-        for (int n = 0; n < N; n++) sum += A[m*N+n] * B[n*K+k];
+        for (int n = 0; n < N; n++) sum += A[m*N+n] * B[k*K+n];
         C_cpu[m*K+k] = sum;
     }
     double t_cpu = now_s() - t0;

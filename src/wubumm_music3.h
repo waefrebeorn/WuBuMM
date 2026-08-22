@@ -63,6 +63,17 @@ int wubumm_music3_generate(wubumm_music3_t *m,
                            float *output,
                            int num_frames);
 
+/* Generate the denoised latent, using a caller-supplied condition tensor
+ * (cond_dim * max_len, channel-major) instead of the internal zero condition.
+ * cond may be NULL for unconditional. Same semantics as wubumm_music3_generate
+ * for the output latent. Returns 0 on success, -1 on error. */
+int wubumm_music3_generate_cond(wubumm_music3_t *m,
+                                const char *prompt,
+                                const char *lyrics,
+                                const char *negative_prompt,
+                                int num_steps, float cfg_scale, uint64_t seed,
+                                float *output, const float *cond, int num_frames);
+
 /* Set the vocoder (128-dim latent -> audio). Call before
  * wubumm_music3_generate_audio. Pipeline references it (caller-owned). */
 void wubumm_music3_set_vocoder(wubumm_music3_t *m, void *vocoder);

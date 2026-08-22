@@ -44,16 +44,19 @@ Alternative: Use existing open-source RVQ implementations as reference:
   - DAC (Descript): https://github.com/descriptinc/descript-audio-codec
   - dac-pth contains a full DAV tokenizer per earlier research
 
-The boss confirmed: dav.pth contains full DAV tokenizer (2026-08-14 research).
-Wait - re-reading context: "dav.pth contains full DAV tokenizer" was from
-earlier research but the boss now says it only has Flow-VAE encoder, not RVQ.
+UPDATE (2026-08-14, later session): The rvq_depth_decoder IS present on disk!
+  - D:/1aivoice/WuBuMM/models/MiniMax-Music3/rvq_depth_decoder/
+  - 646M params, audio_embeddings [7168, 4096], 7 audio_heads, 4 transformer layers
+  - This is the RVQ DEPTH DECODER (predicts layers 1-7 tokens from LLM hidden states)
+  - Layer 0 (16384 codes) is handled by LLM embedding/output layers directly
 
-So we need to build the RVQ tokenizer ourselves. This is a significant
-undertaking that requires:
-  1. Understanding the exact codebook dimensions and architecture
-  2. Training data (audio -> Flow-VAE latents)
-  3. Training loop (k-means init + EMA updates + commitment loss)
-  4. C11 implementation of the quantizer
+CRITICAL DISTINCTION:
+  - RVQ Depth Decoder: PRESENT (predicts discrete tokens from hidden states)
+  - RVQ Quantizer Codebooks: MISSING (these convert continuous latents → discrete codes)
+    - Layer 0: 16384 codebook entries × 64 dim
+    - Layers 1-7: 1024 codebook entries × 64 dim each
+    - These are ONLY needed for training or encoding existing audio
+    - NOT needed for inference (inference uses LLM hidden states → Flow Matching → audio)
 
-This is the core missing piece for the full music generation pipeline.
+See minimax_music3_h3_complete_architecture.md for full details.
 """

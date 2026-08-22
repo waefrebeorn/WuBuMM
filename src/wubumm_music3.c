@@ -160,6 +160,75 @@ int wubumm_music3_generate(wubumm_music3_t *m,
     return 0;
 }
 
+int wubumm_music3_generate_cond(wubumm_music3_t *m,
+                                const char *prompt,
+                                const char *lyrics,
+                                const char *negative_prompt,
+                                int num_steps, float cfg_scale, uint64_t seed,
+                                float *output, const float *cond, int num_frames)
+{
+    (void)prompt; (void)lyrics; (void)negative_prompt; (void)cfg_scale;
+    if (!m || !output || num_frames <= 0) return -1;
+
+    rng_state = seed ? seed : 12345;
+    wubumm_teacache_reset(m->teacache);
+
+    int L = m->max_len;
+    int latent_dim = MUSIC3_LATENT_DIM;
+    int cond_dim = MUSIC3_COND_DIM;
+
+    wubumm_sampler_t *sampler = wubumm_sampler_create(num_steps, 12.0f);
+    if (!sampler) return -1;
+    int steps = wubumm_sampler_num_steps(sampler);
+
+    float *latent = (float *)calloc((size_t)latent_dim * L, sizeof(float));
+    float *noise = (float *)malloc(((size_t)latent_dim * L) * sizeof(float));
+    float *condition = (float *)calloc((size_t)cond_dim * L, sizeof(float));
+    if (!latent || !noise || !condition) {
+        free(latent); free(noise); free(condition);
+        wubumm_sampler_destroy(sampler);
+        return -1;
+    }
+
+    /* Copy supplied condition (channel-major cond_dim * L), or leave zeros
+     * (unconditional) if cond == NULL. */
+    if (cond) {
+        memcpy(condition, cond, (size_t)cond_dim * L * sizeof(float));
+    }
+
+    for (int i = 0; i < latent_dim * L; i++) {
+        noise[i] = randn();
+        latent[i] = noise[i];
+    }
+
+    clock_t t0 = clock();
+    int actual_steps = 0;
+    for (int step = 0; step < steps; step++) {
+        float t = wubumm_sampler_timestep(sampler, step);
+        float sigma = wubumm_sampler_sigma(sampler, step);
+        wubumm_teacache_adapt(m->teacache, step, steps);
+        for (int i = 0; i < latent_dim * L; i++) noise[i] = latent[i];
+        wubumm_flowmodel_forward(m->flow_model, latent, condition, t);
+        float sigma_next = wubumm_sampler_sigma(sampler, step + 1);
+        if (sigma > 1e-8f) {
+            float inv_sigma = 1.0f / sigma;
+            for (int i = 0; i < latent_dim * L; i++) {
+                float v = (latent[i] - noise[i]) * inv_sigma;
+                latent[i] = noise[i] + (sigma - sigma_next) * v;
+            }
+        }
+        actual_steps++;
+    }
+    clock_t t1 = clock();
+    m->step_time_ms = (double)(t1 - t0) / CLOCKS_PER_SEC * 1000.0 / actual_steps;
+    m->actual_steps = actual_steps;
+
+    memcpy(output, latent, (size_t)latent_dim * L * sizeof(float));
+    free(condition); free(noise); free(latent);
+    wubumm_sampler_destroy(sampler);
+    return 0;
+}
+
 /* Set the vocoder (128-dim latent -> audio). Owned by caller; pipeline just
  * references it. Call before wubumm_music3_generate_audio. */
 void wubumm_music3_set_vocoder(wubumm_music3_t *m, void *vocoder) {

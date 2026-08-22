@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
         audio[i] = sinf(2.0f * 3.14159265f * 440.0f * (float)i / 24000.0f);
 
     printf("Encoding %d samples...\n", num_samples);
-    int frames = wubumm_dav_encode(dav, audio, latent, num_samples);
+    int frames = wubumm_dav_encode(dav, audio, latent, num_samples, NULL);
     if (frames <= 0) { fprintf(stderr, "FAIL: encode returned %d\n", frames); return 1; }
 
     printf("Encoded: %d frames × 64-dim latent\n", frames);
