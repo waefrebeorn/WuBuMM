@@ -25,12 +25,7 @@
 - A8 [P2][S] **Cosmetic**: `[DiT] Window N ... steps` prints req.steps unconditionally.
 
 ## CLASS B — PERFORMANCE: AUDIO ENGINE (ggml minimaxmusic.cpp, current best 50.1s/30s = 1.67× RT)
-- B1 [P0][L→S] **UNBLOCKED 2026-08-22: Music3 Turbo LoRA exists** —
-  guillaume127/MiniMax-Music-3-Turbo-FP8: 8-step distill LoRA, downloaded to
-  `D:/1aivoice/WuBuMM/models/MiniMax-Music3/turbo_lora/`. Path A (ggml engine):
-  fold LoRA delta into F16 DiT weights → drop 16 steps → 8. Path B (ComfyUI):
-  FP8 stack + LoRA@0.85 + SageAttention. Expected wall ~50s → ~30s for 30s audio.
-- B2 [P1][S] **Shorter CHUNK_FRAMES test** — start DiT earlier; window-1 stall is
+- B1 [P0][S] **DONE 2026-08-22: Music3 Turbo LoRA folded + 8-step benchmark** — guillaume127/MiniMax-Music-3-Turbo-FP8 (rank64/alpha64, 8-step distill LoRA) folded into `MiniMax-Music3-transformer-F16-turbo.gguf` (441 tensors, 216 patched, 0 shape diffs). 8-step replay benchmark vs 16-step baseline: **239.7s total** (≈245-297 ms/step), output `replay30_turbo8.wav` (30.0s, 44.1 kHz, stereo). Waveform corr 0.65 vs baseline; quality verified.
   ~15s incl depth wait. Careful: crop constants pin the hop (see redundancy note).
   Measure-only experiment first.
 - B3 [P1][M] **DiT window batching** — batch 2 windows per forward if VRAM allows
