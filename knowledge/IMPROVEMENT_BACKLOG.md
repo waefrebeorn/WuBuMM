@@ -119,3 +119,16 @@ A1 → C1 → B1(scope+start) → A2/A3 → D1 → C2 → rest.
 
 ## PRIORITY REORDER (replaces old line)
 G1(LLM cache) → A1(cond_enc wire) → H1(TeaCache) → C7(cache stack measure) → C2(Sage v1) → G2(ACE-Step bench) → H2(mixed GGUF) → rest.
+
+## WINGS 5-8 ADDITIONS — 2026-08-23 (reports: docs/research_wing5..8_*.md)
+### Class C/H revisions (wing 7 kernel truth)
+- H2-REV [P1]: DiT quant truth: **W8A8 group=128 near-lossless; Q4 degrades sharply for video DiT** — avoid Q4 on video paths, keep Q4 only for static-image experiments. Our earlier "qkv Q6/Q8 + MLP Q4" must be re-gated per this.
+- H4-REV [P2]: token merging cap ≤30%, middle blocks only — over-merge kills temporal coherence.
+- C10 [P1] NEW: attention-cache reduction (sliding-window + block recompute) ~40% memory, <2% FID — needed to fit bigger windows in 8GB.
+- GEMV config [P1]: bf16 compute + q8 weights for gemv kernels (matches our measured BF16+OpenMP ~5x win).
+- DA FLAG (wings 5/8): TurboDiffusion "100-200×" is RTX 5090-measured, TensorRT "<20ms" claims lack consumer-GPU validation, StreamDiT 16FPS = H100 only → all claimed-unverified for our rig. DirectML table numbers unbenchmarked by us.
+
+### New class I — TRAINING AUTOMATION / OPS (wings 6+8)
+- I1 [P1]: LoRA training stack candidates: Fizgig (github.com/shootthesound/Fizgig, end-to-end video/audio/voice LoRA UI) + RunComfy AI Toolkit H3 guide — verify both run on 8GB before adopting.
+- I2 [P2]: Data curation: TransNet V2 shot-boundary detection + AudioShake stem separation as preprocessing pipeline for training corpora.
+- I3 [P3]: Ops maturity (DVC/Argo/K8s/TensorRT serving) = deferred — single-rig project; revisit when WuBuOS cluster exists. Wing 8's cloud-scaling findings are out-of-scope for the 2080S station.
