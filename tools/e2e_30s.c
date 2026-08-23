@@ -57,7 +57,7 @@ static float randn(void) {
 #include "wubumm_cond_enc.h"
 static void project_hidden_to_cond(const float *hidden, float *cond, int n_frames) {
     wubumm_cond_enc_t *enc = wubumm_cond_enc_create(
-        "E:/WuBuMM/build/transformer_weights");
+        "E:/WuBuMM/build/reference_outputs/condition_encoder");
     if (!enc) { fprintf(stderr, "[A1] cond_enc weights unavailable, fallback avg-pairs\n");
         for (int t = 0; t < n_frames; t++) {
             const float *h = hidden + t * HIDDEN;
@@ -375,23 +375,26 @@ int main(int argc, char **argv) {
     float *x = (float *)malloc(HIDDEN * sizeof(float));
     run_llm(llm, tokens, n_tokens, hidden_states, x);
 
-    /* 7. Project hidden → condition */
-    printf("[7] Projecting hidden states → conditioning...\n");
-    float *condition = (float *)malloc(COND * n_tokens * sizeof(float));
+    /* 7. Project hidden → condition.
+     * The real cond encoder upsamples frames→latent frames (×44100/24000×960/512
+     * ≈ ×3.45). Downstream (latent, vocoder) must use the LATENT frame count,
+     * so n_latent becomes the timeline length from here on. */
+    int n_frames_lat = wubumm_cond_enc_latent_length(n_tokens);
+    float *condition = (float *)malloc((size_t)COND * n_frames_lat * sizeof(float));
     project_hidden_to_cond(hidden_states, condition, n_tokens);
     free(hidden_states);
-    printf("    Condition: [%d, %d]\n", COND, n_tokens);
+    printf("    Condition: [%d, %d] (latent frames; %d LLM frames in)\n", COND, n_frames_lat, n_tokens);
 
     /* 8. Initialize latent with Gaussian noise */
     printf("[8] Initializing latent noise...\n");
     rng_state = 42;
-    float *latent = (float *)malloc(LATENT_CH * n_tokens * sizeof(float));
-    for (int i = 0; i < LATENT_CH * n_tokens; i++)
+    float *latent = (float *)malloc(LATENT_CH * n_frames_lat * sizeof(float));
+    for (int i = 0; i < LATENT_CH * n_frames_lat; i++)
         latent[i] = randn();
 
     /* 9. Flow matching denoise */
     printf("[9] Flow matching denoise...\n");
-    denoise(flow, latent, condition, n_tokens, NUM_DENOISE_STEPS, gpu);
+    denoise(flow, latent, condition, n_frames_lat, NUM_DENOISE_STEPS, gpu);
 
     /* Check latent */
     int lat_finite = 1;
@@ -405,10 +408,10 @@ int main(int argc, char **argv) {
 
     /* 10. Vocoder decode */
     printf("[10] Vocoder decode...\n");
-    int total_samples = n_tokens * 512;
+    int total_samples = n_frames_lat * 512;
     float *audio = (float *)calloc(total_samples, sizeof(float));
     int samples = 0;
-    vocode(voc, latent, audio, n_tokens, &samples);
+    vocode(voc, latent, audio, n_frames_lat, &samples);
 
     /* Check audio */
     int aud_finite = 1;
