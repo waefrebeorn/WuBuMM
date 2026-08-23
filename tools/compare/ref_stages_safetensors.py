@@ -13,7 +13,7 @@ import os, sys, json, numpy as np, torch
 from safetensors.torch import safe_open
 
 MODEL_DIR = r"D:/1aivoice/WuBuMM/models/MiniMax-Music3"
-OUT = r"D:/WuBuMM_build/reference_outputs"
+OUT = r"E:/WuBuMM/build/reference_outputs"
 os.makedirs(OUT, exist_ok=True)
 
 H, QH, KVH, HD, FFN = 4096, 32, 8, 128, 12288

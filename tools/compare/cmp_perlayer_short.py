@@ -2,7 +2,7 @@
 Usage: python tools/compare/cmp_perlayer_short.py"""
 import numpy as np, os, glob
 C_DIR="build"
-T_DIR=r"D:/WuBuMM_build/reference_outputs/per_layer_short"
+T_DIR=r"E:/WuBuMM/build/reference_outputs/per_layer_short"
 NL=36
 print(f"{'L':>3} {'cosine':>9} {'C_norm':>10} {'T_norm':>10}  flag")
 first_bad=-1

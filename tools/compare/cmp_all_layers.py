@@ -5,7 +5,7 @@ Produces a per-layer × per-stage cosine table; flags first divergent stage per 
 import numpy as np
 
 C = r"C:/Users/eman5/WuBuMM/build"
-REF_STAGES = r"D:/WuBuMM_build/reference_outputs/ref_stages_mt"
+REF_STAGES = r"E:/WuBuMM/build/reference_outputs/ref_stages_mt"
 STAGES = [("ln1", 4096), ("attn", 4096), ("postattn", 4096),
           ("ln2", 4096), ("gate", 12288), ("out", 4096)]
 

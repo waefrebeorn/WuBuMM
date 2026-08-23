@@ -6,8 +6,8 @@ Run: .venv_wubumm/Scripts/python.exe tools/compare/compare_pos0.py
 import numpy as np
 
 C = "C:/Users/eman5/WuBuMM/build"
-REF_MT = "D:/WuBuMM_build/reference_outputs/ref_stages_mt"
-REF_NONMT = "D:/WuBuMM_build/reference_outputs/ref_stages"
+REF_MT = "E:/WuBuMM/build/reference_outputs/ref_stages_mt"
+REF_NONMT = "E:/WuBuMM/build/reference_outputs/ref_stages"
 
 # Qwen3-8B: H=4096, q_heads=32, kv_heads=8, head_dim=128, ffn=12288
 STAGES = [

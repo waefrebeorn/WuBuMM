@@ -4,7 +4,7 @@ Compares against C dbg_L0_*.bin to localize the bug definitively.
 import numpy as np, torch, os
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 MODEL_DIR=r"D:/1aivoice/WuBuMM/models/MiniMax-Music3"
-OD=r"D:/WuBuMM_build/reference_outputs/real_stage_t0_L0"; os.makedirs(OD, exist_ok=True)
+OD=r"E:/WuBuMM/build/reference_outputs/real_stage_t0_L0"; os.makedirs(OD, exist_ok=True)
 tok=AutoTokenizer.from_pretrained(f'{MODEL_DIR}/tokenizer')
 prompt="Genre: acoustic pop. BPM: 96. Key: C major. Warm and intimate. Vocals: soft female lead. Arrangement: fingerpicked guitar."
 lyrics="[verse]\nMorning light filtering through the pine\nEvery quiet street is yours and mine\n[chorus]\nSoftly the world begins to breathe"

@@ -8,7 +8,7 @@ import torch
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 
 MODEL_DIR = r"D:/1aivoice/WuBuMM/models/MiniMax-Music3"
-OUT = r"D:/WuBuMM_build/reference_outputs/per_layer"
+OUT = r"E:/WuBuMM/build/reference_outputs/per_layer"
 os.makedirs(OUT, exist_ok=True)
 
 tok = AutoTokenizer.from_pretrained(f'{MODEL_DIR}/tokenizer')

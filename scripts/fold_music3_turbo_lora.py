@@ -25,8 +25,13 @@ import numpy as np
 import gguf
 
 LORA = "D:/1aivoice/WuBuMM/models/MiniMax-Music3/turbo_lora/minimax_music3_turbo_lora_8step.safetensors"
-BASE = "E:/WuBuMM/models/MiniMax-Music3-transformer-F16.gguf"
-OUT = "E:/WuBuMM/models/MiniMax-Music3-transformer-F16-turbo.gguf"
+
+# Base/output configurable: F16 (B1) or Q6_K (B3, 2.4x smaller).
+# Q6_K path dequantizes each tensor to F32, folds the delta, requantizes via
+# gguf's quantize helper so the output stays a valid Q6_K GGUF.
+import os
+BASE = os.environ.get("FOLD_BASE", "E:/WuBuMM/models/MiniMax-Music3-transformer-F16.gguf")
+OUT = os.environ.get("FOLD_OUT", "E:/WuBuMM/models/MiniMax-Music3-transformer-F16-turbo.gguf")
 STRENGTH = 0.85
 
 

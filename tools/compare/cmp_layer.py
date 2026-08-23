@@ -1,7 +1,7 @@
 """cmp_layer.py — cosine-compare C layer-L stages vs HF reference.
 
 Usage: .venv_wubumm/Scripts/python.exe tools/compare/cmp_layer.py <layer>
-Reads build/dbg_L<L>_{stage}.bin (C) and D:/WuBuMM_build/reference_outputs/ref_L<L>_{stage}.bin (HF).
+Reads build/dbg_L<L>_{stage}.bin (C) and E:/WuBuMM/build/reference_outputs/ref_L<L>_{stage}.bin (HF).
 Flags the first divergent stage (cos < 0.99 or rel-maxabs > 0.1).
 """
 import sys
@@ -9,7 +9,7 @@ import numpy as np
 
 L = int(sys.argv[1])
 C = r"C:/Users/eman5/WuBuMM/build"
-REF = r"D:/WuBuMM_build/reference_outputs"
+REF = r"E:/WuBuMM/build/reference_outputs"
 STAGES = [("ln1", 4096), ("attn", 4096), ("postattn", 4096),
           ("ln2", 4096), ("gate", 12288), ("out", 4096)]
 

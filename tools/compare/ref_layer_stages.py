@@ -13,7 +13,7 @@ import torch
 from transformers import Qwen3ForCausalLM
 
 LM = r"D:/1aivoice/WuBuMM/models/MiniMax-Music3/language_model"
-REF = r"D:/WuBuMM_build/reference_outputs"
+REF = r"E:/WuBuMM/build/reference_outputs"
 QH, KVH, HD = 32, 8, 128
 
 

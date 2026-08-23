@@ -4,7 +4,7 @@ Usage: python tools/compare/cmp_pertok.py [maxtok]
 """
 import numpy as np, os, sys
 C_DIR="build"
-T_DIR=r"D:/WuBuMM_build/reference_outputs/per_layer_short"
+T_DIR=r"E:/WuBuMM/build/reference_outputs/per_layer_short"
 maxtok=int(sys.argv[1]) if len(sys.argv)>1 else 8
 NL=37  # hidden states: 0=embed,1=L0,...,36=L35
 print(f"{'tok':>3} {'L':>3} {'cosine':>9} {'C_norm':>9} {'T_norm':>9}")

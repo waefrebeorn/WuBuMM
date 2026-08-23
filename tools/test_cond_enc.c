@@ -8,7 +8,7 @@
 
 int main() {
     /* Load Python reference output */
-    FILE *f = fopen("D:/WuBuMM_build/reference_outputs/long_04_condition.bin", "rb");
+    FILE *f = fopen("E:/WuBuMM/build/reference_outputs/long_04_condition.bin", "rb");
     if (!f) { printf("FAIL: open ref\n"); return 1; }
     fseek(f, 0, SEEK_END);
     long ref_bytes = ftell(f);
@@ -18,7 +18,7 @@ int main() {
     fclose(f);
     
     /* Get shape */
-    FILE *sf = fopen("D:/WuBuMM_build/reference_outputs/long_04_condition.shape", "r");
+    FILE *sf = fopen("E:/WuBuMM/build/reference_outputs/long_04_condition.shape", "r");
     int dims[3], n_dims = 0;
     char shape_str[256];
     fgets(shape_str, sizeof(shape_str), sf);
@@ -35,7 +35,7 @@ int main() {
     printf("Python ref: %d latent frames x %d dims\n", ref_latent_frames, ref_dim);
     
     /* Load frame hiddens */
-    FILE *hf = fopen("D:/WuBuMM_build/reference_outputs/long_03_frame_hiddens.bin", "rb");
+    FILE *hf = fopen("E:/WuBuMM/build/reference_outputs/long_03_frame_hiddens.bin", "rb");
     if (!hf) { printf("FAIL: open hiddens\n"); return 1; }
     fseek(hf, 0, SEEK_END);
     long hid_bytes = ftell(hf);
@@ -44,7 +44,7 @@ int main() {
     fread(hid, sizeof(float), hid_bytes / sizeof(float), hf);
     fclose(hf);
     
-    FILE *hsf = fopen("D:/WuBuMM_build/reference_outputs/long_03_frame_hiddens.shape", "r");
+    FILE *hsf = fopen("E:/WuBuMM/build/reference_outputs/long_03_frame_hiddens.shape", "r");
     fgets(shape_str, sizeof(shape_str), hsf);
     fclose(hsf);
     n_dims = 0;
@@ -59,7 +59,7 @@ int main() {
     printf("Frame hiddens: %d frames x %d dims\n", n_frames, hid_dim);
     
     /* Create condition encoder */
-    wubumm_cond_enc_t *enc = wubumm_cond_enc_create("D:/WuBuMM_build/reference_outputs/condition_encoder");
+    wubumm_cond_enc_t *enc = wubumm_cond_enc_create("E:/WuBuMM/build/reference_outputs/condition_encoder");
     if (!enc) { printf("FAIL: create enc\n"); return 1; }
     
     /* Run forward */

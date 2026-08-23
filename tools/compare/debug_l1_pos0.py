@@ -3,8 +3,8 @@
 import numpy as np
 
 C = "C:/Users/eman5/WuBuMM/build"
-HF = "D:/WuBuMM_build/reference_outputs/ref_stages_mt"
-REF = "D:/WuBuMM_build/reference_outputs/ref_realattn"
+HF = "E:/WuBuMM/build/reference_outputs/ref_stages_mt"
+REF = "E:/WuBuMM/build/reference_outputs/ref_realattn"
 
 def cosi(a, b):
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))

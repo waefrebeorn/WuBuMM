@@ -1,11 +1,11 @@
 """Extract REAL HF model layer-0 and layer-1 intermediates for token 0.
-Dumps stages to D:/WuBuMM_build/reference_outputs/realstage_t0/ for C comparison.
+Dumps stages to E:/WuBuMM/build/reference_outputs/realstage_t0/ for C comparison.
 """
 import numpy as np, torch, os
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 
 P = r'D:/1aivoice/WuBuMM/models/MiniMax-Music3'
-OUT = r'D:/WuBuMM_build/reference_outputs/realstage_t0'
+OUT = r'E:/WuBuMM/build/reference_outputs/realstage_t0'
 os.makedirs(OUT, exist_ok=True)
 
 tok = AutoTokenizer.from_pretrained(f'{P}/tokenizer')

@@ -1,6 +1,6 @@
 """PyTorch reference forward for the MiniMax Music3 flow-matching transformer.
 
-Loads the EXACT same F32 .bin weights the C11 engine uses (D:/WuBuMM_build/transformer_weights),
+Loads the EXACT same F32 .bin weights the C11 engine uses (E:/WuBuMM/build/transformer_weights),
 runs the block math in float32, and exposes block outputs for cosine-similarity comparison.
 
 Block math (verified against MiniMax-AI/MiniMax-Music3 + ComfyUI dit_fp16):

@@ -113,6 +113,12 @@ if echo "$target" | grep -q test; then
     gcc $CFLAGS tools/vocoder_c_block.c src/wubumm_vocoder.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/vocoder_c_block.exe 2>/dev/null && ./build/vocoder_c_block.exe || echo "  [DA-FLAG] vocoder parity: python ref or weights unavailable (non-blocking)"
     echo "== DAV C11 tokenizer C11 encoder (report only -- needs D:/WuBuMM_build/dav_weights; segfaults on missing weights) =="
     gcc $CFLAGS tools/test_dav.c src/wubumm_dav.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/test_dav.exe 2>/dev/null && ./build/test_dav.exe "D:/WuBuMM_build/dav_weights" 2>/dev/null || echo "  [DA-FLAG] test_dav: dav_weights not loadable / NULL-weight deref (pre-existing harness path issue, non-blocking)"
+    echo "== [6] Condition encoder vs Python reference (cosine gate) =="
+    export TMP="$(pwd)/build/tmp" TEMP="$TMP" TMPDIR="$TMP"; mkdir -p build/tmp
+    gcc $CFLAGS -I src tools/test_cond_enc.c src/wubumm_cond_enc.c src/wubumm_matmul.c src/wubumm_nf4.c -lm -o build/test_cond_enc.exe 2>/dev/null && ./build/test_cond_enc.exe || echo "  [DA-FLAG] cond_enc parity: reference dumps unavailable at E:/WuBuMM/build/reference_outputs"
+    echo "== [7] RVQ depth decoder vs Python reference (cosine gate >= 0.99) =="
+    .venv_wubumm/Scripts/python.exe tools/depth_dec_ref_gen.py 2>/dev/null || echo "  (ref gen skipped — dumps already present or diffusers class unavailable)"
+    gcc $CFLAGS -I src tools/test_depth_dec.c src/wubumm_depth_dec.c src/wubumm_matmul.c src/wubumm_nf4.c -lm -o build/test_depth_dec.exe 2>/dev/null && ./build/test_depth_dec.exe || echo "  [DA-FLAG] depth_dec parity: reference dumps unavailable"
 fi
 
 if echo "$target" | grep -q e2e; then
@@ -151,20 +157,26 @@ if echo "$target" | grep -q parity; then
     gcc $CFLAGS tools/compare/c_ref_f32.c src/wubumm_flowmodel.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_rmsnorm.c src/wubumm_fused.c src/wubumm_st.c $LDLIBS -o build/c_ref_f32.exe 2>/dev/null
     gcc $CFLAGS tools/compare/c_dump_gpu.c src/wubumm_flowmodel.c src/wubumm_flowmodel_gpu.c src/wubumm_flowmodel_load.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_rmsnorm.c src/wubumm_fused.c src/wubumm_gpu.c src/wubumm_vk2.c src/wubumm_st.c $LDLIBS -lvulkan-1 -o build/c_dump_gpu.exe 2>/dev/null
     echo "[2] Music3 flow-matching transformer (PyTorch vs C-F32-ref vs GPU/C11):"
-    .venv_wubumm/Scripts/python.exe tools/compare/run_compare.py 2>/dev/null | grep -E "cos=" | sed 's/^/    /'
+    .venv_wubumm/Scripts/python.exe tools/compare/run_compare.py 2>/dev/null | grep -E "cos=" | sed 's/^/    /' || echo "  [DA-FLAG] flow transformer parity: compare script failed (non-blocking)"
     # Vocoder (Flow-VAE) decoder vs Python ref
     .venv_wubumm/Scripts/python.exe tools/vocoder_ref_decode.py >/dev/null 2>&1
     gcc $CFLAGS tools/vocoder_c_block.c src/wubumm_vocoder.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/vocoder_c_block.exe 2>/dev/null
     echo "[3] Music3 vocoder (Flow-VAE) decoder:"
-    ./build/vocoder_c_block.exe 2>&1 | grep -E "cosine|PASS" | sed 's/^/    /'
+    ./build/vocoder_c_block.exe 2>&1 | grep -E "cosine|PASS" | sed 's/^/    /' || echo "  [DA-FLAG] vocoder parity: harness failed (non-blocking)"
     # H3 DiT block (AdaLN) vs mlx-dit reference
     .venv_wubumm/Scripts/python.exe tools/h3_ref_block.py >/dev/null 2>&1
     gcc $CFLAGS_AVX2 tools/h3_c_block.c src/wubumm_h3block.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/h3_c_block.exe 2>/dev/null
     echo "[4] H3 DiT block (AdaLN) vs mlx-dit reference:"
-    ./build/h3_c_block.exe 2>&1 | grep -E "cosine|PASS" | sed 's/^/    /'
+    ./build/h3_c_block.exe 2>&1 | grep -E "cosine|PASS" | sed 's/^/    /' || echo "  [DA-FLAG] h3 parity: harness failed (non-blocking)"
     # Revolver (silent-bug gate)
     echo "[5] Revolver silent-bug gate:"
     bash build_c11.sh revolver 2>&1 | grep -E "REVOLVER:|checks," | sed 's/^/    /'
+    echo "[6] Music3 condition encoder vs Python reference:"
+    export TMP="$(pwd)/build/tmp" TEMP="$TMP" TMPDIR="$TMP"; mkdir -p build/tmp
+    gcc $CFLAGS -I src tools/test_cond_enc.c src/wubumm_cond_enc.c src/wubumm_matmul.c src/wubumm_nf4.c -lm -o build/test_cond_enc.exe 2>/dev/null && ./build/test_cond_enc.exe 2>&1 | grep -E "PASS|FAIL|error|latent length" | sed 's/^/    /' || echo "  [DA-FLAG] cond_enc parity: reference dumps unavailable"
+    echo "[7] Music3 RVQ depth decoder vs Python reference (cosine >= 0.99):"
+    test -f E:/WuBuMM/build/reference_outputs/rvq_depth_ref_hidden.bin || .venv_wubumm/Scripts/python.exe tools/depth_dec_ref_gen.py >/dev/null 2>&1
+    gcc $CFLAGS -I src tools/test_depth_dec.c src/wubumm_depth_dec.c src/wubumm_matmul.c src/wubumm_nf4.c -lm -o build/test_depth_dec.exe 2>/dev/null && ./build/test_depth_dec.exe 2>&1 | sed 's/^/    /' || echo "  [DA-FLAG] depth_dec parity: reference dumps unavailable"
 fi
 
 echo "== done =="

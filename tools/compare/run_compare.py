@@ -17,7 +17,7 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(__file__))
 from ref_pytorch import Ref, D, IC, COND, LAYERS, HEADS, HD, FF, ROT, FOURIER
 
-WD = "D:/WuBuMM_build/transformer_weights"
+WD = "E:/WuBuMM/build/transformer_weights"
 L = 12
 BUILD = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "build"))
 

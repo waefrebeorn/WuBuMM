@@ -21,7 +21,7 @@ ROPE = 1_000_000.0
 g = QH // KVH  # 4
 SCALE = 1.0 / np.sqrt(HD)
 
-toks = np.fromfile(os.path.join("D:/WuBuMM_build/reference_outputs", "01_tokens.bin"), dtype=np.float32).astype(np.int64)
+toks = np.fromfile(os.path.join("E:/WuBuMM/build/reference_outputs", "01_tokens.bin"), dtype=np.float32).astype(np.int64)
 tok0, tok1 = int(toks[0]), int(toks[1])
 print(f"tok0={tok0} tok1={tok1}")
 
@@ -58,7 +58,7 @@ def rope(v, pos):
     out[:, half:] = v[:, half:] * c + v[:, :half] * s
     return out
 
-SAVE = os.path.join("D:/WuBuMM_build/reference_outputs", "ref_L0_pos1_proper")
+SAVE = os.path.join("E:/WuBuMM/build/reference_outputs", "ref_L0_pos1_proper")
 os.makedirs(SAVE, exist_ok=True)
 
 # ---- Position 0 ----

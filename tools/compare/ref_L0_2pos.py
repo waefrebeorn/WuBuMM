@@ -8,7 +8,7 @@ from safetensors.torch import safe_open
 
 MODEL_DIR = r"D:/1aivoice/WuBuMM/models/MiniMax-Music3"
 P = os.path.join(MODEL_DIR, "language_model")
-OUT = r"D:/WuBuMM_build/reference_outputs"
+OUT = r"E:/WuBuMM/build/reference_outputs"
 os.makedirs(os.path.join(OUT, "ref_L0_2pos"), exist_ok=True)
 
 idx = json.load(open(os.path.join(P, "model.safetensors.index.json")))

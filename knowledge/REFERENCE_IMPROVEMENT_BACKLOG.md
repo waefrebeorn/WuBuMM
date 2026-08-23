@@ -1,0 +1,10 @@
+# Reference: Improvement Backlog Index
+
+This file maps every item in `IMPROVEMENT_BACKLOG.md` to its current status as of 2026-08-22, with the reason given for each. It is maintained alongside the backlog so future sessions can read the state without re-inferring.
+
+- Class A (7): A1 cond-enc wiring — BLOCKED: reference anchors absent from disk. A2 H3 full model — PARTIAL: token-refiner omitted, no reference outputs. A3 parity gates — BLOCKED: depends on A2 harness. A4 tokenizer — TODO: no cosine gate yet. A5 AR stage — TODO. A6 DAV decoder — BLOCKED: flow inverse stability unresolved. A7 Vulkan layernorm — TODO: fix shader for cleanliness.
+- Class B (6): B1 AnyFlow distillation — SCOPED: method mapped, no downloadable artifact. B2 CHUNK_FRAMES test — MEASURE-ONLY: defer to A2/A3 unblock. B3 DiT batching — DEFERR: VRAM check first (F16 at 4.9GB). B4 first-window warmup — ACCEPT: ±4s thermal variance. B5 mmq kernel audit — DEFERR: upstream ggml pull needed. B6 depth-on-CUDA re-test — ONE MEASUREMENT: already tried on Vulkan.
+- Class C (5): C1 lightx2v v1.0 benchmark — BLOCKED: LoRA not downloaded to ComfyUI/loras/. C2 SageAttention + easy-cache — DEFERR: ComfyUI test setup needed. C3 int8-ConvRot LoRA — DEFERR: needs LoraInt8Loader node. C4 stack upgrade pass — DEFERR: community-reported 30%, verify first. C5 C11 H3 video — LONG-TERM: after A2.
+- Class D (4): D1 small-LLM distill — DEFERR: loader QA needs full weight set. D2 8B export — DEFERR: partial subset only. D3 stage-by-stage anchors — DEFERR: same reference gap. D4 harness parameterization — DEFERR: hidden-size config needed.
+- Class E (3): E1 perceptual metrics — DEFERR: promote dbg_denoise metrics into run log after A1. E2 H3 quality clips — DEFERR: ComfyUI test pipeline. E3 draft+refine scheduling — DEFERR: after B1.
+- Class F (4): F1 repo hygiene — DEFERR: move a.exe + update .gitignore. F2 skill patches — ALREADY DONE: sol-engine updated. F3 final-config script — DEFERR: after A1/A2/A3 unblock. F4 hardware truth sync — DEFERR: pre-CUDA-stale; post-campaign update.

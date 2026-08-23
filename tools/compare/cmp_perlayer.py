@@ -3,7 +3,7 @@ Reports cosine + norm at each layer, and the FIRST layer where cosine drops < 0.
 Usage: python tools/compare/cmp_perlayer.py"""
 import numpy as np, os
 C_DIR="build"
-T_DIR=r"D:/WuBuMM_build/reference_outputs/per_layer"
+T_DIR=r"E:/WuBuMM/build/reference_outputs/per_layer"
 NL=36
 print(f"{'L':>3} {'cosine':>9} {'C_norm':>10} {'T_norm':>10}  flag")
 first_bad=-1

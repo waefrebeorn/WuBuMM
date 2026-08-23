@@ -4,7 +4,7 @@ Usage: .venv_wubumm/Scripts/python.exe tools/compare/hf_stage_compare.py [layer]
 import sys, numpy as np
 
 C = r"C:/Users/eman5/WuBuMM/build"
-HF = r"D:/WuBuMM_build/reference_outputs/ref_stages_mt"
+HF = r"E:/WuBuMM/build/reference_outputs/ref_stages_mt"
 STAGES = [("ln1", 4096), ("attn", 4096), ("postattn", 4096),
           ("ln2", 4096), ("gate", 12288), ("out", 4096)]
 

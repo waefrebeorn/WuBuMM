@@ -6,7 +6,7 @@ import sys, json, numpy as np, os
 from safetensors.torch import safe_open
 
 MODEL_DIR = r"D:/1aivoice/WuBuMM/models/MiniMax-Music3"
-OUT = r"D:/WuBuMM_build/reference_outputs"
+OUT = r"E:/WuBuMM/build/reference_outputs"
 SAVE = f"{OUT}/ref_realattn"
 os.makedirs(SAVE, exist_ok=True)
 

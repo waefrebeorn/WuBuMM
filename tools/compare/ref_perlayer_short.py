@@ -8,7 +8,7 @@ import torch
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 
 MODEL_DIR = r"D:/1aivoice/WuBuMM/models/MiniMax-Music3"
-OUT = r"D:/WuBuMM_build/reference_outputs/per_layer_short"
+OUT = r"E:/WuBuMM/build/reference_outputs/per_layer_short"
 os.makedirs(OUT, exist_ok=True)
 N = int(os.environ.get("NTOK", "8"))
 

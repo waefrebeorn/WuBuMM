@@ -1,11 +1,11 @@
 """TRUE stage-by-stage reference for token 0, layer 0 (Music3 Qwen3-8B).
 Dumps intermediates so we can localize where C's forward diverges.
-Outputs to D:/WuBuMM_build/reference_outputs/stage_t0_L0/
+Outputs to E:/WuBuMM/build/reference_outputs/stage_t0_L0/
 """
 import os, json, numpy as np, torch
 from safetensors.torch import safe_open
 P=r"D:/1aivoice/WuBuMM/models/MiniMax-Music3/language_model"
-OD=r"D:/WuBuMM_build/reference_outputs/stage_t0_L0"
+OD=r"E:/WuBuMM/build/reference_outputs/stage_t0_L0"
 os.makedirs(OD, exist_ok=True)
 idx=json.load(open(P+"/model.safetensors.index.json"))
 _cache={}
@@ -23,7 +23,7 @@ def rope(v,pos):
     ang=pos*freqs; c=np.cos(ang); s=np.sin(ang)
     o=np.empty_like(v); o[:,:half]=v[:,:half]*c-v[:,half:]*s; o[:,half:]=v[:,half:]*c+v[:,:half]*s
     return o
-emb=L("model.embed_tokens.weight"); tok=int(np.fromfile(r"D:/WuBuMM_build/reference_outputs/01_tokens.bin",dtype=np.float32)[0])
+emb=L("model.embed_tokens.weight"); tok=int(np.fromfile(r"E:/WuBuMM/build/reference_outputs/01_tokens.bin",dtype=np.float32)[0])
 x=emb[tok].astype(np.float32).copy()
 def save(n,a): a.astype(np.float32).tofile(f"{OD}/{n}.bin"); print(f"  {n}: rms={np.sqrt(np.mean(a*a)):.5f} norm={np.linalg.norm(a):.3f}")
 p="model.layers.0."
