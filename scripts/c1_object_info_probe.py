@@ -3,7 +3,7 @@ import json, time, shutil, urllib.request
 from pathlib import Path
 
 HOST = "http://127.0.0.1:8188"
-OUT_DIR = Path("D:/WuBuMM_build/h3_bench"); OUT_DIR.mkdir(parents=True, exist_ok=True)
+OUT_DIR = Path("E:/WuBuMM/build/h3_bench"); OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 TE = "qwen3vl_32b_minimax_h3-Q2_K_M.gguf"
 DIT = "minimax_h3_fl2va_pruned_fp8_Q4_0.gguf"

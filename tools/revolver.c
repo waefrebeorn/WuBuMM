@@ -256,7 +256,7 @@ static int suite_gpu(void) {
      * Load real weights, run 1 block on GPU, and verify the output differs from CPU BF16.
      * If GPU silently falls back to CPU, both outputs match BF16-precision → flag it. */
     {
-        const char *wd = "D:/WuBuMM_build/transformer_weights";
+        const char *wd = "E:/WuBuMM/build/transformer_weights";
         wubumm_flowmodel_t *m = wubumm_flowmodel_load(wd, 12);
         if (!m) { wrev_info("flow-model load failed — skipping GPU integration"); }
         else {

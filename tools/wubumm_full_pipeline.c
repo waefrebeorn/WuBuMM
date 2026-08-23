@@ -24,8 +24,8 @@ extern wubumm_model_t *wubumm_model_load(const char *weight_dir, int max_ctx);
 
 int main(int argc, char **argv) {
     /* For now, just test that all components load */
-    const char *depth_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/reference_outputs/rvq_depth_decoder";
-    const char *cond_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/reference_outputs/condition_encoder";
+    const char *depth_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/reference_outputs/rvq_depth_decoder";
+    const char *cond_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/reference_outputs/condition_encoder";
     
     printf("=== WuBuMM Full Pipeline (C) ===\n\n");
     

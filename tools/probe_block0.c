@@ -33,7 +33,7 @@ static void rotary(float *qk, int len, int heads, int hd, int rdim, float theta)
 static float maxd(const float *a, const float *b, int n){float m=0; for(int i=0;i<n;i++){float d=fabsf(a[i]-b[i]); if(d>m)m=d;} return m;}
 
 int main(void){
-    const char *dir="D:/WuBuMM_build/transformer_weights";
+    const char *dir="E:/WuBuMM/build/transformer_weights";
     wubumm_flowmodel_t *m = wubumm_flowmodel_load(dir, LEN);
     if(!m){printf("load fail\n"); return 1;}
     wubumm_gpu_t *g = wubumm_gpu_create();

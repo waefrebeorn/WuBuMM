@@ -92,9 +92,9 @@ static int sample_top_k(const float *logits, int vocab_size, int k, unsigned *se
 }
 
 int main(int argc, char **argv) {
-    const char *token_file = argc > 1 ? argv[1] : "D:/WuBuMM_build/music3_tokens.bin";
-    const char *llm_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/llm_weights";
-    const char *output_path = argc > 3 ? argv[3] : "D:/WuBuMM_build/music3_hidden_states.bin";
+    const char *token_file = argc > 1 ? argv[1] : "E:/WuBuMM/build/music3_tokens.bin";
+    const char *llm_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/llm_weights";
+    const char *output_path = argc > 3 ? argv[3] : "E:/WuBuMM/build/music3_hidden_states.bin";
     int max_frames = argc > 4 ? atoi(argv[4]) : 100;
     if (max_frames > MAX_FRAMES) max_frames = MAX_FRAMES;
     

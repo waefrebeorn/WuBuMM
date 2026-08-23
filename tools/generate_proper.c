@@ -28,12 +28,12 @@ extern wubumm_condition_t *wubumm_condition_load(const char *weight_dir);
 #define NUM_DENOISE_STEPS 3
 
 int main(int argc, char **argv) {
-    const char *llm_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
-    const char *flow_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc > 3 ? argv[3] : "D:/WuBuMM_build/vocoder_weights";
-    const char *cond_dir = argc > 4 ? argv[4] : "D:/WuBuMM_build/condition_weights";
-    const char *token_file = argc > 5 ? argv[5] : "D:/WuBuMM_build/tokens.bin";
-    const char *output_path = argc > 6 ? argv[6] : "D:/WuBuMM_build/music_proper.wav";
+    const char *llm_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
+    const char *flow_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc > 3 ? argv[3] : "E:/WuBuMM/build/vocoder_weights";
+    const char *cond_dir = argc > 4 ? argv[4] : "E:/WuBuMM/build/condition_weights";
+    const char *token_file = argc > 5 ? argv[5] : "E:/WuBuMM/build/tokens.bin";
+    const char *output_path = argc > 6 ? argv[6] : "E:/WuBuMM/build/music_proper.wav";
     
     printf("=== WuBuMM Proper Music Generator ===\n\n");
     

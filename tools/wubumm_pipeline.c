@@ -108,7 +108,7 @@ int wubumm_pipeline_process_chunk(wubumm_pipeline_t *p, const float *frame_hidde
 
 int main(int argc, char **argv) {
     /* Test with pre-generated conditioning */
-    const char *cond_file = argc > 1 ? argv[1] : "D:/WuBuMM_build/reference_outputs/long_04_condition.bin";
+    const char *cond_file = argc > 1 ? argv[1] : "E:/WuBuMM/build/reference_outputs/long_04_condition.bin";
     
     printf("Loading condition from %s...\n", cond_file);
     FILE *f = fopen(cond_file, "rb");
@@ -126,13 +126,13 @@ int main(int argc, char **argv) {
     
     /* Test condition encoder directly */
     printf("Creating condition encoder...\n");
-    wubumm_cond_enc_t *enc = wubumm_cond_enc_create("D:/WuBuMM_build/reference_outputs/condition_encoder");
+    wubumm_cond_enc_t *enc = wubumm_cond_enc_create("E:/WuBuMM/build/reference_outputs/condition_encoder");
     if (!enc) { printf("FAIL: create enc\n"); return 1; }
     printf("Condition encoder created OK\n");
     
     /* Create depth decoder */
     printf("Creating depth decoder...\n");
-    wubumm_depth_dec_t *depth = wubumm_depth_dec_create("D:/WuBuMM_build/reference_outputs/rvq_depth_decoder");
+    wubumm_depth_dec_t *depth = wubumm_depth_dec_create("E:/WuBuMM/build/reference_outputs/rvq_depth_decoder");
     if (!depth) { printf("FAIL: create depth\n"); return 1; }
     printf("Depth decoder created OK\n");
     

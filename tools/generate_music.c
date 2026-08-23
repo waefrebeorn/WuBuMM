@@ -41,11 +41,11 @@ static int tokenize(const char *text, int *tokens, int max_tokens) {
 }
 
 int main(int argc, char **argv) {
-    const char *llm_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
-    const char *flow_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc > 3 ? argv[3] : "D:/WuBuMM_build/vocoder_weights";
+    const char *llm_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
+    const char *flow_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc > 3 ? argv[3] : "E:/WuBuMM/build/vocoder_weights";
     const char *prompt = argc > 4 ? argv[3] : "[Verse]\nMorning light filtering through the pine\nEvery quiet street is yours and mine\n[Chorus]\nSoftly the world begins to breathe";
-    const char *output_path = argc > 5 ? argv[5] : "D:/WuBuMM_build/music_output.wav";
+    const char *output_path = argc > 5 ? argv[5] : "E:/WuBuMM/build/music_output.wav";
     
     printf("=== WuBuMM Music Generator ===\n");
     printf("Prompt: %.60s...\n\n", prompt);

@@ -16,7 +16,7 @@ extern wubumm_flowmodel_t *wubumm_flowmodel_load(const char *d, int m);
 static float maxd(const float*a,const float*b,int n){float m=0;for(int i=0;i<n;i++){float d=fabsf(a[i]-b[i]);if(d>m)m=d;}return m;}
 
 int main(void){
-    wubumm_flowmodel_t *m=wubumm_flowmodel_load("D:/WuBuMM_build/transformer_weights",LEN);
+    wubumm_flowmodel_t *m=wubumm_flowmodel_load("E:/WuBuMM/build/transformer_weights",LEN);
     if(!m){printf("load fail\n");return 1;}
     wubumm_gpu_t *g=wubumm_gpu_create(); if(!wubumm_gpu_available(g)){printf("no gpu\n");return 2;}
     wubumm_flowmodel_set_gpu(g); wubumm_flowmodel_gpu_upload_weights(m);

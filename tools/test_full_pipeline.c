@@ -21,9 +21,9 @@ extern wubumm_model_t *wubumm_model_load(const char *weight_dir, int max_ctx);
 extern wubumm_flowmodel_t *wubumm_flowmodel_load(const char *weight_dir, int max_len);
 
 int main(int argc, char **argv) {
-    const char *llm_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
-    const char *flow_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc > 3 ? argv[3] : "D:/WuBuMM_build/vocoder_weights";
+    const char *llm_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
+    const char *flow_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc > 3 ? argv[3] : "E:/WuBuMM/build/vocoder_weights";
     
     int L = 16; /* number of frames */
     int max_ctx = 64;
@@ -131,8 +131,8 @@ int main(int argc, char **argv) {
     
     /* Save audio to WAV */
     if (pass && samples > 0) {
-        printf("[5] Saving audio to D:/WuBuMM_build/pipeline_output.wav...\n");
-        FILE *f = fopen("D:/WuBuMM_build/pipeline_output.wav", "wb");
+        printf("[5] Saving audio to E:/WuBuMM/build/pipeline_output.wav...\n");
+        FILE *f = fopen("E:/WuBuMM/build/pipeline_output.wav", "wb");
         if (f) {
             /* WAV header */
             int data_size = samples * 2; /* 16-bit mono */
@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
                 fwrite(&s16, 2, 1, f);
             }
             fclose(f);
-            printf("    Saved %d samples to D:/WuBuMM_build/pipeline_output.wav\n", samples);
+            printf("    Saved %d samples to E:/WuBuMM/build/pipeline_output.wav\n", samples);
         }
     }
     

@@ -111,8 +111,8 @@ if echo "$target" | grep -q test; then
     echo "== Vocoder (Flow-VAE) decoder vs Python reference (cosine/parity gate) =="
     .venv_wubumm/Scripts/python.exe tools/vocoder_ref_decode.py 2>/dev/null && \
     gcc $CFLAGS tools/vocoder_c_block.c src/wubumm_vocoder.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/vocoder_c_block.exe 2>/dev/null && ./build/vocoder_c_block.exe || echo "  [DA-FLAG] vocoder parity: python ref or weights unavailable (non-blocking)"
-    echo "== DAV C11 tokenizer C11 encoder (report only -- needs D:/WuBuMM_build/dav_weights; segfaults on missing weights) =="
-    gcc $CFLAGS tools/test_dav.c src/wubumm_dav.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/test_dav.exe 2>/dev/null && ./build/test_dav.exe "D:/WuBuMM_build/dav_weights" 2>/dev/null || echo "  [DA-FLAG] test_dav: dav_weights not loadable / NULL-weight deref (pre-existing harness path issue, non-blocking)"
+    echo "== DAV C11 tokenizer C11 encoder (report only -- needs E:/WuBuMM/build/dav_weights; segfaults on missing weights) =="
+    gcc $CFLAGS tools/test_dav.c src/wubumm_dav.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/test_dav.exe 2>/dev/null && ./build/test_dav.exe "E:/WuBuMM/build/dav_weights" 2>/dev/null || echo "  [DA-FLAG] test_dav: dav_weights not loadable / NULL-weight deref (pre-existing harness path issue, non-blocking)"
     echo "== [6] Condition encoder vs Python reference (cosine gate) =="
     export TMP="$(pwd)/build/tmp" TEMP="$TMP" TMPDIR="$TMP"; mkdir -p build/tmp
     gcc $CFLAGS -I src tools/test_cond_enc.c src/wubumm_cond_enc.c src/wubumm_matmul.c src/wubumm_nf4.c -lm -o build/test_cond_enc.exe 2>/dev/null && ./build/test_cond_enc.exe || echo "  [DA-FLAG] cond_enc parity: reference dumps unavailable at E:/WuBuMM/build/reference_outputs"
@@ -134,6 +134,7 @@ if echo "$target" | grep -q e2e; then
       src/wubumm_flowmodel.c src/wubumm_flowmodel_gpu.c src/wubumm_flowblock.c \
       src/wubumm_vocoder.c src/wubumm_snake.c src/wubumm_sampler.c \
       src/wubumm_vk2.c src/wubumm_gpu.c src/wubumm_fused.c \
+      src/wubumm_cond_enc.c \
       $LDLIBS -lvulkan-1 -o build/e2e_30s.exe
     ./build/e2e_30s.exe
 fi

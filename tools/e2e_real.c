@@ -51,10 +51,10 @@ static int save_wav(const char *p, float *audio, int n, int sr) {
 }
 
 int main(int argc, char **argv) {
-    const char *cond_file = argc > 1 ? argv[1] : "D:/WuBuMM_build/reference_outputs/04_condition.bin";
-    const char *flow_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc > 3 ? argv[3] : "D:/WuBuMM_build/vocoder_weights";
-    const char *out_path = argc > 4 ? argv[4] : "D:/WuBuMM_build/music_real_c.wav";
+    const char *cond_file = argc > 1 ? argv[1] : "E:/WuBuMM/build/reference_outputs/04_condition.bin";
+    const char *flow_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc > 3 ? argv[3] : "E:/WuBuMM/build/vocoder_weights";
+    const char *out_path = argc > 4 ? argv[4] : "E:/WuBuMM/build/music_real_c.wav";
 
     /* Load condition from file */
     printf("[1] Loading conditioning from %s...\n", cond_file);

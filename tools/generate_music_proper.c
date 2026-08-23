@@ -40,11 +40,11 @@ static void project_hidden_to_cond(const float *hidden, float *cond, int n_frame
 }
 
 int main(int argc, char **argv) {
-    const char *llm_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
-    const char *flow_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc > 3 ? argv[3] : "D:/WuBuMM_build/vocoder_weights";
-    const char *token_file = argc > 4 ? argv[4] : "D:/WuBuMM_build/tokens.bin";
-    const char *output_path = argc > 5 ? argv[5] : "D:/WuBuMM_build/music_real.wav";
+    const char *llm_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
+    const char *flow_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc > 3 ? argv[3] : "E:/WuBuMM/build/vocoder_weights";
+    const char *token_file = argc > 4 ? argv[4] : "E:/WuBuMM/build/tokens.bin";
+    const char *output_path = argc > 5 ? argv[5] : "E:/WuBuMM/build/music_real.wav";
     
     printf("=== WuBuMM Full Music Pipeline ===\n\n");
     

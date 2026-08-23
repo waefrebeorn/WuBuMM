@@ -91,8 +91,8 @@ static int save_wav(const char *path, const float *audio, int samples) {
 }
 
 int main(void) {
-    const char *flow_dir = "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir  = "D:/WuBuMM_build/vocoder_weights";
+    const char *flow_dir = "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir  = "E:/WuBuMM/build/vocoder_weights";
 
     printf("[1] Loading flow transformer...\n");
     wubumm_flowmodel_t *flow = wubumm_flowmodel_load(flow_dir, N_FRAMES);
@@ -193,8 +193,8 @@ int main(void) {
     printf("    INTERP: flatness~1.0 + zcr~0.5 + env ratio~0 => WHITE STATIC; "
            "flatness<<1 + varying env => real denoised audio\n");
 
-    save_wav("D:/WuBuMM_build/dbg_denoise_output.wav", audio, total);
-    printf("[6] Saved D:/WuBuMM_build/dbg_denoise_output.wav\n");
+    save_wav("E:/WuBuMM/build/dbg_denoise_output.wav", audio, total);
+    printf("[6] Saved E:/WuBuMM/build/dbg_denoise_output.wav\n");
 
     free(latent); free(audio); free(env);
     wubumm_flowmodel_close(flow); wubumm_vocoder_destroy(voc); wubumm_gpu_destroy(gpu);

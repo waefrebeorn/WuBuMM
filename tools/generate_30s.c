@@ -39,9 +39,9 @@ static void generate_condition(float *condition, int frames, unsigned seed) {
 }
 
 int main(int argc, char **argv) {
-    const char *flow_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc > 2 ? argv[2] : "D:/WuBuMM_build/vocoder_weights";
-    const char *output_path = argc > 3 ? argv[3] : "D:/WuBuMM_build/music_30s.wav";
+    const char *flow_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/vocoder_weights";
+    const char *output_path = argc > 3 ? argv[3] : "E:/WuBuMM/build/music_30s.wav";
     
     printf("=== WuBuMM 30-Second Music Generator ===\n");
     printf("Target: %d frames (30s @ 44.1kHz)\n", TOTAL_FRAMES);

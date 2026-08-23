@@ -12,7 +12,7 @@
 extern wubumm_flowmodel_t *wubumm_flowmodel_load(const char *weight_dir, int max_len);
 
 int main(int argc, char **argv) {
-    const char *flow_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/transformer_weights";
+    const char *flow_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/transformer_weights";
     int max_len = (argc > 2) ? atoi(argv[2]) : 16;
 
     printf("=== Flow Model GPU vs CPU differential (L=%d) ===\n", max_len);

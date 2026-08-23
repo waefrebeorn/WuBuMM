@@ -48,9 +48,9 @@ static int save_wav(const char *p, float *audio, int n, int sr) {
 }
 
 int main(int argc, char **argv) {
-    const char *flow_dir = argc>1 ? argv[1] : "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = argc>2 ? argv[2] : "D:/WuBuMM_build/vocoder_weights";
-    const char *out = argc>3 ? argv[3] : "D:/WuBuMM_build/e2e_demo_output.wav";
+    const char *flow_dir = argc>1 ? argv[1] : "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = argc>2 ? argv[2] : "E:/WuBuMM/build/vocoder_weights";
+    const char *out = argc>3 ? argv[3] : "E:/WuBuMM/build/e2e_demo_output.wav";
 
     /* Use 197 frames = ~2.3 seconds (matches tokens.bin) */
     int n_frames = 197;

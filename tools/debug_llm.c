@@ -12,8 +12,8 @@
 extern wubumm_model_t *wubumm_model_load(const char *weight_dir, int max_ctx);
 
 int main(int argc, char **argv) {
-    const char *llm_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
-    const char *token_file = argc > 2 ? argv[2] : "D:/WuBuMM_build/music3_tokens.bin";
+    const char *llm_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
+    const char *token_file = argc > 2 ? argv[2] : "E:/WuBuMM/build/music3_tokens.bin";
     
     /* Load tokens */
     FILE *tf = fopen(token_file, "rb");

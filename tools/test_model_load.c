@@ -8,7 +8,7 @@
 extern wubumm_model_t *wubumm_model_load(const char *weight_dir, int max_ctx);
 
 int main(int argc, char **argv) {
-    const char *weight_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
+    const char *weight_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
     int max_ctx = 64;
     
     printf("=== Music3 Qwen3-8B LLM — REAL WEIGHTS ===\n");

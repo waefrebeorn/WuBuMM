@@ -8,7 +8,7 @@
 #include "wubumm_vocoder.h"
 
 int main() {
-    const char *voc_dir = "D:/WuBuMM_build/vocoder_weights";
+    const char *voc_dir = "E:/WuBuMM/build/vocoder_weights";
     int chunk_frames = 64;
 
     printf("Loading vocoder...\n");

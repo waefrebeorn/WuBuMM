@@ -103,10 +103,10 @@ static int sample_cfg(float *cond_logits, float *uncond_logits, int vocab_size,
 }
 
 int main(int argc, char **argv) {
-    const char *llm_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/llm_weights";
-    const char *cond_tokens_file = argc > 2 ? argv[2] : "D:/WuBuMM_build/music3_tokens_cond.bin";
-    const char *uncond_tokens_file = argc > 3 ? argv[3] : "D:/WuBuMM_build/music3_tokens_uncond.bin";
-    const char *output_path = argc > 4 ? argv[4] : "D:/WuBuMM_build/music3_hidden_states_cfg.bin";
+    const char *llm_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/llm_weights";
+    const char *cond_tokens_file = argc > 2 ? argv[2] : "E:/WuBuMM/build/music3_tokens_cond.bin";
+    const char *uncond_tokens_file = argc > 3 ? argv[3] : "E:/WuBuMM/build/music3_tokens_uncond.bin";
+    const char *output_path = argc > 4 ? argv[4] : "E:/WuBuMM/build/music3_hidden_states_cfg.bin";
     int max_frames = argc > 5 ? atoi(argv[5]) : 10;
     
     printf("=== Music3 Generation with CFG ===\n");

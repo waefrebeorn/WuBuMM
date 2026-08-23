@@ -5,8 +5,8 @@
 #include "wubumm_vocoder.h"
 
 int main(int argc, char **argv) {
-    const char *voc_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/vocoder_weights";
-    const char *latent_file = argc > 2 ? argv[2] : "D:/WuBuMM_build/test_latent.bin";
+    const char *voc_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/vocoder_weights";
+    const char *latent_file = argc > 2 ? argv[2] : "E:/WuBuMM/build/test_latent.bin";
     int n_frames = argc > 3 ? atoi(argv[3]) : 16;
 
     printf("=== Vocoder from File ===\n");
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     printf("Output: finite=%d rms=%.6f samples=%d\n", finite, rms, samples);
 
     /* Save */
-    FILE *out = fopen("D:/WuBuMM_build/test_vocoder_output.wav", "wb");
+    FILE *out = fopen("E:/WuBuMM/build/test_vocoder_output.wav", "wb");
     if (out) {
         int ds = samples*2, fs = 36+ds;
         fwrite("RIFF",1,4,out); int v=fs; fwrite(&v,4,1,out);

@@ -6,7 +6,7 @@
 #include "wubumm_vocoder.h"
 
 int main(int argc, char **argv) {
-    const char *voc_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/vocoder_weights";
+    const char *voc_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/vocoder_weights";
 
     int n_frames = 16;
     int total_samples = n_frames * 512;

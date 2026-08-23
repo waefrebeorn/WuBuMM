@@ -9,7 +9,7 @@
 extern wubumm_flowmodel_t *wubumm_flowmodel_load(const char *weight_dir, int max_len);
 
 int main(int argc, char **argv) {
-    const char *weight_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/transformer_weights";
+    const char *weight_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/transformer_weights";
     int max_len = 16; /* match actual input length */
     
     printf("=== Music3 Flow Matching Transformer — REAL WEIGHTS ===\n");

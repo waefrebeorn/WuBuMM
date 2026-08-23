@@ -25,7 +25,7 @@ static float cosine(const float *a, const float *b, long n) {
 int main(void) {
     const int T = 8;
     const int LATENT_CH = 128;
-    const char *WD = "D:/WuBuMM_build/vocoder_weights";
+    const char *WD = "E:/WuBuMM/build/vocoder_weights";
 
     /* Same latent the Python ref used (saved via np.save -> read raw 128*T floats) */
     float *latent = load_bin("build/vocoderref/latent.bin", (long)LATENT_CH * T);

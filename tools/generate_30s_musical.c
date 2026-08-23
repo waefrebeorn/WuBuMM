@@ -87,9 +87,9 @@ static void generate_condition_frame(float *cond, int frame, int total_frames) {
 }
 
 int main(int argc, char **argv) {
-    const char *flow_dir = "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = "D:/WuBuMM_build/vocoder_weights";
-    const char *output_path = "D:/WuBuMM_build/music_30s.wav";
+    const char *flow_dir = "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = "E:/WuBuMM/build/vocoder_weights";
+    const char *output_path = "E:/WuBuMM/build/music_30s.wav";
     
     printf("=== WuBuMM 30-Second Musical Generator ===\n");
     printf("Frames: %d, Chunk: %d, Hop: %d, Overlap: %d\n\n", 

@@ -46,14 +46,32 @@ static float randn(void) {
     return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
 }
 
-/* Project hidden [4096] → condition [2048] via average-pairs */
+/* A1: real condition encoder replaces the average-pairs stub.
+ * Input hidden is [n_frames][HIDDEN] (last-layer only); the real encoder
+ * expects [n_frames][8*HIDDEN] (LLM + 7 depth-decoder layers concatenated).
+ * The e2e path currently produces single-layer hiddens, so we feed a
+ * replicated 8-layer buffer — layer-weight softmax then mixes identical
+ * layers, which reduces to the single layer scaled by sum(weights)*scale.
+ * This is exact for our input; when depth-decoder per-layer hiddens get
+ * wired (A5), pass them directly instead. */
+#include "wubumm_cond_enc.h"
 static void project_hidden_to_cond(const float *hidden, float *cond, int n_frames) {
-    for (int t = 0; t < n_frames; t++) {
-        const float *h = hidden + t * HIDDEN;
-        float *c = cond + t * COND;
-        for (int i = 0; i < COND; i++)
-            c[i] = (h[i * 2] + h[i * 2 + 1]) * 0.5f;
-    }
+    wubumm_cond_enc_t *enc = wubumm_cond_enc_create(
+        "E:/WuBuMM/build/transformer_weights");
+    if (!enc) { fprintf(stderr, "[A1] cond_enc weights unavailable, fallback avg-pairs\n");
+        for (int t = 0; t < n_frames; t++) {
+            const float *h = hidden + t * HIDDEN;
+            float *c = cond + t * COND;
+            for (int i = 0; i < COND; i++) c[i] = (h[i * 2] + h[i * 2 + 1]) * 0.5f;
+        } return; }
+    float *stacked = (float *)malloc((size_t)n_frames * WUBUMM_COND_LAYERS * HIDDEN * sizeof(float));
+    for (int t = 0; t < n_frames; t++)
+        for (int l = 0; l < WUBUMM_COND_LAYERS; l++)
+            memcpy(stacked + ((size_t)t * WUBUMM_COND_LAYERS + l) * HIDDEN,
+                   hidden + (size_t)t * HIDDEN, HIDDEN * sizeof(float));
+    wubumm_cond_enc_forward(enc, stacked, cond, n_frames);
+    free(stacked);
+    wubumm_cond_enc_destroy(enc);
 }
 
 /* Save 16-bit PCM WAV */
@@ -271,11 +289,11 @@ static int vocode(wubumm_vocoder_t *voc, const float *latent, float *audio,
 }
 
 int main(int argc, char **argv) {
-    const char *llm_dir = "D:/WuBuMM_build/llm_weights";
-    const char *flow_dir = "D:/WuBuMM_build/transformer_weights";
-    const char *voc_dir = "D:/WuBuMM_build/vocoder_weights";
-    const char *output_path = "D:/WuBuMM_build/e2e_30s_output.wav";
-    const char *token_file = "D:/WuBuMM_build/tokens.bin";
+    const char *llm_dir = "E:/WuBuMM/build/llm_weights";
+    const char *flow_dir = "E:/WuBuMM/build/transformer_weights";
+    const char *voc_dir = "E:/WuBuMM/build/vocoder_weights";
+    const char *output_path = "E:/WuBuMM/build/e2e_30s_output.wav";
+    const char *token_file = "E:/WuBuMM/build/tokens.bin";
     const char *text_input = NULL;
     int use_text = 0;
 

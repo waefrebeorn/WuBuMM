@@ -8,7 +8,7 @@
 extern wubumm_flowmodel_t *wubumm_flowmodel_load(const char *d, int ml);
 
 int main(int argc, char **argv) {
-    const char *flow_dir = argc > 1 ? argv[1] : "D:/WuBuMM_build/transformer_weights";
+    const char *flow_dir = argc > 1 ? argv[1] : "E:/WuBuMM/build/transformer_weights";
     int n_frames = 16;
 
     printf("=== Flow Model Debug ===\n");

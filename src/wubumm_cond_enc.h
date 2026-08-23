@@ -1,6 +1,8 @@
 #ifndef WUBUMM_COND_ENC_H
 #define WUBUMM_COND_ENC_H
 
+#define WUBUMM_COND_LAYERS 8
+
 typedef struct wubumm_cond_enc wubumm_cond_enc_t;
 
 wubumm_cond_enc_t *wubumm_cond_enc_create(const char *weight_dir);
