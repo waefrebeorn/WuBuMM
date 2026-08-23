@@ -89,3 +89,33 @@
 
 ## PRIORITY ORDER (go heavy, top of each class first)
 A1 → C1 → B1(scope+start) → A2/A3 → D1 → C2 → rest.
+
+---
+
+# RESEARCH LOOP ADDITIONS — 2026-08-23 (wings 1–4, online-data-wins revision)
+
+## REVISED CLASS C (H3 video) — from docs/research_h3_speedup_ecosystem_2026-08-23.md
+- C1-REV [P0]: larryvrh v4_step600_ema is the community-default Turbo LoRA (needs NON-pruned checkpoint — compatibility trap). 6–8 steps comfort zone: **4 steps = soft video + broken audio** (separate VA flow schedules). tutu 20→8 NFE = middle option.
+- C2-REV [P0]: Turing attention truth: SageAttention2 fp16-accum is wrong/slow on sm_75 (issues #162/#197). Use SageAttention v1 Triton (~2× xformers). Sol-Attn SM89+ = unavailable.
+- C7 [P1] NEW: Cache stack measured: EasyCache ~25% (user benchmark); Spectrum ~45-50% (self-reported, unverified); TeaCache-for-H3 66% but GA100-measured. Stack order to try: Turbo LoRA → EasyCache/TeaCache → Sage v1.
+- C8 [P1] NEW: Quant sweet spot per community: pruned Q4_K + TE Q2_K + fp8mix VAE; Q3_K_XL quality floor; IQ1_S visibly degraded. Unsloth full Q2–Q8 set (Aug 10) available.
+- C9 [P2] NEW: 8GB sweet spot config: 480p-class 832×480, 5–10s, 6 steps, RIFE→48fps. Realistic: ~1–3 min/5s clip. NO credible near-realtime on 8GB Turing exists (all sub-minute claims are ≥24GB cards).
+
+## NEW CLASS G — MUSIC3 AUDIO (from research/wing2 report)
+- G1 [P0]: Implement Global-LLM output cache keyed on (caption, lyrics) — ACE-Step skip-LM pattern (#1287), biggest speed win. Measure LLM vs DiT vs vocoder split first.
+- G2 [P1]: Benchmark ACE-Step 1.5 as editing engine (<4GB VRAM): repaint/extend/cover/stem separation. Music3 has NO editing tasks natively.
+- G3 [P1]: Music3 training BLOCKED upstream — RVQ tokenizer unreleased (@ostrisai Aug 2026). LoRA training path = wait or train flow-model-only. ACE-Step dataset guide (20-100 clips, -14 LUFS loudnorm, tagged captions) is the template for when it opens.
+- G4 [P2]: Crossfade overlapping renders = only community workaround for segment edits (unverified quality).
+- G5 [P2]: YuE deprioritized (16GB min, 12× slower than realtime).
+
+## NEW CLASS H — CROSS-DOMAIN / REALTIME ARCH (docs/wubumm_cross_domain_harvest + wing4)
+- H1 [P0] Tier-1 adopt-now: TeaCache block caching (ali-vilab/TeaCache) — composable with Turbo LoRA.
+- H2 [P1] Mixed-precision GGUF upgrade: qkv Q6/Q8 + MLP Q4 (ViDiT-Q / S²Q-VDiT findings).
+- H3 [P1] Warm-init audio-to-audio editing (arXiv 2606.18968) + latent-inpaint timbre transfer = free Music3 restyle feature.
+- H4 [P1] Token merging/caching post-training: StD-ToMe, TokenCache, OmniCache.
+- H5 [P2] One-step VFI frame interpolation to cut H3 frame budget; VideoPainter keyframe inpainting.
+- H6 [P3] Compute-gated: Self-Forcing causal AR distillation; **arXiv 2606.24307 data-free streaming consistency distillation for realtime music — best Music3-realtime candidate**, watch for code.
+- H7 [P0] REALITY CHECK (wing4): no verified realtime video gen on ≤8GB exists; all measured FPS numbers are 4090/H100-class. Adopt architecture patterns now (adapter-slot hot-swap API, stream ctx struct, latency-budget regression gates in CI) — realtime video itself is not a 2080S deliverable. Audio realtime IS achievable via WuBuRVC-style paths.
+
+## PRIORITY REORDER (replaces old line)
+G1(LLM cache) → A1(cond_enc wire) → H1(TeaCache) → C7(cache stack measure) → C2(Sage v1) → G2(ACE-Step bench) → H2(mixed GGUF) → rest.
