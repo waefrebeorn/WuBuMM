@@ -152,5 +152,46 @@ Verdict up front: **the literature strongly supports this framing.** Details bel
    parity gate like A1. Sana proves the pattern; MiniMax's own 0.6B Local LLM proves
    0.6B-scale hiddens carry conditioning signal.
 
-*All claims above cite arXiv IDs/venues inline. Training status at write time:
-Step 40/300, Loss 2.53 (from 28.95), VRAM 2.15GB, GPU 100%.*
+## PART 5 — WING A/B/C DELTAS (subagent fan-out, 2026-08-24, full reports in docs/wingA|B|C_*.md)
+
+### Wing B — quality deltas (ranked)
+1. **Switch FKL → skewed KL (SKD), α≈0.1**: `L = KL(pT ∥ 0.1·pT + 0.9·pS)` — best-in-class
+   vs JSD/RKL/AKL (DistiLLM; surveys 2604.00626, 2604.00223). Highest ROI, trivial change.
+2. Keep K=100 + tail-mass correction (logsumexp or TAD separate-tail-coefficient).
+3. **TIP taxonomy reweighting**: weight by soft-OR(student entropy, T-S KL) — catches
+   "overconfident & wrong" quadrant; 20–50% token retention matches all-token training.
+4. Token-adaptive temperature (AdaKD); cheap fallback anneal T 4→2.
+5. Data curriculum: quality/diversity > quantity; repetition beats scaling (2602.11149).
+6. OPRD hidden alignment: do LAST, after 1–4.
+
+### Wing C — embedding-replacement verdict: CONDITIONALLY VIABLE
+- **Geometry survives, coordinates don't** → raw cosine-parity gates WILL FAIL even for
+  a good student (basis rotation). Replace gates with:
+  - linear CKA ≥ ~0.95 per layer
+  - probing-transfer parity (train probe on teacher, test on student)
+  - NN-overlap / recall@k on retrieval
+  - end-to-end FAD / clap-score delta on audio output
+- Precedents: PixArt-Σ & Sana swapped T5-XXL→~20× smaller encoder with learned
+  projection adapter; AudioLDM2 uses Flan-T5 hiddens for audio cross-attn conditioning.
+- Logit-only KD leaves representation gaps (2511.14981) → we NEED a representation-side
+  loss term since our student feeds a different consumer than the teacher.
+- Manifold capacity fine: intrinsic dim scales with data/task, not width; degradation
+  concentrates on long-tail/compositional prompts → keep hybrid fallback for flagged inputs.
+
+### Wing A — theory refinements
+- Forward KL = **Bregman m-projection** onto teacher simplex; offline top-K = *truncated*
+  projection discarding tail geometry — exactly what feature-side losses restore.
+- arXiv:2509.25253 proves MSE AND CKA feature losses can both fail to capture structure;
+  **Procrustes/Gram-matrix Frobenius losses work (+2pp)** → preferred feature-loss form.
+- OT/Wasserstein methods matter mainly cross-tokenizer/multi-teacher → LOW priority
+  for our same-vocab case (skip WKD arm unless ablation budget allows).
+- "Polynomial/Polidoro" was a mis-citation; nearest verified: EMNLP 2022 quantized-KD.
+
+### v4 build order (merged from all wings + my pass)
+1. SKD skewed-FKL α=0.1 in chunked loss
+2. logsumexp tail term
+3. Gram/Procrustes last-layer feature loss vs cached teacher hiddens (requires extending
+   cache to store final hidden states, not just top-K logits)
+4. TIP token weighting
+5. EMA checkpoint + multi-epoch w/ CE anchor
+6. Then: CKA/probing gate harness for the cond-encoder swap; GKD phase last
