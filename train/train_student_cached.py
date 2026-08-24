@@ -14,9 +14,9 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 
-CACHE_DIR = 'E:/WuBuMM/build/corpus/teacher_topk'
+CACHE_DIR = 'E:/WuBuMM/build/corpus/teacher_topk_c1'
 STUDENT = 'E:/WuBuMM/weights/Qwen3-0.6B'
-OUT = 'E:/WuBuMM/weights/Qwen3-0.6B-gkd-cached'
+OUT = 'E:/WuBuMM/weights/Qwen3-0.6B-gkd-c2'
 
 MAX_STEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
 LR = float(sys.argv[2]) if len(sys.argv) > 2 else 1e-4
