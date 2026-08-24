@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "wubumm_model.h"
+#include "wubumm_qwen3.h"
 #include "wubumm_flowmodel.h"
 #include "wubumm_vocoder.h"
 #include "wubumm_sampler.h"
@@ -55,6 +56,7 @@ static float randn(void) {
  * This is exact for our input; when depth-decoder per-layer hiddens get
  * wired (A5), pass them directly instead. */
 #include "wubumm_cond_enc.h"
+#include "llm_cache.h"
 static void project_hidden_to_cond(const float *hidden, float *cond, int n_frames) {
     wubumm_cond_enc_t *enc = wubumm_cond_enc_create(
         "E:/WuBuMM/build/reference_outputs/condition_encoder");
@@ -149,10 +151,18 @@ static int tokenize_text(const char *text, int **out_tokens) {
     return n;
 }
 
-/* Run LLM autoregressive loop: tokens → hidden states */
+/* Run LLM autoregressive loop: tokens → hidden states.
+ * G1: cache hit on FNV-1a(tokens) skips the ~225 s pass entirely. */
 static int run_llm(wubumm_model_t *llm, const int *tokens, int n_tokens,
                    float *hidden_states, float *x) {
-    printf("    Running LLM (%d tokens)... ", n_tokens);
+    char cpath[512];
+    if (wubumm_llm_cache_probe_path(cpath, sizeof(cpath), tokens, n_tokens)) {
+        if (wubumm_llm_cache_load(cpath, hidden_states, n_tokens) == 0) {
+            printf("    LLM CACHE HIT: %s (%d tokens, skipped LLM pass)\n", cpath, n_tokens);
+            return 0;
+        }
+    }
+    printf("    Running LLM (%d tokens)... \n", n_tokens);
     fflush(stdout);
     clock_t t0 = clock();
 
@@ -165,6 +175,8 @@ static int run_llm(wubumm_model_t *llm, const int *tokens, int n_tokens,
     clock_t t1 = clock();
     double dt = (double)(t1 - t0) / CLOCKS_PER_SEC;
     printf("\r    LLM complete: %.1f s (%.3f s/token, %.1f tok/s)\n", dt, dt/n_tokens, n_tokens/dt);
+    if (wubumm_llm_cache_store(cpath, hidden_states, n_tokens) == 0)
+        printf("    LLM hiddens cached -> %s\n", cpath);
     return 0;
 }
 
@@ -341,6 +353,14 @@ int main(int argc, char **argv) {
     wubumm_gpu_t *gpu = wubumm_gpu_create();
     if (gpu && wubumm_gpu_available(gpu)) {
         printf("    GPU: Vulkan OK (RTX 2080 Super)\n");
+        wubumm_qwen3_gpu_enable();
+        printf("    Tandem: LLM -> GPU (wubumm_qwen3_gpu_enable)\n");
+        /* FULL KERNEL / FULL HARDWARE: flow-transformer GPU dispatch.
+         * wubumm_flowmodel_set_gpu() routes the 36-block DiT forward through
+         * the persistent-weights Vulkan path (wubumm_flowmodel_gpu.c) instead
+         * of CPU. Weights stay resident in system RAM; GPU is the accelerator. */
+        wubumm_flowmodel_set_gpu(gpu);
+        printf("    Tandem: flow matching -> GPU (wubumm_flowmodel_set_gpu)\n");
     } else {
         printf("    GPU: not available, using CPU\n");
     }
