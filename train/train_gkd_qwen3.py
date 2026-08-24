@@ -44,7 +44,7 @@ def main():
 
     trainer = GKDTrainer(
         model=STUDENT,                      # path; trainer loads with model_init_kwargs
-        teacher_model=TEACHER,              # str path -> loaded inside via config kwargs
+        teacher_model=TEACHER,              # str path; quantized via teacher_model_init_kwargs
         args=cfg,
         train_dataset=ds,
         processing_class=tok,
