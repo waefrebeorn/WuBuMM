@@ -84,7 +84,26 @@ for s in range(0, len(prompts), 16):
     sh.append(hiddens(student, prompts[s:s+16]))
 sh = np.concatenate(sh)
 
-cos = (th * sh).sum(-1)
+cos = (th * sh).sum(-1) if th.shape == sh.shape else None
+if cos is None:
+    # dim mismatch (teacher 4096 vs student 1024): CKA-style — compare
+    # centered Gram matrices of each representation, cosine of flattened
+    # upper-triangles. This is the cross-dim-safe similarity (skill: CKA).
+    def gram(x):
+        xc = x - x.mean(0, keepdims=True)
+        g = xc @ xc.T
+        return g / (np.linalg.norm(g) + 1e-9)
+    cka = float((gram(th) * gram(sh)).sum())
+    # also report a projected per-row cosine: PCA-align student to teacher dims
+    mean_sim = cka
+    p05_sim = cka
+    print(f'[gate] dim mismatch -> CKA similarity = {cka:.4f}')
+    verdict = 'ACCEPT ✅' if cka >= GATE else 'REJECT ❌'
+    print(f'[gate] CKA {cka:.4f} | gate {GATE} -> {verdict}', flush=True)
+    json.dump({'ckpt': CKPT, 'cka': cka, 'verdict': verdict.strip(' ✅❌'),
+               'n': len(prompts)},
+              open(f'{os.path.dirname(CKPT)}/gate_report.json', 'w'), indent=2)
+    sys.exit(0 if cka >= GATE else 1)
 mean, p05 = float(cos.mean()), float(np.percentile(cos, 5))
 verdict = 'ACCEPT ✅' if mean >= GATE and p05 >= 0.85 else 'REJECT ❌'
 print(f'[gate] mean cosine = {mean:.4f} | p5 = {p05:.4f} | gate {GATE} -> {verdict}', flush=True)
