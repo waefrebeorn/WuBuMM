@@ -12,6 +12,8 @@ Two models:
 | **MiniMax-Music3** | Text+lyrics → 32 kHz stereo song, up to 5 min | diffusers `ModularPipeline` (low-VRAM offload) **+ our C11 engine** | `D:\1aivoice\WuBuMM\models\MiniMax-Music3` |
 | **MiniMax-H3** | Text → video + native stereo audio, 24 fps | stable-diffusion.cpp `sd-cli` (GGUF, Vulkan/CPU) | `D:\1aivoice\WuBuMM\models\MiniMax-H3` |
 
+> **~WuBu~ AGI** — one system, many repositories. This is the **WuBuDesk media engine**. The Body is [WuBuOS](https://github.com/waefrebeorn/WuBuOS), the Brain wubuwizard, the Compiler WuBuNOS.
+
 ## Repo layout
 
 ```
