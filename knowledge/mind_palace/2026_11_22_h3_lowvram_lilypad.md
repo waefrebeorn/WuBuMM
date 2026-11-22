@@ -352,6 +352,22 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   native clip: **13.36 dB** — prompt genuinely changes output.
 - Still no audio track on this native path; text encoder takes 202 s per prompt.
 
+## Visual DA on native clips — FAILS quality gate (2026-11-22)
+- Extracted first frames and inspected them:
+  - `build/native_prompt_frame.png` (native 1-step, real prompt): **mostly
+    high-frequency multicolored noise / glitch bands**, no coherent scene.
+  - `build/native_4step_frame.png` (native 4-step): blocky mosaic texture,
+    faintly natural but nowhere near the ComfyUI reference.
+  - `build/comfy_frame.png` (ComfyUI 4-step `wubu_h3_00081_`): **coherent**
+    dawn lake with sky/horizon/water reflection and mist.
+- Therefore: native C11/Vulkan DiT→VAE MP4 is a real artifact with excellent
+  *numeric* parity vs our Python oracle, but it **fails the perceptual output
+  gate**. Our oracle shares conventions with the engine, so cos≈1 only proves
+  internal consistency — not that the native path matches ComfyUI's actual H3
+  distribution. Next DA step: compare native DiT latents against ComfyUI DiT
+  latents for the same prompt/seed to localize the missing conditioning or
+  schedule convention.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
