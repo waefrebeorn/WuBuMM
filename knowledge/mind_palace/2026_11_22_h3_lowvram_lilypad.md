@@ -384,6 +384,19 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   path was). Its hidden/block outputs must be dumped and compared before any
   visual quality claim. Native numeric parity from the CPU path does NOT cover it.
 
+## Vulkan DiT per-tag AdaLN fix — partial (2026-11-22)
+- Found a real structural bug in `h3vk2_safetensors_v2.c`: although it loads all
+  18*H AdaLN groups (6 params × 3 modalities), it broadcast group 0 to **every**
+  token. Spec: text tag=1, video tag=0 (`reference/mlx-h3/src/mlx_h3/dit.py`
+  `SEG_TAG`). Patched all six modulation broadcasts to select
+  `(s < text_len) ? group 1 : group 0`, rebuilt with MSVC.
+- Reran prompt 1-step → VAE → `build/h3_native_tagfix.mp4`. Latent magnitude
+  barely moved (rms 4.461→4.375, mean|·| 3.219→3.173), and visual inspection
+  still shows a blocky mosaic — slightly more natural than the earlier glitch
+  noise, but **not** the coherent lake the same prompt produces in ComfyUI.
+- Conclusion: per-tag modulation was necessary but not sufficient. Native Vulkan
+  DiT still diverges from the real H3 distribution; do not claim visual parity.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

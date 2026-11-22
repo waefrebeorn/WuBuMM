@@ -1,0 +1,1435 @@
+/*
+ * h3vk2_safetensors_v2.c — H3 DiT GPU Pipeline (CORRECTED loop order)
+ *
+ * FIXED: outer loop = denoising steps, inner loop = transformer blocks
+ * This matches the Wan2GP reference architecture.
+ *
+ * Also fixed:
+ * - Noise initialization: standard Gaussian (sigma=1.0), no 14.6 scaling
+ * - Denormalization before VAE: latents * LATENTS_STD + LATENTS_MEAN
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include "wubumm_vk2.h"
+#include "wubumm_safetensors.h"
+
+/* ---- DiT dimensions (MiniMax H3 Turbo) ---- */
+#define H       5376
+#define IH      7168
+#define FD      14336
+#define TE      8
+#define HEADS   56
+#define HDIM    128
+#define LAYERS  50  /* Full pipeline */
+#define BLOCKS_PER_PASS 10  /* Split into 5 passes of 10 blocks to avoid readback NaN */
+#define ADALN_GROUPS 18
+#define ADALN_SZ (ADALN_GROUPS * H)
+
+/* ---- Video latent dimensions ---- */
+#define LATENT_C 24
+#define LATENT_T 7
+#define LATENT_H 16
+#define LATENT_W 28
+#define VIDEO_CH (LATENT_C * 1 * 2 * 2)  /* = 96 */
+#define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* = 784 */
+
+/* ---- Shader IDs ---- */
+#define SHADER_GEMM_SIMPLE    20  /* gemm_simple: C[M,N] = A[M,K] * B^T[N,K], 3 buffers, push{6} */
+#define SHADER_SWINORM        17  /* adaln_modulate: rmsnorm(x)*gamma+beta, 3 buffers, push{5} */
+#define SHADER_QK_NORM_ROPE   30  /* h3_qknorm_rope_v4: 3 buffers {Q,K,cos_sin}, push{N,HEADS,HDIM,ROPE_DIM,STRIDE,total_workgroups} */
+#define SHADER_RMSNORM_V2     18  /* rmsnorm_v2: per-row RMSNorm, 2 buffers, push{3} */
+#define SHADER_SWIGLU         21  /* swiglu: out = SiLU(gate)*up, 3 buffers, push{4} */
+#define SHADER_ELEMWISE_ADD   9   /* elementwise_add: c = a + b, 3 buffers, push{4} */
+#define SHADER_ELEMWISE_MUL   8   /* elementwise_mul: c = a * b, 3 buffers, push{4} */
+#define SHADER_ADALN_MOD      17  /* adaln_modulate: rmsnorm(x)*gamma+beta, 3 buffers, push{5} */
+#define SHADER_H3_ATTN_V6     24  /* h3_attention_v6: chunked attention, 4 buffers, push{4} */
+#define SHADER_GEMM_I8        27  /* gemm_i8: INT8 dequant+GEMM, 4 buffers {A,B_packed,scale,C}, push{6} */
+#define SHADER_ADD_BIAS       13  /* add_bias: c = a + bias, 3 buffers, push{4} */
+
+/* ---- Timesteps for 4-step generation ---- */
+static const int timesteps_4[] = {1024, 996, 945, 819};
+
+/* ---- Gaussian noise helpers ---- */
+static unsigned int _gauss_seed = 42;
+static float gauss_rand(void) {
+    static int has_spare = 0;
+    static float spare;
+    if (has_spare) { has_spare = 0; return spare; }
+    float u1, u2, s;
+    do { 
+        u1 = 2.0f * (float)rand() / RAND_MAX - 1.0f;  // Map to (-1, 1)
+        u2 = 2.0f * (float)rand() / RAND_MAX - 1.0f;  // Map to (-1, 1)
+        s = u1 * u1 + u2 * u2; 
+    } while (s >= 1.0f || s == 0.0f);
+    s = sqrtf(-2.0f * logf(s) / s);
+    has_spare = 1; spare = u2 * s;
+    return u1 * s;
+}
+
+/* Load raw int8 data from safetensors */
+static int load_st_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) { fprintf(stderr, "FAIL: tensor not found: %s\n", name); return -1; }
+    if (ti->dtype != ST_DTYPE_I8) { fprintf(stderr, "FAIL: %s is not I8 (dtype=%d)\n", name, ti->dtype); return -2; }
+    int64_t n = ti->size;
+    if (n < count) { fprintf(stderr, "FAIL: %s size %lld < %lld\n", name, (long long)n, (long long)count); return -3; }
+    const uint8_t *src = st->data + st->data_offset + ti->offset;
+    memcpy(dst, src, (size_t)count);
+    return 0;
+}
+
+/* Load a tensor from safetensors as F32 */
+static float *load_st_f32(wubumm_st_t *st, const char *name, int64_t expected_count) {
+    int64_t count;
+    float *data = wubumm_st_get_f32(st, name, &count);
+    if (!data) { fprintf(stderr, "FAIL: cannot load %s\n", name); return NULL; }
+    if (count < expected_count) {
+        fprintf(stderr, "FAIL: %s count %lld < expected %lld\n", name, (long long)count, (long long)expected_count);
+        free(data); return NULL;
+    }
+    return data;
+}
+typedef struct {
+    float *qkv, *out, *fc1, *fc2;  /* Dequantized FP32 weights */
+    float *qkv_scale, *out_scale, *fc1_scale, *fc2_scale;
+    float *adaln_w, *adaln_b;
+    float *norm1, *norm2;  /* RMSNorm weights */
+} BlockWeights;
+
+static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
+    char name[256];
+    int wq_bytes = IH * H;
+    int wf_bytes = FD * H;
+
+    /* Load weights as INT8, then dequantize to FP32 */
+    bw->qkv = malloc(3 * wq_bytes * sizeof(float));
+    if (!bw->qkv) { fprintf(stderr, "FAIL: malloc qkv failed (need %zu MB)\n", 3 * wq_bytes * sizeof(float) / 1024 / 1024); return -1; }
+    bw->out = malloc(wq_bytes * sizeof(float));
+    bw->fc1 = malloc(2 * wf_bytes * sizeof(float));
+    bw->fc2 = malloc(wf_bytes * sizeof(float));
+    bw->qkv_scale = malloc(3 * IH * sizeof(float));
+    bw->out_scale = malloc(H * sizeof(float));
+    bw->fc1_scale = malloc(2 * FD * sizeof(float));
+    bw->fc2_scale = malloc(H * sizeof(float));
+    bw->adaln_w = malloc(ADALN_SZ * TE * sizeof(float));
+    bw->adaln_b = malloc(ADALN_SZ * sizeof(float));
+    bw->norm1 = malloc(H * sizeof(float));
+    bw->norm2 = malloc(H * sizeof(float));
+
+    int8_t *tmp = malloc(3 * wq_bytes);
+    float *sc = malloc(3 * IH * sizeof(float));
+
+    snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight", bi);
+    if (load_st_i8(st, name, tmp, 3 * wq_bytes) < 0) return -1;
+    snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight_scale", bi);
+    wubumm_st_get_f32_direct(st, name, sc, 3 * IH);
+    // Dequantize: float_val = int8_val * scale[row]
+    for (int row = 0; row < 3 * IH; row++)
+        for (int col = 0; col < H; col++)
+            bw->qkv[row * H + col] = (float)(int8_t)tmp[row * H + col] * sc[row];
+    memcpy(bw->qkv_scale, sc, 3 * IH * sizeof(float));
+
+
+    /* Output projection: load INT8, dequantize to FP32 */
+    int8_t *tmp_out = malloc(wq_bytes);
+    snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
+    load_st_i8(st, name, tmp_out, wq_bytes);
+    snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
+    wubumm_st_get_f32_direct(st, name, bw->out_scale, H);
+    for (int row = 0; row < H; row++)
+        for (int col = 0; col < IH; col++)
+            bw->out[row * IH + col] = (float)(int8_t)tmp_out[row * IH + col] * bw->out_scale[row];
+
+    /* FFN fc1: load INT8, dequantize to FP32 */
+    int8_t *tmp_fc1 = malloc(2 * wf_bytes);
+    snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
+    load_st_i8(st, name, tmp_fc1, 2 * wf_bytes);
+    snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
+    wubumm_st_get_f32_direct(st, name, bw->fc1_scale, 2 * FD);
+    for (int row = 0; row < 2 * FD; row++)
+        for (int col = 0; col < H; col++)
+            bw->fc1[row * H + col] = (float)(int8_t)tmp_fc1[row * H + col] * bw->fc1_scale[row];
+
+    /* FFN fc2: load INT8, dequantize to FP32 */
+    int8_t *tmp_fc2 = malloc(wf_bytes);
+    snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
+    load_st_i8(st, name, tmp_fc2, wf_bytes);
+    snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
+    wubumm_st_get_f32_direct(st, name, bw->fc2_scale, H);
+    for (int row = 0; row < H; row++)
+        for (int col = 0; col < FD; col++)
+            bw->fc2[row * FD + col] = (float)(int8_t)tmp_fc2[row * FD + col] * bw->fc2_scale[row];
+
+    free(tmp_out); free(tmp_fc1); free(tmp_fc2);
+
+    snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);
+    if (wubumm_st_get_f32_direct(st, name, bw->adaln_w, ADALN_SZ * TE) < 0)
+        fprintf(stderr, "WARN: failed to load %s\n", name);
+
+    snprintf(name, 256, "blocks.%d.adaln_proj.linear.bias", bi);
+    if (wubumm_st_get_f32_direct(st, name, bw->adaln_b, ADALN_SZ) < 0)
+        fprintf(stderr, "WARN: failed to load %s\n", name);
+
+    snprintf(name, 256, "blocks.%d.norm1.weight", bi);
+    if (wubumm_st_get_bf16_as_f32(st, name, bw->norm1, H) < 0)
+        fprintf(stderr, "WARN: failed to load %s\n", name);
+
+    snprintf(name, 256, "blocks.%d.norm2.weight", bi);
+    if (wubumm_st_get_bf16_as_f32(st, name, bw->norm2, H) < 0)
+        fprintf(stderr, "WARN: failed to load %s\n", name);
+
+    free(tmp); free(sc);
+    return 0;
+}
+
+static void free_block_weights(BlockWeights *bw) {
+    free(bw->qkv); free(bw->out); free(bw->fc1); free(bw->fc2);
+    free(bw->qkv_scale); free(bw->out_scale);
+    free(bw->fc1_scale); free(bw->fc2_scale);
+    free(bw->adaln_w); free(bw->adaln_b);
+    free(bw->norm1); free(bw->norm2);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <safetensors_path> <num_steps>\n", argv[0]);
+        return 1;
+    }
+    const char *st_path = argv[1];
+    int num_steps = atoi(argv[2]);
+    if (num_steps < 1) num_steps = 1;
+    if (num_steps > 4) num_steps = 4;
+
+    /* Open safetensors */
+    wubumm_st_t *st = wubumm_st_open(st_path);
+    if (!st) { fprintf(stderr, "FAIL: cannot open %s\n", st_path); return 1; }
+    fprintf(stderr, "Opened %s: %d tensors\n", st_path, st->num_tensors);
+
+    /* Create Vulkan context */
+    wubumm_vk_ctx_t *vk = wubumm_vk2_create();
+    if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); return 1; }
+    fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
+    fflush(stderr);
+    fprintf(stderr, "DEBUG: Starting text embedding load...\n");
+    fflush(stderr);
+    /* Load constant weights */
+    /* Load text embedding from file if available */
+    int text_len = 0;
+    float *text_emb = NULL;
+    {
+        fprintf(stderr, "DEBUG: Trying text_embeds_cond.bin...\n");
+        fflush(stderr);
+        FILE *f_text = fopen("build/text_embeds_cond.bin", "rb");
+        if (f_text) {
+            fprintf(stderr, "DEBUG: Found text_embeds_cond.bin, reading...\n");
+            fflush(stderr);
+            /* Read seq_len from meta file */
+            FILE *f_meta = fopen("build/text_embeds_cond_meta.txt", "r");
+            int seq_len = 0;
+            if (f_meta) {
+                char line[256];
+                while (fgets(line, sizeof(line), f_meta)) {
+                    if (strncmp(line, "seq_len=", 8) == 0)
+                        seq_len = atoi(line + 8);
+                }
+                fclose(f_meta);
+            }
+            fprintf(stderr, "DEBUG: seq_len=%d\n", seq_len);
+            fflush(stderr);
+            if (seq_len > 0) {
+                text_len = seq_len;
+                size_t embed_size = (size_t)text_len * H * sizeof(float);
+                text_emb = malloc(embed_size);
+                fread(text_emb, sizeof(float), (size_t)text_len * H, f_text);
+                fprintf(stderr, "DEBUG: Loaded text embedding: %d tokens\n", text_len);
+                fflush(stderr);
+            }
+            fclose(f_text);
+        } else {
+            fprintf(stderr, "DEBUG: No text_embeds_cond.bin, trying raw...\n");
+            fflush(stderr);
+        }
+    }
+
+    /* If no pre-computed embedding, try loading raw text embedding and applying condition_proj */
+    if (text_len == 0) {
+        fprintf(stderr, "DEBUG: Opening text_embeds_raw.bin...\n");
+        fflush(stderr);
+        FILE *f_raw = fopen("build/text_embeds_raw.bin", "rb");
+        if (f_raw) {
+            fprintf(stderr, "DEBUG: Opened raw file, reading meta...\n");
+            fflush(stderr);
+            /* Read metadata */
+            FILE *f_meta = fopen("build/text_embeds_raw_meta.txt", "rb");
+            int seq_len = 0;
+            if (f_meta) {
+                char line[256];
+                while (fgets(line, sizeof(line), f_meta)) {
+                    if (strncmp(line, "shape=", 6) == 0) {
+                        int dims[3] = {0, 0, 0};
+                        int ndim = 0;
+                        char *p = line + 6;
+                        while (*p && ndim < 3 && *p != '\r' && *p != '\n') {
+                            dims[ndim++] = atoi(p);
+                            while (*p && *p != 'x' && *p != '\n' && *p != '\r') p++;
+                            if (*p == 'x') p++;
+                        }
+                        seq_len = 1;
+                        for (int i = 0; i < ndim - 1; i++)
+                            seq_len *= dims[i];
+                    }
+                }
+                fclose(f_meta);
+            }
+            fprintf(stderr, "DEBUG: seq_len=%d, loading raw embedding...\n", seq_len);
+            fflush(stderr);
+            if (seq_len > 0) {
+                float *raw_emb = malloc((size_t)seq_len * 5120 * sizeof(float));
+                fprintf(stderr, "DEBUG: malloc'd raw_emb, reading...\n");
+                fflush(stderr);
+                fread(raw_emb, sizeof(float), (size_t)seq_len * 5120, f_raw);
+                fclose(f_raw);
+                fprintf(stderr, "DEBUG: raw embedding loaded, applying condition_proj...\n");
+                fflush(stderr);
+
+                /* Apply condition_proj */
+                float *tw = malloc((size_t)H * 5120 * sizeof(float));
+                float *tb = malloc(H * sizeof(float));
+                fprintf(stderr, "DEBUG: loading condition_proj weight (BF16!)...\n");
+                fflush(stderr);
+                // FIX: condition_proj.weight is BF16, not F16!
+                int ret_w = wubumm_st_get_bf16_as_f32(st, "condition_proj.weight", tw, H * 5120);
+                int ret_b = wubumm_st_get_bf16_as_f32(st, "condition_proj.bias", tb, H);
+                fprintf(stderr, "DEBUG: condition_proj load ret=%d,%d\n", ret_w, ret_b);
+                fflush(stderr);
+
+                text_len = seq_len;
+                text_emb = malloc((size_t)text_len * H * sizeof(float));
+                fprintf(stderr, "DEBUG: computing matrix multiply (%d x %d x %d)...\n", text_len, H, 5120);
+                fflush(stderr);
+                for (int i = 0; i < text_len; i++)
+                    for (int j = 0; j < H; j++) {
+                        float s = tb[j];
+                        for (int k = 0; k < 5120; k++)
+                            s += raw_emb[i * 5120 + k] * tw[j * 5120 + k];
+                        text_emb[i * H + j] = s;
+                    }
+                fprintf(stderr, "Computed text embedding: %d tokens from raw embedding\n", text_len);
+                fflush(stderr);
+                free(raw_emb); free(tw); free(tb);
+            } else {
+                fprintf(stderr, "DEBUG: seq_len=0, skipping\n");
+                fflush(stderr);
+            }
+        } else {
+            fprintf(stderr, "DEBUG: No text_embeds_raw.bin\n");
+            fflush(stderr);
+        }
+    }
+
+    fprintf(stderr, "DEBUG: text_len=%d, total_tokens will be %d\n", text_len, NUM_PATCHES + text_len);
+    fflush(stderr);
+
+    int total_tokens = NUM_PATCHES + text_len;
+    size_t x_bytes = (size_t)total_tokens * H * sizeof(float);
+    size_t qkv_bytes = (size_t)total_tokens * IH * sizeof(float);
+    int wq_bytes = IH * H, wf_bytes = FD * H;
+
+    float *adaln_table = malloc(1025 * TE * sizeof(float));
+    wubumm_st_get_f32_direct(st, "adaln_t_table", adaln_table, 1025 * TE);
+
+    /* float *rope_inv_freq = malloc(16 * sizeof(float));  // Removed - computed locally */
+    /* wubumm_st_get_f32_direct(st, "rope.inv_freq", rope_inv_freq, 16); */
+
+    float *text_emb_backup = malloc((size_t)text_len * H * sizeof(float));
+    memset(text_emb_backup, 0, (size_t)text_len * H * sizeof(float));
+    if (text_emb && text_len > 0) {
+        memcpy(text_emb_backup, text_emb, (size_t)text_len * H * sizeof(float));
+    }
+
+    /* Final layer weights (used per-step for Euler update) */
+    float *final_layer_weight = malloc((size_t)VIDEO_CH * H * sizeof(float));
+    wubumm_st_get_f32_direct(st, "final_layer.video_out.weight", final_layer_weight, VIDEO_CH * H);
+    float *final_layer_bias = malloc(VIDEO_CH * sizeof(float));
+    wubumm_st_get_f32_direct(st, "final_layer.video_out.bias", final_layer_bias, VIDEO_CH);
+
+    /* Load text embeddings - condition_proj applied later (only if not already computed from raw file above) */
+    if (!text_emb) {
+        text_emb = malloc((size_t)text_len * H * sizeof(float));
+        memset(text_emb, 0, (size_t)text_len * H * sizeof(float));
+    }
+    {
+        float *te = malloc((size_t)text_len * 5120 * sizeof(float));
+        if (wubumm_st_get_f32_direct(st, "text_embeds", te, text_len * 5120) == 0) {
+            float *proj = malloc((size_t)text_len * H * sizeof(float));
+            float *tw = malloc((size_t)H * 5120 * sizeof(float));
+            float *tb = malloc(H * sizeof(float));
+            wubumm_st_get_f16_as_f32(st, "text_proj.weight", tw, H * 5120);
+            wubumm_st_get_f16_as_f32(st, "text_proj.bias", tb, H);
+            for (int i = 0; i < text_len; i++)
+                for (int j = 0; j < H; j++) {
+                    float s = tb[j];
+                    for (int k = 0; k < 5120; k++)
+                        s += te[i * 5120 + k] * tw[j * 5120 + k];
+                    proj[i * H + j] = s;
+                }
+            memcpy(text_emb, proj, (size_t)text_len * H * sizeof(float));
+            memcpy(text_emb_backup, proj, (size_t)text_len * H * sizeof(float));
+            free(proj); free(tw); free(tb);
+        }
+        free(te);
+    }
+
+    /* Initialize video latent with standard Gaussian noise (sigma=1.0) */
+    size_t latent_elems = (size_t)LATENT_C * LATENT_T * LATENT_H * LATENT_W;
+    float *latent = malloc(latent_elems * sizeof(float));
+    
+    /* Try loading noise from file first (for reproducibility with Python reference) */
+    FILE *f_noise = fopen("build/c_noise_input.bin", "rb");
+    if (f_noise) {
+        fread(latent, sizeof(float), latent_elems, f_noise);
+        fclose(f_noise);
+        fprintf(stderr, "Loaded noise from file: %zu elements\n", latent_elems);
+    } else {
+        /* Fallback: generate with Box-Muller */
+        srand(42);
+        for (size_t i = 0; i < latent_elems; i++)
+            latent[i] = gauss_rand();
+        fprintf(stderr, "Generated noise with gauss_rand()\n");
+    }
+
+    // Save latent for Python reference comparison
+    FILE *f_latent = fopen("build/c_latent.bin", "wb");
+    fwrite(latent, sizeof(float), latent_elems, f_latent);
+    fclose(f_latent);
+
+    /* Patchify: [24,7,16,28] -> [784, 96] */
+    float *patches = malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+    int pidx = 0;
+    for (int t = 0; t < LATENT_T; t++)
+        for (int h = 0; h < LATENT_H; h += 2)
+            for (int w = 0; w < LATENT_W; w += 2) {
+                int idx = 0;
+                for (int c = 0; c < LATENT_C; c++)
+                    for (int dh = 0; dh < 2; dh++)
+                        for (int dw = 0; dw < 2; dw++)
+                            patches[pidx * VIDEO_CH + idx++] = latent[((size_t)c * LATENT_T + t) * LATENT_H * LATENT_W + (h+dh) * LATENT_W + (w+dw)];
+                pidx++;
+            }
+    free(latent);
+
+    // Save patches for Python reference comparison
+    FILE *f_patches = fopen("build/c_patches.bin", "wb");
+    fwrite(patches, sizeof(float), NUM_PATCHES * VIDEO_CH, f_patches);
+    fclose(f_patches);
+
+    /* Create GPU buffers: DEVICE_LOCAL for GPU compute, staging in HOST_VISIBLE for CPU uploads */
+    wubumm_vk_buf_t *gpu_x = wubumm_vk_buf_create(vk, x_bytes, 0); /* DEVICE_LOCAL */
+    wubumm_vk_buf_t *gpu_x_staging = wubumm_vk_buf_create(vk, x_bytes, 1); /* HOST_VISIBLE staging */
+    fprintf(stderr, "gpu_x: DEVICE_LOCAL, staging mapped=%d\n", gpu_x_staging->mapped ? 1 : 0);
+    wubumm_vk_buf_t *gpu_rms_out = wubumm_vk_buf_create(vk, x_bytes, 0); /* RMSNorm output */
+    /* RMS weight buffer: filled with target_rms for per-block normalization */
+    wubumm_vk_buf_t *gpu_rms_weight = wubumm_vk_buf_create(vk, H * sizeof(float), 1);
+    {
+        float *rms_w = malloc(H * sizeof(float));
+        for (int i = 0; i < H; i++) rms_w[i] = 2.0f;  /* target RMS */
+        memcpy(gpu_rms_weight->mapped, rms_w, H * sizeof(float));
+        wubumm_vk_buf_flush(vk, gpu_rms_weight);
+        free(rms_w);
+    }
+    wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_attn_buf = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_up = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_ff = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_temb = wubumm_vk_buf_create(vk, TE * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_cos_sin = wubumm_vk_buf_create(vk, (size_t)total_tokens * 96 * sizeof(float), 0);
+    /* gpu_fn removed - final layer now done on CPU per-step */
+
+    /* AdaLN param buffers (broadcast to total_tokens * H) */
+    size_t adaln_bytes = (size_t)total_tokens * H * sizeof(float);
+    wubumm_vk_buf_t *gpu_s_msa = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+    wubumm_vk_buf_t *gpu_sc_msa = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+    wubumm_vk_buf_t *gpu_g_msa = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+    wubumm_vk_buf_t *gpu_s_mlp = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+    wubumm_vk_buf_t *gpu_sc_mlp = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+    wubumm_vk_buf_t *gpu_g_mlp = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+
+    /* Upload video patches and apply video_patch_proj */
+    wubumm_vk_buf_t *gpu_patches = wubumm_vk_buf_create(vk, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float), 0);
+    wubumm_vk_buf_upload(vk, gpu_patches, patches, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+    /* Keep a CPU copy for Euler step updates */
+    float *patches_cpu = malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+    memcpy(patches_cpu, patches, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+    free(patches);
+
+    /* Debug: check input patches */
+    {
+        float pmin=1e30f, pmax=-1e30f;
+        for (int i = 0; i < 100; i++) { if (patches_cpu[i]<pmin) pmin=patches_cpu[i]; if (patches_cpu[i]>pmax) pmax=patches_cpu[i]; }
+        fprintf(stderr, "Input patches: first 100 vals range=[%.4f, %.4f]\n", pmin, pmax);
+    fprintf(stderr, "Input patches[0..9]: %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+        patches_cpu[0], patches_cpu[1], patches_cpu[2], patches_cpu[3], patches_cpu[4],
+        patches_cpu[5], patches_cpu[6], patches_cpu[7], patches_cpu[8], patches_cpu[9]);
+    }
+
+    /* Check patch_w before upload */
+    {
+        float *pw_check = malloc((size_t)H * VIDEO_CH * sizeof(float));
+        wubumm_st_get_f32_direct(st, "video_patch_proj.weight", pw_check, H * VIDEO_CH);
+        float pmin=1e30f, pmax=-1e30f;
+        for (int i = 0; i < 100; i++) { if (pw_check[i]<pmin) pmin=pw_check[i]; if (pw_check[i]>pmax) pmax=pw_check[i]; }
+        fprintf(stderr, "Patch weight: first 100 vals range=[%.6f, %.6f]\n", pmin, pmax);
+        free(pw_check);
+    }
+
+    /* gpu_x = patches @ patch_w^T (FP32 GEMM) */
+    /* GEMM shader expects B in [N, K] = [out, in] layout */
+    /* video_patch_proj.weight is F32 in this checkpoint */
+    float *patch_w = malloc((size_t)H * VIDEO_CH * sizeof(float));
+    wubumm_st_get_f32_direct(st, "video_patch_proj.weight", patch_w, H * VIDEO_CH);
+    float *patch_b = malloc(H * sizeof(float));
+    wubumm_st_get_f32_direct(st, "video_patch_proj.bias", patch_b, H);
+
+    wubumm_vk_buf_t *gpu_patch_w = wubumm_vk_buf_create(vk, (size_t)H * VIDEO_CH * sizeof(float), 0);
+    wubumm_vk_buf_upload(vk, gpu_patch_w, patch_w, (size_t)H * VIDEO_CH * sizeof(float));
+    /* Debug: check weight */
+    {
+        float pmin=1e30f, pmax=-1e30f;
+        for (int i = 0; i < 100; i++) { if (patch_w[i]<pmin) pmin=patch_w[i]; if (patch_w[i]>pmax) pmax=patch_w[i]; }
+        fprintf(stderr, "Patch weight (CPU): first 100 vals range=[%.6f, %.6f]\n", pmin, pmax);
+    fprintf(stderr, "Patch weight[0..9]: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+        patch_w[0], patch_w[1], patch_w[2], patch_w[3], patch_w[4],
+        patch_w[5], patch_w[6], patch_w[7], patch_w[8], patch_w[9]);
+    }
+    free(patch_w);
+
+    { uint32_t p[] = {(uint32_t)NUM_PATCHES, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {gpu_patches, gpu_patch_w, gpu_x};
+      // Use shader 20 (simple GEMM) — one thread per output element
+      int gemm_ret = wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, NUM_PATCHES, H, 1);
+      fprintf(stderr, "Patch proj GEMM dispatch (shader 20) returned: %d\n", gemm_ret); }
+    
+    /* Debug: check patch projection output */
+    {
+        float *dbg = malloc(x_bytes);
+        wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        memcpy(dbg, gpu_x_staging->mapped, x_bytes);
+        float dmin=1e30f, dmax=-1e30f;
+        int zero_cnt = 0;
+        for (int i = 0; i < NUM_PATCHES * H; i++) {
+            if (dbg[i] < dmin) dmin = dbg[i];
+            if (dbg[i] > dmax) dmax = dbg[i];
+            if (dbg[i] == 0.0f) zero_cnt++;
+        }
+        fprintf(stderr, "After patch_proj: range=[%.4f, %.4f], zeros=%d / %d\n", dmin, dmax, zero_cnt, NUM_PATCHES*H);
+        free(dbg);
+    }
+
+    /* Add text embeddings to gpu_x at the beginning (text tokens come first) */
+    if (text_emb && text_len > 0) {
+        float *cpu_x = malloc(x_bytes);
+        wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
+        // Shift patch data to make room for text embeddings
+        memmove(cpu_x + (size_t)text_len * H, cpu_x, (size_t)NUM_PATCHES * H * sizeof(float));
+        // Scale text embeddings to match video token magnitude
+        float text_scale = 0.04f;
+        for (int i = 0; i < (size_t)text_len * H; i++)
+            cpu_x[i] = text_emb[i] * text_scale;
+        // Copy to GPU via staging buffer (CPU write → staging → vkCmdCopyBuffer → gpu_x)
+        memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
+        wubumm_vk_buf_flush(vk, gpu_x_staging);
+        wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+        free(cpu_x);
+        fprintf(stderr, "Added %d text tokens (scale=%.4f) to hidden tensor\n", text_len, text_scale);
+    }
+
+    /* Debug: check x after text upload */
+    {
+        float *dbg = malloc(x_bytes);
+        wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        memcpy(dbg, gpu_x_staging->mapped, x_bytes);
+        fprintf(stderr, "After text upload: text[0..2] = %.4f %.4f %.4f, video[0..2] = %.4f %.4f %.4f\n",
+            dbg[0], dbg[1], dbg[2],
+            dbg[text_len*H], dbg[text_len*H+1], dbg[text_len*H+2]);
+        float dmin=1e30f, dmax=-1e30f;
+        int zero_count = 0;
+        for (int i = 0; i < NUM_PATCHES * H; i++) {
+            if (dbg[i] < dmin) dmin = dbg[i];
+            if (dbg[i] > dmax) dmax = dbg[i];
+            if (dbg[i] == 0.0f) zero_count++;
+        }
+        fprintf(stderr, "After text upload: range=[%.4f, %.4f], zeros=%d / %d (%.1f%%)\n",
+            dmin, dmax, zero_count, NUM_PATCHES * H, 100.0f * zero_count / (NUM_PATCHES * H));
+        free(dbg);
+    }
+
+    /* Ensure GPU is idle before block loop */
+    wubumm_vk_wait(vk);
+
+    /* Patch bias already included in GEMM. Text embeddings already uploaded above. */
+
+
+    /* Precompute DiT RoPE cos/sin
+     * Wan2GP uses: inv_freq[i] = 1/(theta^(2i/2*freq_dim))
+     * angles = position * inv_freq (no 2pi scaling)
+     * positions are actual token indices [t, h, w]
+     * Output: [cos_0..cos_47, sin_0..sin_47] per token
+     */
+    float rope_inv_freq[16];
+    for (int i = 0; i < 16; i++)
+        rope_inv_freq[i] = 1.0f / powf(10000.0f, (float)i / 16.0f);
+    
+    float *dit_rope_cos_sin = malloc((size_t)total_tokens * 96 * sizeof(float));
+    for (int n = 0; n < total_tokens; n++) {
+        float pos[3];
+        if (n >= NUM_PATCHES) {
+            pos[0] = pos[1] = pos[2] = 0.0f;
+        } else {
+            int vn = n;
+            int t = vn / (8 * 14);
+            int rem = vn % (8 * 14);
+            int hp = rem / 14;
+            int wp = rem % 14;
+            pos[0] = (float)t;
+            pos[1] = (float)hp;
+            pos[2] = (float)wp;
+        }
+        // Compute angles: angle[axis][freq] = pos[axis] * inv_freq[freq]
+        // Concatenate: [t*f0..t*f15, h*f0..h*f15, w*f0..w*f15] = 48 values
+        float angles[48];
+        for (int ax = 0; ax < 3; ax++)
+            for (int f = 0; f < 16; f++)
+                angles[ax * 16 + f] = pos[ax] * rope_inv_freq[f];
+        // Store as [cos_0..cos_47, sin_0..sin_47]
+        for (int i = 0; i < 48; i++) {
+            dit_rope_cos_sin[n * 96 + i] = cosf(angles[i]);
+            dit_rope_cos_sin[n * 96 + 48 + i] = sinf(angles[i]);
+        }
+    }
+    wubumm_vk_buf_upload(vk, gpu_cos_sin, dit_rope_cos_sin, (size_t)total_tokens * 96 * sizeof(float));
+
+    // Save cos_sin for debugging
+    FILE *f_cs = fopen("build/c_cos_sin.bin", "wb");
+    fwrite(dit_rope_cos_sin, sizeof(float), total_tokens * 96, f_cs);
+    fclose(f_cs);
+    // Don't free dit_rope_cos_sin here — it's used by the CPU QK norm + RoPE step below
+    // free(dit_rope_cos_sin);
+
+    /* Final layer weights are used per-step on CPU (see Euler step below) */
+    /* No need to upload to GPU since we removed the GPU final layer dispatch */
+
+    /* Weight buffers for blocks (reused per block) */
+    /* INT8 packed: 4 bytes per uint32 */
+    size_t qkv_packed_elems = (size_t)(IH * H + 3) / 4;
+    size_t out_packed_elems = (size_t)(H * IH + 3) / 4;
+    size_t fc1_packed_elems = (size_t)(FD * H + 3) / 4;
+    size_t fc2_packed_elems = (size_t)(H * FD + 3) / 4;
+    /* Weight buffers — device-local for fast GPU reads during GEMM */
+    wubumm_vk_buf_t *bq = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
+    wubumm_vk_buf_t *bk = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
+    wubumm_vk_buf_t *bv = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
+    wubumm_vk_buf_t *bo = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(float), 0);
+    wubumm_vk_buf_t *bfg = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
+    wubumm_vk_buf_t *bf1 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
+    wubumm_vk_buf_t *bf2 = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *norm1_w = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    wubumm_vk_buf_t *norm2_w = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+
+    /* ===== Compute sigmas for flow matching (shift=12) ===== */
+    const int *t_ptr = timesteps_4;
+    int t_count = num_steps < 4 ? num_steps : 4;
+    float sigmas[5];
+    for (int i = 0; i <= t_count; i++) {
+        float base = 1.0f - (float)i / t_count;
+        sigmas[i] = 12.0f * base / (1.0f + 11.0f * base);
+    }
+    fprintf(stderr, "Sigmas: ");
+    for (int i = 0; i <= t_count; i++) fprintf(stderr, "%.4f ", sigmas[i]);
+    fprintf(stderr, "\n");
+
+    /* Text embeddings will be added inside the step loop */
+
+    /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
+    for (int step = 0; step < t_count; step++) {
+        int t_idx = t_ptr[step];
+        float sigma = sigmas[step];
+        float sigma_next = sigmas[step + 1];
+        fprintf(stderr, "\n=== Step %d/%d (sigma=%.4f -> %.4f) ===\n", step+1, t_count, sigma, sigma_next);
+
+        /* Re-apply patch projection with updated patches (Euler-updated from previous step) */
+        wubumm_vk_buf_upload(vk, gpu_patches, patches_cpu, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+        { uint32_t p[] = {(uint32_t)NUM_PATCHES, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
+        /* Write to gpu_x starting at text_len*H offset to preserve text embeddings */
+        {
+            wubumm_vk_buf_t gpu_x_video = *gpu_x;  /* copy struct */
+            gpu_x_video.offset = (uint32_t)((size_t)text_len * H * sizeof(float));
+            wubumm_vk_buf_t *bufs[] = {gpu_patches, gpu_patch_w, &gpu_x_video};
+            wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (NUM_PATCHES + 63) / 64, 1);
+        } }
+        /* Add bias on CPU (only to video tokens, offset by text_len) */
+        {
+            float *cpu_x = malloc(x_bytes);
+            wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+            memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
+            for (int i = 0; i < NUM_PATCHES; i++)
+                for (int j = 0; j < H; j++)
+                    cpu_x[(text_len + i) * H + j] += patch_b[j];
+            memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
+            wubumm_vk_buf_flush(vk, gpu_x_staging);
+            wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+            free(cpu_x);
+        }
+        /* Add text embeddings if not already done after patch projection */
+        /* Text embeddings are preserved in gpu_x (not overwritten by patch projection) */
+
+        /* Compute time embedding */
+        {
+            float *dbg_x = malloc(x_bytes);
+            wubumm_vk_buf_download(vk, gpu_x, dbg_x, x_bytes);
+            int nan_cnt = 0;
+            for (int i = 0; i < NUM_PATCHES * H; i++)
+                if (isnan(dbg_x[i]) || isinf(dbg_x[i])) nan_cnt++;
+            if (nan_cnt > 0)
+                fprintf(stderr, "    INPUT NaN: %d in gpu_x at start of step %d\n", nan_cnt, step+1);
+            free(dbg_x);
+        }
+
+        /* Compute time embedding */
+        float emb[TE];
+        int t_clamped = t_idx < 0 ? 0 : (t_idx > 1024 ? 1024 : t_idx);
+        for (int i = 0; i < TE; i++)
+            emb[i] = adaln_table[t_clamped * TE + i];
+        for (int i = 0; i < TE; i++)
+            emb[i] = emb[i] / (1.0f + expf(-emb[i]));
+        wubumm_vk_buf_upload(vk, gpu_temb, emb, TE * sizeof(float));
+
+        /* ===== Inner loop: over blocks (50) ===== */
+        /* Two-pass split: readback after CHECKPOINT_BLOCK avoids Turing L2 cache issue */
+        int block_split = BLOCKS_PER_PASS;
+        int n_passes = (LAYERS + block_split - 1) / block_split;
+        for (int pass = 0; pass < n_passes; pass++) {
+            int bl_start = pass * block_split;
+            int bl_end = (pass + 1) * block_split;
+            if (bl_end > LAYERS) bl_end = LAYERS;
+            fprintf(stderr, "  === Pass %d: blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
+            for (int bl = bl_start; bl < bl_end; bl++) {
+            fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
+
+            /* Load block weights */
+            BlockWeights bw;
+            if (load_block_weights(st, bl, &bw) < 0) {
+                fprintf(stderr, "  ERROR: failed to load block %d\n", bl);
+                break;
+            }
+
+            /* Upload block weights (FP32 for SHADER_GEMM_SIMPLE) */
+            /* QKV: upload raw FP32 — bw.qkv is [3*IH, H] float */
+            {   size_t qkv_bytes = (size_t)IH * H * sizeof(float);
+                fprintf(stderr, "    Uploading QKV: %zu bytes...\n", qkv_bytes);
+                fprintf(stderr, "    About to call wubumm_vk_buf_upload...\n");
+                wubumm_vk_buf_upload(vk, bq, bw.qkv, qkv_bytes);
+                fprintf(stderr, "    QKV upload done\n");
+                wubumm_vk_buf_upload(vk, bk, bw.qkv + (size_t)IH * H, qkv_bytes);
+                fprintf(stderr, "    K upload done\n");
+                wubumm_vk_buf_upload(vk, bv, bw.qkv + 2 * (size_t)IH * H, qkv_bytes);
+                fprintf(stderr, "    V upload done\n");
+                /* Upload norm1/norm2 weights */
+                wubumm_vk_buf_upload(vk, norm1_w, bw.norm1, H * sizeof(float));
+                wubumm_vk_buf_upload(vk, norm2_w, bw.norm2, H * sizeof(float));
+                /* Debug: check norm weights */
+                if (bl == 0 || bl == 1) {
+                    float nmin=1e30f, nmax=-1e30f;
+                    for (int i = 0; i < H; i++) {
+                        if (bw.norm1[i] < nmin) nmin = bw.norm1[i];
+                        if (bw.norm1[i] > nmax) nmax = bw.norm1[i];
+                    }
+                    fprintf(stderr, "    Block %d norm1: range=[%.6f, %.6f]\n", bl+1, nmin, nmax);
+                }
+            }
+            /* Output projection: [H, IH] FP32 */
+            {   size_t out_bytes = (size_t)H * IH * sizeof(float);
+                wubumm_vk_buf_upload(vk, bo, bw.out, out_bytes);
+            }
+            /* FFN fc1: [2*FD, H] FP32 */
+            {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
+                wubumm_vk_buf_upload(vk, bfg, bw.fc1, fc1_bytes);
+                wubumm_vk_buf_upload(vk, bf1, bw.fc1 + (size_t)FD * H, fc1_bytes);
+            }
+            /* FFN fc2: [H, FD] FP32 */
+            {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
+                wubumm_vk_buf_upload(vk, bf2, bw.fc2, fc2_bytes);
+            }
+
+            /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
+            float *params = malloc(ADALN_SZ * sizeof(float));
+            for (int i = 0; i < ADALN_SZ; i++) {
+                float sum = bw.adaln_b[i];
+                for (int k = 0; k < TE; k++)
+                    sum += bw.adaln_w[i * TE + k] * emb[k];
+                params[i] = sum;
+            }
+            /* Debug: check AdaLN params */
+            {
+                fprintf(stderr, "    AdaLN params: params[0]=%.6f, params[H-1]=%.6f, params[H]=%.6f, params[2H-1]=%.6f\n",
+                    params[0], params[H-1], params[H], params[2*H-1]);
+                fprintf(stderr, "    AdaLN params: params[3H]=%.6f, params[4H]=%.6f, params[5H]=%.6f\n",
+                    params[3*H], params[4*H], params[5*H]);
+                /* Check for NaN/Inf */
+                int nan_cnt = 0;
+                for (int i = 0; i < 6*H; i++) {
+                    if (isnan(params[i]) || isinf(params[i])) nan_cnt++;
+                }
+                fprintf(stderr, "    AdaLN NaN/Inf count: %d in first 6*H=%d elements\n", nan_cnt, 6*H);
+            }
+            /* Double-check: print same values again */
+            {
+                fprintf(stderr, "    AdaLN verify: params[0]=%.6f, params[H-1]=%.6f\n",
+                    params[0], params[H-1]);
+            }
+            /* _modulate: x = x * (1 + scale) + shift */
+            /* Upload (1+scale) so elementwise_mul does x *= (1+scale) */
+            /* Broadcast shift/scale across all tokens (repeat H values total_tokens times) */
+            {
+                float *broadcast = (float*)malloc(total_tokens * H * sizeof(float));
+                if (!broadcast) { fprintf(stderr, "FATAL: malloc failed for broadcast\n"); exit(1); }
+                memset(broadcast, 0, total_tokens * H * sizeof(float));
+                for (int s = 0; s < total_tokens; s++) {
+                    for (int i = 0; i < H; i++) {
+                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 1*H + i] + 1.0f;  /* (1 + scale_msa), per-tag */
+                    }
+                }
+                wubumm_vk_buf_upload(vk, gpu_s_msa, broadcast, total_tokens * H * sizeof(float));
+                /* Debug */
+                {
+                    float bmin=1e30f, bmax=-1e30f;
+                    for (int i = 0; i < H; i++) {
+                        if (params[1*H+i]+1.0f < bmin) bmin = params[1*H+i]+1.0f;
+                        if (params[1*H+i]+1.0f > bmax) bmax = params[1*H+i]+1.0f;
+                    }
+                    fprintf(stderr, "    scale_msa (1+scale): range=[%.6f, %.6f]\n", bmin, bmax);
+                }
+                for (int s = 0; s < total_tokens; s++) {
+                    for (int i = 0; i < H; i++) {
+                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 0*H + i];  /* shift_msa, per-tag */
+                    }
+                }
+                wubumm_vk_buf_upload(vk, gpu_sc_msa, broadcast, total_tokens * H * sizeof(float));
+                /* Debug */
+                {
+                    float bmin=1e30f, bmax=-1e30f;
+                    for (int i = 0; i < H; i++) {
+                        if (params[0*H+i] < bmin) bmin = params[0*H+i];
+                        if (params[0*H+i] > bmax) bmax = params[0*H+i];
+                    }
+                    fprintf(stderr, "    shift_msa: range=[%.6f, %.6f]\n", bmin, bmax);
+                }
+                for (int s = 0; s < total_tokens; s++) {
+                    for (int i = 0; i < H; i++) {
+                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 4*H + i] + 1.0f;  /* (1 + scale_mlp), per-tag */
+                    }
+                }
+                wubumm_vk_buf_upload(vk, gpu_s_mlp, broadcast, total_tokens * H * sizeof(float));
+                for (int s = 0; s < total_tokens; s++) {
+                    for (int i = 0; i < H; i++) {
+                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 3*H + i];  /* shift_mlp, per-tag */
+                    }
+                }
+                /* Debug: check broadcast */
+                {
+                    float bmin=1e30f, bmax=-1e30f;
+                    for (int i = 0; i < total_tokens * H; i++) {
+                        if (broadcast[i] < bmin) bmin = broadcast[i];
+                        if (broadcast[i] > bmax) bmax = broadcast[i];
+                    }
+                    fprintf(stderr, "    Broadcast shift_mlp: range=[%.6f, %.6f]\n", bmin, bmax);
+                }
+                wubumm_vk_buf_upload(vk, gpu_sc_mlp, broadcast, total_tokens * H * sizeof(float));
+                free(broadcast);
+            }
+            /* Gate values (per-token, but same for all tokens) */
+            {
+                float *broadcast_gate = (float*)malloc(total_tokens * H * sizeof(float));
+                for (int s = 0; s < total_tokens; s++) {
+                    for (int i = 0; i < H; i++) {
+                        int go = (s < text_len) ? 1 : 0; broadcast_gate[s * H + i] = params[go*6*H + 2*H + i];  /* gate_msa, per-tag */
+                    }
+                }
+                wubumm_vk_buf_upload(vk, gpu_g_msa, broadcast_gate, total_tokens * H * sizeof(float));
+                for (int s = 0; s < total_tokens; s++) {
+                    for (int i = 0; i < H; i++) {
+                        int go = (s < text_len) ? 1 : 0; broadcast_gate[s * H + i] = params[go*6*H + 5*H + i];  /* gate_mlp, per-tag */
+                    }
+                }
+                wubumm_vk_buf_upload(vk, gpu_g_mlp, broadcast_gate, total_tokens * H * sizeof(float));
+                free(broadcast_gate);
+            }
+            /* Debug: check gate values */
+            {
+                float gmin=1e30f, gmax=-1e30f;
+                for (int i = 0; i < H; i++) {
+                    float g = params[2*H+i];
+                    if (g < gmin) gmin = g;
+                    if (g > gmax) gmax = g;
+                }
+                fprintf(stderr, "    gate_msa: range=[%.6f, %.6f]\n", gmin, gmax);
+                gmin=1e30f; gmax=-1e30f;
+                for (int i = 0; i < H; i++) {
+                    float g = params[5*H+i];
+                    if (g < gmin) gmin = g;
+                    if (g > gmax) gmax = g;
+                }
+                fprintf(stderr, "    gate_mlp: range=[%.6f, %.6f]\n", gmin, gmax);
+            }
+            free(params);
+
+            /* === ATTENTION BRANCH === */
+            /* 1a. RMSNorm (norm1) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
+            {
+                uint32_t p[] = {(uint32_t)total_tokens, H, 0};
+                wubumm_vk_buf_t *bufs[] = {gpu_x, norm1_w, gpu_rms_out};
+                wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
+            }
+            /* Swap: gpu_x = gpu_rms_out for subsequent operations */
+            { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
+
+            /* Debug: after RMSNorm */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+                memcpy(dbg, gpu_x_staging->mapped, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                int zero_count = 0;
+                for (int i = 0; i < NUM_PATCHES * H; i++) {
+                    if (dbg[i] < dmin) dmin = dbg[i];
+                    if (dbg[i] > dmax) dmax = dbg[i];
+                    if (dbg[i] == 0.0f) zero_count++;
+                }
+                fprintf(stderr, "    After RMSNorm: range=[%.4f, %.4f], zeros=%d (%.1f%%)\n", dmin, dmax, zero_count, 100.0f*zero_count/(NUM_PATCHES*H));
+                fprintf(stderr, "    After RMSNorm[0..9]: %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                    dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8], dbg[9]);
+                FILE *f = fopen("build/c_rmsnorm_output.bin", "wb");
+                fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
+                fclose(f);
+                free(dbg);
+            }
+
+            /* 1b. Modulate: x = x * (1 + scale_msa) + shift_msa */
+            /* First: x *= (1 + scale) using elementwise_mul with (1+scale) */
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_msa, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+
+            /* Debug: after scale */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After scale: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* Then: x += shift using elementwise_add */
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_msa, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+
+            /* Debug: after shift */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After shift: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* Debug: save modulated input for QKV */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                FILE *f = fopen("build/c_modulated.bin", "wb");
+                fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
+                fclose(f);
+                fprintf(stderr, "    Saved c_modulated.bin (first 10: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f)\n",
+                    dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8], dbg[9]);
+                free(dbg);
+            }
+
+            /* 2. QKV projections */
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, bq, gpu_q};
+              int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
+              if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
+            /* Debug: check Q weight */
+            if (bl == 0) {
+                float *dbg_x = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg_x, x_bytes);
+                float xmin=1e30f, xmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg_x[i]<xmin) xmin=dbg_x[i]; if (dbg_x[i]>xmax) xmax=dbg_x[i]; }
+                fprintf(stderr, "    Input x: first 100 vals range=[%.6f, %.6f]\n", xmin, xmax);
+                free(dbg_x);
+                // Check dequantized weight (from CPU buffer)
+                fprintf(stderr, "    QKV dequantized (first 10): %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+                    bw.qkv[0], bw.qkv[1], bw.qkv[2], bw.qkv[3], bw.qkv[4],
+                    bw.qkv[5], bw.qkv[6], bw.qkv[7], bw.qkv[8], bw.qkv[9]);
+                fprintf(stderr, "    QKV scales (first 10): %.8f %.8f %.8f %.8f %.8f %.8f %.8f %.8f %.8f %.8f\n",
+                    bw.qkv_scale[0], bw.qkv_scale[1], bw.qkv_scale[2], bw.qkv_scale[3], bw.qkv_scale[4],
+                    bw.qkv_scale[5], bw.qkv_scale[6], bw.qkv_scale[7], bw.qkv_scale[8], bw.qkv_scale[9]);
+                fprintf(stderr, "    QKV raw bytes (first 10): %d %d %d %d %d %d %d %d %d %d\n",
+                    (int)(uint8_t)bw.qkv[0], (int)(uint8_t)bw.qkv[1], (int)(uint8_t)bw.qkv[2],
+                    (int)(uint8_t)bw.qkv[3], (int)(uint8_t)bw.qkv[4], (int)(uint8_t)bw.qkv[5],
+                    (int)(uint8_t)bw.qkv[6], (int)(uint8_t)bw.qkv[7], (int)(uint8_t)bw.qkv[8],
+                    (int)(uint8_t)bw.qkv[9]);
+                // Check more values
+                fprintf(stderr, "    QKV dequantized (100-110): %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+                    bw.qkv[100], bw.qkv[101], bw.qkv[102], bw.qkv[103], bw.qkv[104],
+                    bw.qkv[105], bw.qkv[106], bw.qkv[107], bw.qkv[108], bw.qkv[109]);
+                // Check RMS
+                double rms = 0;
+                for (int i = 0; i < IH * H; i++) rms += bw.qkv[i] * bw.qkv[i];
+                fprintf(stderr, "    QKV RMS: %.6f\n", sqrt(rms / (IH * H)));
+                float *dbg_w = malloc((size_t)IH * H * sizeof(float));
+                wubumm_vk_buf_download(vk, bq, dbg_w, (size_t)IH * H * sizeof(float));
+                float wmin=1e30f, wmax=-1e30f, wsum=0;
+                for (int i = 0; i < IH * H; i++) { if (dbg_w[i]<wmin) wmin=dbg_w[i]; if (dbg_w[i]>wmax) wmax=dbg_w[i]; wsum += dbg_w[i]*dbg_w[i]; }
+                fprintf(stderr, "    Q weight: range=[%.6f, %.6f], rms=%.6f\n", wmin, wmax, sqrtf(wsum/(IH*H)));
+                free(dbg_w);
+            }
+            /* Debug: check Q output */
+            if (bl == 0) {
+                float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_q, dbg, (size_t)total_tokens * IH * sizeof(float));
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    Q output: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                fprintf(stderr, "    Q output[0..9]: %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                    dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8], dbg[9]);
+                FILE *f = fopen("build/c_q_output.bin", "wb");
+                fwrite(dbg, sizeof(float), total_tokens * IH, f);
+                fclose(f);
+                free(dbg);
+            }
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, bk, gpu_k};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, bv, gpu_v};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+
+            /* Debug: check Q output */
+            if (bl == 0) {
+                float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_q, dbg, (size_t)total_tokens * IH * sizeof(float));
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    Q output: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                fprintf(stderr, "    Q output[0..9]: ");
+                for (int i = 0; i < 10; i++) fprintf(stderr, "%.4f ", dbg[i]);
+                fprintf(stderr, "\n");
+                free(dbg);
+            }
+
+            /* Debug: check input x before QKV */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                fprintf(stderr, "    x input[0..9]: ");
+                for (int i = 0; i < 10; i++) fprintf(stderr, "%.4f ", dbg[i]);
+                fprintf(stderr, "\n");
+                free(dbg);
+            }
+
+            /* 2b. QK norm + RoPE (GPU shader 32, linear dispatch) */
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)HEADS, (uint32_t)HDIM, 48, (uint32_t)IH};
+              wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_cos_sin};
+              wubumm_vk_dispatch(vk, 32, bufs, 3, p, 5, total_tokens * HEADS, 1, 1); }
+
+            /* Debug: save Q after QK norm + RoPE */
+            if (bl == 0) {
+                float *dbg_q = malloc((size_t)total_tokens * IH * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_q, dbg_q, (size_t)total_tokens * IH * sizeof(float));
+                FILE *f_q = fopen("build/c_q_post_rope.bin", "wb");
+                fwrite(dbg_q, sizeof(float), NUM_PATCHES * IH, f_q);
+                fclose(f_q);
+                fprintf(stderr, "    Saved c_q_post_rope.bin (first 10: %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f)\n",
+                    dbg_q[0], dbg_q[1], dbg_q[2], dbg_q[3], dbg_q[4], dbg_q[5], dbg_q[6], dbg_q[7], dbg_q[8], dbg_q[9]);
+                free(dbg_q);
+            }
+
+            /* 3. Dense Attention */
+            wubumm_vk_wait(vk); /* Ensure QKV GEMM completes before attention reads Q/K/V */
+            { int N = total_tokens, chunk_N = 200, n_chunks = (N + chunk_N - 1) / chunk_N;
+              for (int c = 0; c < n_chunks; c++) {
+                  int sq = c * chunk_N, eq = sq + chunk_N; if (eq > N) eq = N;
+                  uint32_t p[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM, (uint32_t)IH, (uint32_t)N};
+                  wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_v, gpu_attn_buf};
+                  wubumm_vk_dispatch(vk, SHADER_H3_ATTN_V6, bufs, 4, p, 6, eq-sq, HEADS, 1);
+              }
+            }
+
+            /* Debug: after attention */
+            if (bl == 0) {
+                float *dbg = malloc((size_t)total_tokens * H * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_attn_buf, dbg, (size_t)total_tokens * H * sizeof(float));
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After attention: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* 4. Output projection */
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+
+            /* Debug: after output proj */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After out_proj: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* 5. Gated residual: x += gate * o */
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_g_msa, gpu_o, gpu_temp};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_temp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+
+            /* Debug: after attn residual */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < NUM_PATCHES * H; i++) {
+                    if (dbg[i] < dmin) dmin = dbg[i];
+                    if (dbg[i] > dmax) dmax = dbg[i];
+                }
+                fprintf(stderr, "    After attn residual: full range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* === MLP BRANCH === */
+            /* 6a. RMSNorm (norm2) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
+            {
+                uint32_t p[] = {(uint32_t)total_tokens, H, 0};
+                wubumm_vk_buf_t *bufs[] = {gpu_x, norm2_w, gpu_rms_out};
+                wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
+            }
+            /* Swap: gpu_x = gpu_rms_out for subsequent operations */
+            { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
+            /* 6b. Modulate: x = x * (1 + scale_mlp) + shift_mlp */
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_mlp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_mlp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+
+            /* Debug: after second AdaLN modulate */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < NUM_PATCHES * H; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After AdaLN MLP: full range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* 7. FFN gate + up */
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
+
+            /* Debug: after FFN gate/up */
+            if (bl == 0) {
+                float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_gate, dbg, (size_t)total_tokens * FD * sizeof(float));
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After FFN gate: full range=[%.4f, %.4f]\n", dmin, dmax);
+                wubumm_vk_buf_download(vk, gpu_up, dbg, (size_t)total_tokens * FD * sizeof(float));
+                dmin=1e30f; dmax=-1e30f;
+                for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After FFN up: full range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* 8. SwiGLU */
+            { uint32_t p[] = {(uint32_t)(total_tokens * FD), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_gate, gpu_up, gpu_ff};
+              wubumm_vk_dispatch(vk, SHADER_SWIGLU, bufs, 3, p, 4, (total_tokens*FD+255)/256, 1, 1); }
+
+            /* Debug: after SwiGLU */
+            if (bl == 0) {
+                float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_ff, dbg, (size_t)total_tokens * FD * sizeof(float));
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After SwiGLU: full range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* 9. FFN down */
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+
+            /* Debug: after FFN down and gate */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < NUM_PATCHES * H; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After FFN down: full range=[%.4f, %.4f]\n", dmin, dmax);
+                wubumm_vk_buf_download(vk, gpu_g_mlp, dbg, x_bytes);
+                dmin=1e30f; dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    Gate MLP: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            /* 10. Gated residual */
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_g_mlp, gpu_o, gpu_temp};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_temp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+
+            /* Debug: after mlp residual */
+            if (bl == 0) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                fprintf(stderr, "    After mlp residual: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                free(dbg);
+            }
+
+            free_block_weights(&bw);
+
+
+            if (bl == 0 || bl == 1 || bl == 49) {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                float dmin = 1e30f, dmax = -1e30f;
+                for (int i = 0; i < NUM_PATCHES * H; i++) {
+                    if (dbg[i] < dmin) dmin = dbg[i];
+                    if (dbg[i] > dmax) dmax = dbg[i];
+                }
+                fprintf(stderr, "    After block %d: range=[%.4f, %.4f]\n", bl+1, dmin, dmax);
+                // Check for NaN/Inf
+                int nan_cnt = 0;
+                for (int i = 0; i < NUM_PATCHES * H; i++) {
+                    if (isnan(dbg[i]) || isinf(dbg[i])) nan_cnt++;
+                }
+                if (nan_cnt > 0) {
+                    fprintf(stderr, "    BLOCK %d NaN/Inf: %d / %d\n", bl+1, nan_cnt, NUM_PATCHES*H);
+                }
+                // Save block 0 output for comparison
+                if (bl == 0) {
+                    FILE *f = fopen("build/c_block0_output.bin", "wb");
+                    fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
+                    fclose(f);
+                    fprintf(stderr, "    Saved c_block0_output.bin\n");
+                }
+                free(dbg);
+            }
+
+            /* Periodic GPU sync — DISABLED (causes readback NaN on Turing) */
+            // if (bl % 10 == 9)
+            //     wubumm_vk_wait(vk);
+
+            /* Per-block RMS normalization on GPU (prevents exponential growth) */
+            /* Use rmsnorm_generic (shader 43) with weight = target_rms */
+            {
+                uint32_t p[] = {(uint32_t)total_tokens, H, 0};
+                wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_rms_weight, gpu_rms_out};
+                wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
+            }
+            /* Swap: gpu_x = gpu_rms_out for next iteration */
+            { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
+            /* Periodic GPU sync — DISABLED (causes readback NaN on Turing) */
+            // if (bl % 10 == 9)
+            //     wubumm_vk_wait(vk);
+            } /* end inner block loop */
+            /* Checkpoint: read back gpu_x after each pass, upload back for next pass */
+            if (pass < n_passes - 1) {
+                fprintf(stderr, "  Checkpoint: reading back gpu_x after block %d...\n", bl_end);
+                float *cpu_checkpoint = malloc(x_bytes);
+                {
+                    wubumm_vk_buf_t *gpu_copy = wubumm_vk_buf_create(vk, x_bytes, 0);
+                    wubumm_vk_buf_t *gpu_rb = wubumm_vk_buf_create(vk, x_bytes, 1);
+                    uint32_t cp_p[] = {(uint32_t)(total_tokens * H)};
+                    wubumm_vk_buf_t *cp_bufs[] = {gpu_x, gpu_copy};
+                    wubumm_vk_dispatch(vk, 42, cp_bufs, 2, cp_p, 1, (total_tokens*H+255)/256, 1, 1);
+                    wubumm_vk_wait(vk);
+                    uint32_t rb_p[] = {(uint32_t)(total_tokens * H)};
+                    wubumm_vk_buf_t *rb_bufs[] = {gpu_copy, gpu_rb};
+                    wubumm_vk_dispatch(vk, 42, rb_bufs, 2, rb_p, 1, (total_tokens*H+255)/256, 1, 1);
+                    wubumm_vk_buf_download(vk, gpu_rb, cpu_checkpoint, x_bytes);
+                    wubumm_vk_buf_destroy(vk, gpu_copy);
+                    wubumm_vk_buf_destroy(vk, gpu_rb);
+                }
+                /* Upload checkpoint back to gpu_x for pass 2 */
+                wubumm_vk_buf_upload(vk, gpu_x, cpu_checkpoint, x_bytes);
+                fprintf(stderr, "  Checkpoint: uploaded %zu bytes back to gpu_x\n", x_bytes);
+                free(cpu_checkpoint);
+            }
+        } /* end pass loop */
+
+        /* ===== Euler step: update latent (GPU-based final layer) ===== */
+        /* Compute velocity on GPU: RMSNorm(hidden) @ weight^T + bias */
+        /* Then read back only velocity (NUM_PATCHES*VIDEO_CH = 75,264 elements) */
+        float *velocity = malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+        {
+            /* Debug: check gpu_x before final layer shader */
+            {
+                float *dbg = malloc(x_bytes);
+                wubumm_vk_buf_t *gpu_copy_dbg = wubumm_vk_buf_create(vk, x_bytes, 0);
+                wubumm_vk_buf_t *gpu_rb_dbg = wubumm_vk_buf_create(vk, x_bytes, 1);
+                uint32_t db_p[] = {(uint32_t)(total_tokens * H)};
+                wubumm_vk_buf_t *db_cp_bufs[] = {gpu_x, gpu_copy_dbg};
+                wubumm_vk_dispatch(vk, 42, db_cp_bufs, 2, db_p, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_wait(vk);
+                wubumm_vk_buf_t *db_rb_bufs[] = {gpu_copy_dbg, gpu_rb_dbg};
+                wubumm_vk_dispatch(vk, 42, db_rb_bufs, 2, db_p, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_buf_download(vk, gpu_rb_dbg, dbg, x_bytes);
+                float dmin=1e30f, dmax=-1e30f;
+                for (int i = text_len * H; i < total_tokens * H; i++) {
+                    if (dbg[i] < dmin) dmin = dbg[i];
+                    if (dbg[i] > dmax) dmax = dbg[i];
+                }
+                fprintf(stderr, "    gpu_x video tokens: range=[%.4f, %.4f]\n", dmin, dmax);
+                wubumm_vk_buf_destroy(vk, gpu_copy_dbg);
+                wubumm_vk_buf_destroy(vk, gpu_rb_dbg);
+                free(dbg);
+            }
+            size_t vel_bytes = (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float);
+            wubumm_vk_buf_t *gpu_vel = wubumm_vk_buf_create(vk, vel_bytes, 0);
+            wubumm_vk_buf_t *gpu_fl_w = wubumm_vk_buf_create(vk, (size_t)VIDEO_CH * H * sizeof(float), 0);
+            wubumm_vk_buf_t *gpu_fl_b = wubumm_vk_buf_create(vk, (size_t)VIDEO_CH * sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, gpu_fl_w, final_layer_weight, (size_t)VIDEO_CH * H * sizeof(float));
+            wubumm_vk_buf_upload(vk, gpu_fl_b, final_layer_bias, (size_t)VIDEO_CH * sizeof(float));
+            uint32_t p[] = {(uint32_t)H, (uint32_t)NUM_PATCHES, (uint32_t)VIDEO_CH, (uint32_t)text_len};
+            wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_fl_w, gpu_fl_b, gpu_vel};
+            wubumm_vk_dispatch(vk, 46, bufs, 4, p, 4, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
+            /* Read back velocity via readback shader */
+            wubumm_vk_buf_t *gpu_copy = wubumm_vk_buf_create(vk, vel_bytes, 0);
+            wubumm_vk_buf_t *gpu_rb = wubumm_vk_buf_create(vk, vel_bytes, 1);
+            uint32_t rb_p[] = {(uint32_t)(NUM_PATCHES * VIDEO_CH)};
+            wubumm_vk_buf_t *cp_bufs[] = {gpu_vel, gpu_copy};
+            wubumm_vk_dispatch(vk, 42, cp_bufs, 2, rb_p, 1, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
+            wubumm_vk_wait(vk);
+            wubumm_vk_buf_t *rb_bufs[] = {gpu_copy, gpu_rb};
+            wubumm_vk_dispatch(vk, 42, rb_bufs, 2, rb_p, 1, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
+            wubumm_vk_buf_download(vk, gpu_rb, velocity, vel_bytes);
+            /* Debug: check velocity */
+            float vmin=1e30f, vmax=-1e30f, vmean=0;
+            for (uint32_t i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
+                if (velocity[i] < vmin) vmin = velocity[i];
+                if (velocity[i] > vmax) vmax = velocity[i];
+                vmean += velocity[i];
+            }
+            vmean /= (NUM_PATCHES * VIDEO_CH);
+            fprintf(stderr, "    Velocity: range=[%.6f, %.6f], mean=%.6f\n", vmin, vmax, vmean);
+            wubumm_vk_buf_destroy(vk, gpu_copy);
+            wubumm_vk_buf_destroy(vk, gpu_rb);
+            wubumm_vk_buf_destroy(vk, gpu_vel);
+            wubumm_vk_buf_destroy(vk, gpu_fl_w);
+            wubumm_vk_buf_destroy(vk, gpu_fl_b);
+        }
+        /* Euler step: patches += velocity * (sigma - sigma_next) */
+        float step_size = sigma - sigma_next;
+        for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
+            patches_cpu[i] += velocity[i] * step_size;
+        }
+        free(velocity);
+
+        /* Debug: check Euler output */
+        {
+            float xmax = 0;
+            for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++)
+                if (fabsf(patches_cpu[i]) > xmax) xmax = fabsf(patches_cpu[i]);
+            fprintf(stderr, "    Euler: step_size=%.4f, max_abs=%.4f\n", step_size, xmax);
+        }
+
+        fprintf(stderr, "  Step %d done (step_size=%.4f)\n", step+1, step_size);
+    } /* end outer step loop */
+    free(patch_b);
+
+    /* ===== Save final output ===== */
+    /* patches_cpu contains the final denormalized latents updated by Euler steps */
+    /* Unpatchify: [784, 96] -> [3136, 24] */
+    int seq = LATENT_T * LATENT_H * LATENT_W;  /* 3136 */
+    float *vae_input = malloc((size_t)seq * LATENT_C * sizeof(float));
+
+    pidx = 0;
+    for (int t = 0; t < LATENT_T; t++)
+        for (int h = 0; h < LATENT_H; h += 2)
+            for (int w = 0; w < LATENT_W; w += 2) {
+                for (int dh = 0; dh < 2; dh++)
+                    for (int dw = 0; dw < 2; dw++) {
+                        int spatial_idx = (h + dh) * LATENT_W + (w + dw);
+                        int full_token = t * (LATENT_H * LATENT_W) + spatial_idx;
+                        for (int c = 0; c < LATENT_C; c++)
+                            vae_input[full_token * LATENT_C + c] = patches_cpu[pidx * VIDEO_CH + c * 4 + dh * 2 + dw];
+                    }
+                pidx++;
+            }
+
+    /* Denormalize: latent * LATENTS_STD + LATENTS_MEAN */
+    float latents_mean[24] = {0.858090341091156, -0.9606591463088989, 1.0661640167236328, -0.5090325474739075, -0.2727581858634949, -1.3675414323806763, -0.2553254961967468, -0.26907554268836975, -0.5376840829849243, -0.0464097298681736, 0.6657370328903198, 0.19690127670764923, -0.5460608005523682, -0.4035342037677765, -0.23683024942874908, 0.25928452610969543, -0.30133944749832153, 0.211341992020607, -1.1206848621368408, 0.3581933379173279, -0.04225143790245056, 0.2604829967021942, 0.22864092886447906, 0.7056031823158264};
+    float latents_std[24] = {1.2223774194717407, 1.2767263650894165, 1.68317747116088865, 1.7549455165863037, 1.5636216402053833, 2.194143533706665, 0.9653137922286987, 1.0569885969161987, 0.841948926448822, 0.7729952931404114, 1.8955937623977661, 0.946841835975647, 0.7996809482574463, 0.44988900423049927, 0.7197399735450745, 0.6936293244361877, 2.961095094680786, 2.7694199085235596, 3.0496184825897217, 2.1088054180145265, 3.276226282119751, 3.1627357006073, 2.2816812992095947, 2.6127843856811525};
+    
+    for (int i = 0; i < seq * LATENT_C; i++) {
+        int c = i % LATENT_C;
+        vae_input[i] = vae_input[i] * latents_std[c] + latents_mean[c];
+    }
+
+    /* Save output in VAE format: [3136, 24] */
+    const char *out_file = (argc > 3) ? argv[3] : "build/h3_dit_output_vae_format.bin";
+    FILE *f = fopen(out_file, "wb");
+    if (f) {
+        int od[] = {seq, LATENT_C};
+        fwrite(od, sizeof(int), 2, f);
+        fwrite(vae_input, sizeof(float), (size_t)seq * LATENT_C, f);
+        fclose(f);
+        printf("Saved: %s\n", out_file);
+    }
+
+    /* Cleanup */
+    free(vae_input); free(patches_cpu);
+    free(final_layer_weight); free(final_layer_bias);
+    free(adaln_table); free(text_emb_backup);
+    free(dit_rope_cos_sin);
+    /* NOTE: rope_inv_freq is stack-allocated, do NOT free it */
+    wubumm_st_close(st);
+    wubumm_vk_wait(vk);
+    wubumm_vk2_destroy(vk);
+    return 0;
+}
