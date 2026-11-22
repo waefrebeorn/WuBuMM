@@ -422,6 +422,19 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   exceeded 600 s and had to be moved to background. Correctness first; a
   proper fix of `gemm_tiled.slang` is still needed for speed.
 
+## All-simple GEMM experiment — still FAILS visually (2026-11-22)
+- Routed every Vulkan GEMM (patch proj, Q/K/V, output proj, FFN gate/up/down)
+  through verified shader 20. A full 1-step run took ~30 min
+  (`build/h3vk2_all_simple.log`), VAE 48 s, produced `build/h3_native_all_simple.mp4`.
+- Latent rms **6.549**, mean|·| 4.635 (worse than the 4.272/3.094 with only
+  QKV switched). Visual inspection: **mostly noise / corrupted-video static**.
+- Therefore the broken tiled GEMM was one real bug but not the only defect in
+  this standalone Vulkan DiT tool. Do not claim this path produces usable
+  video. Keep the CPU `h3_final.c` path as the spec-correct engine and ComfyUI
+  as the visually correct generator. Reverting not needed for correctness, but
+  performance is unacceptable — a proper `gemm_tiled.slang` fix is still the
+  right speed path.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
