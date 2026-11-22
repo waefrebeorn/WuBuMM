@@ -19,7 +19,7 @@ CFLAGS="-Wall -Wextra -std=c11 -O2 -fopenmp -I src -g"
 CFLAGS_AVX2="-Wall -Wextra -std=c11 -O2 -ffast-math -funroll-loops -ftree-vectorize -mavx2 -mfma -fopenmp -I src -g"
 LDLIBS="-lm -fopenmp"
 
-SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_vocoder.c src/wubumm_q2k_fast.c src/wubumm_gguf.c src/wubumm_dav.c"
+SRC="src/wubumm_nf4.c src/wubumm_h3norm.c src/wubumm_mmrope.c src/wubumm_patchembed.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_gqa.c src/wubumm_qwen3.c src/wubumm_flowblock.c src/wubumm_flowmodel.c src/wubumm_sampler.c src/wubumm_h3block.c src/wubumm_q2k.c src/wubumm_fused.c src/wubumm_teacache.c src/wubumm_q2k_simd.c src/wubumm_repack.c src/wubumm_snake.c src/wubumm_vocoder.c src/wubumm_q2k_fast.c src/wubumm_gguf.c src/wubumm_gguf_dequant.c src/wubumm_dav.c"
 VK_SRC="src/wubumm_vk2.c src/wubumm_gpu.c src/wubumm_fused.c src/wubumm_matmul.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_rmsnorm.c"
 
 echo "== building kernels to .o =="
@@ -103,7 +103,7 @@ if echo "$target" | grep -q test; then
     gcc $CFLAGS tools/test_q2k_fast.c src/wubumm_q2k_fast.c src/wubumm_q2k.c $LDLIBS -o build/test_q2k_fast.exe
     ./build/test_q2k_fast.exe
     echo "== GGUF reader (H3 model) =="
-    gcc $CFLAGS tools/test_gguf.c src/wubumm_gguf.c $LDLIBS -o build/test_gguf.exe
+    gcc $CFLAGS tools/test_gguf.c src/wubumm_gguf.c src/wubumm_gguf_dequant.c $LDLIBS -o build/test_gguf.exe
     ./build/test_gguf.exe
     echo "== Qwen3 block vs Python reference (cosine/parity gate) =="
     .venv_wubumm/Scripts/python.exe tools/qwen3_ref_block.py 2>/dev/null && \
@@ -126,7 +126,7 @@ if echo "$target" | grep -q e2e; then
     # NOTE: deduplicated sources (gqa/matmul appeared twice -> multiple-definition),
     # added wubumm_flowmodel_gpu.c (defines wubumm_flowmodel_set_gpu + GPU forward),
     # added wubumm_st.c (safetensors reader needed by loaders), added -lvulkan-1.
-    gcc $CFLAGS tools/e2e_30s.c \
+    gcc $CFLAGS tools/e2e_30s.c tools/llm_cache.c \
       src/wubumm_model_load.c src/wubumm_flowmodel_load.c \
       src/wubumm_model.c src/wubumm_qwen3.c src/wubumm_qwen3_gpu.c \
       src/wubumm_gqa.c src/wubumm_matmul.c src/wubumm_rmsnorm.c \
@@ -146,6 +146,7 @@ fi
 # without parity ≥ 0.99. Reads the SAME dumps the reference scripts write.
 # ─────────────────────────────────────────────────────────────────────────────
 if echo "$target" | grep -q parity; then
+    set +e   # parity must report every stage, not abort on the first missing tool/weight
     echo "=============================================="
     echo "== WuBuMM PARITY DASHBOARD (self-improve loop) =="
     echo "=============================================="
@@ -163,12 +164,28 @@ if echo "$target" | grep -q parity; then
     .venv_wubumm/Scripts/python.exe tools/vocoder_ref_decode.py >/dev/null 2>&1
     gcc $CFLAGS tools/vocoder_c_block.c src/wubumm_vocoder.c src/wubumm_snake.c src/wubumm_folded.c $LDLIBS -o build/vocoder_c_block.exe 2>/dev/null
     echo "[3] Music3 vocoder (Flow-VAE) decoder:"
-    ./build/vocoder_c_block.exe 2>&1 | grep -E "cosine|PASS" | sed 's/^/    /' || echo "  [DA-FLAG] vocoder parity: harness failed (non-blocking)"
+    voc_out=$(./build/vocoder_c_block.exe 2>&1)
+    if printf '%s' "$voc_out" | grep -q 'cosine'; then
+        printf '%s\n' "$voc_out" | grep -E 'cosine|PASS|FAIL' | sed 's/^/    /'
+    else
+        echo "  [DA-FLAG] vocoder parity: no cosine line (silent stage)"
+    fi
     # H3 DiT block (AdaLN) vs mlx-dit reference
     .venv_wubumm/Scripts/python.exe tools/h3_ref_block.py >/dev/null 2>&1
     gcc $CFLAGS_AVX2 tools/h3_c_block.c src/wubumm_h3block.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/h3_c_block.exe 2>/dev/null
     echo "[4] H3 DiT block (AdaLN) vs mlx-dit reference:"
     ./build/h3_c_block.exe 2>&1 | grep -E "cosine|PASS" | sed 's/^/    /' || echo "  [DA-FLAG] h3 parity: harness failed (non-blocking)"
+    # H3 DiT block REAL-WEIGHT parity (spec oracle from pruned int8-convrot checkpoint)
+    if [ -f "D:/code/Wan2GP/models/minimax_h3/MiniMax-H3-FL2VA-pruned_rank8_int8_convrot.safetensors" ]; then
+        .venv_wubumm/Scripts/python.exe tools/h3_real_block_ref.py >/dev/null 2>&1
+        gcc $CFLAGS_AVX2 tools/h3_c_block.c src/wubumm_h3block.c src/wubumm_matmul.c src/wubumm_rmsnorm.c src/wubumm_folded.c src/wubumm_nf4.c src/wubumm_st.c $LDLIBS -o build/h3_c_block_real.exe 2>/dev/null
+        echo "[4b] H3 DiT block REAL-WEIGHT vs spec oracle (cosine >= 0.999):"
+        H3REF_DIR=build/h3ref_real H3_TE_DIM=8 ./build/h3_c_block_real.exe 2>&1 | grep -E "cosine|PASS|FAIL" | sed 's/^/    /' || echo "  [DA-FLAG] h3 real-weight parity: harness failed (non-blocking)"
+        echo "[4c] H3 real-weight block sweep (0,49) — full sweep: tools/h3_real_block_sweep.py:"
+        .venv_wubumm/Scripts/python.exe tools/h3_real_block_sweep.py 0 49 2>&1 | grep -E '^block|SWEEP' | sed 's/^/    /' || echo "  [DA-FLAG] h3 block sweep failed (non-blocking)"
+    else
+        echo "  [DA-FLAG] h3 real-weight parity: checkpoint unavailable (non-blocking)"
+    fi
     # Revolver (silent-bug gate)
     echo "[5] Revolver silent-bug gate:"
     bash build_c11.sh revolver 2>&1 | grep -E "REVOLVER:|checks," | sed 's/^/    /'
@@ -178,6 +195,7 @@ if echo "$target" | grep -q parity; then
     echo "[7] Music3 RVQ depth decoder vs Python reference (cosine >= 0.99):"
     test -f E:/WuBuMM/build/reference_outputs/rvq_depth_ref_hidden.bin || .venv_wubumm/Scripts/python.exe tools/depth_dec_ref_gen.py >/dev/null 2>&1
     gcc $CFLAGS -I src tools/test_depth_dec.c src/wubumm_depth_dec.c src/wubumm_matmul.c src/wubumm_nf4.c -lm -o build/test_depth_dec.exe 2>/dev/null && ./build/test_depth_dec.exe 2>&1 | sed 's/^/    /' || echo "  [DA-FLAG] depth_dec parity: reference dumps unavailable"
+    set -e
 fi
 
 echo "== done =="

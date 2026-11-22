@@ -23,14 +23,23 @@
 #define HD 128
 #define INNER (HEADS * HD)
 #define FFN 14336
-#define TE_DIM 2688
-#define ROT_DIM 96
 #define SEQ 8
 #define MOD 3
+#define ROT_DIM 96
+
+static int env_int(const char *name, int def) {
+    const char *v = getenv(name);
+    return v ? atoi(v) : def;
+}
+
+static const char *ref_dir(void) {
+    const char *v = getenv("H3REF_DIR");
+    return v ? v : "build/h3ref";
+}
 
 static float *load(const char *name, long n) {
     char path[512];
-    snprintf(path, sizeof path, "build/h3ref/%s.bin", name);
+    snprintf(path, sizeof path, "%s/%s.bin", ref_dir(), name);
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "ERR open %s\n", path); exit(1); }
     float *buf = (float *)malloc((size_t)n * sizeof(float));
@@ -43,7 +52,7 @@ static float *load(const char *name, long n) {
 
 static int *load_idx(const char *name, long n) {
     char path[512];
-    snprintf(path, sizeof path, "build/h3ref/%s.bin", name);
+    snprintf(path, sizeof path, "%s/%s.bin", ref_dir(), name);
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "ERR open %s\n", path); exit(1); }
     int *buf = (int *)malloc((size_t)n * sizeof(int));
@@ -65,6 +74,7 @@ static double cosine(const float *a, const float *b, long n) {
 }
 
 int main(void) {
+    int te_dim = env_int("H3_TE_DIM", 2688);
     float *to_q = load("to_q", (long)INNER * H);
     float *to_k = load("to_k", (long)INNER * H);
     float *to_v = load("to_v", (long)INNER * H);
@@ -74,20 +84,20 @@ int main(void) {
     float *ff1 = load("ff1", (long)FFN * H);
     float *ff2 = load("ff2", (long)H * FFN);
     float *ffg = load("ffg", (long)FFN * H);
-    float *adaln_w = load("adaln_w", (long)6 * MOD * H * TE_DIM);
+    float *adaln_w = load("adaln_w", (long)6 * MOD * H * te_dim);
     float *adaln_b = load("adaln_b", (long)6 * MOD * H);
     float *norm1 = load("norm1", H);
     float *norm2 = load("norm2", H);
 
     float *x = load("x_in", (long)SEQ * H);
-    float *temb = load("temb", TE_DIM);
+    float *temb = load("temb", te_dim);
     int   *adaln_indices = load_idx("adaln_indices", SEQ);
     float *cos = load("rotary_cos", (long)SEQ * ROT_DIM);
     float *sin = load("rotary_sin", (long)SEQ * ROT_DIM);
     float *y_py = load("y_py", (long)SEQ * H);
 
     wubumm_h3block_t *b = wubumm_h3block_init(
-        H, HEADS, HD, FFN, TE_DIM,
+        H, HEADS, HD, FFN, te_dim,
         to_q, to_k, to_v, to_out, nq, nk,
         ff1, ff2, ffg, adaln_w, adaln_b, norm1, norm2);
     if (!b) { fprintf(stderr, "init failed\n"); return 1; }
@@ -104,7 +114,7 @@ int main(void) {
         float d = fabsf(x[i] - y_py[i]);
         if (d > maxd) maxd = d;
     }
-    printf("H3 block C vs mlx-dit reference (synthetic block-0):\n");
+    printf("H3 block C vs reference (%s, te_dim=%d):\n", ref_dir(), te_dim);
     printf("  cosine  = %.6f\n", cos_sim);
     printf("  maxdiff = %.6e\n", maxd);
     printf("  %s\n", cos_sim > 0.999 ? "PASS (parity)" : "FAIL");

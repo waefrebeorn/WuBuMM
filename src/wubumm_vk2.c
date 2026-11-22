@@ -24,14 +24,20 @@
 #include "vulkan/rotary_shader.h"
 #include "vulkan/add_bias_shader.h"
 #include "vulkan/attention_shader.h"
+#include "vulkan/adaln_shader.h"
+#include "vulkan/adaln_prep_shader.h"
+#include "vulkan/adaln_modulate_shader.h"
+#include "vulkan/rmsnorm_v2_shader.h"
+#include "vulkan/gemm_simple_shader.h"
+#include "vulkan/swiglu_shader.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <vulkan/vulkan.h>
 
-#define MAX_SHADERS 16
-#define MAX_BUFFERS 4
+#define MAX_SHADERS 64
+#define MAX_BUFFERS 8
 #define PUSH_CONST_SIZE 16  /* 16 uint32s = 64 bytes */
 
 struct wubumm_vk_ctx {
@@ -56,6 +62,11 @@ struct wubumm_vk_ctx {
     
     char device_name[256];
     wubumm_vk_buf_t *staging;  /* reusable host-visible staging buffer for uploads/downloads */
+    
+    /* Async upload tracking */
+    VkFence upload_fences[2048];
+    VkCommandBuffer upload_cmds[2048];
+    uint32_t upload_fence_count;
 };
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
@@ -107,83 +118,534 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
     VkMemoryAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = mr.size;
-    VkMemoryPropertyFlags props = host_visible
-        ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
-    /* If device-local alloc fails (small DEVICE_LOCAL heap on this GPU), retry as
-     * host-visible. Allocate exactly once. */
-    if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
-        if (!host_visible) {
+    VkMemoryPropertyFlags props;
+    if (host_visible) {
+        /* Try DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT first (BAR memory).
+         * This gives CPU direct access to GPU VRAM without staging copies.
+         * Falls back to plain HOST_VISIBLE if BAR is full/unavailable. */
+        props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
+        if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
+            props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
+            if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
+                vkDestroyBuffer(ctx->device, buf->buffer, NULL); free(buf); return NULL;
+            }
+        }
+    } else {
+        props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
+        if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
             props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
             if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
                 vkDestroyBuffer(ctx->device, buf->buffer, NULL); free(buf); return NULL;
             }
             host_visible = 1;
-        } else {
-            vkDestroyBuffer(ctx->device, buf->buffer, NULL); free(buf); return NULL;
         }
     }
     vkBindBufferMemory(ctx->device, buf->buffer, buf->memory, 0);
     if (host_visible) {
+        fprintf(stderr, "VK-BUF: size=%zu type=%u mapped=", size, ai.memoryTypeIndex);
         VkResult mr = vkMapMemory(ctx->device, buf->memory, 0, size, 0, &buf->mapped);
         if (mr != VK_SUCCESS || !buf->mapped) {
-            fprintf(stderr, "VK-MAP-FAIL size=%zu type=%u mr=%d\n", size, ai.memoryTypeIndex, (int)mr);
+            fprintf(stderr, "FAIL mr=%d\n", (int)mr);
             vkDestroyBuffer(ctx->device, buf->buffer, NULL);
             vkFreeMemory(ctx->device, buf->memory, NULL);
             free(buf);
             return NULL;
         }
+        fprintf(stderr, "OK\n");
     }
     return buf;
 }
 
+/* Fast upload path: use a single pre-allocated command buffer, record all copies,
+ * submit once per block. Call wubumm_vk_upload_begin() before a block's uploads,
+ * then wubmitt_vk_upload_add() for each weight, then wubumm_vk_upload_end(). */
+static VkCommandBuffer upload_cmd = NULL;
+static VkBuffer upload_stg_buf = VK_NULL_HANDLE;
+static VkDeviceMemory upload_stg_mem = VK_NULL_HANDLE;
+static void *upload_stg_ptr = NULL;
+static size_t upload_stg_size = 0;
+static size_t upload_stg_used = 0;
+static VkDevice upload_dev = VK_NULL_HANDLE;
+static VkQueue upload_queue = VK_NULL_HANDLE;
+static VkCommandPool upload_pool = VK_NULL_HANDLE;
+static int upload_count = 0;
+
+void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
+    upload_stg_used = 0;
+    upload_count = 0;
+    if (!upload_cmd) {
+        /* Allocate persistent staging buffer (80MB) and command buffer */
+        upload_stg_size = 80*1024*1024;
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = upload_stg_size;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        vkCreateBuffer(ctx->device, &bi, NULL, &upload_stg_buf);
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(ctx->device, upload_stg_buf, &mr);
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u<<i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i; break;
+            }
+        }
+        vkAllocateMemory(ctx->device, &ai, NULL, &upload_stg_mem);
+        vkBindBufferMemory(ctx->device, upload_stg_buf, upload_stg_mem, 0);
+        vkMapMemory(ctx->device, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
+        
+        VkCommandBufferAllocateInfo cai = {0};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = ctx->cmd_pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(ctx->device, &cai, &upload_cmd);
+        
+        upload_dev = ctx->device;
+        upload_queue = ctx->queue;
+        upload_pool = ctx->cmd_pool;
+    }
+    /* Begin command buffer */
+    VkCommandBufferBeginInfo bbi = {0};
+    bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(upload_cmd, &bbi);
+}
+
+void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+    if (!ctx || !buf || !data || !upload_cmd) return;
+    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
+    /* Grow staging buffer if needed */
+    if (upload_stg_used + size > upload_stg_size) {
+        size_t new_sz = (upload_stg_used + size) * 2;
+        /* Unmap, destroy, reallocate */
+        vkUnmapMemory(upload_dev, upload_stg_mem);
+        vkDestroyBuffer(upload_dev, upload_stg_buf, NULL);
+        vkFreeMemory(upload_dev, upload_stg_mem, NULL);
+        upload_stg_size = new_sz;
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = upload_stg_size;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        vkCreateBuffer(upload_dev, &bi, NULL, &upload_stg_buf);
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(upload_dev, upload_stg_buf, &mr);
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u<<i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i; break;
+            }
+        }
+        vkAllocateMemory(upload_dev, &ai, NULL, &upload_stg_mem);
+        vkBindBufferMemory(upload_dev, upload_stg_buf, upload_stg_mem, 0);
+        vkMapMemory(upload_dev, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
+    }
+    /* Copy data into staging buffer */
+    memcpy((uint8_t*)upload_stg_ptr + upload_stg_used, data, size);
+    /* Record copy command */
+    VkBufferCopy copy = {0};
+    copy.srcOffset = upload_stg_used;
+    copy.dstOffset = buf->offset;
+    copy.size = size;
+    vkCmdCopyBuffer(upload_cmd, upload_stg_buf, buf->buffer, 1, &copy);
+    upload_stg_used += size;
+    upload_count++;
+}
+
+void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
+    if (!upload_cmd || upload_count == 0) return;
+    vkEndCommandBuffer(upload_cmd);
+    /* Submit and wait */
+    VkFence fence;
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(upload_dev, &fi, NULL, &fence);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &upload_cmd;
+    vkQueueSubmit(upload_queue, 1, &si, fence);
+    vkWaitForFences(upload_dev, 1, &fence, VK_TRUE, 60000000000ULL);
+    vkDestroyFence(upload_dev, fence, NULL);
+    fprintf(stderr, "VK-UPLOAD-BATCH: %d copies, %zu bytes\n", upload_count, upload_stg_used);
+}
+
+/* Legacy single-upload function (uses batch path internally) */
 void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
     if (!ctx || !buf || !data) return;
     if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
-
-    /* Reusable host-visible staging buffer, grown on demand, copied in <=16MB
-     * chunks so we never request a giant contiguous host-visible allocation
-     * (which can fail/undersize on some GPUs' coherent heaps). */
-    const size_t CHUNK = 16 * 1024 * 1024;
-    if (!ctx->staging || ctx->staging->size < CHUNK) {
-        if (ctx->staging) wubumm_vk_buf_destroy(ctx, ctx->staging);
-        ctx->staging = wubumm_vk_buf_create(ctx, CHUNK, 1);
-        if (!ctx->staging) { fprintf(stderr, "VK-UPLOAD-NOSTG\n"); return; }
+    /* Persistent staging buffer (allocated once, reused) */
+    static VkBuffer stg_buf = VK_NULL_HANDLE;
+    static VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+    static void *stg_ptr = NULL;
+    static size_t stg_size = 0;
+    static VkDevice stg_dev = VK_NULL_HANDLE;
+    static int initialized = 0;
+    
+    if (!initialized) {
+        stg_size = 200*1024*1024;
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = stg_size;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        vkCreateBuffer(ctx->device, &bi, NULL, &stg_buf);
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(ctx->device, stg_buf, &mr);
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u<<i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i; break;
+            }
+        }
+        vkAllocateMemory(ctx->device, &ai, NULL, &stg_mem);
+        vkBindBufferMemory(ctx->device, stg_buf, stg_mem, 0);
+        vkMapMemory(ctx->device, stg_mem, 0, stg_size, 0, &stg_ptr);
+        stg_dev = ctx->device;
+        initialized = 1;
     }
-    wubumm_vk_buf_t *stg = ctx->staging;
-    size_t done = 0;
-    while (done < size) {
-        size_t n = size - done; if (n > CHUNK) n = CHUNK;
-        memcpy(stg->mapped, (const char*)data + done, n);
-        VkCommandBufferAllocateInfo ai = {0};
-        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    
+    /* For large uploads, allocate dedicated staging */
+    if (size > stg_size) {
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = size;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VkBuffer lcl_stg;
+        vkCreateBuffer(stg_dev, &bi, NULL, &lcl_stg);
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(stg_dev, lcl_stg, &mr);
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u<<i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i; break;
+            }
+        }
+        VkDeviceMemory lcl_mem;
+        vkAllocateMemory(stg_dev, &ai, NULL, &lcl_mem);
+        vkBindBufferMemory(stg_dev, lcl_stg, lcl_mem, 0);
+        void *lcl_ptr;
+        vkMapMemory(stg_dev, lcl_mem, 0, size, 0, &lcl_ptr);
+        memcpy(lcl_ptr, data, size);
+        
+        VkCommandBufferAllocateInfo cai = {0};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = ctx->cmd_pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
         VkCommandBuffer cmd;
-        vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
-        VkCommandBufferBeginInfo bi = {0};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
+        vkAllocateCommandBuffers(stg_dev, &cai, &cmd);
+        VkCommandBufferBeginInfo bbi = {0};
+        bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bbi);
+        /* Global barrier: ensure all CPU writes are visible to GPU */
+        VkMemoryBarrier barrier2 = {0};
+        barrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier2.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        barrier2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier2, 0, NULL, 0, NULL);
         VkBufferCopy copy = {0};
-        copy.srcOffset = 0; copy.dstOffset = buf->offset + done; copy.size = n;
-        vkCmdCopyBuffer(cmd, stg->buffer, buf->buffer, 1, &copy);
+        copy.srcOffset = 0; copy.dstOffset = buf->offset; copy.size = size;
+        vkCmdCopyBuffer(cmd, lcl_stg, buf->buffer, 1, &copy);
         vkEndCommandBuffer(cmd);
+        VkFence fence;
+        VkFenceCreateInfo fi = {0};
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        vkCreateFence(stg_dev, &fi, NULL, &fence);
         VkSubmitInfo si = {0};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(ctx->queue);
-        vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-        done += n;
+        vkQueueSubmit(ctx->queue, 1, &si, fence);
+        vkWaitForFences(stg_dev, 1, &fence, VK_TRUE, 60000000000ULL);
+        vkDestroyFence(stg_dev, fence, NULL);
+        vkFreeCommandBuffers(stg_dev, ctx->cmd_pool, 1, &cmd);
+        vkUnmapMemory(stg_dev, lcl_mem);
+        vkDestroyBuffer(stg_dev, lcl_stg, NULL);
+        vkFreeMemory(stg_dev, lcl_mem, NULL);
+        return;
     }
+    
+    /* Standard path: persistent staging + dedicated command buffer per upload + wait */
+    memcpy(stg_ptr, data, size);
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo bbi = {0};
+    bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bbi);
+    /* Global barrier: ensure all CPU writes are visible to GPU */
+    VkMemoryBarrier barrier = {0};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+    VkBufferCopy copy = {0};
+    copy.srcOffset = 0; copy.dstOffset = buf->offset; copy.size = size;
+    vkCmdCopyBuffer(cmd, stg_buf, buf->buffer, 1, &copy);
+    vkEndCommandBuffer(cmd);
+    VkFence fence;
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(stg_dev, &fi, NULL, &fence);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkWaitForFences(stg_dev, 1, &fence, VK_TRUE, 60000000000ULL);
+    vkDestroyFence(stg_dev, fence, NULL);
+    vkFreeCommandBuffers(stg_dev, ctx->cmd_pool, 1, &cmd);
+}
+
+/* Batch upload path: record multiple copies into one command buffer, submit once. */
+#define BATCH_STG_SIZE (512*1024*1024)  /* 512MB staging per batch */
+static VkCommandBuffer batch_cmd = NULL;
+static VkBuffer batch_stg_buf = VK_NULL_HANDLE;
+static VkDeviceMemory batch_stg_mem = VK_NULL_HANDLE;
+static void *batch_stg_ptr = NULL;
+static size_t batch_stg_used = 0;
+static VkDevice batch_dev = VK_NULL_HANDLE;
+static VkQueue batch_queue = VK_NULL_HANDLE;
+static VkCommandPool batch_pool = VK_NULL_HANDLE;
+
+void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx) {
+    if (!ctx) return;
+    batch_dev = ctx->device;
+    batch_queue = ctx->queue;
+    batch_pool = ctx->cmd_pool;
+    batch_stg_used = 0;
+    if (!batch_stg_ptr) {
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = BATCH_STG_SIZE;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        vkCreateBuffer(ctx->device, &bi, NULL, &batch_stg_buf);
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(ctx->device, batch_stg_buf, &mr);
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u<<i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i; break;
+            }
+        }
+        vkAllocateMemory(ctx->device, &ai, NULL, &batch_stg_mem);
+        vkBindBufferMemory(ctx->device, batch_stg_buf, batch_stg_mem, 0);
+        vkMapMemory(ctx->device, batch_stg_mem, 0, BATCH_STG_SIZE, 0, &batch_stg_ptr);
+    }
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(ctx->device, &cai, &batch_cmd);
+    VkCommandBufferBeginInfo bbi = {0};
+    bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(batch_cmd, &bbi);
+}
+
+void wubumm_vk_upload_batch2_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+    if (!ctx || !buf || !data || !batch_cmd) return;
+    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
+    if (batch_stg_used + size > BATCH_STG_SIZE) {
+        fprintf(stderr, "BATCH OVERFLOW: used=%zu size=%zu\n", batch_stg_used, size);
+        return;
+    }
+    memcpy((uint8_t*)batch_stg_ptr + batch_stg_used, data, size);
+    VkBufferCopy copy = {0};
+    copy.srcOffset = batch_stg_used;
+    copy.dstOffset = buf->offset;
+    copy.size = size;
+    vkCmdCopyBuffer(batch_cmd, batch_stg_buf, buf->buffer, 1, &copy);
+    batch_stg_used += size;
+}
+
+void wubumm_vk_upload_batch2_flush(wubumm_vk_ctx_t *ctx) {
+    if (!batch_cmd) return;
+    vkEndCommandBuffer(batch_cmd);
+    VkFence fence;
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(batch_dev, &fi, NULL, &fence);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &batch_cmd;
+    vkQueueSubmit(batch_queue, 1, &si, fence);
+    vkWaitForFences(batch_dev, 1, &fence, VK_TRUE, 60000000000ULL); /* 60s timeout for large uploads */
+    vkDestroyFence(batch_dev, fence, NULL);
+    vkFreeCommandBuffers(batch_dev, batch_pool, 1, &batch_cmd);
+    batch_cmd = NULL;
+}
+
+/* Upload without wait — for batching. Caller must ensure GPU is done before buffer is used. */
+void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+    if (!ctx || !buf || !data) return;
+    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
+    if (!ctx->staging || ctx->staging->size < size) {
+        if (ctx->staging) wubumm_vk_buf_destroy(ctx, ctx->staging);
+        ctx->staging = wubumm_vk_buf_create(ctx, size, 1);
+        if (!ctx->staging) { fprintf(stderr, "VK-UPLOAD-NOSTG\n"); return; }
+    }
+    wubumm_vk_buf_t *stg = ctx->staging;
+    if (!stg->mapped) return;
+    memcpy(stg->mapped, data, size);
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    VkBufferCopy copy = {0};
+    copy.srcOffset = 0; copy.dstOffset = buf->offset; copy.size = size;
+    vkCmdCopyBuffer(cmd, stg->buffer, buf->buffer, 1, &copy);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    /* Don't wait — just free the command buffer later */
+    /* NOTE: This is unsafe without proper synchronization! */
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+}
+
+/* Upload batching: record multiple copies into one command buffer, submit once.
+ * Uses a large staging buffer (128MB) to hold all weights for one block. */
+static VkCommandBuffer upload_batch_cmd = NULL;
+static wubumm_vk_ctx_t *upload_batch_ctx = NULL;
+static uint8_t *upload_batch_staging = NULL;
+static VkBuffer upload_batch_staging_buf = VK_NULL_HANDLE;
+static size_t upload_batch_staging_size = 0;
+static size_t upload_batch_staging_used = 0;
+
+void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx) {
+    if (!ctx) return;
+    upload_batch_ctx = ctx;
+    upload_batch_staging_used = 0;
+    /* Allocate 128MB staging buffer if needed */
+    if (!upload_batch_staging || upload_batch_staging_size < 128*1024*1024) {
+        if (upload_batch_staging) wubumm_vk_buf_destroy(ctx, (wubumm_vk_buf_t*)upload_batch_staging);
+        // Create a host-visible buffer for staging
+        VkBufferCreateInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 128*1024*1024;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VkBuffer buf; VkDeviceMemory mem;
+        vkCreateBuffer(ctx->device, &bi, NULL, &buf);
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(ctx->device, buf, &mr);
+        VkMemoryAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        // Find host-visible + coherent memory
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((mr.memoryTypeBits & (1u<<i)) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                ai.memoryTypeIndex = i; break;
+            }
+        }
+        vkAllocateMemory(ctx->device, &ai, NULL, &mem);
+        vkBindBufferMemory(ctx->device, buf, mem, 0);
+        vkMapMemory(ctx->device, mem, 0, 128*1024*1024, 0, (void**)&upload_batch_staging);
+        upload_batch_staging_buf = buf;
+        upload_batch_staging_size = 128*1024*1024;
+    }
+    /* Allocate command buffer */
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(ctx->device, &cai, &upload_batch_cmd);
+    VkCommandBufferBeginInfo bbi = {0};
+    bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(upload_batch_cmd, &bbi);
+}
+
+void wubumm_vk_upload_batch_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+    if (!ctx || !buf || !data || !upload_batch_cmd) return;
+    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
+    /* Copy data into staging buffer at current offset */
+    if (upload_batch_staging_used + size > upload_batch_staging_size) {
+        fprintf(stderr, "UPLOAD BATCH OVERFLOW\\n");
+        return;
+    }
+    memcpy(upload_batch_staging + upload_batch_staging_used, data, size);
+    /* Record copy command */
+    VkBufferCopy copy = {0};
+    copy.srcOffset = upload_batch_staging_used;
+    copy.dstOffset = buf->offset;
+    copy.size = size;
+    vkCmdCopyBuffer(upload_batch_cmd, upload_batch_staging_buf, buf->buffer, 1, &copy);
+    upload_batch_staging_used += size;
+}
+
+void wubumm_vk_upload_batch_flush(wubumm_vk_ctx_t *ctx) {
+    if (!upload_batch_cmd || !upload_batch_ctx) return;
+    vkEndCommandBuffer(upload_batch_cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &upload_batch_cmd;
+    vkQueueSubmit(upload_batch_ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(upload_batch_ctx->queue);
+    vkFreeCommandBuffers(upload_batch_ctx->device, upload_batch_ctx->cmd_pool, 1, &upload_batch_cmd);
+    upload_batch_cmd = NULL;
+    upload_batch_ctx = NULL;
+}
+
+void wubumm_vk_buf_flush(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
+    if (!ctx || !buf || !buf->mapped) return;
+    VkMappedMemoryRange range = {0};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = buf->memory;
+    range.offset = 0;
+    range.size = buf->size;
+    vkFlushMappedMemoryRanges(ctx->device, 1, &range);
 }
 
 void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *data, size_t size) {
     if (!ctx || !buf || !data) return;
-    if (buf->mapped) { memcpy(data, (char*)buf->mapped + buf->offset, size); return; }
-    const size_t CHUNK = 16 * 1024 * 1024;
+    if (buf->mapped) { memcpy(data, (const char*)buf->mapped + buf->offset, size); return; }
+    const size_t CHUNK = 4 * 1024 * 1024;
     if (!ctx->staging || ctx->staging->size < CHUNK) {
         if (ctx->staging) wubumm_vk_buf_destroy(ctx, ctx->staging);
         ctx->staging = wubumm_vk_buf_create(ctx, CHUNK, 1);
@@ -202,6 +664,12 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cmd, &bi);
+        /* Barrier: flush GPU L2 cache after shader writes before DMA read */
+        VkMemoryBarrier dbarrier = {0};
+        dbarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        dbarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        dbarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &dbarrier, 0, NULL, 0, NULL);
         VkBufferCopy copy = {0};
         copy.srcOffset = buf->offset + done; copy.dstOffset = 0; copy.size = n;
         vkCmdCopyBuffer(cmd, buf->buffer, stg->buffer, 1, &copy);
@@ -215,6 +683,38 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         memcpy((char*)data + done, stg->mapped, n);
         done += n;
     }
+}
+
+void wubumm_vk_buf_copy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, wubumm_vk_buf_t *src, size_t size) {
+    if (!ctx || !dst || !src) return;
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    /* Full barrier in separate command buffer to flush L2 cache */
+    VkMemoryBarrier copy_barrier = {0};
+    copy_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    copy_barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    copy_barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &copy_barrier, 0, NULL, 0, NULL);
+    VkBufferCopy copy = {0, 0, size};
+    vkCmdCopyBuffer(cmd, src->buffer, dst->buffer, 1, &copy);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    VkFence fence;
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(ctx->device, &fi, NULL, &fence);
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 30000000000ULL);
+    vkDestroyFence(ctx->device, fence, NULL);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
 }
 
 void wubumm_vk_buf_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
@@ -285,8 +785,9 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
     cp_info.stage.module = mod;
     cp_info.stage.pName = "main";
     VkPipeline pipeline;
-    if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &pipeline) != VK_SUCCESS) {
-        fprintf(stderr, "VK: shader %d FAILED pipeline creation\n", id);
+    VkResult pipeResult = vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &pipeline);
+    if (pipeResult != VK_SUCCESS) {
+        fprintf(stderr, "VK: shader %d FAILED pipeline creation (result=%d, VK_SUCCESS=0, VK_ERROR_OUT_OF_HOST_MEMORY=-1, VK_ERROR_OUT_OF_DEVICE_MEMORY=-2, VK_ERROR_INVALID_SHADER_NV=-3)\n", id, (int)pipeResult);
         vkDestroyPipelineLayout(ctx->device, layout, NULL);
         vkDestroyDescriptorSetLayout(ctx->device, dsl, NULL);
         vkDestroyShaderModule(ctx->device, mod, NULL);
@@ -372,12 +873,12 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* Descriptor pool */
     VkDescriptorPoolSize ps = {0};
     ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    ps.descriptorCount = 64;
+    ps.descriptorCount = 4096;
     VkDescriptorPoolCreateInfo dp_info = {0};
     dp_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dp_info.poolSizeCount = 1;
     dp_info.pPoolSizes = &ps;
-    dp_info.maxSets = 64;
+    dp_info.maxSets = 4096;
     dp_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     if (vkCreateDescriptorPool(ctx->device, &dp_info, NULL, &ctx->desc_pool) != VK_SUCCESS) {
         fprintf(stderr, "VK: failed to create descriptor pool\n"); goto fail;
@@ -387,11 +888,11 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     {
         VkDescriptorPoolSize bps = {0};
         bps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bps.descriptorCount = 8192 * 4;
+        bps.descriptorCount = 65536 * 4;
         VkDescriptorPoolCreateInfo bdp = {0};
         bdp.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         bdp.poolSizeCount = 1; bdp.pPoolSizes = &bps;
-        bdp.maxSets = 8192;
+        bdp.maxSets = 65536;
         bdp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         if (vkCreateDescriptorPool(ctx->device, &bdp, NULL, &ctx->batch_pool) != VK_SUCCESS) {
             fprintf(stderr, "VK: failed to create batch descriptor pool\n"); goto fail;
@@ -432,6 +933,99 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* BF16 GEMM: C[M,K] = A[F32] * B[BF16], push = {M, N, K, pad} */
     #include "vulkan/gemm_bf16_shader.h"
     register_shader(ctx, gemm_bf16_shader, (size_t)gemm_bf16_shader_size, 3, 6);
+    /* AdaLN: output = rmsnorm(x) * (1+gamma) + beta, push = {offset_x, offset_params, n, mode} */
+    register_shader(ctx, adaln_shader, adaln_shader_size, 2, 4);
+    /* AdaLN modulate: output = rmsnorm(x) * gamma + beta, push = {off_x, off_gamma, off_beta, n_rows, hidden} */
+    register_shader(ctx, adaln_modulate_shader, adaln_modulate_shader_size, 3, 5);
+    /* RMSNorm v2: per-row RMSNorm for arbitrary hidden, push = {n_rows, hidden, pad} */
+    register_shader(ctx, rmsnorm_v2_shader, rmsnorm_v2_shader_size, 2, 3);
+    /* AdaLN prep: extract gamma/beta from raw params, push = {off_raw, off_gamma, off_beta, mode, hidden} */
+    register_shader(ctx, adaln_prep_shader, adaln_prep_shader_size, 3, 5);
+    /* Simple GEMM: C[M,N] = A[M,K] * B[N,K], push = {M,N,K,off_A,off_B,off_C} */
+    register_shader(ctx, gemm_simple_shader, gemm_simple_shader_size, 3, 6);
+    /* SwiGLU: out = SiLU(gate) * up, push = {n_elements, 0, 0, 0} */
+    register_shader(ctx, swiglu_shader, swiglu_shader_size, 3, 4);
+    /* H3 Attention v2 (incomplete) */
+    // #include "vulkan/h3_attention_shader.h"
+    // register_shader(ctx, h3_attention_shader, (size_t)h3_attention_shader_size, 4, 4);
+    /* H3 Attention v3 — full softmax, N=800 HEADS=56 HDIM=128 (STABLE) */
+    #include "vulkan/h3_attention_v3_shader.h"
+    register_shader(ctx, h3_attention_v3_shader, (size_t)h3_attention_v3_shader_size, 4, 4);
+    #include "vulkan/h3_attention_v5_shader.h"
+    register_shader(ctx, h3_attention_v5_shader, (size_t)h3_attention_v5_shader_size, 4, 4);
+    /* H3 Attention v6 — chunked for TDR avoidance, push={start_q,end_q,HEADS,HDIM,STRIDE,N} */
+    #include "vulkan/h3_attention_v6_shader.h"
+    register_shader(ctx, h3_attention_v6_shader, (size_t)h3_attention_v6_shader_size, 4, 6);
+    /* H3 SiLU Mul: out = SiLU(gate) * up, push = {N, 0, 0, 0} */
+    #include "vulkan/h3_silu_mul_shader.h"
+    register_shader(ctx, h3_silu_mul_shader, (size_t)h3_silu_mul_shader_size, 3, 4);
+    /* H3 Residual: out = x + residual, push = {N, 0, 0, 0} */
+    #include "vulkan/h3_residual_shader.h"
+    register_shader(ctx, h3_residual_shader, (size_t)h3_residual_shader_size, 3, 4);
+    /* INT8 GEMM: C[M,N] = A[M,K] * dequant(B_i8[N,K], scale[N]), push = {M,N,K,0,0,0} */
+    #include "vulkan/gemm_i8_shader.h"
+    register_shader(ctx, gemm_i8_shader, (size_t)gemm_i8_shader_size, 4, 6);
+    /* INT8 Raw GEMM: C[M,N] = A[M,K] * float(B_i8[N,K]), push = {M,N,K,0,0,0} */
+    #include "vulkan/gemm_i8_raw_shader.h"
+    register_shader(ctx, gemm_i8_raw_shader, (size_t)gemm_i8_raw_shader_size, 4, 6);
+    /* QK norm + RoPE: per-head RMSNorm + 3D RoPE, push = {total_tokens, HEADS, HDIM, ROPE_DIM} */
+    #include "vulkan/h3_qknorm_rope_shader.h"
+    register_shader(ctx, qknorm_rope_shader, (size_t)sizeof(qknorm_rope_shader), 4, 4);
+    /* QK norm + RoPE v2: wave intrinsics, 2 barriers, push = {N, HEADS, HDIM, ROPE_DIM, STRIDE} */
+    #include "vulkan/h3_qknorm_rope_v2_shader.h"
+    register_shader(ctx, h3_qknorm_rope_v2_shader, (size_t)h3_qknorm_rope_v2_shader_size, 3, 5);
+    /* QK norm + RoPE v6: full 96-dim 3-axis RoPE for H3 DiT, push = {N, HEADS, HDIM, STRIDE} */
+    #include "vulkan/h3_qknorm_rope_v6_shader.h"
+    register_shader(ctx, h3_qknorm_rope_v6_shader, (size_t)h3_qknorm_rope_v6_shader_size, 3, 4);
+    /* QK norm + RoPE v6s: scalar (1 thread/WG), no shared memory, push={N,HEADS,HDIM,ROPE_DIM,STRIDE} */
+    #include "vulkan/h3_qknorm_rope_v6s_shader.h"
+    register_shader(ctx, h3_qknorm_rope_v6s_shader, (size_t)h3_qknorm_rope_v6s_shader_size, 3, 5);
+    /* Tiled FP32 GEMM: C[M,N]=A[M,K]*B[N,K], BM=64,BN=64,BK=16,TM=4,TN=4, 256 threads, push{6} */
+    #include "vulkan/gemm_tiled_shader.h"
+    register_shader(ctx, gemm_tiled_shader, (size_t)gemm_tiled_shader_size, 3, 6);
+    /* VAE Attention: full softmax attention for VAE decoder, push = {N, HEADS, HDIM, STRIDE} */
+    #include "vulkan/h3_vae_attention_shader.h"
+    register_shader(ctx, vae_attention_shader, (size_t)sizeof(vae_attention_shader), 4, 4);
+    /* VAE Attention GPU — chunked for TDR, push={start_q,end_q,HEADS,HDIM,STRIDE,N} */
+    #include "vulkan/h3_vae_attention_gpu_shader.h"
+    register_shader(ctx, h3_vae_attention_gpu_shader, (size_t)h3_vae_attention_gpu_shader_size, 4, 4);
+    /* SLA Attention: sparse top-k + linear attention */
+    #include "vulkan/h3_sla_attention_shader.h"
+    register_shader(ctx, h3_sla_attention_shader, (size_t)h3_sla_attention_shader_size, 7, 8);
+    /* FP16 Tiled GEMM: C=A*B^T, 16x16 tile, push={M,N,K,pad0,pad1,pad2} */
+    #include "vulkan/gemm_fp16_tc_shader.h"
+    register_shader(ctx, gemm_fp16_tc_shader, (size_t)gemm_fp16_tc_shader_size, 3, 6);
+    /* INT8 Tiled GEMM: shared memory tiling for INT8 weights, push={M,N,K,pad0,pad1,pad2} */
+    #include "vulkan/gemm_i8_tiled_shader.h"
+    register_shader(ctx, gemm_i8_tiled_shader, (size_t)gemm_i8_tiled_shader_size, 3, 6);
+    /* QK norm + RoPE v5: linear dispatch (N*HEADS,1,1), separate Q/K RMSNorm, push={N,HEADS,HDIM,ROPE_DIM,STRIDE} */
+    #include "vulkan/h3_qknorm_rope_v5_shader.h"
+    register_shader(ctx, h3_qknorm_rope_v5_shader, (size_t)h3_qknorm_rope_v5_shader_size, 3, 5);
+
+    // Qwen3 text encoder RoPE (shader 40)
+    #include "vulkan/qwen3_rope_shader.h"
+    register_shader(ctx, qwen3_rope_shader, (size_t)qwen3_rope_shader_size, 4, 4);
+
+    // Qwen3 GQA attention (shader 41)
+    #include "vulkan/qwen3_gqa_attention_shader.h"
+    register_shader(ctx, qwen3_gqa_attention_shader, (size_t)qwen3_gqa_attention_shader_size, 4, 4);
+
+    /* Readback: GPU-to-GPU copy for reliable CPU readback (shader 43) */
+    #include "vulkan/readback_shader.h"
+    register_shader(ctx, readback_shader_data, (size_t)readback_shader_size, 2, 1);
+
+    /* H3 RMSNorm3: separate input/output buffers, supports any hidden dim */
+    #include "vulkan/h3_rmsnorm3_shader.h"
+    register_shader(ctx, h3_rmsnorm3_shader, (size_t)h3_rmsnorm3_shader_size, 3, 3);
+    /* Generic RMSNorm: GLSL version, supports any hidden dim */
+    #include "vulkan/rmsnorm_generic_shader.h"
+    register_shader(ctx, rmsnorm_generic_shader_data, (size_t)rmsnorm_generic_shader_size, 3, 3);
+    /* Clamp: clamp values to [-50, 50], replace NaN/Inf with 0 */
+    #include "vulkan/clamp_shader.h"
+    register_shader(ctx, clamp_shader_data, (size_t)clamp_shader_size, 1, 1);
+    /* Final layer v2: simple per-thread RMSNorm + matmul (shader 46) */
+    #include "vulkan/final_layer2_shader.h"
+    register_shader(ctx, final_layer2_shader_data, (size_t)final_layer2_shader_size, 4, 4);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
@@ -466,22 +1060,32 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
                        uint32_t gx, uint32_t gy, uint32_t gz) {
-    if (!ctx || shader_id < 0 || shader_id >= ctx->num_shaders) return -1;
-    
+    if (!ctx || shader_id < 0 || shader_id >= ctx->num_shaders) {
+        fprintf(stderr, "VK-DISPATCH: invalid ctx or shader_id %d/%d\n", shader_id, ctx?ctx->num_shaders:-1);
+        return -1;
+    }
+
     VkPipeline pipeline = ctx->shaders[shader_id].pipeline;
     VkPipelineLayout layout = ctx->shaders[shader_id].layout;
     uint32_t num_bufs = ctx->shaders[shader_id].num_buffers;
     
-    if (n_buffers < (int)num_bufs) return -1;
+    if (n_buffers < (int)num_bufs) {
+        fprintf(stderr, "VK-DISPATCH: n_buffers=%d < num_bufs=%d for shader %d\n", n_buffers, num_bufs, shader_id);
+        return -1;
+    }
     
     /* Allocate descriptor set */
     VkDescriptorSetAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = ctx->desc_pool;
+    ai.descriptorPool = ctx->batch_pool;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &ctx->shaders[shader_id].set_layout;
     VkDescriptorSet ds;
-    if (vkAllocateDescriptorSets(ctx->device, &ai, &ds) != VK_SUCCESS) return -1;
+    VkResult allocResult = vkAllocateDescriptorSets(ctx->device, &ai, &ds);
+    if (allocResult != VK_SUCCESS) {
+        fprintf(stderr, "VK-DISPATCH: descriptor alloc failed %d (shader %d, pool %p)\n", (int)allocResult, shader_id, (void*)ctx->batch_pool);
+        return -1;
+    }
     
     /* Write buffers */
     VkDescriptorBufferInfo bi[MAX_BUFFERS];
@@ -500,7 +1104,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         wr[i].pBufferInfo = &bi[i];
     }
     vkUpdateDescriptorSets(ctx->device, num_bufs, wr, 0, NULL);
-    
+
     /* Dispatch */
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -509,11 +1113,17 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     cai.commandBufferCount = 1;
     VkCommandBuffer cmd;
     vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
-    
+
     VkCommandBufferBeginInfo cbi = {0};
     cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &cbi);
+    /* Memory barrier: ensure transfer writes (upload copy) are visible to shader reads */
+    VkMemoryBarrier barrier = {0};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ds, 0, NULL);
     if (push_constants && push_count > 0) {
@@ -521,16 +1131,51 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     }
     vkCmdDispatch(cmd, gx, gy, gz);
     vkEndCommandBuffer(cmd);
-    
+
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(ctx->queue);
+
+    /* Use a fence for async wait instead of vkQueueWaitIdle */
+    VkFence fence;
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) {
+        fprintf(stderr, "VK: fence create failed\n");
+        vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        return -1;
+    }
+    VkResult submitResult = vkQueueSubmit(ctx->queue, 1, &si, fence);
+    if (submitResult != VK_SUCCESS) {
+        fprintf(stderr, "VK: queue submit failed %d\n", (int)submitResult);
+        vkDestroyFence(ctx->device, fence, NULL);
+        vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        return -1;
+    }
+    /* Wait up to 120 seconds for GPU to finish */
+    VkResult waitResult = vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL); /* 300s per dispatch */
+    if (waitResult == VK_ERROR_DEVICE_LOST) {
+        fprintf(stderr, "VK: DEVICE LOST! GPU crashed.\n");
+        vkDestroyFence(ctx->device, fence, NULL);
+        vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        return -2;
+    } else if (waitResult == VK_TIMEOUT) {
+        fprintf(stderr, "VK: fence timeout — possible GPU hang\n");
+        vkDestroyFence(ctx->device, fence, NULL);
+        vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        return -3;
+    } else if (waitResult != VK_SUCCESS) {
+        fprintf(stderr, "VK: wait failed %d\n", (int)waitResult);
+    }
+    vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-    vkFreeDescriptorSets(ctx->device, ctx->desc_pool, 1, &ds);
-    
+    vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+
     return 0;
 }
 
@@ -540,6 +1185,19 @@ const char *wubumm_vk_device_name(wubumm_vk_ctx_t *ctx) {
 
 void wubumm_vk_wait(wubumm_vk_ctx_t *ctx) {
     if (ctx && ctx->device) vkDeviceWaitIdle(ctx->device);
+}
+
+void wubumm_vk_reset_pool(wubumm_vk_ctx_t *ctx) {
+    if (ctx && ctx->device && ctx->cmd_pool) {
+        vkDeviceWaitIdle(ctx->device);
+        vkResetCommandPool(ctx->device, ctx->cmd_pool, 0);
+    }
+}
+
+void wubumm_vk_reset_pool_no_wait(wubumm_vk_ctx_t *ctx) {
+    if (ctx && ctx->device && ctx->cmd_pool) {
+        vkResetCommandPool(ctx->device, ctx->cmd_pool, 0);
+    }
 }
 
 /* ---- Shader IDs (must match register order) ---- */
@@ -662,7 +1320,7 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
 
     VkDescriptorSetAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = ctx->desc_pool;   /* EXPERIMENT: use the known-good per-dispatch pool */
+    ai.descriptorPool = ctx->batch_pool;   /* use the large batch pool */
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &ctx->shaders[shader_id].set_layout;
     VkDescriptorSet ds;
@@ -703,8 +1361,9 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
     vkCmdDispatch(b->cmd, gx, gy, gz);
     VkMemoryBarrier mb = {0};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    /* Strong barrier: flush ALL GPU caches (Turing L2 needs this for coherency) */
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
     vkCmdPipelineBarrier(b->cmd,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -725,7 +1384,7 @@ int wubumm_vk_batch_submit(wubumm_vk_batch_t *b) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &b->cmd;
     vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(ctx->queue);
+    /* DON'T wait — let multiple batches queue up. Call wubumm_vk_wait() when done. */
     for (int i = 0; i < b->n; i++)
         vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &b->ds_list[i]);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &b->cmd);

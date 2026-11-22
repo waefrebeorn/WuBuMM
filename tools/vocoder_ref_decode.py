@@ -12,7 +12,7 @@ Dumps the decoded audio so the C consumer (tools/vocoder_c_block.c) can cosine-c
 """
 import numpy as np, os, math
 
-WD = "D:/WuBuMM_build/vocoder_weights"
+WD = os.environ.get("VOCODER_WEIGHTS", "E:/WuBuMM/build/vocoder_weights")
 OUT = "build/vocoderref"
 os.makedirs(OUT, exist_ok=True)
 

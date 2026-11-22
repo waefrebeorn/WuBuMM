@@ -47,7 +47,18 @@ int main(int argc, char **argv) {
         for (long i=0;i<L*COND;i++) cond[i]=((float)(rand()%2000-1000))/1000.0f;
     }
 
-    wubumm_flowmodel_forward(m, latent, cond, 0.5f);  /* timestep 0.5 */
+    /* The shared files are written by Python as [L,IC]/[L,COND] row-major, but
+     * wubumm_flowmodel_forward expects channel-major [IC,L]/[COND,L]. Transpose
+     * before the engine call — the old code fed the transpose straight in,
+     * corrupting every latent row while leaving the time token intact. */
+    float *lat_cm = latent, *cond_cm = cond;
+    if (argc > 5) {
+        lat_cm = malloc(L*IC*sizeof(float));
+        cond_cm = malloc(L*COND*sizeof(float));
+        for (long t=0;t<L;t++) for (long c=0;c<IC;c++) lat_cm[c*L+t] = latent[t*IC+c];
+        for (long t=0;t<L;t++) for (long c=0;c<COND;c++) cond_cm[c*L+t] = cond[t*COND+c];
+    }
+    wubumm_flowmodel_forward(m, lat_cm, cond_cm, 0.5f);  /* timestep 0.5 */
 
     /* after forward, x holds [len,D] (post blocks, pre-postprocess). Dump it. */
     FILE *f = fopen(outp, "wb");

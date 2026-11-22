@@ -108,7 +108,10 @@ static void partial_rotary(float *qk, int len, int heads, int head_dim,
             for (p=0;p<pairs;p++){
                 double fr = pos*invf[p];
                 float cr=cosf((float)fr), sr=sinf((float)fr);
-                int i0=2*p, i1=2*p+1;
+                /* SPEC ref_pytorch._rotary: rotate (p, p+pairs) halves, not adjacent pairs.
+                 * Adjacent-pair form made every pos>0 token diverge; token 0 matched
+                 * only because its angle is zero. */
+                int i0=p, i1=pairs+p;
                 if (i1 >= head_dim) break;
                 float a=v[i0], b=v[i1];
                 v[i0]=a*cr - b*sr;

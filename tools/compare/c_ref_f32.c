@@ -77,9 +77,12 @@ int main(int argc,char**argv){
 
     /* step1-3: cat, preprocess_conv + residual */
     float *inp=malloc(concat*L*sizeof(float));
-    for(long c=0;c<IC;c++)for(long t=0;t<L;t++) inp[c*L+t]=latent[c*L+t];
+    /* Python writes latent/cond as [L,IC] / [L,COND] row-major; the model wants
+     * [channels, time] = latent.T / cond.T. The old c*L+t indexing transposed
+     * them, so every latent row entered the block wrong (time token unaffected). */
+    for(long c=0;c<IC;c++)for(long t=0;t<L;t++) inp[c*L+t]=latent[t*IC+c];
     for(long c=IC;c<2*IC;c++)for(long t=0;t<L;t++) inp[c*L+t]=0;
-    for(long c=0;c<COND;c++)for(long t=0;t<L;t++) inp[(2*IC+c)*L+t]=cond[c*L+t];
+    for(long c=0;c<COND;c++)for(long t=0;t<L;t++) inp[(2*IC+c)*L+t]=cond[t*COND+c];
     float *tmp=malloc(len*D*sizeof(float)); /* we use [L,concat] then proj_in */
     float *tmpc=malloc(L*concat*sizeof(float));
     for(long c=0;c<concat;c++)for(long t=0;t<L;t++){ double s=0;
@@ -107,6 +110,7 @@ int main(int argc,char**argv){
     /* prepend temb as token 0 */
     memmove(xh+D, xh, L*D*sizeof(float));
     memcpy(xh, temb, D*sizeof(float));
+    if (getenv("C_REF_DEBUG")) { FILE*f=fopen("build/cref_x0.bin","wb"); fwrite(xh,4,(size_t)len*D,f); fclose(f); }
 
     /* blocks */
     float *q=malloc(len*D*sizeof(float)),*k=malloc(len*D*sizeof(float)),*v=malloc(len*D*sizeof(float));
@@ -133,6 +137,9 @@ int main(int argc,char**argv){
         memcpy(res, xh, len*D*sizeof(float));
         /* ln1 */
         for(long t=0;t<len;t++) ln(xh+t*D, N1w, N1b, xn+t*D, D);
+        if (getenv("C_REF_DEBUG") && l==0) {
+            FILE*f=fopen("build/cref_ln1_0.bin","wb"); fwrite(xn,4,(size_t)len*D,f); fclose(f);
+        }
         /* QKV */
         gemm(xn, Wq, q, len, D, D);
         gemm(xn, Wk, k, len, D, D);
@@ -155,6 +162,9 @@ int main(int argc,char**argv){
                 for(int d=0;d<HD;d++){ double acc=0; for(long s=0;s<len;s++){ float*vv=v+s*D+h*HD; acc+=(double)sc[s]*(double)vv[d]; }
                     attn[t*D+h*HD+d]=(float)(acc*invs); } } }
         /* out proj */
+        if (getenv("C_REF_DEBUG") && l==0) {
+            FILE*f=fopen("build/cref_attn_0.bin","wb"); fwrite(attn,4,(size_t)len*D,f); fclose(f);
+        }
         gemm(attn, Wo, ao, len, D, D);
         for(long i=0;i<len*D;i++) xh[i]=res[i]+ao[i];
         /* ln2 + residual */

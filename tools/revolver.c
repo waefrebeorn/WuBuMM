@@ -34,6 +34,58 @@
 #include "wubumm_fused.h"
 #include "wubumm_flowmodel.h"
 #include "wubumm_revolver.h"
+#include <stdarg.h>
+
+/* The diagnostic primitives used below were lost when wubumm_revolver.{c,h}
+ * became the hive/buffer-lifecycle module. Reimplement them here so this
+ * self-diagnostic stays self-contained and the gate can fail loud. */
+static int wrev_checks = 0;
+static int wrev_failed = 0;
+
+static void wrev_begin(const char *title) { printf("  -- %s --\n", title); }
+
+static void wrev_info(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); printf("\n");
+}
+
+static void wrev_check(int ok, const char *msg) {
+    wrev_checks++;
+    printf("  %s: %s\n", ok ? "PASS" : "FAIL", msg);
+    if (!ok) wrev_failed++;
+}
+
+static int wrev_all_zero(const float *b, long n) {
+    if (!b || n <= 0) return 1;
+    for (long i = 0; i < n; i++) if (b[i] != 0.0f) return 0;
+    return 1;
+}
+
+static int wrev_autodetect(const char *name, const float *b, long n, float tol, const float *ref) {
+    if (!b || n <= 0) { printf("  !! %s: empty buffer\n", name); return 1; }
+    int bad = 0;
+    double lo = 1e300, hi = -1e300;
+    for (long i = 0; i < n; i++) {
+        float v = b[i];
+        if (!isfinite((double)v)) { bad = 1; break; }
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    if (bad) printf("  !! %s: NaN/Inf detected\n", name);
+    if (wrev_all_zero(b, n)) { printf("  !! %s: ALL ZERO (false-pass bug)\n", name); bad = 1; }
+    if (hi - lo < 1e-12) { printf("  !! %s: collapsed variance\n", name); bad = 1; }
+    if (ref) {
+        double md = 0;
+        for (long i = 0; i < n; i++) { double d = fabs((double)b[i] - (double)ref[i]); if (d > md) md = d; }
+        if (md > tol) { printf("  !! %s: maxdiff %.6g > tol %.6g\n", name, md, tol); bad = 1; }
+    }
+    return bad;
+}
+
+static int wrev_finish(void) {
+    printf("  REVOLVER: %d checks, %d failures -> %s\n", wrev_checks, wrev_failed,
+           wrev_failed ? "DIRTY" : "CLEAN");
+    return wrev_failed ? 1 : 0;
+}
 
 /* ---------------- naive scalar references (obviously correct) ---------------- */
 
