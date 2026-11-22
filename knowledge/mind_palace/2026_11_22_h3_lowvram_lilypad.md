@@ -330,6 +330,16 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   not visual-quality comparable to the 4-step ComfyUI clips. It IS a real
   end-to-end artifact from the native engine (DiT+VAE), not a stub.
 
+## Native 4-step variant (2026-11-22)
+- Ran the native Vulkan DiT with `num_steps=4` (shift=12 Euler, **no turbo LoRA
+  support in that tool**) → `build/h3_dit_native_4step.bin`, then the same VAE
+  (21.1 s, 0.586 s/block this run) → **`build/h3_native_engine_4step.mp4`**
+  448×256 / 24 fps / 28 frames / 1.1667 s.
+- PSNR between 1-step and 4-step clips: **13.34 dB average** — genuinely
+  different trajectories, not a quality claim. No audio in either.
+- Native prompt conditioning is still synthetic/placeholder; no
+  `text_embeds_cond.bin` was supplied. That is the next fidelity gap.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
