@@ -435,6 +435,20 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   performance is unacceptable — a proper `gemm_tiled.slang` fix is still the
   right speed path.
 
+## Vulkan QK norm / RoPE still divergent (2026-11-22)
+- Added q/k per-head norm weights to the Vulkan pipeline: `BlockWeights.norm_q`
+  / `norm_k` loaded from `blocks.N.attn.{q,k}_norm.weight` (BF16), a `gpu_qkw`
+  buffer, and spec-correct `h3_qknorm_rope_v4.slang` (binding 3 = qk_w) replacing
+  the v6s registration at shader index 32. Rebuilt the SPIR-V header with slangc.
+- Corrected the rotary layout to 96-dim half-split pairs `(d, d+48)` by building
+  a replicated `[N,192]` cos/sin buffer and pushing ROPE_DIM=96.
+- Result after a 1-block run: QKV still cos 1.0, but Q post-RoPE remains
+  **cos 0.5427, rms 2.103 vs 1.415**, and block0 output cos 0.199 / rms 186 vs 28.
+  So the QK-norm shader change did not take effect as intended — likely a
+  descriptor/binding or shader-index mismatch in this legacy tool. Do not claim
+  it fixed.
+- `H3_NBLOCKS` env added to the tool for fast 1-block DA runs (no 30-min wait).
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

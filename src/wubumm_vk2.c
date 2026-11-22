@@ -977,9 +977,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* QK norm + RoPE v6: full 96-dim 3-axis RoPE for H3 DiT, push = {N, HEADS, HDIM, STRIDE} */
     #include "vulkan/h3_qknorm_rope_v6_shader.h"
     register_shader(ctx, h3_qknorm_rope_v6_shader, (size_t)h3_qknorm_rope_v6_shader_size, 3, 4);
-    /* QK norm + RoPE v6s: scalar (1 thread/WG), no shared memory, push={N,HEADS,HDIM,ROPE_DIM,STRIDE} */
-    #include "vulkan/h3_qknorm_rope_v6s_shader.h"
-    register_shader(ctx, h3_qknorm_rope_v6s_shader, (size_t)h3_qknorm_rope_v6s_shader_size, 3, 5);
+    /* QK norm + RoPE v4 (spec-correct: includes q/k norm weights): 4 buffers {Q,K,cos_sin,qk_w}, push{6} */
+    #include "vulkan/h3_qknorm_rope_v4_shader.h"
+    register_shader(ctx, h3_qknorm_rope_v4_shader, (size_t)h3_qknorm_rope_v4_shader_size, 4, 6);
     /* Tiled FP32 GEMM: C[M,N]=A[M,K]*B[N,K], BM=64,BN=64,BK=16,TM=4,TN=4, 256 threads, push{6} */
     #include "vulkan/gemm_tiled_shader.h"
     register_shader(ctx, gemm_tiled_shader, (size_t)gemm_tiled_shader_size, 3, 6);

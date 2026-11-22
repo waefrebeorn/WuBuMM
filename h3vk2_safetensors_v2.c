@@ -103,6 +103,7 @@ typedef struct {
     float *qkv_scale, *out_scale, *fc1_scale, *fc2_scale;
     float *adaln_w, *adaln_b;
     float *norm1, *norm2;  /* RMSNorm weights */
+    float *norm_q, *norm_k; /* QK per-head-dim RMSNorm weights */
 } BlockWeights;
 
 static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
@@ -124,6 +125,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     bw->adaln_b = malloc(ADALN_SZ * sizeof(float));
     bw->norm1 = malloc(H * sizeof(float));
     bw->norm2 = malloc(H * sizeof(float));
+    bw->norm_q = malloc(HDIM * sizeof(float));
+    bw->norm_k = malloc(HDIM * sizeof(float));
 
     int8_t *tmp = malloc(3 * wq_bytes);
     float *sc = malloc(3 * IH * sizeof(float));
@@ -186,6 +189,12 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.norm2.weight", bi);
     if (wubumm_st_get_bf16_as_f32(st, name, bw->norm2, H) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
+    snprintf(name, 256, "blocks.%d.attn.q_norm.weight", bi);
+    if (wubumm_st_get_bf16_as_f32(st, name, bw->norm_q, HDIM) < 0)
+        fprintf(stderr, "WARN: failed to load %s\n", name);
+    snprintf(name, 256, "blocks.%d.attn.k_norm.weight", bi);
+    if (wubumm_st_get_bf16_as_f32(st, name, bw->norm_k, HDIM) < 0)
+        fprintf(stderr, "WARN: failed to load %s\n", name);
 
     free(tmp); free(sc);
     return 0;
@@ -197,6 +206,7 @@ static void free_block_weights(BlockWeights *bw) {
     free(bw->fc1_scale); free(bw->fc2_scale);
     free(bw->adaln_w); free(bw->adaln_b);
     free(bw->norm1); free(bw->norm2);
+    free(bw->norm_q); free(bw->norm_k);
 }
 
 int main(int argc, char **argv) {
@@ -449,6 +459,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, qkv_bytes, 0);
     wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, qkv_bytes, 0);
     wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_qkw = wubumm_vk_buf_create(vk, 2 * HDIM * sizeof(float), 0); /* q_norm + k_norm */
     wubumm_vk_buf_t *gpu_attn_buf = wubumm_vk_buf_create(vk, qkv_bytes, 0);
     wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
@@ -627,6 +638,20 @@ int main(int argc, char **argv) {
     FILE *f_cs = fopen("build/c_cos_sin.bin", "wb");
     fwrite(dit_rope_cos_sin, sizeof(float), total_tokens * 96, f_cs);
     fclose(f_cs);
+    /* v4 shader expects ROPE_DIM=96 with cos[0..95], sin[0..95].
+     * Authoritative convention: 48 pairs (d, d+48) sharing the same (c,s). */
+    wubumm_vk_buf_t *gpu_cos_sin96 = wubumm_vk_buf_create(vk, (size_t)total_tokens * 192 * sizeof(float), 0);
+    {
+        float *cs96 = (float*)malloc((size_t)total_tokens * 192 * sizeof(float));
+        for (int n = 0; n < total_tokens; n++) {
+            for (int d = 0; d < 96; d++) {
+                cs96[n*192 + d] = dit_rope_cos_sin[n*96 + (d % 48)];
+                cs96[n*192 + 96 + d] = dit_rope_cos_sin[n*96 + 48 + (d % 48)];
+            }
+        }
+        wubumm_vk_buf_upload(vk, gpu_cos_sin96, cs96, (size_t)total_tokens * 192 * sizeof(float));
+        free(cs96);
+    }
     // Don't free dit_rope_cos_sin here — it's used by the CPU QK norm + RoPE step below
     // free(dit_rope_cos_sin);
 
@@ -721,11 +746,14 @@ int main(int argc, char **argv) {
         /* ===== Inner loop: over blocks (50) ===== */
         /* Two-pass split: readback after CHECKPOINT_BLOCK avoids Turing L2 cache issue */
         int block_split = BLOCKS_PER_PASS;
-        int n_passes = (LAYERS + block_split - 1) / block_split;
+        int n_layers = LAYERS;
+        { const char *env_nb = getenv("H3_NBLOCKS"); if (env_nb) n_layers = atoi(env_nb); }
+        fprintf(stderr, "Using blocks: %d\n", n_layers);
+        int n_passes = (n_layers + block_split - 1) / block_split;
         for (int pass = 0; pass < n_passes; pass++) {
             int bl_start = pass * block_split;
             int bl_end = (pass + 1) * block_split;
-            if (bl_end > LAYERS) bl_end = LAYERS;
+            if (bl_end > n_layers) bl_end = n_layers;
             fprintf(stderr, "  === Pass %d: blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl = bl_start; bl < bl_end; bl++) {
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
@@ -749,6 +777,12 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_upload(vk, bv, bw.qkv + 2 * (size_t)IH * H, qkv_bytes);
                 fprintf(stderr, "    V upload done\n");
                 /* Upload norm1/norm2 weights */
+                {
+                    float qkw[2 * HDIM];
+                    memcpy(qkw, bw.norm_q, HDIM * sizeof(float));
+                    memcpy(qkw + HDIM, bw.norm_k, HDIM * sizeof(float));
+                    wubumm_vk_buf_upload(vk, gpu_qkw, qkw, sizeof(qkw));
+                }
                 wubumm_vk_buf_upload(vk, norm1_w, bw.norm1, H * sizeof(float));
                 wubumm_vk_buf_upload(vk, norm2_w, bw.norm2, H * sizeof(float));
                 /* Debug: check norm weights */
@@ -1056,9 +1090,9 @@ int main(int argc, char **argv) {
             }
 
             /* 2b. QK norm + RoPE (GPU shader 32, linear dispatch) */
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)HEADS, (uint32_t)HDIM, 48, (uint32_t)IH};
-              wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_cos_sin};
-              wubumm_vk_dispatch(vk, 32, bufs, 3, p, 5, total_tokens * HEADS, 1, 1); }
+            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)HEADS, (uint32_t)HDIM, 96, (uint32_t)IH, (uint32_t)(total_tokens * HEADS)};
+              wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_cos_sin96, gpu_qkw};
+              wubumm_vk_dispatch(vk, 32, bufs, 4, p, 6, total_tokens * HEADS, 1, 1); }
 
             /* Debug: save Q after QK norm + RoPE */
             if (bl == 0) {
