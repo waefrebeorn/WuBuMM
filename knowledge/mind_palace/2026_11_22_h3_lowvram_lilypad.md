@@ -194,6 +194,26 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   C-F32-ref 0.997678 (independent F32 floor, ≥0.99). All 8 stages PASS,
   Revolver 12/12 CLEAN, H3 real-weight sweep PASS.
 
+## H3 video runtime artifact on NVMe path (2026-11-22)
+- Created `D:\engines\ComfyUI\extra_model_paths.yaml` with `h3_nvme` section pointing
+  `unet`/`text_encoders` at `C:\AI_NVMe\models`; hard-linked the hash-verified staged
+  weights to distinct `nvme_` filenames so there is no ambiguity with D: originals.
+- `wubu_h3_run.py` now honors `H3_DIT` / `H3_TE` env overrides.
+- ComfyUI environment repair: `.venv_wubumm` (has `comfy_aimdo`) is the correct
+  interpreter, not Wan2GPU's venv. `comfy-kitchen` 0.2.31/0.2.42 crash on torch 2.6.0
+  (`custom_op` schema rejects `list[int]`); **0.2.27 + comfy-aimdo 0.4.13** is the
+  compatible pair and provides `TensorCoreNVFP4Layout` needed by the Qwen3-VL
+  NVFP4-AWQ text encoder. 0.2.26 had no NVFP4 layout → TE load failed with
+  `AttributeError: 'NoneType' object has no attribute 'Params'`.
+- Launched server: `.venv_wubumm/Scripts/python.exe D:/engines/ComfyUI/main.py
+  --port 8188 --disable-pinned-memory --lowvram` (NOT `--use-ck-attention` — broken
+  kitchen attention in this env). Server HTTP 200.
+- Ran `H3_DIT=nvme_... H3_TE=nvme_... H3_STEPS=4 H3_MP=0.2` →
+  **`D:\WuBuMM_build\h3_output\wubu_h3_00078_.mp4`**, 156,185 bytes,
+  **608x352 / 24fps / 5.167s / H.264 + AAC 32kHz** (ffprobe verified).
+  Wall **390.2s** including TE+DiT+VAE load; denoise 190s of it (4 steps,
+  ~47.5s/step). Prior 4-step notes were ~620s with pinning — not an A/B, different prompt/session.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
