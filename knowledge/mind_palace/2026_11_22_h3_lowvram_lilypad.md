@@ -256,21 +256,27 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   the reference before claiming which is correct. Block-level real-weight parity
   already passes, so the dequant is right at block scope.
 
-## Full-forward parity gate — VSA kernel FAILED (2026-11-22)
-- Built `tools/h3_full_forward_ref.py`: dense 50-block Python oracle using the
-  SAME `build/h3_final_x0.bin` initial latent, real dequantized weights, and
-  identity rotary; dumps `build/h3_fullref/y_py.bin`.
-- Found and fixed a real bug in `h3_final.c`: rotary cos table was `calloc`'d
-  (zero), which **zeroed half the rotary dims** instead of identity. After filling
-  cos=1, the DENSE C11 block from x0 (`tools/h3_dense_from_x0.c`) matches the
-  Python oracle **cos 0.999999999999 (1.0)**, rms 7.001577.
-- But the **VSA block path is not equivalent**: with `H3_VSA_SPARSITY=0`, one
-  VSA block from the same x0 gives cos **0.174** (rms 10.83 vs 7.00), and the
-  full 50-block VSA output overflows to inf (cos 0.0002 vs oracle). Root cause
-  localized to the VSA kernel/tiling (NOT weight dequant, NOT rotary after the fix).
-- Conclusion: native C11 H3 full forward is **spec-correct only on the dense
-  block path**; the sparse VSA path needs a kernel fix before it can be trusted.
-  Do not claim full-forward parity through VSA.
+## Full-forward parity gate — RESOLVED 2026-11-22 (was FAILED, now 1.0)
+Three independent spec bugs were found and fixed:
+1. `h3_final.c` rotary cos table was `calloc`'d (zero) → zeroed half the rotary
+   dims. Now identity (cos=1, sin=0).
+2. `wubumm_h3block_vsa.c` short-sequence dense fallback indexed q/k/v as
+   `q_buf + h*HD` and wrote `attn_out + h*HD`, mixing tokens/heads and letting
+   heads overwrite each other. Now uses token-major `s*IH + h*HD` with proper
+   copy-back through `oh_buf`.
+3. `wubumm_h3block_vsa.c` AdaLN projected raw `temb`; spec applies SiLU first
+   (dense block already did). Fixed.
+4. `h3_final.c` weight loader split qkv as `[HIDDEN,3*INNER]` (transposed and
+   interleaved) instead of `[3*INNER,HIDDEN]`, and swapped fc1 gate/up halves.
+   Both fixed to match `h3_real_block_ref.py`/mlx.
+
+Verified after fixes (`build/h3_final_parity_fixed_all.log`):
+- One VSA block from the same x0: **cos 0.999999999999**, rms 7.001576 vs 7.001576.
+- **Full 50-block forward: cos 0.999999999285, per-row 1.0**, C rms 9402.3545
+  vs Python oracle 9402.3652.
+- Runtime improved: serial **148.26 s** (2.965 s/block), threaded **129.81 s**
+  (2.596 s/block), 1.14×. Dense non-VSA block from x0 also 1.0.
+Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
 
 ## Project rules extracted (apply, not vibes)
 

@@ -85,12 +85,14 @@ static void load_block(st_ctx_t *ctx, int b, Weights *w) {
     w->to_q = malloc((size_t)INNER_DIM * HIDDEN * sizeof(float));
     w->to_k = malloc((size_t)INNER_DIM * HIDDEN * sizeof(float));
     w->to_v = malloc((size_t)INNER_DIM * HIDDEN * sizeof(float));
-    for (int i = 0; i < HIDDEN; i++)
-        for (int j = 0; j < INNER_DIM; j++) {
-            w->to_q[j*HIDDEN+i] = qkv[i*3*INNER_DIM+j];
-            w->to_k[j*HIDDEN+i] = qkv[i*3*INNER_DIM+INNER_DIM+j];
-            w->to_v[j*HIDDEN+i] = qkv[i*3*INNER_DIM+2*INNER_DIM+j];
-        }
+    /* Safetensors layout is [3*INNER, HIDDEN] row-major: q rows 0..INNER-1,
+     * k rows INNER..2*INNER-1, v rows 2*INNER..3*INNER-1. The old code indexed
+     * it as [HIDDEN,3*INNER] (transposed + interleaved), corrupting Q/K/V. */
+    for (int j = 0; j < INNER_DIM; j++) {
+        memcpy(w->to_q + (size_t)j*HIDDEN, qkv + (size_t)j*HIDDEN, HIDDEN*sizeof(float));
+        memcpy(w->to_k + (size_t)j*HIDDEN, qkv + (size_t)(INNER_DIM+j)*HIDDEN, HIDDEN*sizeof(float));
+        memcpy(w->to_v + (size_t)j*HIDDEN, qkv + (size_t)(2*INNER_DIM+j)*HIDDEN, HIDDEN*sizeof(float));
+    }
     free(qkv);
 
     snprintf(name, sizeof(name), "blocks.%d.attn.out_proj.weight", b);
@@ -104,10 +106,12 @@ static void load_block(st_ctx_t *ctx, int b, Weights *w) {
     float *fc1 = st_tensor_to_f32_scaled(ctx, st_find_tensor(ctx, name));
     w->ff1 = malloc((size_t)FFN_DIM * HIDDEN * sizeof(float));
     w->ffgate = malloc((size_t)FFN_DIM * HIDDEN * sizeof(float));
+    /* mlx/diffusers MLP: fc1 first half is GATE, second half is UP.
+     * The old loader assigned them the other way round. */
     for (int i = 0; i < FFN_DIM; i++)
         for (int j = 0; j < HIDDEN; j++) {
-            w->ff1[i*HIDDEN+j] = fc1[i*HIDDEN+j];
-            w->ffgate[i*HIDDEN+j] = fc1[(i+FFN_DIM)*HIDDEN+j];
+            w->ffgate[i*HIDDEN+j] = fc1[i*HIDDEN+j];
+            w->ff1[i*HIDDEN+j] = fc1[(i+FFN_DIM)*HIDDEN+j];
         }
     free(fc1);
 
