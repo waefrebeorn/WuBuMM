@@ -256,6 +256,22 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   the reference before claiming which is correct. Block-level real-weight parity
   already passes, so the dequant is right at block scope.
 
+## Full-forward parity gate — VSA kernel FAILED (2026-11-22)
+- Built `tools/h3_full_forward_ref.py`: dense 50-block Python oracle using the
+  SAME `build/h3_final_x0.bin` initial latent, real dequantized weights, and
+  identity rotary; dumps `build/h3_fullref/y_py.bin`.
+- Found and fixed a real bug in `h3_final.c`: rotary cos table was `calloc`'d
+  (zero), which **zeroed half the rotary dims** instead of identity. After filling
+  cos=1, the DENSE C11 block from x0 (`tools/h3_dense_from_x0.c`) matches the
+  Python oracle **cos 0.999999999999 (1.0)**, rms 7.001577.
+- But the **VSA block path is not equivalent**: with `H3_VSA_SPARSITY=0`, one
+  VSA block from the same x0 gives cos **0.174** (rms 10.83 vs 7.00), and the
+  full 50-block VSA output overflows to inf (cos 0.0002 vs oracle). Root cause
+  localized to the VSA kernel/tiling (NOT weight dequant, NOT rotary after the fix).
+- Conclusion: native C11 H3 full forward is **spec-correct only on the dense
+  block path**; the sparse VSA path needs a kernel fix before it can be trusted.
+  Do not claim full-forward parity through VSA.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

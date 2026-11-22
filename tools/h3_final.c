@@ -147,6 +147,9 @@ int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1]
         : "D:/1aivoice/WuBuMM/models/Kijai-H3/minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors";
     int steps = argc > 2 ? atoi(argv[2]) : 4;
+    /* Parity gate: 0.0 => dense attention, matching the reference oracle. */
+    float sparsity = 0.9f;
+    { const char *sv = getenv("H3_VSA_SPARSITY"); if (sv) sparsity = (float)atof(sv); }
 
 #ifdef __x86_64__
     _mm_setcsr(_mm_getcsr() | (1u << 15) | (1u << 6));
@@ -163,6 +166,9 @@ int main(int argc, char **argv) {
         else break;
     }
     printf("Blocks: %d, Steps: %d\n", g_total_blocks, steps);
+    int nblocks = g_total_blocks;
+    { const char *nb = getenv("H3_NBLOCKS"); if (nb) nblocks = atoi(nb); }
+    printf("Using blocks: %d\n", nblocks);
 
     float *x = calloc((size_t)SEQ_LEN * HIDDEN, sizeof(float));
     srand(42);
@@ -170,10 +176,14 @@ int main(int argc, char **argv) {
     float *temb = calloc(TEMB_DIM, sizeof(float));
     int adaln[4] = {0,0,0,0};
     float *rc = calloc((size_t)SEQ_LEN * 96, sizeof(float));
+    /* Identity rotary is cos=1, sin=0. calloc gave cos=0, which ZEROED half
+     * the rotary dimensions and corrupted every block forward. */
+    for (long i = 0; i < (long)SEQ_LEN * 96; i++) rc[i] = 1.0f;
     float *rs = calloc((size_t)SEQ_LEN * 96, sizeof(float));
     float *scratch = malloc(((size_t)SEQ_LEN * INNER_DIM * 6 + 1024*1024) * sizeof(float));
 
     const float sigmas[5] = {1.0f, 0.4672f, 0.2182f, 0.1012f, 0.0f};
+    { FILE *f = fopen("build/h3_final_x0.bin", "wb"); if (f) { fwrite(x, 4, (size_t)SEQ_LEN * HIDDEN, f); fclose(f); } }
 
     printf("\n=== SERIAL BASELINE ===\n");
     double t_s = clock() / (double)CLOCKS_PER_SEC;
@@ -183,14 +193,14 @@ int main(int argc, char **argv) {
         for (int i = 0; i < TEMB_DIM; i++)
             temb[i] = sinf(sigma * powf(10000.0f, -(float)i / TEMB_DIM));
 
-        for (int b = 0; b < g_total_blocks; b++) {
+        for (int b = 0; b < nblocks; b++) {
             Weights w;
             load_block(g_ctx, b, &w);
             wubumm_h3block_vsa_t *block = wubumm_h3block_vsa_init(
                 HIDDEN, HEADS, HEAD_DIM, FFN_DIM, TEMB_DIM,
                 w.to_q, w.to_k, w.to_v, w.to_out,
                 w.norm_q, w.norm_k, w.ff1, w.ff2, w.ffgate,
-                w.adaln_w, w.adaln_b, w.norm1, w.norm2, 64, 0.9f);
+                w.adaln_w, w.adaln_b, w.norm1, w.norm2, 64, sparsity);
             wubumm_h3block_vsa_forward(block, x, temb, adaln, rc, rs, SEQ_LEN, 96, scratch);
             wubumm_h3block_vsa_close(block);
             free_weights(&w);
@@ -225,9 +235,9 @@ int main(int argc, char **argv) {
             w_curr.norm_q, w_curr.norm_k,
             w_curr.ff1, w_curr.ff2, w_curr.ffgate,
             w_curr.adaln_w, w_curr.adaln_b,
-            w_curr.norm1, w_curr.norm2, 64, 0.9f);
+            w_curr.norm1, w_curr.norm2, 64, sparsity);
 
-        for (int b = 0; b < g_total_blocks; b++) {
+        for (int b = 0; b < nblocks; b++) {
             Weights w_next = {0};
             int has_next = (b + 1 < g_total_blocks);
             pthread_t loader;
@@ -268,6 +278,7 @@ int main(int argc, char **argv) {
     printf("\nThreaded: %.2f sec (%.0f ms/block)\n", thread_time, thread_time / (steps * g_total_blocks) * 1000);
     printf("Speedup: %.2fx\n", serial_time / thread_time);
 
+    { FILE *f = fopen("build/h3_final_x.bin", "wb"); if (f) { fwrite(x, 4, (size_t)SEQ_LEN * HIDDEN, f); fclose(f); } }
     free(x); free(temb); free(rc); free(rs); free(scratch);
     st_close(g_ctx);
     return 0;
