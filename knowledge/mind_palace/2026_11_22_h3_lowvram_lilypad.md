@@ -236,8 +236,9 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   a local `import subprocess` in the rewriter branch shadowing the module-level
   import; removed the local import and recompiled OK. The crash happened AFTER
   the MP4 was saved, so `wubu_h3_00080_.mp4` exists raw and was normalized manually.
-- Next run should print `[audio] loudnorm applied` — not yet re-verified end-to-end
-  after the shadow fix (honest).
+- Next run DID verify it end-to-end: `wubu_h3_00081_.mp4` printed
+  `[audio] loudnorm applied`, no `_norm` temp left behind, ffprobe 608x352/24fps/
+  5.2s H.264+AAC, mean **-17.7 dB** / max -5.6, wall 345.6 s. Loop closed.
 
 ## Project rules extracted (apply, not vibes)
 
