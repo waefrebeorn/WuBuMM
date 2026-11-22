@@ -315,6 +315,21 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
 - C11 H3 now produces spec-verified **video + audio latent rows**, not just
   hidden states. VAE decode to pixels/waveform remains the next E2E stage.
 
+## Native C11/Vulkan DiT → VAE → MP4 artifact (2026-11-22)
+- Ran `build/h3vk2_safetensors_v2.exe` (prebuilt native Vulkan DiT) on the real
+  20 GB pruned int8-convrot safetensors, 1 step → `build/h3_dit_native.bin`
+  with 8-byte header `[3136,24]` VAE-format latents (295 KB).
+- Fixed `tools/vae_cuda.py`: `decoder.register_tokens` is `[1,N,H]` and was
+  passed to `torch.cat` as 3D against 2D `x`; now `.reshape(-1, H)`.
+- Decoded with `vae_cuda.py` + Wan2GP video VAE (36 blocks streaming, **47.6 s**,
+  1.322 s/block) → `build/h3_vae_native_cuda.bin` `[3136,3072]`.
+- `tools/vae_to_video.py` unpatchified → `[1,3,28,256,448]`, denorm/clamp,
+  encoded **build/h3_native_engine.mp4**: **448×256, 24 fps, 28 frames,
+  1.1667 s, 1.2 MB** (ffprobe verified). No audio track in this path.
+- Honest scope: 1 step, synthetic/placeholder text conditioning, no turbo LoRA,
+  not visual-quality comparable to the 4-step ComfyUI clips. It IS a real
+  end-to-end artifact from the native engine (DiT+VAE), not a stub.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
