@@ -679,7 +679,7 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_t gpu_x_video = *gpu_x;  /* copy struct */
             gpu_x_video.offset = (uint32_t)((size_t)text_len * H * sizeof(float));
             wubumm_vk_buf_t *bufs[] = {gpu_patches, gpu_patch_w, &gpu_x_video};
-            wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (NUM_PATCHES + 63) / 64, 1);
+            wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, NUM_PATCHES, H, 1);
         } }
         /* Add bias on CPU (only to video tokens, offset by text_len) */
         {
@@ -1096,7 +1096,7 @@ int main(int argc, char **argv) {
             /* 4. Output projection */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, H, 1); }
 
             /* Debug: after output proj */
             if (bl == 0) {
@@ -1159,10 +1159,10 @@ int main(int argc, char **argv) {
             /* 7. FFN gate + up */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, FD, 1); }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, FD, 1); }
 
             /* Debug: after FFN gate/up */
             if (bl == 0) {
@@ -1196,7 +1196,7 @@ int main(int argc, char **argv) {
             /* 9. FFN down */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, H, 1); }
 
             /* Debug: after FFN down and gate */
             if (bl == 0) {
