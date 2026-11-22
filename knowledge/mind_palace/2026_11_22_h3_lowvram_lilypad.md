@@ -478,6 +478,17 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   simple GEMMs; visual result pending. Performance is still poor (~30 min/step)
   because tiled GEMM remains broken.
 
+## Full 50-block Vulkan run: block0 exact but video still FAILS visually (2026-11-22)
+- Full run finished (`build/h3vk2_fixed50.log`), VAE 48 s, MP4 produced.
+- Latent rms improved to **2.466** (from 4.272 with broken GEMMs), but visual
+  inspection of `build/native_fixed50_frame.png`: **mostly noise / glitch
+  texture**, no coherent scene. The standalone Vulkan path still must NOT be
+  trusted for usable video.
+- Next DA target: compare a late block (e.g. block 49) against the oracle —
+  block0 parity alone does not prove per-block weight loading/scale handling
+  across all 50 blocks, and the final latent patch layout vs ComfyUI is still
+  unverified.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
