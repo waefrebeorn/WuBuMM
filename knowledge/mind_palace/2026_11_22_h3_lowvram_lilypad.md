@@ -503,6 +503,15 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   highlights), no longer noise. Still very blocky because only 1 Euler step.
 - Next: run 6 Euler steps (~43 min) for a cleaner native clip.
 
+## Multi-step native Vulkan clip (2026-11-22)
+- Resumed after the Marvel Rivals pause; the 6-step job actually emitted 4
+  Euler steps (schedule `0.027, 0.0499, 0.1231, 0.8`) in ~20 min.
+- Output `build/h3_native_tiled50_6step.mp4`, latent rms 2.338.
+- Visual inspection: **more coherent** than the 1-step clip — still very
+  blocky and low-detail, but the natural-scene structure is clearer.
+- Native Vulkan path is now functionally correct but lacks audio and final
+  visual polish; ComfyUI remains the higher-quality generator.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
