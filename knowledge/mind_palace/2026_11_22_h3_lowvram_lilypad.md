@@ -214,6 +214,16 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   Wall **390.2s** including TE+DiT+VAE load; denoise 190s of it (4 steps,
   ~47.5s/step). Prior 4-step notes were ~620s with pinning — not an A/B, different prompt/session.
 
+## Disk A/B attempt (same prompt, 4 steps, 0.2 MP)
+- NVMe path (hard-linked `nvme_` names via extra_model_paths): **390.2 s wall**, MP4 produced.
+- D: canonical path (default names, otherwise identical): **no output after 900 s**;
+  ComfyUI stalled after "text encoder loaded completely / CLIP on CPU" with GPU
+  idle at 11%. Killed at 900 s; fresh server restarted afterward. This is a
+  one-sided A/B — D: did not finish, so only a **lower bound ≥2.3×** speedup for
+  the NVMe path is defensible. Cause not proven; consistent with HDD-backed
+  mmap paging during the Qwen3-VL text-encoder forward. Do not claim an exact
+  D: baseline time.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
