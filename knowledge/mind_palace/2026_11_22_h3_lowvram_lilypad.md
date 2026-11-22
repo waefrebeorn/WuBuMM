@@ -337,8 +337,20 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   448×256 / 24 fps / 28 frames / 1.1667 s.
 - PSNR between 1-step and 4-step clips: **13.34 dB average** — genuinely
   different trajectories, not a quality claim. No audio in either.
-- Native prompt conditioning is still synthetic/placeholder; no
-  `text_embeds_cond.bin` was supplied. That is the next fidelity gap.
+- At that time native prompt conditioning was still synthetic/placeholder; see next section — later superseded with real Qwen3-VL embeddings.
+
+## Native prompt conditioning (2026-11-22)
+- Generated real text embeddings with `h3_qwen3vl_textenc_gpu.exe` +
+  `build/qwen3vl_manifest.json` + the 25 GB Qwen3-VL-32B quanto safetensors,
+  50 layers in **202.6 s**, prompt "A calm lake at dawn, slow camera push..." →
+  `build/qwen3vl_text_embeds.bin` [100,5120].
+- Staged as `build/text_embeds_raw.bin` + meta `shape=100x5120`; native DiT
+  log confirms `Computed text embedding: 100 tokens from raw embedding`,
+  `text_len=100, total_tokens=884` (condition_proj applied).
+- DiT (1 step) → VAE (48.6 s) → **`build/h3_native_prompt.mp4`**
+  448×256 / 24 fps / 28 frames / 1.1667 s. PSNR vs the synthetic-conditioning
+  native clip: **13.36 dB** — prompt genuinely changes output.
+- Still no audio track on this native path; text encoder takes 202 s per prompt.
 
 ## Project rules extracted (apply, not vibes)
 
