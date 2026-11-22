@@ -64,7 +64,9 @@ static float *st_tensor_to_f32_scaled(st_ctx_t *c, const st_tensor_info_t *ti) {
 #define INNER_DIM  (HEADS * HEAD_DIM)
 #define FFN_DIM    14336
 #define TEMB_DIM   8
+#ifndef SEQ_LEN
 #define SEQ_LEN    4
+#endif
 #define MAX_BLOCKS 52
 
 typedef struct {
@@ -178,7 +180,7 @@ int main(int argc, char **argv) {
     srand(42);
     for (int i = 0; i < SEQ_LEN * HIDDEN; i++) x[i] = ((float)rand()/RAND_MAX - 0.5f) * 2.0f;
     float *temb = calloc(TEMB_DIM, sizeof(float));
-    int adaln[4] = {0,0,0,0};
+    int *adaln = (int*)calloc(SEQ_LEN, sizeof(int)); /* one modality index per token */
     float *rc = calloc((size_t)SEQ_LEN * 96, sizeof(float));
     /* Identity rotary is cos=1, sin=0. calloc gave cos=0, which ZEROED half
      * the rotary dimensions and corrupted every block forward. */
@@ -283,7 +285,7 @@ int main(int argc, char **argv) {
     printf("Speedup: %.2fx\n", serial_time / thread_time);
 
     { FILE *f = fopen("build/h3_final_x.bin", "wb"); if (f) { fwrite(x, 4, (size_t)SEQ_LEN * HIDDEN, f); fclose(f); } }
-    free(x); free(temb); free(rc); free(rs); free(scratch);
+    free(x); free(temb); free(adaln); free(rc); free(rs); free(scratch);
     st_close(g_ctx);
     return 0;
 }

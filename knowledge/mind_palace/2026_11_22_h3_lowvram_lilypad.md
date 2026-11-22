@@ -278,6 +278,23 @@ Verified after fixes (`build/h3_final_parity_fixed_all.log`):
   (2.596 s/block), 1.14×. Dense non-VSA block from x0 also 1.0.
 Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
 
+## Sparse VSA path at realistic sequence length (2026-11-22)
+- Made `SEQ_LEN` overridable in `h3_final.c` and ran a `-DSEQ_LEN=128` build.
+- Fixed three more real bugs on the long-sequence path:
+  1. `adaln` indices array was fixed at 4 entries → OOB for seq=128 (gdb:
+     SIGSEGV at `wubumm_h3block_vsa.c:133`). Now `calloc(SEQ_LEN)`.
+  2. Re-init after seq change updated `b->vsa.config.seq_len` but not
+     `b->vsa_cfg.seq_len`, so VSA buffers stayed zero-sized. Fixed.
+  3. `vsa_forward_ref` loops `cfg.num_heads` (56) but the block passes ONE head
+     at a time → 56× OOB read and heap corruption. Now temporarily sets
+     `num_heads=1` for that call and restores it.
+- Verified with real weights / sparsity 0.9 at seq=128:
+  - 1 block: **cos 0.999999999999**, rms 8.127585 vs 8.127585.
+  - 10 blocks: **cos 0.999999999982**, rms 534.2545 vs 534.2546.
+  - Runtime 10 blocks: serial 122.95 s, threaded 105.03 s, 1.17×.
+- Full 50 blocks at seq=128 not run (would take ~10 min); 50-block parity is
+  already verified at seq=4 in dense-equivalent mode.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

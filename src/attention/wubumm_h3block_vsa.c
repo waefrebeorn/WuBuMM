@@ -89,6 +89,9 @@ void wubumm_h3block_vsa_forward(wubumm_h3block_vsa_t *b, float *x,
     /* Update VSA seq_len for this forward pass (reallocate if needed) */
     if (b->vsa.config.seq_len != seq_len) {
         b->vsa.config.seq_len = seq_len;
+        /* The init-time cfg still had seq_len=0; re-init with the real length
+         * or vsa_forward writes into zero-sized scratch and segfaults. */
+        b->vsa_cfg.seq_len = seq_len;
         vsa_free(&b->vsa);
         vsa_init(&b->vsa, &b->vsa_cfg);
     }
@@ -237,7 +240,12 @@ void wubumm_h3block_vsa_forward(wubumm_h3block_vsa_t *b, float *x,
             memset(qh_buf + (size_t)seq_len * HD, 0, (size_t)(seq_padded - seq_len) * HD * sizeof(float));
             memset(kh_buf + (size_t)seq_len * HD, 0, (size_t)(seq_padded - seq_len) * HD * sizeof(float));
             memset(vh_buf + (size_t)seq_len * HD, 0, (size_t)(seq_padded - seq_len) * HD * sizeof(float));
+            /* Caller feeds ONE head at a time; vsa_forward_ref loops
+             * cfg.num_heads (56), reading 56x past these per-head buffers. */
+            int saved_heads = b->vsa.config.num_heads;
+            b->vsa.config.num_heads = 1;
             vsa_forward(&b->vsa, qh_buf, kh_buf, vh_buf, oh_buf, seq_padded, 1);
+            b->vsa.config.num_heads = saved_heads;
             /* Copy back (only seq_len elements) */
             for (int s = 0; s < seq_len; s++)
                 memcpy(attn_out + (size_t)s * IH + (size_t)h * HD, oh_buf + (size_t)s * HD, HD * sizeof(float));

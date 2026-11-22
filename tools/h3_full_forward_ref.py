@@ -17,7 +17,7 @@ os.makedirs(OUT, exist_ok=True)
 H, HEADS, HD = 5376, 56, 128
 INNER = HEADS * HD
 FFN, TE, SEQ, MOD, EPS, ROT = 14336, 8, 4, 3, 1e-5, 96
-BLOCKS = 50
+BLOCKS = int(os.environ.get("H3_BLOCKS", "50"))
 
 with open(MODEL, "rb") as f:
     hlen = struct.unpack("<Q", f.read(8))[0]
@@ -57,7 +57,10 @@ def rms(a, w, eps=EPS):
     return (a * inv) * w
 
 
-x = np.fromfile("build/h3_final_x0.bin", dtype=np.float32).reshape(SEQ, H).copy()
+_x0_flat = np.fromfile("build/h3_final_x0.bin", dtype=np.float32)
+SEQ = _x0_flat.size // H
+x = _x0_flat.reshape(SEQ, H).copy()
+print(f"SEQ from C x0: {SEQ}", flush=True)
 # h3_final.c: temb[i] = sin(sigma * 10000^(-i/TE)) with sigma = 1.0 (step 0)
 temb = np.array([math.sin(1.0 * math.pow(10000.0, -i / TE)) for i in range(TE)], dtype=np.float32)
 idx = np.zeros(SEQ, dtype=np.int32)
