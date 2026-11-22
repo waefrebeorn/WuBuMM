@@ -292,8 +292,18 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   - 1 block: **cos 0.999999999999**, rms 8.127585 vs 8.127585.
   - 10 blocks: **cos 0.999999999982**, rms 534.2545 vs 534.2546.
   - Runtime 10 blocks: serial 122.95 s, threaded 105.03 s, 1.17×.
-- Full 50 blocks at seq=128 not run (would take ~10 min); 50-block parity is
-  already verified at seq=4 in dense-equivalent mode.
+- Full 50 blocks at seq=128 was initially deferred; see next section — now run and passed.
+
+## Full 50-block seq=128 sparse VSA parity — CLOSED (2026-11-22)
+- Ran the complete `-DSEQ_LEN=128` C11 forward (sparsity 0.9, real weights,
+  50 blocks, 1 step) against the Python dense oracle over the same x0:
+  **cos 0.999999999531**, C rms 9172.6514 vs oracle 9172.6445, sampled rows 1.0.
+- Runtime: serial **615.61 s** (12.312 s/block), threaded **514.18 s**
+  (10.284 s/block), speedup 1.20× (`build/h3_seq128_full50b.log`).
+- This closes the last parity gate: native C11 H3 forward is spec-verified at
+  both seq=4 (dense-equivalent) and seq=128 (real sparse VSA). Still not an
+  end-to-end video artifact from the C11 engine — VAE decode + orchestration
+  remain separate.
 
 ## Project rules extracted (apply, not vibes)
 
