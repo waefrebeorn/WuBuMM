@@ -397,6 +397,19 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
 - Conclusion: per-tag modulation was necessary but not sufficient. Native Vulkan
   DiT still diverges from the real H3 distribution; do not claim visual parity.
 
+## Vulkan block-0 stage localization (2026-11-22)
+- Built `tools/vulkan_block0_ref.py`: dense oracle using the Vulkan tool's exact
+  saved `c_patches.bin`, Qwen3-VL `qwen3vl_text_embeds.bin`, `c_cos_sin.bin`,
+  `adaln_t_table[1024]`+SiLU, per-tag modulation, and real dequantized weights.
+- Stage cosines vs Vulkan debug dumps:
+  - `c_modulated.bin` (post RMSNorm+AdaLN): **cos 0.9912**, rms 0.301 vs 0.301 — input/modulation path is CORRECT.
+  - `c_q_output.bin` (QKV projection output): **cos 0.121**, rms 0.366 vs 2.049 — DIVERGENCE STARTS HERE.
+  - `c_q_post_rope.bin`: cos 0.039, rms 0.181 vs 1.415 (inherited).
+  - Final block0: cos 0.011, rms 3.301 vs 28.433.
+- Conclusion: the Vulkan QKV GEMM (shader layout / weight interpretation / scale
+  handling) is the first broken stage. Fix that before touching attention/FFN.
+  The CPU `h3_final.c` path remains the parity-correct implementation.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
