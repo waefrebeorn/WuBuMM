@@ -240,6 +240,22 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   `[audio] loudnorm applied`, no `_norm` temp left behind, ffprobe 608x352/24fps/
   5.2s H.264+AAC, mean **-17.7 dB** / max -5.6, wall 345.6 s. Loop closed.
 
+## Native C11 H3 full-forward (50 blocks, real weights) — 2026-11-22
+- Prebuilt `build/h3_final.exe` (Aug 29) ran a real 50-block/1-step forward on the
+  20 GB pruned int8-convrot safetensors: **serial 278.87 s (5.577 s/block)**,
+  **threaded 90.90 s (1.818 s/block), 3.07×** (`build/h3_final_real.log`).
+- It could NOT be rebuilt from current source: `tools/h3_final.c` used the removed
+  `st_*` safetensors API. Added a compatibility shim mapping it to `wubumm_st_*`
+  with correct I8×`*_scale` dequant; rebuilt with matching AVX2 flags plus
+  `src/attention/vsa_h3_kernel.c` (`build/h3_final_new2.exe`).
+- Rebuilt result: **serial 200.18 s, threaded 181.78 s, only 1.10×**
+  (`build/h3_final_rebuilt2.log`). Slower than the stale exe despite faster serial;
+  DA-FLAG: likely the stale exe skipped scale dequant (different activation
+  distribution → different VSA skip rate), or loader-thread scaling now
+  serializes the overlap. **Not proven** — need a full-forward output parity vs
+  the reference before claiming which is correct. Block-level real-weight parity
+  already passes, so the dequant is right at block scope.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
