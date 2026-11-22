@@ -489,6 +489,20 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   across all 50 blocks, and the final latent patch layout vs ComfyUI is still
   unverified.
 
+## Tiled GEMM FIXED + native Vulkan path now coherent (2026-11-22)
+- Same `SV_DispatchThreadID` bug was in `gemm_tiled.slang`: `tid_flat = tid.x`
+  included `gid.x*256`, so every tile after the first loaded wrong shared-memory
+  indices. Switched to `SV_GroupThreadID.x`, regenerated SPIR-V, and switched
+  all 8 in-block GEMMs back to shader 33.
+- 1-block parity after fix: QKV **1.0**, Q post-rope **1.0**, attention **1.0**,
+  final block0 **1.000000**. Block 49 also exact (all stages 1.0) via
+  `H3_START_BLOCK=49`, so per-block weight/scale handling is proven.
+- Full 50-block run now takes **7m13s** (was ~30 min with simple GEMM).
+  Latent rms 2.466. VAE+MP4 produced `build/h3_native_tiled50.mp4`;
+  visual inspection: **coherent natural scene** (forest floor / moss with
+  highlights), no longer noise. Still very blocky because only 1 Euler step.
+- Next: run 6 Euler steps (~43 min) for a cleaner native clip.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

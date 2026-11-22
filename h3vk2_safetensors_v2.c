@@ -705,7 +705,7 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_t gpu_x_video = *gpu_x;  /* copy struct */
             gpu_x_video.offset = (uint32_t)((size_t)text_len * H * sizeof(float));
             wubumm_vk_buf_t *bufs[] = {gpu_patches, gpu_patch_w, &gpu_x_video};
-            wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, NUM_PATCHES, H, 1);
+            wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (NUM_PATCHES + 63) / 64, 1);
         } }
         /* Add bias on CPU (only to video tokens, offset by text_len) */
         {
@@ -748,8 +748,10 @@ int main(int argc, char **argv) {
         /* Two-pass split: readback after CHECKPOINT_BLOCK avoids Turing L2 cache issue */
         int block_split = BLOCKS_PER_PASS;
         int n_layers = LAYERS;
+        int start_bl = 0;
         { const char *env_nb = getenv("H3_NBLOCKS"); if (env_nb) n_layers = atoi(env_nb); }
-        fprintf(stderr, "Using blocks: %d\n", n_layers);
+        { const char *env_sb = getenv("H3_START_BLOCK"); if (env_sb) start_bl = atoi(env_sb); }
+        fprintf(stderr, "Using blocks: %d..%d\n", start_bl, n_layers - 1);
         int n_passes = (n_layers + block_split - 1) / block_split;
         for (int pass = 0; pass < n_passes; pass++) {
             int bl_start = pass * block_split;
@@ -757,6 +759,7 @@ int main(int argc, char **argv) {
             if (bl_end > n_layers) bl_end = n_layers;
             fprintf(stderr, "  === Pass %d: blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl = bl_start; bl < bl_end; bl++) {
+            if (bl < start_bl) continue;
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
 
             /* Load block weights */
@@ -945,7 +948,7 @@ int main(int argc, char **argv) {
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
 
             /* Debug: after RMSNorm */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
                 memcpy(dbg, gpu_x_staging->mapped, x_bytes);
@@ -972,7 +975,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after scale */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -987,7 +990,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after shift */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -997,7 +1000,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: save modulated input for QKV */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 FILE *f = fopen("build/c_modulated.bin", "wb");
@@ -1011,10 +1014,10 @@ int main(int argc, char **argv) {
             /* 2. QKV projections */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bq, gpu_q};
-              int ret = wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, IH, 1);
+              int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
               if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
             /* Debug: check Q weight */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg_x = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg_x, x_bytes);
                 float xmin=1e30f, xmax=-1e30f;
@@ -1049,7 +1052,7 @@ int main(int argc, char **argv) {
                 free(dbg_w);
             }
             /* Debug: check Q output */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1064,13 +1067,13 @@ int main(int argc, char **argv) {
             }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bk, gpu_k};
-              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, IH, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bv, gpu_v};
-              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, IH, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: check Q output */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1083,7 +1086,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: check input x before QKV */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 fprintf(stderr, "    x input[0..9]: ");
@@ -1124,7 +1127,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: save Q after QK norm + RoPE */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg_q = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg_q, (size_t)total_tokens * IH * sizeof(float));
                 FILE *f_q = fopen("build/c_q_post_rope.bin", "wb");
@@ -1147,7 +1150,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: after attention */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_attn_buf, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1161,10 +1164,10 @@ int main(int argc, char **argv) {
             /* 4. Output projection */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
-              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, H, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: after output proj */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1185,7 +1188,7 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes); /* keep res1 for MLP residual */
 
             /* Debug: after attn residual */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1217,7 +1220,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after second AdaLN modulate */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1229,13 +1232,13 @@ int main(int argc, char **argv) {
             /* 7. FFN gate + up */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
-              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, FD, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
-              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, FD, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: after FFN gate/up */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_gate, dbg, (size_t)total_tokens * FD * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1256,7 +1259,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_SWIGLU, bufs, 3, p, 4, (total_tokens*FD+255)/256, 1, 1); }
 
             /* Debug: after SwiGLU */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_ff, dbg, (size_t)total_tokens * FD * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1268,10 +1271,10 @@ int main(int argc, char **argv) {
             /* 9. FFN down */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
-              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, H, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: after FFN down and gate */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1293,7 +1296,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after mlp residual */
-            if (bl == 0) {
+            if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1323,7 +1326,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "    BLOCK %d NaN/Inf: %d / %d\n", bl+1, nan_cnt, NUM_PATCHES*H);
                 }
                 // Save block 0 output for comparison
-                if (bl == 0) {
+                if (bl == start_bl) {
                     FILE *f = fopen("build/c_block0_output.bin", "wb");
                     fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
                     fclose(f);
