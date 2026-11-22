@@ -113,6 +113,23 @@ for b in range(BLOCKS):
     if b % 10 == 0:
         print(f"  block {b}: rms={np.sqrt(np.mean(x*x)):.4f}", flush=True)
 
+# FinalLayer: same video-row-0 convention as h3_final.c
+fn = load("final_layer.norm.weight")
+faw = load("final_layer.adaln_proj.linear.weight")
+fab = load("final_layer.adaln_proj.linear.bias")
+vow = load("final_layer.video_out.weight")
+vob = load("final_layer.video_out.bias")
+aow = load("final_layer.audio_out.weight")
+aob = load("final_layer.audio_out.bias")
+st = temb * (1.0 / (1.0 + np.exp(-temb)))
+fm = fab + faw @ st   # [2H]
+hn = rms(x, fn)
+hn = hn * (1.0 + fm[H:]) + fm[:H]
+video = hn @ vow.T + vob
+audio = hn @ aow.T + aob
+video.astype(np.float32).tofile(os.path.join(OUT, "video_py.bin"))
+audio.astype(np.float32).tofile(os.path.join(OUT, "audio_py.bin"))
+print(f"FINAL video={video.shape} audio={audio.shape}")
 y = x.astype(np.float32)
 y.tofile(os.path.join(OUT, "y_py.bin"))
 print(f"REFERENCE DONE rms={np.sqrt(np.mean(y*y)):.6f} -> {OUT}/y_py.bin")

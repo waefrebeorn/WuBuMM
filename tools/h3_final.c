@@ -284,6 +284,53 @@ int main(int argc, char **argv) {
     printf("\nThreaded: %.2f sec (%.0f ms/block)\n", thread_time, thread_time / (steps * g_total_blocks) * 1000);
     printf("Speedup: %.2fx\n", serial_time / thread_time);
 
+    /* FinalLayer: RMSNorm -> AdaLN(video row 0) -> video_out[96] / audio_out[32].
+     * All rows are treated as the video segment in this standalone forward. */
+    {
+        float *fn = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.norm.weight"));
+        float *faw = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.adaln_proj.linear.weight"));
+        float *fab = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.adaln_proj.linear.bias"));
+        float *vow = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.video_out.weight"));
+        float *vob = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.video_out.bias"));
+        float *aow = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.audio_out.weight"));
+        float *aob = st_tensor_to_f32(g_ctx, st_find_tensor(g_ctx, "final_layer.audio_out.bias"));
+        if (fn && faw && fab && vow && vob && aow && aob) {
+            float *fm = (float*)calloc(2 * HIDDEN, sizeof(float));
+            for (int j = 0; j < 2 * HIDDEN; j++) {
+                double acc = fab[j];
+                for (int t = 0; t < TEMB_DIM; t++) {
+                    double tv = temb[t]; double sv = tv / (1.0 + exp(-tv));
+                    acc += sv * faw[(size_t)j * TEMB_DIM + t];
+                }
+                fm[j] = (float)acc;
+            }
+            float *vh = (float*)calloc((size_t)SEQ_LEN * 96, sizeof(float));
+            float *ah = (float*)calloc((size_t)SEQ_LEN * 32, sizeof(float));
+            float *hn = (float*)malloc(HIDDEN * sizeof(float));
+            for (int q = 0; q < SEQ_LEN; q++) {
+                const float *xi = x + (size_t)q * HIDDEN;
+                double ss = 0; for (int i = 0; i < HIDDEN; i++) ss += (double)xi[i] * xi[i];
+                float inv = (float)(1.0 / sqrt(ss / HIDDEN + 1e-5));
+                for (int i = 0; i < HIDDEN; i++)
+                    hn[i] = xi[i] * inv * fn[i] * (1.0f + fm[HIDDEN + i]) + fm[i];
+                for (int j = 0; j < 96; j++) {
+                    double acc = vob[j];
+                    for (int i = 0; i < HIDDEN; i++) acc += (double)vow[(size_t)j*HIDDEN+i] * hn[i];
+                    vh[(size_t)q*96+j] = (float)acc;
+                }
+                for (int j = 0; j < 32; j++) {
+                    double acc = aob[j];
+                    for (int i = 0; i < HIDDEN; i++) acc += (double)aow[(size_t)j*HIDDEN+i] * hn[i];
+                    ah[(size_t)q*32+j] = (float)acc;
+                }
+            }
+            FILE *ff = fopen("build/h3_final_video.bin", "wb"); fwrite(vh, 4, (size_t)SEQ_LEN*96, ff); fclose(ff);
+            ff = fopen("build/h3_final_audio.bin", "wb"); fwrite(ah, 4, (size_t)SEQ_LEN*32, ff); fclose(ff);
+            printf("FINAL_LAYER dumped video[%d,96] audio[%d,32]\n", SEQ_LEN, SEQ_LEN);
+            free(vh); free(ah); free(hn); free(fm);
+        } else printf("FINAL_LAYER weights missing\n");
+        free(fn); free(faw); free(fab); free(vow); free(vob); free(aow); free(aob);
+    }
     { FILE *f = fopen("build/h3_final_x.bin", "wb"); if (f) { fwrite(x, 4, (size_t)SEQ_LEN * HIDDEN, f); fclose(f); } }
     free(x); free(temb); free(adaln); free(rc); free(rs); free(scratch);
     st_close(g_ctx);

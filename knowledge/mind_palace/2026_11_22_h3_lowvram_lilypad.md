@@ -305,6 +305,16 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   end-to-end video artifact from the C11 engine — VAE decode + orchestration
   remain separate.
 
+## FinalLayer parity (video/audio projection) — 2026-11-22
+- Added `final_layer` to the C11 full-forward: RMSNorm + AdaLN (video row 0)
+  + `video_out[96]` / `audio_out[32]`, dumping `build/h3_final_video.bin` and
+  `..._audio.bin`; mirrored in `tools/h3_full_forward_ref.py`.
+- Verified on the 50-block seq=4 forward:
+  video **cos 0.999999999943** (rms 0.4724593 vs 0.4724587),
+  audio **cos 0.999999999293** (rms 4.8124528 vs 4.8124495).
+- C11 H3 now produces spec-verified **video + audio latent rows**, not just
+  hidden states. VAE decode to pixels/waveform remains the next E2E stage.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
