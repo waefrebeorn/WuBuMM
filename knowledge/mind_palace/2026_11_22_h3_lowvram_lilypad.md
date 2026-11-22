@@ -368,6 +368,22 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   latents for the same prompt/seed to localize the missing conditioning or
   schedule convention.
 
+## Native latent distribution DA (2026-11-22)
+- Compared native DiT output magnitudes with ComfyUI's tapped video latents
+  (`D:\WuBuMM_build\h3_latents\*.safetensors`, [1,24,37,22,38]):
+  native mean|·| **3.22**, rms **4.46**, range [-32.8,29.7] vs ComfyUI
+  mean|·| **1.11-1.19**, rms **1.42-1.52**, range about [-5,5] — ~3× too large.
+- Hypothesis "just rescale latents" was TESTED and REJECTED: scaled the prompt
+  latent by 0.32, re-decoded → `build/h3_native_s032.mp4`; visual inspection
+  still shows a strict grid of unrelated colored tiles, **not a coherent scene**.
+  So the fault is not a simple amplitude/denormalization scale.
+- Ordering code was checked: native tool writes `[t,h,w,c]` from 7×16×28 patches,
+  which matches `vae_to_video.py`'s reshape — no obvious transpose bug there.
+- Revised DA verdict: the **Vulkan DiT tool (`h3vk2_safetensors_v2.c`) itself was
+  never parity-checked** against the spec oracle (only the CPU `h3_final.c`
+  path was). Its hidden/block outputs must be dumped and compared before any
+  visual quality claim. Native numeric parity from the CPU path does NOT cover it.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
