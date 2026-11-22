@@ -224,6 +224,21 @@ sign flips, while row 0 (time token) matched 0.9997. Isolated the inputs:
   mmap paging during the Qwen3-VL text-encoder forward. Do not claim an exact
   D: baseline time.
 
+## Audio loudness finding + runner fix (2026-11-22)
+- 4-step clip `wubu_h3_00078_.mp4` audio: mean **-49.0 dBFS**, max -36.8; 6-step
+  `00079` was no better (mean -51.2). Real signal exists but is near-inaudible.
+- `ffmpeg loudnorm=I=-16:TP=-1.5:LRA=11` with `-c:v copy` raised it to
+  **-19.5 dB / -5.7 dB** (6-step) and **-17.7 / -5.6** (4-step `00080_norm.mp4`),
+  proving signal was present, not silence.
+- Added automatic post-save loudnorm to `D:\engines\ComfyUI\wubu_h3_run.py`
+  (opt-out `H3_AUDIO_NORM=0`, ffmpeg path override `H3_FFMPEG`). First run crashed
+  with `NameError: cannot access free variable 'subprocess'` because `main()` had
+  a local `import subprocess` in the rewriter branch shadowing the module-level
+  import; removed the local import and recompiled OK. The crash happened AFTER
+  the MP4 was saved, so `wubu_h3_00080_.mp4` exists raw and was normalized manually.
+- Next run should print `[audio] loudnorm applied` — not yet re-verified end-to-end
+  after the shadow fix (honest).
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
