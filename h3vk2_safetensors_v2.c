@@ -974,7 +974,7 @@ int main(int argc, char **argv) {
             /* 2. QKV projections */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bq, gpu_q};
-              int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
+              int ret = wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, IH, 1);
               if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
             /* Debug: check Q weight */
             if (bl == 0) {
@@ -1027,10 +1027,10 @@ int main(int argc, char **argv) {
             }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bk, gpu_k};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, IH, 1); }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bv, gpu_v};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, total_tokens, IH, 1); }
 
             /* Debug: check Q output */
             if (bl == 0) {

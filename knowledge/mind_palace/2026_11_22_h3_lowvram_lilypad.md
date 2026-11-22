@@ -410,6 +410,18 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   handling) is the first broken stage. Fix that before touching attention/FFN.
   The CPU `h3_final.c` path remains the parity-correct implementation.
 
+## Vulkan GEMM root cause — tiled shader 33 is wrong (2026-11-22)
+- Swapped only the Q/K/V GEMM dispatches from shader 33 (`gemm_tiled.slang`)
+  to shader 20 (`gemm_simple.slang`, one thread per output element) and reran.
+- `c_q_output.bin` from that run vs dense oracle: **cos 0.9896**, rms 2.049 vs
+  2.049 — QKV projection becomes correct. With shader 33 it was cos 0.121,
+  rms 0.366 vs 2.049. Weights were proven identical (first 10 dequantized
+  values matched exactly), so the fault is the tiled GEMM shader/dispatch,
+  not loading or scaling.
+- Cost: shader 20 is far slower (one thread/element); a full 50-block step
+  exceeded 600 s and had to be moved to background. Correctness first; a
+  proper fix of `gemm_tiled.slang` is still needed for speed.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.
