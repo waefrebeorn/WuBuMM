@@ -85,8 +85,9 @@ def rope(a):
     half = 48
     out = a.copy()
     c = cs[..., None, :]   # [TOK,1,96] broadcasts over heads
-    out[..., :half] = a[..., :half] * c[..., :half] - a[..., half:96] * c[..., :half]
-    out[..., half:96] = a[..., :half] * c[..., :half] + a[..., half:96] * c[..., :half]
+    co, si = c[..., :half], c[..., half:96]
+    out[..., :half] = a[..., :half] * co - a[..., half:96] * si
+    out[..., half:96] = a[..., :half] * si + a[..., half:96] * co
     return out
 
 
@@ -109,6 +110,9 @@ for h in range(HEADS):
     sc -= sc.max(axis=-1, keepdims=True)
     pr = np.exp(sc); pr /= pr.sum(axis=-1, keepdims=True)
     attn[:, h, :] = pr @ v[:, h, :]
+attn.reshape(TOK, INNER).astype(np.float32).tofile("build/vulkan_attn_py.bin")
+outproj = attn.reshape(TOK, INNER) @ to_out.T
+outproj.astype(np.float32).tofile("build/vulkan_out_proj_py.bin")
 x = res.copy()
 for s in range(TOK):
     base_g = int(idx[s]) * 6 * H

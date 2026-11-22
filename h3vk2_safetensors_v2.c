@@ -1089,10 +1089,36 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
-            /* 2b. QK norm + RoPE (GPU shader 32, linear dispatch) */
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)HEADS, (uint32_t)HDIM, 96, (uint32_t)IH, (uint32_t)(total_tokens * HEADS)};
-              wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_cos_sin96, gpu_qkw};
-              wubumm_vk_dispatch(vk, 32, bufs, 4, p, 6, total_tokens * HEADS, 1, 1); }
+            /* 2b. QK norm + RoPE on CPU (spec-exact; GPU shader 32 is unreliable) */
+            {
+                size_t qk_bytes = (size_t)total_tokens * IH * sizeof(float);
+                float *hq = (float*)malloc(qk_bytes), *hk = (float*)malloc(qk_bytes);
+                wubumm_vk_buf_download(vk, gpu_q, hq, qk_bytes);
+                wubumm_vk_buf_download(vk, gpu_k, hk, qk_bytes);
+                for (int n = 0; n < total_tokens; n++) {
+                    for (int h = 0; h < HEADS; h++) {
+                        float *q = hq + (size_t)n * IH + h * HDIM;
+                        float *k = hk + (size_t)n * IH + h * HDIM;
+                        float sq = 0.0f, sk = 0.0f;
+                        for (int d = 0; d < HDIM; d++) { sq += q[d]*q[d]; sk += k[d]*k[d]; }
+                        float nq = 1.0f / sqrtf(sq / HDIM + 1e-5f);
+                        float nk = 1.0f / sqrtf(sk / HDIM + 1e-5f);
+                        for (int d = 0; d < HDIM; d++) {
+                            q[d] = q[d] * nq * bw.norm_q[d];
+                            k[d] = k[d] * nk * bw.norm_k[d];
+                        }
+                        for (int d = 0; d < 48; d++) {
+                            float c = dit_rope_cos_sin[n*96 + d], sn = dit_rope_cos_sin[n*96 + 48 + d];
+                            float q0=q[d], q1=q[d+48], k0=k[d], k1=k[d+48];
+                            q[d] = q0*c - q1*sn; q[d+48] = q1*c + q0*sn;
+                            k[d] = k0*c - k1*sn; k[d+48] = k1*c + k0*sn;
+                        }
+                    }
+                }
+                wubumm_vk_buf_upload(vk, gpu_q, hq, qk_bytes);
+                wubumm_vk_buf_upload(vk, gpu_k, hk, qk_bytes);
+                free(hq); free(hk);
+            }
 
             /* Debug: save Q after QK norm + RoPE */
             if (bl == 0) {
@@ -1119,11 +1145,13 @@ int main(int argc, char **argv) {
 
             /* Debug: after attention */
             if (bl == 0) {
-                float *dbg = malloc((size_t)total_tokens * H * sizeof(float));
-                wubumm_vk_buf_download(vk, gpu_attn_buf, dbg, (size_t)total_tokens * H * sizeof(float));
+                float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_attn_buf, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After attention: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                FILE *fa = fopen("build/c_attn_buf.bin", "wb");
+                fwrite(dbg, sizeof(float), NUM_PATCHES * IH, fa); fclose(fa);
                 free(dbg);
             }
 
@@ -1139,6 +1167,8 @@ int main(int argc, char **argv) {
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After out_proj: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
+                FILE *fo = fopen("build/c_out_proj.bin", "wb");
+                fwrite(dbg, sizeof(float), NUM_PATCHES * H, fo); fclose(fo);
                 free(dbg);
             }
 

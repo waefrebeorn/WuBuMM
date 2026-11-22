@@ -449,6 +449,21 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
   it fixed.
 - `H3_NBLOCKS` env added to the tool for fast 1-block DA runs (no 30-min wait).
 
+## Vulkan block-0: QK norm FIXED, attention is the next broken stage (2026-11-22)
+- Replaced GPU shader 32 with a CPU QK-norm + 96-dim half-split RoPE step
+  (downloads Q/K, applies `norm_q/norm_k`, uploads back). Split the GPU shader
+  v4 for reference only (its `SV_DispatchThreadID` usage was wrong for >1 WG).
+- Fixed a **bug in the oracle script itself**: `rope()` used the cos half for
+  both cos and sin; now uses `co=c[...,:48]`, `si=c[...,48:96]`.
+- Re-verified stage dump: `c_q_post_rope.bin` vs fresh oracle **cos 1.000000**,
+  rms 1.150 vs 1.150. QK norm/RoPE is now exact.
+- Added dumps for attention and out-proj. Next divergence:
+  `c_attn_buf.bin` **cos 0.0717**, rms 0.063 vs oracle 0.872;
+  `c_out_proj.bin` cos 0.0719, rms 0.492 vs 6.85;
+  block0 output cos 0.246, rms 186 vs 32.6.
+- Conclusion: the dense attention shader (`SHADER_H3_ATTN_V6`) is the next
+  broken stage (likely scale/softmax/layout). Fix it before FFN.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

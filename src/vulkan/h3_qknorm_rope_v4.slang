@@ -17,7 +17,7 @@ groupshared float sh_q[128];
 groupshared float sh_k[128];
 
 [numthreads(128, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
+void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
     uint N = params[0];
     uint HEADS = params[1];
     uint HDIM = params[2];
@@ -30,7 +30,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
 
     uint h = linear % HEADS;
     uint n = linear / HEADS;
-    uint d = tid.x;
+    uint d = ltid.x;  // LOCAL thread id (0..127); SV_DispatchThreadID would include gid.x*128
 
     if (d >= HDIM) return;
 
