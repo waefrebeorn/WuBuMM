@@ -447,6 +447,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_x_staging = wubumm_vk_buf_create(vk, x_bytes, 1); /* HOST_VISIBLE staging */
     fprintf(stderr, "gpu_x: DEVICE_LOCAL, staging mapped=%d\n", gpu_x_staging->mapped ? 1 : 0);
     wubumm_vk_buf_t *gpu_rms_out = wubumm_vk_buf_create(vk, x_bytes, 0); /* RMSNorm output */
+    wubumm_vk_buf_t *gpu_res = wubumm_vk_buf_create(vk, x_bytes, 0); /* block residual input */
     /* RMS weight buffer: filled with target_rms for per-block normalization */
     wubumm_vk_buf_t *gpu_rms_weight = wubumm_vk_buf_create(vk, H * sizeof(float), 1);
     {
@@ -932,6 +933,8 @@ int main(int argc, char **argv) {
             free(params);
 
             /* === ATTENTION BRANCH === */
+            /* Preserve block input for the gated residual (spec: add to res, not h1) */
+            wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes);
             /* 1a. RMSNorm (norm1) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
             {
                 uint32_t p[] = {(uint32_t)total_tokens, H, 0};
@@ -1177,8 +1180,9 @@ int main(int argc, char **argv) {
               wubumm_vk_buf_t *bufs[] = {gpu_g_msa, gpu_o, gpu_temp};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_temp, gpu_x};
+              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes); /* keep res1 for MLP residual */
 
             /* Debug: after attn residual */
             if (bl == 0) {
@@ -1190,6 +1194,8 @@ int main(int argc, char **argv) {
                     if (dbg[i] > dmax) dmax = dbg[i];
                 }
                 fprintf(stderr, "    After attn residual: full range=[%.4f, %.4f]\n", dmin, dmax);
+                FILE *fr = fopen("build/c_res1.bin", "wb");
+                fwrite(dbg, sizeof(float), NUM_PATCHES * H, fr); fclose(fr);
                 free(dbg);
             }
 
@@ -1235,6 +1241,8 @@ int main(int argc, char **argv) {
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After FFN gate: full range=[%.4f, %.4f]\n", dmin, dmax);
+                { FILE *fg = fopen("build/c_ffn_gate.bin", "wb");
+                  fwrite(dbg, sizeof(float), NUM_PATCHES * FD, fg); fclose(fg); }
                 wubumm_vk_buf_download(vk, gpu_up, dbg, (size_t)total_tokens * FD * sizeof(float));
                 dmin=1e30f; dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
@@ -1281,7 +1289,7 @@ int main(int argc, char **argv) {
               wubumm_vk_buf_t *bufs[] = {gpu_g_mlp, gpu_o, gpu_temp};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_temp, gpu_x};
+              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after mlp residual */

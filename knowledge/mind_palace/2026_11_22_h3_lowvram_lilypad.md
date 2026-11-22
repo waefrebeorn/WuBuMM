@@ -464,6 +464,20 @@ Native C11 H3 full forward is now spec-verified on dense-equivalent VSA mode.
 - Conclusion: the dense attention shader (`SHADER_H3_ATTN_V6`) is the next
   broken stage (likely scale/softmax/layout). Fix it before FFN.
 
+## Vulkan block0 EXACT (2026-11-22)
+- Fixed `h3_attention_v6.slang` same local-id bug as QK norm: used
+  `SV_DispatchThreadID.x` as the 0..127 feature index, so only gid.x=0 worked.
+  Switched to `SV_GroupThreadID.x` and regenerated the SPIR-V header.
+- Fixed residual wiring: both gated residuals added to the modulated h1
+  instead of the block input. Added `gpu_res` snapshot before norm1 and
+  refresh after the attention residual; residuals now add to `res`.
+- 1-block stage cosines after fixes: attention **1.0**, out-proj **1.0**,
+  attn residual **1.0**, FFN gate **1.0**, final block0 **1.000000**
+  (rms 32.573 vs 32.573). The standalone Vulkan DiT block is now spec-exact.
+- Full 50-block run (`build/h3vk2_fixed50.log`) launched with the correct
+  simple GEMMs; visual result pending. Performance is still poor (~30 min/step)
+  because tiled GEMM remains broken.
+
 ## Project rules extracted (apply, not vibes)
 
 1. **Disk media is part of the inference budget.** Before benchmarking H3, record which physical disk the weights live on; HDD vs NVMe is a 26× difference on this machine. Never attribute an HDD load stall to the GPU.

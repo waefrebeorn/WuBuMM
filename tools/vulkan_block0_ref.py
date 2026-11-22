@@ -116,7 +116,8 @@ outproj.astype(np.float32).tofile("build/vulkan_out_proj_py.bin")
 x = res.copy()
 for s in range(TOK):
     base_g = int(idx[s]) * 6 * H
-    x[s] = res[s] + params[base_g + 2*H:base_g + 3*H] * (attn[s].reshape(INNER) @ to_out.T)
+    x[s] = res[s] + params[base_g + 2*H:base_g + 3*H] * outproj[s]
+x.reshape(TOK, H).astype(np.float32).tofile("build/vulkan_res1_py.bin")
 res = x.copy()
 h2 = np.zeros_like(x)
 for s in range(TOK):
@@ -124,6 +125,7 @@ for s in range(TOK):
     h2[s] = rms(x[s:s+1], n2)[0] * (1.0 + params[base_g + 4*H:base_g + 5*H]) + params[base_g + 3*H:base_g + 4*H]
 up = h2 @ ff1.T
 g = h2 @ ffg.T
+g.astype(np.float32).tofile("build/vulkan_ffn_gate_py.bin")
 ff = (g / (1.0 + np.exp(-g))) * up
 for s in range(TOK):
     base_g = int(idx[s]) * 6 * H
