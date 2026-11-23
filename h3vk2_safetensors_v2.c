@@ -681,7 +681,7 @@ int main(int argc, char **argv) {
                 int lat = ai % AUDIO_LATENTS;
                 pos[0] = (float)(text_len + lat);
                 pos[1] = 0.0f;
-                pos[2] = (ai < AUDIO_LATENTS) ? 0.0f : 27.0f;
+                pos[2] = (ai < AUDIO_LATENTS) ? 0.0f : 13.0f;
             } else {
                 pos[0] = pos[1] = pos[2] = 0.0f;
             }
@@ -1566,8 +1566,10 @@ int main(int argc, char **argv) {
                 float base_next = 1.0f - (float)(step+1) / (float)t_count;
                 float sa = 3.0f * base / (1.0f + 2.0f * base);
                 float san = 3.0f * base_next / (1.0f + 2.0f * base_next);
+                float slope = 3.0f * (1.0f + 11.0f*base) * (1.0f + 11.0f*base) /
+                              (12.0f * (1.0f + 2.0f*base) * (1.0f + 2.0f*base));
                 for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++)
-                    audio_latents[i] += audio[i] * (sa - san);
+                    audio_latents[i] += audio[i] * slope * (sa - san);
             }
             FILE *fa = fopen("build/h3_dit_audio_latent.bin", "wb");
             if (fa) { int hd[2] = {audio_rows > 0 ? audio_rows : NUM_PATCHES, AUDIO_CH};
