@@ -1,0 +1,65 @@
+# Online optimization + kernel research — 2026-11-23 (in progress)
+
+Scope: all optimization angles for WuBuMM/WuBuWizard, then kernel-level.
+Rig: Ryzen 5 3600 (12 threads, AVX2 only, no AVX-512), RTX 2080 SUPER
+8 GB Turing sm_75 (FP16 tensor cores, no BF16, no FP4), 64 GB RAM.
+
+Sources checked directly this session (plus four parallel research agents):
+- https://github.com/Dao-AILab/flash-attention/discussions/1682 — Turing support question.
+- https://docs.nvidia.com/cutlass/latest/media/docs/cpp/gemm_api.html — CUTLASS GEMM model.
+- https://deepwiki.com/neutrino-gpu/cutlass/5.1-volta-and-turing-(sm70sm75) — SM70/SM75 tensor-core generation.
+- https://sgl-project-sglang-93.mintlify.app/concepts/continuous-batching — continuous batching.
+- https://arxiv.org/html/2505.20353 — FastCache for diffusion transformers.
+- https://openaccess.thecvf.com/content/CVPR2025/papers/Liu_Timestep_Embedding_Tells_Its_Time_to_Cache_for_Video_Diffusion_CVPR_2025_paper.pdf — TeaCache.
+- https://github.com/snailium/llama.cpp-vulkan/blob/main/docs/VULKAN-PERF-RESEARCH-20260910.md — Vulkan perf methodology.
+
+## Ranked angles (locally actionable)
+1. **Zero model swaps / residency.** Verified here: pinned memory cut sampling
+   26% and full wall 4.5× on the pi3 path. Model staging is a first-class
+   metric, not a background detail. Hardware ceiling: 8 GB cannot hold both
+   DiT and text encoder; that is a measured negative, not a policy choice.
+2. **Prefix KV cache.** Highdrama thread reports custom-node prompt KV reuse;
+   SGLang/vLLM literature agrees. Local seam exists (`wubu_prefix_cache.c`),
+   but DA flag: its `nodes[16384]` each with 256 children + 256 KV blocks is
+   ~1 GB of host memory — unsuitable for the H3 text encoder as-is. Need a
+   slim, hive-backed variant before wiring it into a video path.
+3. **Tandem/island timing.** Fixed this session: async submit, explicit frame
+   wait, per-frame timing, zero measured handoff. Gate: 16-frame overlap test
+   1.586 s vs 2.56 s serial.
+4. **Per-block precision override.** H3-Tiny author retained blocks 30–39 in
+   INT8 while NVFP4 collapsed lines. Turing cannot do FP4, but the block-
+   sensitivity methodology is portable. Our block-drop/remap mechanism is
+   the same architecture class.
+5. **DiT step caching (TeaCache/FastCache/MixCache).** Training-free caching
+   of unstable timestep outputs; reported ~1.94× on video diffusion. Our
+   ComfyUI path is only 2 steps, so cache overhead may dominate. Gate first
+   on a 4-step config or a native 42-block run, not on the 2-step path.
+6. **FlashAttention/FlashInfer/PagedAttention.** Strong on Ampere+; Turing
+   support is limited and our GPU has no BF16/FP4. A Vulkan/FP16 attention
+   kernel with online softmax is the portable form, but it must beat the
+   current host-Layernorm + F32 GEMM path on this exact GPU.
+7. **CUTLASS/cuBLASLt warp-tiled INT8/FP16 GEMM.** Turing has `mma.sync`
+   (not WGMMA); warp-tiled kernels with cp.async and shared-memory swizzle
+   are the relevant reference. Our engine is Vulkan C11, so port the tile
+   algorithm, not the CUDA source verbatim.
+8. **Quantization in-kernel (QuaRot/SpinQuant/BitNet).** Operate in quant
+   space, no dequant round-trip. Long-term; needs manifold/cosine gates.
+
+## Landed engine deltas this session
+- `wubu_tandem`: async zero-latency submit + `wait_frame` + `stats_ex`,
+  overlap gate PASS, commit `6fc733e`.
+- Hive-backed agnostic module registry (opaque C11, stable pointers, O(1)
+  unregister), gate PASS, commit `75aa471`.
+- H3 AdaLN F16→F32 dtype fix and block-drop parser, commits `7f65be6`,
+  `d11e98c`.
+
+## Notes on evidence
+- Every number above is either a local gate output or a cited external claim.
+- External speedups are hypotheses until a local runtime artifact exists.
+- No H3-Tiny/NVFP4 weights were acquired: MiniMax H3 license excludes the USA.
+
+## Open
+- Aggregate the four parallel research agent outputs into this doc.
+- Build a slim hive-backed prefix cache and gate it on an identical-prefix
+  text-encode run.
+- Choose one kernel tile experiment and A/B it against the current F32 GEMM.
