@@ -85,6 +85,17 @@ ranked list above:
   instead of ~1 GB) with gate PASS (`989529d`). This closes the prefix-KV
   action from the Highdrama thread.
 
+## Final local gates for this cycle
+- 42-block native H3: no-drop 230.92s, H3-Tiny block-drop 214.41s (7.2%
+  wall saving, all in weight load; compute unchanged).
+- Native attention variants: float4, 4-query, tiled 8-query all byte-identical
+  to baseline; none materially faster. Dispatch overhead 0.1ms. SLA sparse
+  path rejected (2.4x slower, cos 0.965). Attention remains the real target.
+- WuBuWizard is now agnostic at the module level: hive-backed registry with
+  one-call boot for 5 built-in modules, gate PASS.
+- Strata-style SSD->pinned RAM->VRAM streamer: byte-exact Vulkan gate PASS;
+  1GiB A/B 0.641s sequential vs 0.462s tandem (1.38x) with pinned memory.
+
 ## Open
 - Aggregate the four parallel research agent outputs into this doc. ✅ done.
 - Build a slim hive-backed prefix cache and gate it on an identical-prefix
