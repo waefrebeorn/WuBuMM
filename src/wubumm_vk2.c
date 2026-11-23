@@ -35,6 +35,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <vulkan/vulkan.h>
+#include <windows.h>
 
 #define MAX_SHADERS 64
 #define MAX_BUFFERS 8
@@ -158,6 +159,77 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
         fprintf(stderr, "OK\n");
     }
     return buf;
+}
+
+wubumm_vk_buf_t *wubumm_vk_buf_create_exported(wubumm_vk_ctx_t *ctx, size_t size) {
+    if (!ctx || size == 0) return NULL;
+    wubumm_vk_buf_t *buf = (wubumm_vk_buf_t *)calloc(1, sizeof(*buf));
+    if (!buf) return NULL;
+    buf->size = size;
+    VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+
+    VkExternalMemoryBufferCreateInfo ebi = {0};
+    ebi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ebi.handleTypes = type;
+    VkBufferCreateInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = buf->size;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bi.pNext = &ebi;
+    VkResult vr = vkCreateBuffer(ctx->device, &bi, NULL, &buf->buffer);
+    if (vr != VK_SUCCESS) { fprintf(stderr, "EXPORT: createBuffer %d\n", (int)vr); free(buf); return NULL; }
+
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(ctx->device, buf->buffer, &mr);
+    VkExportMemoryWin32HandleInfoKHR win = {0};
+    win.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+    win.pAttributes = NULL;
+    win.dwAccess = 0;
+    win.name = NULL;
+    VkExportMemoryAllocateInfoKHR emi = {0};
+    emi.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR;
+    emi.pNext = &win;
+    emi.handleTypes = type;
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = &emi;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vr = vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory);
+    if (vr != VK_SUCCESS) {
+        fprintf(stderr, "EXPORT: allocMemory %d type=%u\n", (int)vr, ai.memoryTypeIndex);
+        vkDestroyBuffer(ctx->device, buf->buffer, NULL);
+        free(buf);
+        return NULL;
+    }
+    vkBindBufferMemory(ctx->device, buf->buffer, buf->memory, 0);
+    return buf;
+}
+
+void *wubumm_vk_buf_export_win32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
+    if (!ctx || !buf || !buf->memory) return NULL;
+    VkResult vr;
+    VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+    VkMemoryGetWin32HandleInfoKHR ghi = {0};
+    ghi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+    ghi.memory = buf->memory;
+    ghi.handleType = type;
+    PFN_vkGetMemoryWin32HandleKHR get_handle =
+        (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(ctx->device,
+                                                           "vkGetMemoryWin32HandleKHR");
+    if (!get_handle) {
+        fprintf(stderr, "EXPORT: vkGetMemoryWin32HandleKHR not available\n");
+        return NULL;
+    }
+    HANDLE h = NULL;
+    vr = get_handle(ctx->device, &ghi, &h);
+    if (vr != VK_SUCCESS || !h) {
+        fprintf(stderr, "EXPORT: vkGetMemoryWin32HandleKHR failed vr=%d\n", (int)vr);
+        return NULL;
+    }
+    return (void *)h;
 }
 
 /* Fast upload path: use a single pre-allocated command buffer, record all copies,
@@ -815,9 +887,15 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "WuBuMM";
     app.apiVersion = VK_API_VERSION_1_2;
+    const char *inst_exts[] = {
+        VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME
+    };
     VkInstanceCreateInfo inst_info = {0};
     inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     inst_info.pApplicationInfo = &app;
+    inst_info.enabledExtensionCount = (uint32_t)(sizeof(inst_exts)/sizeof(inst_exts[0]));
+    inst_info.ppEnabledExtensionNames = inst_exts;
     if (vkCreateInstance(&inst_info, NULL, &ctx->instance) != VK_SUCCESS) {
         fprintf(stderr, "VK: failed to create instance\n"); free(ctx); return NULL;
     }
@@ -852,10 +930,19 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     qinfo.queueFamilyIndex = ctx->queue_family;
     qinfo.queueCount = 1;
     qinfo.pQueuePriorities = &qprio;
+    const char *dev_exts[] = {
+        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+        VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
+    };
     VkDeviceCreateInfo dev_info = {0};
     dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dev_info.queueCreateInfoCount = 1;
     dev_info.pQueueCreateInfos = &qinfo;
+    dev_info.enabledExtensionCount = (uint32_t)(sizeof(dev_exts)/sizeof(dev_exts[0]));
+    dev_info.ppEnabledExtensionNames = dev_exts;
     if (vkCreateDevice(ctx->physical, &dev_info, NULL, &ctx->device) != VK_SUCCESS) {
         fprintf(stderr, "VK: failed to create device\n"); goto fail;
     }

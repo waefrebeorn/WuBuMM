@@ -394,6 +394,8 @@ int main(int argc, char **argv) {
     int num_steps = atoi(argv[2]);
     if (num_steps < 1) num_steps = 1;
     if (num_steps > 63) num_steps = 63;
+    int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN")) : 0;
+    int use_cuda_interop = getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 0;
 
     /* Open safetensors */
     wubumm_st_t *st = wubumm_st_open(st_path);
@@ -661,17 +663,33 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_flush(vk, gpu_rms_weight);
         free(rms_w);
     }
-    wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, qkv_bytes, 0);
-    wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, qkv_bytes, 0);
-    wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_q = use_cuda_interop ? wubumm_vk_buf_create_exported(vk, qkv_bytes)
+                                                : wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_k = use_cuda_interop ? wubumm_vk_buf_create_exported(vk, qkv_bytes)
+                                                : wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_v = use_cuda_interop ? wubumm_vk_buf_create_exported(vk, qkv_bytes)
+                                                : wubumm_vk_buf_create(vk, qkv_bytes, 0);
     wubumm_vk_buf_t *gpu_qkw = wubumm_vk_buf_create(vk, 2 * HDIM * sizeof(float), 0); /* q_norm + k_norm */
-    wubumm_vk_buf_t *gpu_attn_buf = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_attn_buf = use_cuda_interop ? wubumm_vk_buf_create_exported(vk, qkv_bytes)
+                                                      : wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    if (use_cuda_interop) {
+        wubumm_vk_buf_t *ex[] = {gpu_q, gpu_k, gpu_v, gpu_attn_buf};
+        for (int i = 0; i < 4; i++) {
+            void *h = wubumm_vk_buf_export_win32(vk, ex[i]);
+            int irc = h ? cuda_h3_import_win32(h, qkv_bytes, &ex[i]->cuda_ptr) : -999;
+            if (!h || irc != 0) {
+                fprintf(stderr, "CUDA_INTEROP: export/import failed buffer %d h=%p rc=%d\n", i, h, irc);
+                use_cuda_interop = 0;
+                break;
+            }
+            fprintf(stderr, "CUDA_INTEROP: buffer %d imported devptr=%p\n", i, ex[i]->cuda_ptr);
+        }
+    }
     int sla_nblk = (total_tokens + SLA_BLK - 1) / SLA_BLK;
     wubumm_vk_buf_t *gpu_sla_lut = wubumm_vk_buf_create(vk, (size_t)sla_nblk * SLA_TOPK * sizeof(int), 0);
     wubumm_vk_buf_t *gpu_sla_h = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * HDIM * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_sla_z = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * sizeof(float), 0);
     int use_sla = getenv("H3_SLA") ? atoi(getenv("H3_SLA")) : 0;
-    int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN")) : 0;
     wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
@@ -1420,8 +1438,8 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
-            /* 2b. QK norm + RoPE on CPU (spec-exact; GPU shader 32 is unreliable) */
-            {
+            /* 2b. QK norm + RoPE. CUDA interop runs this on-GPU; otherwise CPU spec path. */
+            if (!use_cuda_interop) {
                 size_t qk_bytes = (size_t)total_tokens * IH * sizeof(float);
                 float *hq = (float*)malloc(qk_bytes), *hk = (float*)malloc(qk_bytes);
                 wubumm_vk_buf_download(vk, gpu_q, hq, qk_bytes);
@@ -1470,7 +1488,18 @@ int main(int argc, char **argv) {
             }
 
             /* 3. Dense or Sparse-Linear Attention */
-            if (use_cuda_attn) {
+            if (use_cuda_interop && use_cuda_attn) {
+                double tc0 = h3_now_s();
+                int nr = cuda_h3_qknorm_rope(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                             bw.norm_q, bw.norm_k, dit_rope_cos_sin,
+                                             total_tokens, HEADS, HDIM, 48);
+                if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);
+                int rc = cuda_h3_attn_device(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                             gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                             total_tokens, HEADS, HDIM);
+                if (rc) fprintf(stderr, "CUDA_INTEROP: attention failed rc=%d\n", rc);
+                fprintf(stderr, "CUDA_INTEROP: host-side call %.1f ms\n", (h3_now_s()-tc0)*1000.0);
+            } else if (use_cuda_attn) {
                 size_t ab = qkv_bytes;
                 float *hq = (float *)malloc(ab), *hk = (float *)malloc(ab),
                       *hv = (float *)malloc(ab), *ho = (float *)malloc(ab);

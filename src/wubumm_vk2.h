@@ -10,6 +10,9 @@ extern "C" {
 
 #include <stdint.h>
 #include <stddef.h>
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 typedef struct wubumm_vk_ctx wubumm_vk_ctx_t;
@@ -24,6 +27,7 @@ struct wubumm_vk_buf {
     size_t offset;   /* sub-allocation offset within an arena (0 for standalone) */
     size_t arena_cursor;  /* valid only on the arena root: running sub-alloc offset */
     int is_arena;
+    void *cuda_ptr;  /* imported device pointer when buffer is CUDA-exported */
 };
 
 wubumm_vk_ctx_t *wubumm_vk2_create(void);
@@ -34,8 +38,30 @@ void wubumm_vk_wait(wubumm_vk_ctx_t *ctx);
 /* Buffers */
 wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int host_visible);
 void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+void wubumm_vk_reset_pool(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_reset_pool_no_wait(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_wait_uploads(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_upload_batch2_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+void wubumm_vk_upload_batch2_flush(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *data, size_t size);
+void wubumm_vk_buf_copy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, wubumm_vk_buf_t *src, size_t size);
 void wubumm_vk_buf_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf);
+
+/* Create a device-local buffer whose memory is exportable to CUDA (Win32). */
+wubumm_vk_buf_t *wubumm_vk_buf_create_exported(wubumm_vk_ctx_t *ctx, size_t size);
+/* Export an already-created exported buffer as a Win32 NT handle. */
+void *wubumm_vk_buf_export_win32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf);
+
+/* Upload batching: record multiple buffer copies into one command buffer, submit once.
+ * Use: wubumm_vk_upload_batch_begin(ctx) -> Nx wubumm_vk_upload_batch_add() -> wubumm_vk_upload_batch_flush() */
+void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_upload_batch_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+void wubumm_vk_upload_batch_flush(wubumm_vk_ctx_t *ctx);
 
 /* Generic dispatch */
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
@@ -83,6 +109,11 @@ void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
 #define VK_SHADER_ADD_BIAS 13
 #define VK_SHADER_ATTENTION 14
 #define VK_SHADER_GEMM_BF16 15
+#define VK_SHADER_ADALN 16
+#define VK_SHADER_SWIGLU 17
+#define VK_SHADER_H3_ATTENTION 18
+#define VK_SHADER_H3_SILU_MUL 19
+#define VK_SHADER_H3_RESIDUAL 20
 
 #ifdef __cplusplus
 }

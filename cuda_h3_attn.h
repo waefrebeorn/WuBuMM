@@ -7,6 +7,15 @@ extern "C" {
  * Returns 0 on success, negative on error. */
 int cuda_h3_attn_f32(const float *Q, const float *K, const float *V,
                      float *O, int tokens, int heads, int dim);
+/* Import a Vulkan-exported Win32 NT handle; devptr maps the same VRAM. */
+int cuda_h3_import_win32(void *handle, size_t bytes, void **devptr);
+/* Fused QK norm + RoPE on device; norm_q/norm_k are [D], cs is [N][96]. */
+int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
+                        const float *norm_k, const float *cs,
+                        int tokens, int heads, int dim, int rot_dim);
+/* Zero-copy device path: Q/K/V/O are F32 device pointers in native [t,h,d] layout. */
+int cuda_h3_attn_device(const void *Q, const void *K, const void *V,
+                        void *O, int tokens, int heads, int dim);
 #ifdef __cplusplus
 }
 #endif
