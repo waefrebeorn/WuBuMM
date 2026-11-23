@@ -979,9 +979,12 @@ int main(int argc, char **argv) {
 
             /* 1b. Modulate: x = x * (1 + scale_msa) + shift_msa */
             /* First: x *= (1 + scale) using elementwise_mul with (1+scale) */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 1, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_msa, gpu_sc_msa, gpu_x};
-              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_msa, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_msa, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after scale */
             if (bl == start_bl) {
@@ -1184,8 +1187,11 @@ int main(int argc, char **argv) {
 
             /* 5. Gated residual: x += gate * o */
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_g_msa, gpu_o, gpu_x};
-              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              wubumm_vk_buf_t *bufs[] = {gpu_g_msa, gpu_o, gpu_temp};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
             wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes); /* keep res1 for MLP residual */
 
             /* Debug: after attn residual */
@@ -1213,9 +1219,12 @@ int main(int argc, char **argv) {
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
             /* 6b. Modulate: x = x * (1 + scale_mlp) + shift_mlp */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 1, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_mlp, gpu_sc_mlp, gpu_x};
-              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_mlp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_mlp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after second AdaLN modulate */
             if (bl == start_bl) {
@@ -1287,8 +1296,11 @@ int main(int argc, char **argv) {
 
             /* 10. Gated residual */
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_g_mlp, gpu_o, gpu_x};
-              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              wubumm_vk_buf_t *bufs[] = {gpu_g_mlp, gpu_o, gpu_temp};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
+              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after mlp residual */
             if (bl == start_bl) {
@@ -1303,7 +1315,7 @@ int main(int argc, char **argv) {
             free_block_weights(&bw);
 
 
-            if (bl == 0 || bl == 1 || bl == 49) {
+            if (bl == start_bl || bl == 0 || bl == 1 || bl == 49) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin = 1e30f, dmax = -1e30f;
