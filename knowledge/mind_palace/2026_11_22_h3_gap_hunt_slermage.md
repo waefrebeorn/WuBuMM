@@ -66,3 +66,14 @@ Cloned into `C:\Users\eman5\WuBuMM\reference\` (depth 1):
   maxdiff at block0 was 0.12 (rms 32.6) from HLSL FMA contraction.
 - REVERTED the fuse: full run 5m07s, frame byte-identical to verified coherent
   version. Lesson: block cos 1.0 is NOT enough; check maxdiff + latent rms.
+
+## Audio-row integration (experimental, H3_AUDIO_ROWS=1) — NOT visual-passing
+- Added 84 channel-major audio rows (42 latents x 2) between text and video,
+  audio_patch_proj embedding, tag 2 AdaLN, audio rotary positions, separate
+  audio sigma (shift 3) Euler update, and exact audio_out head.
+- Pipeline works end-to-end: DiT -> video VAE -> MP4, audio latent -> diffusers
+  audio VAE -> 32 kHz WAV -> muxed A/V MP4.
+- BUT video regressed: latent rms 2.553 vs 2.466 and frame is noisy.
+  Audio rows perturb joint attention incorrectly; oracle parity for the
+  audio-row layout has NOT been built. Do not claim usable A/V yet.
+- Default path (H3_AUDIO_ROWS unset) remains the verified coherent video path.

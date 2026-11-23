@@ -41,6 +41,9 @@
 #define LATENT_W 28
 #define VIDEO_CH (LATENT_C * 1 * 2 * 2)  /* = 96 */
 #define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* = 784 */
+#define AUDIO_CH 32
+#define AUDIO_LATENTS 42
+#define AUDIO_ROWS (2 * AUDIO_LATENTS)  /* = 84, channel-major stereo */
 
 /* ---- Shader IDs ---- */
 #define SHADER_GEMM_SIMPLE    20  /* gemm_simple: C[M,N] = A[M,K] * B^T[N,K], 3 buffers, push{6} */
@@ -346,10 +349,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stderr, "DEBUG: text_len=%d, total_tokens will be %d\n", text_len, NUM_PATCHES + text_len);
+    int audio_rows = 0;
+    { const char *ea = getenv("H3_AUDIO_ROWS"); if (ea) audio_rows = atoi(ea); }
+    if (audio_rows != 0 && audio_rows != AUDIO_ROWS) audio_rows = AUDIO_ROWS;
+    int video_start = text_len + audio_rows;
+    float *audio_latents = NULL;  /* [AUDIO_ROWS,AUDIO_CH], Euler-updated */
+    fprintf(stderr, "DEBUG: text_len=%d, audio_rows=%d, total_tokens will be %d\n", text_len, audio_rows, NUM_PATCHES + video_start);
     fflush(stderr);
 
-    int total_tokens = NUM_PATCHES + text_len;
+    int total_tokens = NUM_PATCHES + video_start;
     size_t x_bytes = (size_t)total_tokens * H * sizeof(float);
     size_t qkv_bytes = (size_t)total_tokens * IH * sizeof(float);
     int wq_bytes = IH * H, wf_bytes = FD * H;
@@ -372,7 +380,6 @@ int main(int argc, char **argv) {
     float *final_layer_bias = malloc(VIDEO_CH * sizeof(float));
     wubumm_st_get_f32_direct(st, "final_layer.video_out.bias", final_layer_bias, VIDEO_CH);
     /* Audio head (spec FinalLayer): norm + AdaLN + audio_out [32,H] */
-    #define AUDIO_CH 32
     /* These tensors can be F16/BF16 in the checkpoint: use dtype-aware loader. */
     int64_t audio_cnt = 0;
     float *fl_norm_w = wubumm_st_get_f32(st, "final_layer.norm.weight", &audio_cnt);
@@ -566,7 +573,7 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
         memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
         // Shift patch data to make room for text embeddings
-        memmove(cpu_x + (size_t)text_len * H, cpu_x, (size_t)NUM_PATCHES * H * sizeof(float));
+        memmove(cpu_x + (size_t)video_start * H, cpu_x, (size_t)NUM_PATCHES * H * sizeof(float));
         // Scale text embeddings to match video token magnitude
         float text_scale = 0.04f;
         for (int i = 0; i < (size_t)text_len * H; i++)
@@ -577,6 +584,43 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
         free(cpu_x);
         fprintf(stderr, "Added %d text tokens (scale=%.4f) to hidden tensor\n", text_len, text_scale);
+    }
+
+    /* Optional H3 audio rows: channel-major noise projected by audio_patch_proj.
+     * Sequence order per spec: text rows, audio rows, video rows. */
+    if (audio_rows > 0) {
+        int64_t acnt = 0;
+        float *aw = wubumm_st_get_f32(st, "audio_patch_proj.weight", &acnt);   /* [H,AUDIO_CH] */
+        float *ab = wubumm_st_get_f32(st, "audio_patch_proj.bias", &acnt);     /* [H] */
+        if (aw && ab) {
+            float *an = audio_latents = malloc((size_t)audio_rows * AUDIO_CH * sizeof(float));
+            uint32_t seed = 1234;
+            for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                an[i] = (float)((double)(seed >> 8) / 16777216.0) * 2.0f - 1.0f;
+            }
+            { FILE *f = fopen("build/audio_noise.bin", "wb");
+              fwrite(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f); fclose(f); }
+            float *ae = calloc((size_t)audio_rows * H, sizeof(float));
+            for (int r = 0; r < audio_rows; r++)
+                for (int c = 0; c < AUDIO_CH; c++) {
+                    float v = an[(size_t)r * AUDIO_CH + c];
+                    for (int i = 0; i < H; i++) ae[(size_t)r * H + i] += v * aw[(size_t)i * AUDIO_CH + c];
+                }
+            for (int r = 0; r < audio_rows; r++)
+                for (int i = 0; i < H; i++) ae[(size_t)r * H + i] += ab[i];
+            float *cpu_x = malloc(x_bytes);
+            wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+            memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
+            for (int r = 0; r < audio_rows; r++)
+                memcpy(cpu_x + (size_t)(text_len + r) * H, ae + (size_t)r * H, H * sizeof(float));
+            memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
+            wubumm_vk_buf_flush(vk, gpu_x_staging);
+            wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+            free(cpu_x); free(ae);
+            fprintf(stderr, "Added %d audio rows (audio_patch_proj)\n", audio_rows);
+        } else fprintf(stderr, "WARNING: audio_patch_proj weights missing\n");
+        free(aw); free(ab);
     }
 
     /* Debug: check x after text upload */
@@ -618,17 +662,34 @@ int main(int argc, char **argv) {
     float *dit_rope_cos_sin = malloc((size_t)total_tokens * 96 * sizeof(float));
     for (int n = 0; n < total_tokens; n++) {
         float pos[3];
-        if (n >= NUM_PATCHES) {
-            pos[0] = pos[1] = pos[2] = 0.0f;
+        if (audio_rows > 0) {
+            if (n >= video_start) {
+                int vn = n - video_start;
+                int t = vn / (8 * 14);
+                int rem = vn % (8 * 14);
+                pos[0] = (float)t;
+                pos[1] = (float)(rem / 14);
+                pos[2] = (float)(rem % 14);
+            } else if (n >= text_len) {
+                int ai = n - text_len;
+                int lat = ai % AUDIO_LATENTS;
+                pos[0] = (float)(text_len + lat);
+                pos[1] = 0.0f;
+                pos[2] = (ai < AUDIO_LATENTS) ? 0.0f : 27.0f;
+            } else {
+                pos[0] = pos[1] = pos[2] = 0.0f;
+            }
         } else {
-            int vn = n;
-            int t = vn / (8 * 14);
-            int rem = vn % (8 * 14);
-            int hp = rem / 14;
-            int wp = rem % 14;
-            pos[0] = (float)t;
-            pos[1] = (float)hp;
-            pos[2] = (float)wp;
+            if (n >= NUM_PATCHES) {
+                pos[0] = pos[1] = pos[2] = 0.0f;
+            } else {
+                int vn = n;
+                int t = vn / (8 * 14);
+                int rem = vn % (8 * 14);
+                pos[0] = (float)t;
+                pos[1] = (float)(rem / 14);
+                pos[2] = (float)(rem % 14);
+            }
         }
         // Compute angles: angle[axis][freq] = pos[axis] * inv_freq[freq]
         // Concatenate: [t*f0..t*f15, h*f0..h*f15, w*f0..w*f15] = 48 values
@@ -712,7 +773,7 @@ int main(int argc, char **argv) {
         /* Write to gpu_x starting at text_len*H offset to preserve text embeddings */
         {
             wubumm_vk_buf_t gpu_x_video = *gpu_x;  /* copy struct */
-            gpu_x_video.offset = (uint32_t)((size_t)text_len * H * sizeof(float));
+            gpu_x_video.offset = (uint32_t)((size_t)video_start * H * sizeof(float));
             wubumm_vk_buf_t *bufs[] = {gpu_patches, gpu_patch_w, &gpu_x_video};
             wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (NUM_PATCHES + 63) / 64, 1);
         } }
@@ -723,7 +784,7 @@ int main(int argc, char **argv) {
             memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
             for (int i = 0; i < NUM_PATCHES; i++)
                 for (int j = 0; j < H; j++)
-                    cpu_x[(text_len + i) * H + j] += patch_b[j];
+                    cpu_x[(video_start + i) * H + j] += patch_b[j];
             memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
             wubumm_vk_buf_flush(vk, gpu_x_staging);
             wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
@@ -857,7 +918,7 @@ int main(int argc, char **argv) {
                 memset(broadcast, 0, total_tokens * H * sizeof(float));
                 for (int s = 0; s < total_tokens; s++) {
                     for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 1*H + i] + 1.0f;  /* (1 + scale_msa), per-tag */
+                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 1*H + i] + 1.0f;  /* (1 + scale_msa), per-tag */
                     }
                 }
                 wubumm_vk_buf_upload(vk, gpu_s_msa, broadcast, total_tokens * H * sizeof(float));
@@ -872,7 +933,7 @@ int main(int argc, char **argv) {
                 }
                 for (int s = 0; s < total_tokens; s++) {
                     for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 0*H + i];  /* shift_msa, per-tag */
+                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 0*H + i];  /* shift_msa, per-tag */
                     }
                 }
                 wubumm_vk_buf_upload(vk, gpu_sc_msa, broadcast, total_tokens * H * sizeof(float));
@@ -887,13 +948,13 @@ int main(int argc, char **argv) {
                 }
                 for (int s = 0; s < total_tokens; s++) {
                     for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 4*H + i] + 1.0f;  /* (1 + scale_mlp), per-tag */
+                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 4*H + i] + 1.0f;  /* (1 + scale_mlp), per-tag */
                     }
                 }
                 wubumm_vk_buf_upload(vk, gpu_s_mlp, broadcast, total_tokens * H * sizeof(float));
                 for (int s = 0; s < total_tokens; s++) {
                     for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : 0; broadcast[s * H + i] = params[go*6*H + 3*H + i];  /* shift_mlp, per-tag */
+                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 3*H + i];  /* shift_mlp, per-tag */
                     }
                 }
                 /* Debug: check broadcast */
@@ -913,13 +974,13 @@ int main(int argc, char **argv) {
                 float *broadcast_gate = (float*)malloc(total_tokens * H * sizeof(float));
                 for (int s = 0; s < total_tokens; s++) {
                     for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : 0; broadcast_gate[s * H + i] = params[go*6*H + 2*H + i];  /* gate_msa, per-tag */
+                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast_gate[s * H + i] = params[go*6*H + 2*H + i];  /* gate_msa, per-tag */
                     }
                 }
                 wubumm_vk_buf_upload(vk, gpu_g_msa, broadcast_gate, total_tokens * H * sizeof(float));
                 for (int s = 0; s < total_tokens; s++) {
                     for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : 0; broadcast_gate[s * H + i] = params[go*6*H + 5*H + i];  /* gate_mlp, per-tag */
+                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast_gate[s * H + i] = params[go*6*H + 5*H + i];  /* gate_mlp, per-tag */
                     }
                 }
                 wubumm_vk_buf_upload(vk, gpu_g_mlp, broadcast_gate, total_tokens * H * sizeof(float));
@@ -1417,7 +1478,7 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_t *gpu_fl_b = wubumm_vk_buf_create(vk, (size_t)VIDEO_CH * sizeof(float), 0);
             wubumm_vk_buf_upload(vk, gpu_fl_w, final_layer_weight, (size_t)VIDEO_CH * H * sizeof(float));
             wubumm_vk_buf_upload(vk, gpu_fl_b, final_layer_bias, (size_t)VIDEO_CH * sizeof(float));
-            uint32_t p[] = {(uint32_t)H, (uint32_t)NUM_PATCHES, (uint32_t)VIDEO_CH, (uint32_t)text_len};
+            uint32_t p[] = {(uint32_t)H, (uint32_t)NUM_PATCHES, (uint32_t)VIDEO_CH, (uint32_t)video_start};
             wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_fl_w, gpu_fl_b, gpu_vel};
             wubumm_vk_dispatch(vk, 46, bufs, 4, p, 4, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
             /* Read back velocity via readback shader */
@@ -1454,7 +1515,7 @@ int main(int argc, char **argv) {
                 fm[j] = (float)acc;
             }
             float *ahn = (float*)malloc(H * sizeof(float));
-            float *audio = (float*)malloc((size_t)NUM_PATCHES * AUDIO_CH * sizeof(float));
+            float *audio = (float*)malloc((size_t)(audio_rows > 0 ? audio_rows : NUM_PATCHES) * AUDIO_CH * sizeof(float));
             /* Final layer operates on gpu_x (H per token), NOT patches_cpu (96 per patch). */
             float *audio_x = (float*)malloc(x_bytes);
             /* Reliable readback: storage -> storage -> host-visible (shader 42) */
@@ -1472,7 +1533,8 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_destroy(vk, ac); wubumm_vk_buf_destroy(vk, ar);
             }
             const float *audio_xv = audio_x + (size_t)text_len * H;
-            for (int q = 0; q < NUM_PATCHES; q++) {
+            int a_count = audio_rows > 0 ? audio_rows : NUM_PATCHES;
+            for (int q = 0; q < a_count; q++) {
                 const float *xi = audio_xv + (size_t)q * H;
                 double ss = 0; for (int i = 0; i < H; i++) ss += (double)xi[i]*xi[i];
                 float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
@@ -1487,9 +1549,19 @@ int main(int argc, char **argv) {
               fwrite(audio_xv, sizeof(float), (size_t)NUM_PATCHES*H, fx); fclose(fx); }
             { FILE *fe = fopen("build/vulkan_final_emb.bin", "wb");
               fwrite(emb, sizeof(float), TE, fe); fclose(fe); }
+            if (audio_rows > 0 && audio_latents) {
+                /* Audio uses its own shift=3 sigma schedule; Euler-update the latent. */
+                float base = 1.0f - (float)step / (float)t_count;
+                float base_next = 1.0f - (float)(step+1) / (float)t_count;
+                float sa = 3.0f * base / (1.0f + 2.0f * base);
+                float san = 3.0f * base_next / (1.0f + 2.0f * base_next);
+                for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++)
+                    audio_latents[i] += audio[i] * (sa - san);
+            }
             FILE *fa = fopen("build/h3_dit_audio_latent.bin", "wb");
-            if (fa) { int hd[2] = {NUM_PATCHES, AUDIO_CH};
-                      fwrite(hd,sizeof(int),2,fa); fwrite(audio,sizeof(float),(size_t)NUM_PATCHES*AUDIO_CH,fa); fclose(fa); }
+            if (fa) { int hd[2] = {audio_rows > 0 ? audio_rows : NUM_PATCHES, AUDIO_CH};
+                      const float *dump = audio_rows > 0 ? audio_latents : audio;
+                      fwrite(hd,sizeof(int),2,fa); fwrite(dump,sizeof(float),(size_t)hd[0]*AUDIO_CH,fa); fclose(fa); }
             free(audio); free(ahn); free(fm); free(audio_x);
         }
         /* Euler step: patches += velocity * (sigma - sigma_next) */
@@ -1553,7 +1625,7 @@ int main(int argc, char **argv) {
 
     /* Cleanup */
     free(vae_input); free(patches_cpu);
-    free(final_layer_weight); free(final_layer_bias); free(fl_norm_w); free(fl_adaln_w); free(fl_adaln_b); free(audio_out_w); free(audio_out_b);
+    free(final_layer_weight); free(final_layer_bias); free(fl_norm_w); free(fl_adaln_w); free(fl_adaln_b); free(audio_out_w); free(audio_out_b); free(audio_latents);
     free(adaln_table); free(text_emb_backup);
     free(dit_rope_cos_sin);
     /* NOTE: rope_inv_freq is stack-allocated, do NOT free it */
