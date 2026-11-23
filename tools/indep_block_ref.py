@@ -82,7 +82,11 @@ def main():
     qh = q.view(N, NH, HD).transpose(0, 1)
     kh = k.view(N, NH, HD).transpose(0, 1)
     vh = v.view(N, NH, HD).transpose(0, 1)
-    att = torch.nn.functional.scaled_dot_product_attention(qh, kh, vh)
+    if os.environ.get("H3_EXPLICIT_ATTN"):
+        sc = (qh @ kh.transpose(-1, -2)) * (HD ** -0.5)
+        att = torch.softmax(sc, dim=-1) @ vh
+    else:
+        att = torch.nn.functional.scaled_dot_product_attention(qh, kh, vh)
     att[:, :784].transpose(0, 1).reshape(784, IH).numpy().tofile("build/ind_att.bin")
     att = att.transpose(0, 1).reshape(N, IH) @ w["out"].T
     att[:784].numpy().tofile("build/ind_out.bin")
@@ -100,6 +104,8 @@ def main():
     g, up = f.split(FD, dim=-1)
     mlp = (torch.nn.functional.silu(g) * up) @ w["fc2"].T
     f[:784, :FD].numpy().tofile("build/ind_ffn_gate.bin")
+    f[:784, FD:].numpy().tofile("build/ind_ffn_up.bin")
+    mlp.numpy().tofile("build/ind_ffn_down.bin")
     y = torch.empty_like(x1)
     for a, b, r in runs:
         y[a:b] = x1[a:b] + g2[r] * mlp[a:b]

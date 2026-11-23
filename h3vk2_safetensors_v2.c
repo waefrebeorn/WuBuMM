@@ -1267,6 +1267,8 @@ int main(int argc, char **argv) {
             if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
+                { FILE *fd = fopen("build/c_outproj_full.bin", "wb");
+                  fwrite(dbg, 1, x_bytes, fd); fclose(fd); }
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After out_proj: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
@@ -1344,6 +1346,8 @@ int main(int argc, char **argv) {
                 { FILE *fg = fopen("build/c_ffn_gate.bin", "wb");
                   fwrite(dbg, sizeof(float), NUM_PATCHES * FD, fg); fclose(fg); }
                 wubumm_vk_buf_download(vk, gpu_up, dbg, (size_t)total_tokens * FD * sizeof(float));
+                { FILE *fu = fopen("build/c_ffn_up.bin", "wb");
+                  fwrite(dbg, 1, (size_t)total_tokens * FD * sizeof(float), fu); fclose(fu); }
                 dmin=1e30f; dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After FFN up: full range=[%.4f, %.4f]\n", dmin, dmax);
@@ -1359,6 +1363,8 @@ int main(int argc, char **argv) {
             if (bl == start_bl) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_ff, dbg, (size_t)total_tokens * FD * sizeof(float));
+                { FILE *fs = fopen("build/c_swiglu.bin", "wb");
+                  fwrite(dbg, 1, (size_t)total_tokens * FD * sizeof(float), fs); fclose(fs); }
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After SwiGLU: full range=[%.4f, %.4f]\n", dmin, dmax);
@@ -1374,6 +1380,8 @@ int main(int argc, char **argv) {
             if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
+                { FILE *fd = fopen("build/c_ffn_down.bin", "wb");
+                  fwrite(dbg, 1, x_bytes, fd); fclose(fd); }
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * H; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After FFN down: full range=[%.4f, %.4f]\n", dmin, dmax);
