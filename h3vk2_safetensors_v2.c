@@ -246,11 +246,12 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     }
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);
-    if (wubumm_st_get_f32_direct(st, name, bw->adaln_w, ADALN_SZ * TE) < 0)
+    /* Base checkpoint stores AdaLN as F16; raw F32 reads produce garbage. */
+    if (wubumm_st_get_f16_as_f32(st, name, bw->adaln_w, ADALN_SZ * TE) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.bias", bi);
-    if (wubumm_st_get_f32_direct(st, name, bw->adaln_b, ADALN_SZ) < 0)
+    if (wubumm_st_get_f16_as_f32(st, name, bw->adaln_b, ADALN_SZ) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
 
     snprintf(name, 256, "blocks.%d.norm1.weight", bi);

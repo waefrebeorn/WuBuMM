@@ -12,19 +12,22 @@
 
 ## Verification status (Devil's Advocate)
 - ✅ Unit-level: `build/test_h3_blockmap.exe` PASS, rebuilt main tool OK.
-- 🔴 Full-pipeline dump parity: attempted but BLOCKED by a pre-existing fault,
-  not by this patch. Two identical no-drop seeded runs produced different
-  outputs (cos -0.15, maxdiff 116). Log inspection shows AdaLN params wildly
-  different between identical invocations (zeros vs ~1 vs huge garbage).
-  Therefore block-drop output cannot be compared to a trustworthy baseline
-  until that nondeterminism is root-caused. Do NOT claim block-drop parity.
-- 🟡 Live log evidence: with `H3_DROP_BLOCKS=6,7,...,15 H3_NBLOCKS=1`, the tool
-  printed "Using logical blocks: 0..0 (1 of 42 physical)" and "logical 1 ->
-  physical 1"; the parser and mapping are reaching the real loader.
+- ✅ ROOT CAUSE of garbage AdaLN / unstable dumps: `blocks.N.adaln_proj.linear.weight`
+  and `.bias` are **F16** in the pruned base safetensors (verified from header),
+  but `load_block_weights()` read them with `wubumm_st_get_f32_direct()` — raw
+  F16 bytes interpreted as F32. Switched both to `wubumm_st_get_f16_as_f32()`.
+  After the fix, seeded AdaLN params are sane (0.231, 0.261, -0.902, ...)
+  instead of zeros/huge garbage.
+- ✅ `tools/check_h3_determinism.sh`: two identical `H3_SEED=42 H3_NBLOCKS=1`
+  runs now produce byte-identical dumps (`H3_DETERMINISM: PASS`).
+- ✅ 1-block drop gate: `H3_SEED=42 H3_NBLOCKS=1` with and without
+  `H3_DROP_BLOCKS=6,7,8,9,10,11,13,15` produces byte-identical dumps
+  (`DROP_1BLOCK_BYTE_IDENTICAL`), proving the logical→physical map leaves
+  block 0 untouched and the skip list is reaching the real loader.
+- 🟡 NOT yet proven: full 42-block trajectory equivalence to the upstream
+  H3-Tiny reference; no H3-Tiny weights were downloaded (license excludes USA).
 
 ## Next gate
-Root-cause the identical-seed nondeterminism in `h3vk2_safetensors_v2.c`
-(AdaLN table / weight load / buffer state) using the standardized revolver or
-stage dumps, then repeat the 1-block off/on byte comparison before any full
-42-block visual run. No H3-Tiny weights were downloaded; only Apache-2.0
-research code was used, because the MiniMax H3 model license excludes the USA.
+Run the full 42-block native trajectory against the existing real-weight
+ComfyUI reference at the same seed/resolution and compare a visual artifact.
+No H3-Tiny weights were downloaded; only Apache-2.0 research code was used.
