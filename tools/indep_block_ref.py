@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Independent 1:1 DiT block oracle in PyTorch, from MiniMax-H3 spec.
+
+Consumes dumps from h3vk2_safetensors_v2.c (block input/full output, per-block
+AdaLN params, rotary table) and recomputes block 0 with torch ops from the
+safetensors weights. No numpy mirror of the C math is used.
+"""
+import os
+import numpy as np
+import torch
+from safetensors import safe_open
+
+MODEL = r"D:\code\Wan2GP\models\minimax_h3\MiniMax-H3-FL2VA-pruned_rank8_int8_convrot.safetensors"
+H, IH, FD, HD, NH, EPS, BLK = 5376, 7168, 14336, 128, 56, 1e-5, int(os.environ.get("H3_BLOCK", "0"))
+
+
+def load():
+    st = safe_open(MODEL, framework="pt", device="cpu")
+    def t(name):
+        return st.get_tensor(name)
+    def i8(name, shape):
+        return t(name).view(torch.int8).to(torch.float32).reshape(shape)
+    def deq(name, scale, shape):
+        return i8(name, shape) * t(scale).to(torch.float32).reshape(-1, 1)
+    p = f"blocks.{BLK}."
+    return {
+        "qkv": deq(p+"attn.qkv_proj.weight", p+"attn.qkv_proj.weight_scale", (3*IH, H)),
+        "out": deq(p+"attn.out_proj.weight", p+"attn.out_proj.weight_scale", (H, IH)),
+        "fc1": deq(p+"mlp.fc1.weight", p+"mlp.fc1.weight_scale", (2*FD, H)),
+        "fc2": deq(p+"mlp.fc2.weight", p+"mlp.fc2.weight_scale", (H, FD)),
+        "n1": t(p+"norm1.weight").float(), "n2": t(p+"norm2.weight").float(),
+        "nq": t(p+"attn.q_norm.weight").float(), "nk": t(p+"attn.k_norm.weight").float(),
+    }
+
+
+def rms(x, w):
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * w
+
+
+def rope(v, cs):
+    out = v.clone()
+    c = cs[:, :48].unsqueeze(1)
+    s = cs[:, 48:].unsqueeze(1)
+    a, b = v[..., :48], v[..., 48:96]
+    out[..., :48] = a*c - b*s
+    out[..., 48:96] = a*s + b*c
+    return out
+
+
+def main():
+    w = load()
+    x = torch.from_numpy(np.fromfile("build/c_block_input_full.bin", np.float32).reshape(-1, H))
+    cs = torch.from_numpy(np.fromfile("build/c_cos_sin.bin", np.float32).reshape(-1, 96))
+    p = torch.from_numpy(np.fromfile("build/c_block_params.bin", np.float32).reshape(3, 6, H))
+    N, S = x.shape[0], 100
+    runs = [(0, S, 1), (S, N, 0)]  # text=run1, video=run0
+
+    def mod(src, sh, sc):
+        out = torch.empty_like(src)
+        for a, b, r in runs:
+            out[a:b] = rms(src[a:b], w["n1" if sh is p else "n2"]) * (1 + sc[r]) + sh[r]
+        return out
+
+    # Attention
+    sh1, sc1, g1 = p[:, 0], p[:, 1], p[:, 2]
+    h = torch.empty_like(x)
+    for a, b, r in runs:
+        h[a:b] = rms(x[a:b], w["n1"]) * (1 + sc1[r]) + sh1[r]
+    qkv = h @ w["qkv"].T
+    q, k, v = qkv.split(IH, dim=-1)
+    q = torch.stack([rms(q.view(N, NH, HD)[:, i], w["nq"]) for i in range(NH)], 1).reshape(N, IH)
+    k = torch.stack([rms(k.view(N, NH, HD)[:, i], w["nk"]) for i in range(NH)], 1).reshape(N, IH)
+    q = rope(q.view(N, NH, HD), cs).view(N, IH)
+    k = rope(k.view(N, NH, HD), cs).view(N, IH)
+    qh = q.view(N, NH, HD).transpose(0, 1)
+    kh = k.view(N, NH, HD).transpose(0, 1)
+    vh = v.view(N, NH, HD).transpose(0, 1)
+    att = torch.nn.functional.scaled_dot_product_attention(qh, kh, vh)
+    att = att.transpose(0, 1).reshape(N, IH) @ w["out"].T
+    x1 = torch.empty_like(x)
+    for a, b, r in runs:
+        x1[a:b] = x[a:b] + g1[r] * att[a:b]
+
+    # MLP
+    sh2, sc2, g2 = p[:, 3], p[:, 4], p[:, 5]
+    h2 = torch.empty_like(x1)
+    for a, b, r in runs:
+        h2[a:b] = rms(x1[a:b], w["n2"]) * (1 + sc2[r]) + sh2[r]
+    f = h2 @ w["fc1"].T
+    g, up = f.split(FD, dim=-1)
+    mlp = (torch.nn.functional.silu(g) * up) @ w["fc2"].T
+    y = torch.empty_like(x1)
+    for a, b, r in runs:
+        y[a:b] = x1[a:b] + g2[r] * mlp[a:b]
+
+    ref = torch.from_numpy(np.fromfile("build/c_block0_output.bin", np.float32).reshape(-1, H))
+    cos = float((y*ref).sum() / (y.norm()*ref.norm()))
+    print(f"block {BLK}: tokens={N} cos={cos:.12f} maxdiff={float((y-ref).abs().max()):.6f} "
+          f"rms={float(y.norm()/np.sqrt(y.numel())):.4f} ref={float(ref.norm()/np.sqrt(ref.numel())):.4f}")
+
+
+if __name__ == "__main__":
+    main()

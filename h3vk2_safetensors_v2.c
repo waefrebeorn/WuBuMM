@@ -845,6 +845,14 @@ int main(int argc, char **argv) {
             if (bl_end > n_layers) bl_end = n_layers;
             fprintf(stderr, "  === Pass %d: blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl = bl_start; bl < bl_end; bl++) {
+                if (bl == start_bl) {
+                    float *xin = malloc(x_bytes);
+                    wubumm_vk_buf_download(vk, gpu_x, xin, x_bytes);
+                    FILE *fx = fopen("build/c_block_input_full.bin", "wb");
+                    fwrite(xin, 1, x_bytes, fx);
+                    fclose(fx);
+                    free(xin);
+                }
             if (bl < start_bl) continue;
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
 
@@ -908,6 +916,11 @@ int main(int argc, char **argv) {
                 params[i] = sum;
             }
             /* Debug: check AdaLN params */
+            if (bl == start_bl) {
+                FILE *fp = fopen("build/c_block_params.bin", "wb");
+                fwrite(params, sizeof(float), ADALN_SZ, fp);
+                fclose(fp);
+            }
             {
                 fprintf(stderr, "    AdaLN params: params[0]=%.6f, params[H-1]=%.6f, params[H]=%.6f, params[2H-1]=%.6f\n",
                     params[0], params[H-1], params[H], params[2*H-1]);
@@ -1412,7 +1425,7 @@ int main(int argc, char **argv) {
                 // Save block 0 output for comparison
                 if (bl == start_bl) {
                     FILE *f = fopen("build/c_block0_output.bin", "wb");
-                    fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
+                    fwrite(dbg, 1, x_bytes, f);
                     fclose(f);
                     if (audio_rows > 0) {
                         FILE *fv = fopen("build/c_block0_video.bin", "wb");
