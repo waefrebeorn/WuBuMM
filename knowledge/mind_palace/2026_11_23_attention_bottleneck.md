@@ -82,6 +82,16 @@ keeps the exact dense attention shader.
   Full 50-block gate: load `77s -> 41s`, wall `108s -> 71s`, still byte-identical
   (cos 1.0, maxdiff 0.0). Escape hatch: `H3_NO_PREFETCH=1`.
 
+## CUDA interop v4 — PROMOTED: INT8 weight upload + GPU dequant
+Instead of dequantizing INT8 weights to FP32 on the CPU and uploading ~350 MB
+per block, the engine now uploads raw INT8 (~88 MB) plus row scales and runs a
+Vulkan dequant shader (id 48) into the existing FP32 weight buffers.
+- 1-block: load+upload `1.48s -> 0.33s`, byte-identical output.
+- Full 50 blocks: load `41s -> 8.8s`, wall `71s -> 38.4s`.
+- 1:1 vs dense: cos 1.0, maxdiff 0.0, ndiff 0.
+- Escape hatch: `H3_NO_GPU_DEQUANT=1` (also auto-disabled with `H3_PI3_ADAPTER`
+  because LoRA must be merged on dequantized FP32 weights).
+
 ## Rejected: monolithic batched weight upload
 Tried recording all per-block uploads into one 1–2 GiB staging command buffer.
 Result: full run `74.5s` vs `71.3s` for the existing per-buffer upload path,

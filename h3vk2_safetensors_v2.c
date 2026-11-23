@@ -37,6 +37,7 @@ static double h3_now_s(void) {
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
 #include "cuda_h3_attn.h"
+#define SHADER_DEQUANT_I8 48
 #include <windows.h>
 #include "h3_blockmap.h"
 
@@ -80,6 +81,7 @@ static double h3_now_s(void) {
 /* pi-H3 adapter: LoRA merged into the native engine weights at load time.
  * Set H3_PI3_ADAPTER to the pi_h3_*_dwd_adapter_int8_convrot.safetensors path. */
 static wubumm_st_t *pi3_adapter = NULL;
+static int gpu_dequant = 0;
 static float pi3_scale = 1.0f;
 
 static void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
@@ -170,6 +172,7 @@ static float *load_st_f32(wubumm_st_t *st, const char *name, int64_t expected_co
 }
 typedef struct {
     float *qkv, *out, *fc1, *fc2;  /* Dequantized FP32 weights */
+    int8_t *qkv_i8, *out_i8, *fc1_i8, *fc2_i8;  /* raw INT8 when GPU dequant */
     float *qkv_scale, *out_scale, *fc1_scale, *fc2_scale;
     float *adaln_w, *adaln_b;
     float *norm1, *norm2;  /* RMSNorm weights */
@@ -182,6 +185,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     int wf_bytes = FD * H;
 
     /* Load weights as INT8, then dequantize to FP32 */
+    bw->qkv_i8 = bw->out_i8 = bw->fc1_i8 = bw->fc2_i8 = NULL;
     bw->qkv = malloc(3 * wq_bytes * sizeof(float));
     if (!bw->qkv) { fprintf(stderr, "FAIL: malloc qkv failed (need %zu MB)\n", 3 * wq_bytes * sizeof(float) / 1024 / 1024); return -1; }
     bw->out = malloc(wq_bytes * sizeof(float));
@@ -205,11 +209,15 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (load_st_i8(st, name, tmp, 3 * wq_bytes) < 0) return -1;
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, sc, 3 * IH);
-    // Dequantize: float_val = int8_val * scale[row]
-    for (int row = 0; row < 3 * IH; row++)
-        for (int col = 0; col < H; col++)
-            bw->qkv[row * H + col] = (float)(int8_t)tmp[row * H + col] * sc[row];
     memcpy(bw->qkv_scale, sc, 3 * IH * sizeof(float));
+    if (gpu_dequant) {
+        bw->qkv_i8 = tmp;
+    } else {
+        // Dequantize: float_val = int8_val * scale[row]
+        for (int row = 0; row < 3 * IH; row++)
+            for (int col = 0; col < H; col++)
+                bw->qkv[row * H + col] = (float)(int8_t)tmp[row * H + col] * sc[row];
+    }
 
 
     /* Output projection: load INT8, dequantize to FP32 */
@@ -218,7 +226,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     load_st_i8(st, name, tmp_out, wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, bw->out_scale, H);
-    for (int row = 0; row < H; row++)
+    if (gpu_dequant) bw->out_i8 = tmp_out;
+    else for (int row = 0; row < H; row++)
         for (int col = 0; col < IH; col++)
             bw->out[row * IH + col] = (float)(int8_t)tmp_out[row * IH + col] * bw->out_scale[row];
 
@@ -228,7 +237,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     load_st_i8(st, name, tmp_fc1, 2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, bw->fc1_scale, 2 * FD);
-    for (int row = 0; row < 2 * FD; row++)
+    if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
+    else for (int row = 0; row < 2 * FD; row++)
         for (int col = 0; col < H; col++)
             bw->fc1[row * H + col] = (float)(int8_t)tmp_fc1[row * H + col] * bw->fc1_scale[row];
 
@@ -238,11 +248,12 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     load_st_i8(st, name, tmp_fc2, wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, bw->fc2_scale, H);
-    for (int row = 0; row < H; row++)
+    if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
+    else for (int row = 0; row < H; row++)
         for (int col = 0; col < FD; col++)
             bw->fc2[row * FD + col] = (float)(int8_t)tmp_fc2[row * FD + col] * bw->fc2_scale[row];
 
-    free(tmp_out); free(tmp_fc1); free(tmp_fc2);
+    if (!gpu_dequant) { free(tmp_out); free(tmp_fc1); free(tmp_fc2); }
 
     if (pi3_adapter) {
         char lname[256];
@@ -286,7 +297,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (wubumm_st_get_bf16_as_f32(st, name, bw->norm_k, HDIM) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
 
-    free(tmp); free(sc);
+    if (!gpu_dequant) { free(tmp); free(sc); }
     return 0;
 }
 
@@ -297,6 +308,7 @@ static void free_block_weights(BlockWeights *bw) {
     free(bw->adaln_w); free(bw->adaln_b);
     free(bw->norm1); free(bw->norm2);
     free(bw->norm_q); free(bw->norm_k);
+    free(bw->qkv_i8); free(bw->out_i8); free(bw->fc1_i8); free(bw->fc2_i8);
 }
 
 /* Background weight prefetch: mmap'd safetensors is read-only/thread-safe. */
@@ -434,6 +446,8 @@ int main(int argc, char **argv) {
           else fprintf(stderr, "WARN: cannot open pi3 adapter %s\n", ap);
       }
     }
+    gpu_dequant = !getenv("H3_NO_GPU_DEQUANT") && !pi3_adapter;
+    fprintf(stderr, "WEIGHT_DEQUANT: %s\n", gpu_dequant ? "GPU" : "CPU");
 
     /* Create Vulkan context */
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
@@ -1002,6 +1016,15 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *bf2 = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(float), 0);
     wubumm_vk_buf_t *norm1_w = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
     wubumm_vk_buf_t *norm2_w = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    /* Raw INT8 weight + scale buffers for GPU dequant */
+    wubumm_vk_buf_t *i8_qkv = wubumm_vk_buf_create(vk, (size_t)3 * IH * H, 0);
+    wubumm_vk_buf_t *i8_out = wubumm_vk_buf_create(vk, (size_t)IH * H, 0);
+    wubumm_vk_buf_t *i8_fc1 = wubumm_vk_buf_create(vk, (size_t)2 * FD * H, 0);
+    wubumm_vk_buf_t *i8_fc2 = wubumm_vk_buf_create(vk, (size_t)FD * H, 0);
+    wubumm_vk_buf_t *sc_qkv = wubumm_vk_buf_create(vk, (size_t)3 * IH * sizeof(float), 0);
+    wubumm_vk_buf_t *sc_out = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    wubumm_vk_buf_t *sc_fc1 = wubumm_vk_buf_create(vk, (size_t)2 * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *sc_fc2 = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
 
     /* ===== Compute sigmas for flow matching (shift=12) ===== */
     const int *t_ptr = timesteps_4;
@@ -1138,8 +1161,47 @@ int main(int argc, char **argv) {
 
             double t_read_done = h3_now_s();
             fprintf(stderr, "LOADSPLIT block %d read=%.1fms\n", bl+1, (t_read_done-t_load0)*1000.0);
-            /* Upload block weights (FP32 for SHADER_GEMM_SIMPLE) */
-            /* QKV: upload raw FP32 — bw.qkv is [3*IH, H] float */
+            /* Upload block weights: INT8 + GPU dequant, or legacy FP32 */
+            if (gpu_dequant && bw.qkv_i8) {
+                fprintf(stderr, "GPUDQ: start qkv_i8=%p sc=%p bufs=%p,%p\n", (void*)bw.qkv_i8, (void*)bw.qkv_scale,(void*)i8_qkv,(void*)sc_qkv);
+                fprintf(stderr, "GPUDQ: uploading raw\n");
+                wubumm_vk_buf_upload(vk, i8_qkv, bw.qkv_i8, (size_t)3*IH*H);
+                fprintf(stderr, "GPUDQ: raw done\n");
+                wubumm_vk_buf_upload(vk, sc_qkv, bw.qkv_scale, (size_t)3*IH*sizeof(float));
+                fprintf(stderr, "GPUDQ: scale done\n");
+                for (int qi = 0; qi < 3; qi++) {
+                    uint32_t dp[] = {(uint32_t)(qi*IH*H), 0, (uint32_t)(IH*H), (uint32_t)H};
+                    wubumm_vk_buf_t *db[] = {i8_qkv, sc_qkv, qi==0?bq:(qi==1?bk:bv)};
+                    fprintf(stderr, "GPUDQ: dispatch q %d\n", qi);
+                    wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db, 3, dp, 4,
+                                       ((uint32_t)(IH*H)+255)/256, 1, 1);
+                }
+                wubumm_vk_buf_upload(vk, i8_out, bw.out_i8, (size_t)IH*H);
+                wubumm_vk_buf_upload(vk, sc_out, bw.out_scale, (size_t)H*sizeof(float));
+                { uint32_t dp[]={0,0,(uint32_t)(IH*H),(uint32_t)IH};
+                  wubumm_vk_buf_t *db[]={i8_out,sc_out,bo};
+                  wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(IH*H)+255)/256,1,1); }
+                wubumm_vk_buf_upload(vk, i8_fc1, bw.fc1_i8, (size_t)2*FD*H);
+                wubumm_vk_buf_upload(vk, sc_fc1, bw.fc1_scale, (size_t)2*FD*sizeof(float));
+                { uint32_t dp[]={0,0,(uint32_t)(2*FD*H),(uint32_t)H};
+                  wubumm_vk_buf_t *db[]={i8_fc1,sc_fc1,bfg};
+                  wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(2*FD*H)+255)/256,1,1); }
+                { uint32_t dp[]={(uint32_t)(FD*H),0,(uint32_t)(FD*H),(uint32_t)H};
+                  wubumm_vk_buf_t *db[]={i8_fc1,sc_fc1,bf1};
+                  wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
+                wubumm_vk_buf_upload(vk, i8_fc2, bw.fc2_i8, (size_t)FD*H);
+                wubumm_vk_buf_upload(vk, sc_fc2, bw.fc2_scale, (size_t)H*sizeof(float));
+                { uint32_t dp[]={0,0,(uint32_t)(FD*H),(uint32_t)FD};
+                  wubumm_vk_buf_t *db[]={i8_fc2,sc_fc2,bf2};
+                  wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
+                { float qkw[2*HDIM];
+                  memcpy(qkw, bw.norm_q, HDIM*sizeof(float));
+                  memcpy(qkw+HDIM, bw.norm_k, HDIM*sizeof(float));
+                  wubumm_vk_buf_upload(vk, gpu_qkw, qkw, sizeof(qkw)); }
+                wubumm_vk_buf_upload(vk, norm1_w, bw.norm1, H*sizeof(float));
+                wubumm_vk_buf_upload(vk, norm2_w, bw.norm2, H*sizeof(float));
+            } else {
+/* QKV: upload raw FP32 — bw.qkv is [3*IH, H] float */
             {   size_t qkv_bytes = (size_t)IH * H * sizeof(float);
                 fprintf(stderr, "    Uploading QKV: %zu bytes...\n", qkv_bytes);
                 fprintf(stderr, "    About to call wubumm_vk_buf_upload...\n");
@@ -1182,6 +1244,7 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_upload(vk, bf2, bw.fc2, fc2_bytes);
             }
 
+            }
             double t_upload_done = h3_now_s();
             if (use_prefetch && bl_logical + 1 < bl_end && !hPrefetch) {
                 PrefetchCtx *pc = (PrefetchCtx *)malloc(sizeof(*pc));

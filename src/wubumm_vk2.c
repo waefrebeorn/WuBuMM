@@ -29,6 +29,7 @@
 #include "vulkan/adaln_modulate_shader.h"
 #include "vulkan/rmsnorm_v2_shader.h"
 #include "vulkan/gemm_simple_shader.h"
+#include "vulkan/dequant_i8_shader.h"
 #include "vulkan/swiglu_shader.h"
 
 #include <stdlib.h>
@@ -1116,6 +1117,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* H3 fused elementwise (shader 47): gated residual / modulation / SwiGLU */
     #include "vulkan/h3_fuse_shader.h"
     register_shader(ctx, h3_fuse_shader_data, (size_t)h3_fuse_shader_size, 4, 4);
+    register_shader(ctx, dequant_i8_shader, dequant_i8_shader_size, 3, 4);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
