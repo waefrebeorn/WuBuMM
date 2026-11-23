@@ -595,9 +595,15 @@ int main(int argc, char **argv) {
         if (aw && ab) {
             float *an = audio_latents = malloc((size_t)audio_rows * AUDIO_CH * sizeof(float));
             uint32_t seed = 1234;
-            for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++) {
+            for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i += 2) {
                 seed = seed * 1664525u + 1013904223u;
-                an[i] = (float)((double)(seed >> 8) / 16777216.0) * 2.0f - 1.0f;
+                double u1 = (double)(seed >> 8) / 16777216.0; if (u1 < 1e-7) u1 = 1e-7;
+                seed = seed * 1664525u + 1013904223u;
+                double u2 = (double)(seed >> 8) / 16777216.0;
+                double mag = sqrt(-2.0 * log(u1));
+                an[i] = (float)(mag * cos(2.0 * 3.141592653589793 * u2));
+                if (i + 1 < (size_t)audio_rows * AUDIO_CH)
+                    an[i+1] = (float)(mag * sin(2.0 * 3.141592653589793 * u2));
             }
             { FILE *f = fopen("build/audio_noise.bin", "wb");
               fwrite(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f); fclose(f); }
@@ -1398,6 +1404,11 @@ int main(int argc, char **argv) {
                     FILE *f = fopen("build/c_block0_output.bin", "wb");
                     fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
                     fclose(f);
+                    if (audio_rows > 0) {
+                        FILE *fv = fopen("build/c_block0_video.bin", "wb");
+                        fwrite(dbg + (size_t)video_start * H, sizeof(float), NUM_PATCHES * H, fv);
+                        fclose(fv);
+                    }
                     fprintf(stderr, "    Saved c_block0_output.bin\n");
                 }
                 free(dbg);

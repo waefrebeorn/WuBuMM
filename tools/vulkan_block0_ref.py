@@ -16,7 +16,9 @@ H, HEADS, HD = 5376, 56, 128
 INNER, FFN, TE, MOD, EPS = HEADS * HD, 14336, 8, 3, 1e-5
 TEXT = 100
 NPATCH = 784
-TOK = TEXT + NPATCH
+AROWS = 84 if os.environ.get("H3_AUDIO_ROWS") else 0
+VSTART = TEXT + AROWS
+TOK = VSTART + NPATCH
 
 with open(MODEL, "rb") as f:
     hl = struct.unpack("<Q", f.read(8))[0]
@@ -58,7 +60,15 @@ pb = load("video_patch_proj.bias")
 cw = load("condition_proj.weight")
 cb = load("condition_proj.bias")
 text = (cb[None, :] + raw @ cw.T) * 0.04
-x = np.concatenate([text, patches @ pw.T + pb], axis=0).astype(np.float32)
+video = patches @ pw.T + pb
+if AROWS:
+    an = np.fromfile("build/audio_noise.bin", dtype=np.float32).reshape(AROWS, 32)
+    aw = load("audio_patch_proj.weight")   # [H,32]
+    ab = load("audio_patch_proj.bias")
+    audio = an @ aw.T + ab
+    x = np.concatenate([text, audio, video], axis=0).astype(np.float32)
+else:
+    x = np.concatenate([text, video], axis=0).astype(np.float32)
 x_in = x.copy()
 
 tbl = load("adaln_t_table")
@@ -92,7 +102,7 @@ def rope(a):
     return out
 
 
-idx = np.array([1] * TEXT + [0] * NPATCH, dtype=np.int32)
+idx = np.array([1] * TEXT + [2] * AROWS + [0] * NPATCH, dtype=np.int32)
 res = x.copy()
 h1 = np.zeros_like(x)
 for s in range(TOK):
@@ -133,6 +143,8 @@ for s in range(TOK):
     x[s] = res[s] + params[base_g + 5*H:base_g + 6*H] * (ff[s] @ ff2.T)
 
 x_in.astype(np.float32).tofile("build/vulkan_block0_x_py.bin")
+if AROWS:
+    x[VSTART:].astype(np.float32).tofile("build/vulkan_block0_video_py.bin")
 h1.astype(np.float32).tofile("build/vulkan_block0_h1_py.bin")
 x.astype(np.float32).tofile("build/vulkan_block0_y_py.bin")
 print("oracle dumped", x.shape, "rms", float(np.sqrt(np.mean(x*x))))
