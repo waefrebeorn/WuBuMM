@@ -1228,8 +1228,14 @@ int main(int argc, char **argv) {
                 float *dbg_q = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg_q, (size_t)total_tokens * IH * sizeof(float));
                 FILE *f_q = fopen("build/c_q_post_rope.bin", "wb");
-                fwrite(dbg_q, sizeof(float), NUM_PATCHES * IH, f_q);
+                fwrite(dbg_q, sizeof(float), total_tokens * IH, f_q);
                 fclose(f_q);
+                { FILE *fk=fopen("build/c_k_post_rope.bin","wb");
+                  wubumm_vk_buf_download(vk, gpu_k, dbg_q, (size_t)total_tokens*IH*sizeof(float));
+                  fwrite(dbg_q, 1, (size_t)total_tokens*IH*sizeof(float), fk); fclose(fk); }
+                { FILE *fv=fopen("build/c_v.bin","wb");
+                  wubumm_vk_buf_download(vk, gpu_v, dbg_q, (size_t)total_tokens*IH*sizeof(float));
+                  fwrite(dbg_q, 1, (size_t)total_tokens*IH*sizeof(float), fv); fclose(fv); }
                 fprintf(stderr, "    Saved c_q_post_rope.bin (first 10: %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f)\n",
                     dbg_q[0], dbg_q[1], dbg_q[2], dbg_q[3], dbg_q[4], dbg_q[5], dbg_q[6], dbg_q[7], dbg_q[8], dbg_q[9]);
                 free(dbg_q);

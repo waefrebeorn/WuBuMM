@@ -48,8 +48,11 @@ def load():
     return w
 
 
-def rms(x, w):
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * w
+def qknorm(x, w):
+    """Exact CPU QK path: 1/sqrtf(mean+1e-5), then (x*nq)*w in that order."""
+    sq = (x * x).sum(-1, keepdim=True) / float(x.shape[-1]) + 1e-5
+    nq = 1.0 / torch.sqrt(sq)
+    return (x * nq) * w
 
 
 def norm_generic(x, w):
@@ -102,8 +105,8 @@ def main():
     qkv = gemm(h, w["qkv"])
     q, k, v = qkv.split(IH, dim=-1)
     qkv[:784, :IH].numpy().tofile("build/ind_q.bin")
-    q = torch.stack([rms(q.view(N, NH, HD)[:, i], w["nq"]) for i in range(NH)], 1).reshape(N, IH)
-    k = torch.stack([rms(k.view(N, NH, HD)[:, i], w["nk"]) for i in range(NH)], 1).reshape(N, IH)
+    q = torch.stack([qknorm(q.view(N, NH, HD)[:, i], w["nq"]) for i in range(NH)], 1).reshape(N, IH)
+    k = torch.stack([qknorm(k.view(N, NH, HD)[:, i], w["nk"]) for i in range(NH)], 1).reshape(N, IH)
     q = rope(q.view(N, NH, HD), cs).view(N, IH)
     k = rope(k.view(N, NH, HD), cs).view(N, IH)
     q[:784].numpy().tofile("build/ind_q_rope.bin")
