@@ -59,6 +59,15 @@ gate = ComfyUI 0.45 node registration + 2-step DWD clip).
 
 Live update: ComfyUI 0.45 core + venv installed (torch 2.9.0+cu128);
 `pi-Flow Scheduler`, `DWD Decode`, `Load LakonLab Adapter` all register in
-`object_info`; no import failures. API job `fe50123a-3823-4d6f-b6b1-68caaf95f7cc`
-was accepted (`node_errors {}`) and is running 2 steps with both
-MiniMaxH3DWD (612MB) and MiniMaxH3 (21.6GB) staged for dynamic VRAM loading.
+`object_info`; no import failures. API job `fe50123a-3823-4d6f-b6b1-68caaf95f7cc` completed `success` and produced
+`C:/AI_NVMe/pi3/ComfyUI_core/output/pi3_test_2step_00001_.mp4`
+(864x480, 124 frames, 5.167 s, 24 fps, 2.4 MB). Visual inspection: a coherent
+red fox in a snowy pine forest — NOT a mosaic. Audio mean -22.1 dBFS, peak
+-10.3 dBFS (audible). Wall time 1h01m18s for 2 steps on this SM75 8GB card.
+
+DECISION: functional claim CLOSED — the pi-H3 DWD path works on this rig.
+Speed claim VERIFIED_NEGATIVE for the current config: 61 min is far slower
+than the published 34.6s on an unlocked 3090, and slower than the old
+ComfyUI 390 s baseline. Next target is speed: remove duplicate adapter load
+(LoraLoaderModelOnly + Load LakonLab Adapter), reduce dynamic-VRAM staging,
+and A/B the dense-block setting. Do not claim "fast" until measured.
