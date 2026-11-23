@@ -68,18 +68,23 @@ def main():
         h[a:b] = rms(x[a:b], w["n1"]) * (1 + sc1[r]) + sh1[r]
     qkv = h @ w["qkv"].T
     q, k, v = qkv.split(IH, dim=-1)
+    qkv[:784, :IH].numpy().tofile("build/ind_q.bin")
     q = torch.stack([rms(q.view(N, NH, HD)[:, i], w["nq"]) for i in range(NH)], 1).reshape(N, IH)
     k = torch.stack([rms(k.view(N, NH, HD)[:, i], w["nk"]) for i in range(NH)], 1).reshape(N, IH)
     q = rope(q.view(N, NH, HD), cs).view(N, IH)
     k = rope(k.view(N, NH, HD), cs).view(N, IH)
+    q[:784].numpy().tofile("build/ind_q_rope.bin")
     qh = q.view(N, NH, HD).transpose(0, 1)
     kh = k.view(N, NH, HD).transpose(0, 1)
     vh = v.view(N, NH, HD).transpose(0, 1)
     att = torch.nn.functional.scaled_dot_product_attention(qh, kh, vh)
+    att[:, :784].transpose(0, 1).reshape(784, IH).numpy().tofile("build/ind_att.bin")
     att = att.transpose(0, 1).reshape(N, IH) @ w["out"].T
+    att[:784].numpy().tofile("build/ind_out.bin")
     x1 = torch.empty_like(x)
     for a, b, r in runs:
         x1[a:b] = x[a:b] + g1[r] * att[a:b]
+    x1[:784].numpy().tofile("build/ind_res1.bin")
 
     # MLP
     sh2, sc2, g2 = p[:, 3], p[:, 4], p[:, 5]
@@ -89,10 +94,12 @@ def main():
     f = h2 @ w["fc1"].T
     g, up = f.split(FD, dim=-1)
     mlp = (torch.nn.functional.silu(g) * up) @ w["fc2"].T
+    f[:784, :FD].numpy().tofile("build/ind_ffn_gate.bin")
     y = torch.empty_like(x1)
     for a, b, r in runs:
         y[a:b] = x1[a:b] + g2[r] * mlp[a:b]
 
+    y.numpy().tofile("build/ind_block_out.bin")
     ref = torch.from_numpy(np.fromfile("build/c_block0_output.bin", np.float32).reshape(-1, H))
     cos = float((y*ref).sum() / (y.norm()*ref.norm()))
     print(f"block {BLK}: tokens={N} cos={cos:.12f} maxdiff={float((y-ref).abs().max()):.6f} "
