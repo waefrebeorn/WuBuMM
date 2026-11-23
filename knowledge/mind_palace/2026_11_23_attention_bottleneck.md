@@ -82,6 +82,12 @@ keeps the exact dense attention shader.
   Full 50-block gate: load `77s -> 41s`, wall `108s -> 71s`, still byte-identical
   (cos 1.0, maxdiff 0.0). Escape hatch: `H3_NO_PREFETCH=1`.
 
+## Rejected: monolithic batched weight upload
+Tried recording all per-block uploads into one 1–2 GiB staging command buffer.
+Result: full run `74.5s` vs `71.3s` for the existing per-buffer upload path,
+still byte-identical. Larger staging hurt memcpy locality; reverted. Keep the
+existing upload path + prefetch.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.
