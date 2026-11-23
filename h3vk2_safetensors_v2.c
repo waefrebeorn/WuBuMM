@@ -970,8 +970,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "  === Pass %d: logical blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl_logical = bl_start; bl_logical < bl_end; bl_logical++) {
             int bl = phys[bl_logical];
+            int do_debug = (bl_logical == start_bl) && !getenv("H3_NO_DEBUG");
             fprintf(stderr, "    logical %d -> physical %d\n", bl_logical + 1, bl + 1);
-                if (bl_logical == start_bl) {
+                if (do_debug) {
                     float *xin = malloc(x_bytes);
                     wubumm_vk_buf_download(vk, gpu_x, xin, x_bytes);
                     FILE *fx = fopen("build/c_block_input_full.bin", "wb");
@@ -1035,9 +1036,6 @@ int main(int argc, char **argv) {
             }
 
             double t_upload_done = h3_now_s();
-            if (getenv("H3_TIMING"))
-                fprintf(stderr, "    TIMING block %d load+upload=%.2fms\n",
-                        bl + 1, (t_upload_done - t_load0) * 1000.0);
             double t_compute0 = t_upload_done;
 
             /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
@@ -1049,7 +1047,7 @@ int main(int argc, char **argv) {
                 params[i] = sum;
             }
             /* Debug: check AdaLN params */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 FILE *fp = fopen("build/c_block_params.bin", "wb");
                 fwrite(params, sizeof(float), ADALN_SZ, fp);
                 fclose(fp);
@@ -1180,7 +1178,7 @@ int main(int argc, char **argv) {
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
 
             /* Debug: after RMSNorm */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
                 memcpy(dbg, gpu_x_staging->mapped, x_bytes);
@@ -1210,7 +1208,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after scale */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1220,7 +1218,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: after shift */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1230,7 +1228,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: save modulated input for QKV */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 FILE *f = fopen("build/c_modulated.bin", "wb");
@@ -1241,13 +1239,15 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+            double t_qkv0 = h3_now_s();
             /* 2. QKV projections */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bq, gpu_q};
               int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
               if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
+            double t_att0 = h3_now_s();
             /* Debug: check Q weight */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg_x = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg_x, x_bytes);
                 float xmin=1e30f, xmax=-1e30f;
@@ -1282,7 +1282,7 @@ int main(int argc, char **argv) {
                 free(dbg_w);
             }
             /* Debug: check Q output */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1303,7 +1303,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: check Q output */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1316,7 +1316,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: check input x before QKV */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 fprintf(stderr, "    x input[0..9]: ");
@@ -1357,7 +1357,7 @@ int main(int argc, char **argv) {
             }
 
             /* Debug: save Q after QK norm + RoPE */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg_q = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_q, dbg_q, (size_t)total_tokens * IH * sizeof(float));
                 FILE *f_q = fopen("build/c_q_post_rope.bin", "wb");
@@ -1382,11 +1382,12 @@ int main(int argc, char **argv) {
                   uint32_t p[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM, (uint32_t)IH, (uint32_t)N};
                   wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_v, gpu_attn_buf};
                   wubumm_vk_dispatch(vk, SHADER_H3_ATTN_V6, bufs, 4, p, 6, eq-sq, HEADS, 1);
-              }
-            }
+                  }
+                  }
+                  double t_out0 = h3_now_s();
 
-            /* Debug: after attention */
-            if (bl_logical == start_bl) {
+                  /* Debug: after attention */
+            if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * IH * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_attn_buf, dbg, (size_t)total_tokens * IH * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1401,9 +1402,10 @@ int main(int argc, char **argv) {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+            double t_ffn0 = h3_now_s();
 
             /* Debug: after output proj */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
                 { FILE *fd = fopen("build/c_outproj_full.bin", "wb");
@@ -1426,7 +1428,7 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes); /* keep res1 for MLP residual */
 
             /* Debug: after attn residual */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1458,7 +1460,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after second AdaLN modulate */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 { FILE *fh = fopen("build/c_h2.bin", "wb");
@@ -1478,7 +1480,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: after FFN gate/up */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_gate, dbg, (size_t)total_tokens * FD * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
@@ -1501,7 +1503,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_SWIGLU, bufs, 3, p, 4, (total_tokens*FD+255)/256, 1, 1); }
 
             /* Debug: after SwiGLU */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_ff, dbg, (size_t)total_tokens * FD * sizeof(float));
                 { FILE *fs = fopen("build/c_swiglu.bin", "wb");
@@ -1518,7 +1520,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
 
             /* Debug: after FFN down and gate */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
                 { FILE *fd = fopen("build/c_ffn_down.bin", "wb");
@@ -1542,7 +1544,7 @@ int main(int argc, char **argv) {
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after mlp residual */
-            if (bl_logical == start_bl) {
+            if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
@@ -1552,9 +1554,18 @@ int main(int argc, char **argv) {
             }
 
             double t_compute_done = h3_now_s();
-            if (getenv("H3_TIMING"))
-                fprintf(stderr, "    TIMING block %d compute=%.2fms\n",
-                        bl + 1, (t_compute_done - t_compute0) * 1000.0);
+            if (getenv("H3_TIMING")) {
+                fprintf(stderr, "    TIMING block %d load+upload=%.2fms compute=%.2fms\n",
+                        bl + 1, (t_upload_done - t_load0) * 1000.0,
+                        (t_compute_done - t_compute0) * 1000.0);
+                if (getenv("H3_STAGE_TIMING")) {
+                    fprintf(stderr, "    STAGE qkv=%.2fms attn=%.2fms outproj=%.2fms ffn=%.2fms\n",
+                            (t_att0 - t_qkv0) * 1000.0,
+                            (t_out0 - t_att0) * 1000.0,
+                            (t_ffn0 - t_out0) * 1000.0,
+                            (t_compute_done - t_ffn0) * 1000.0);
+                }
+            }
             free_block_weights(&bw);
 
 
@@ -1576,7 +1587,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "    BLOCK %d NaN/Inf: %d / %d\n", bl+1, nan_cnt, NUM_PATCHES*H);
                 }
                 // Save block 0 output for comparison
-                if (bl_logical == start_bl) {
+                if (do_debug) {
                     FILE *f = fopen("build/c_block0_output.bin", "wb");
                     fwrite(dbg, 1, x_bytes, f);
                     fclose(f);
