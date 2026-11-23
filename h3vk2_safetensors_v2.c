@@ -1666,6 +1666,7 @@ int main(int argc, char **argv) {
             float phi1 = expm1f(-h) / (-h);
             float phi2 = (phi1 - 1.0f) / (-h);
             float b1 = phi1 - phi2 / c2, b2 = phi2 / c2;
+            fprintf(stderr, "    RES2: h=%.4f b1=%.4f b2=%.4f\n", h, b1, b2);
             float decay = expf(-h);
             for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
                 denoised[i] = patches_cpu[i] + velocity[i] * sigma;
