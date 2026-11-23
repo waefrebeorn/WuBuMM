@@ -837,11 +837,12 @@ int main(int argc, char **argv) {
         int start_bl = 0;
         { const char *env_nb = getenv("H3_NBLOCKS"); if (env_nb) n_layers = atoi(env_nb); }
         { const char *env_sb = getenv("H3_START_BLOCK"); if (env_sb) start_bl = atoi(env_sb); }
+        if (start_bl > 0) n_layers = start_bl + n_layers;
         fprintf(stderr, "Using blocks: %d..%d\n", start_bl, n_layers - 1);
-        int n_passes = (n_layers + block_split - 1) / block_split;
+        int n_passes = ((n_layers - start_bl) + block_split - 1) / block_split;
         for (int pass = 0; pass < n_passes; pass++) {
-            int bl_start = pass * block_split;
-            int bl_end = (pass + 1) * block_split;
+            int bl_start = start_bl + pass * block_split;
+            int bl_end = start_bl + (pass + 1) * block_split;
             if (bl_end > n_layers) bl_end = n_layers;
             fprintf(stderr, "  === Pass %d: blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl = bl_start; bl < bl_end; bl++) {
