@@ -34,6 +34,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void);
 void wubumm_vk2_destroy(wubumm_vk_ctx_t *ctx);
 const char *wubumm_vk_device_name(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_wait(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_queue_wait(wubumm_vk_ctx_t *ctx);
 
 /* Buffers */
 wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int host_visible);

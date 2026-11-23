@@ -16,6 +16,12 @@ int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
 /* Zero-copy device path: Q/K/V/O are F32 device pointers in native [t,h,d] layout. */
 int cuda_h3_attn_device(const void *Q, const void *K, const void *V,
                         void *O, int tokens, int heads, int dim);
+/* Bit-exact-style path mirroring the Vulkan shader reduction order. */
+int cuda_h3_attn_device_exact(const void *Q, const void *K, const void *V,
+                              void *O, int tokens, int heads, int dim, int stride);
+/* FP32 SIMT path for full-precision 1:1 parity (no tensor cores). */
+int cuda_h3_attn_device_f32(const void *Q, const void *K, const void *V,
+                            void *O, int tokens, int heads, int dim);
 #ifdef __cplusplus
 }
 #endif

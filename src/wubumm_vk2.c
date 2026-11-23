@@ -1276,6 +1276,9 @@ const char *wubumm_vk_device_name(wubumm_vk_ctx_t *ctx) {
 void wubumm_vk_wait(wubumm_vk_ctx_t *ctx) {
     if (ctx && ctx->device) vkDeviceWaitIdle(ctx->device);
 }
+void wubumm_vk_queue_wait(wubumm_vk_ctx_t *ctx) {
+    if (ctx && ctx->queue) vkQueueWaitIdle(ctx->queue);
+}
 
 void wubumm_vk_reset_pool(wubumm_vk_ctx_t *ctx) {
     if (ctx && ctx->device && ctx->cmd_pool) {

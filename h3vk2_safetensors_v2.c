@@ -396,6 +396,8 @@ int main(int argc, char **argv) {
     if (num_steps > 63) num_steps = 63;
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN")) : 0;
     int use_cuda_interop = getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 0;
+    int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
+    int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
 
     /* Open safetensors */
     wubumm_st_t *st = wubumm_st_open(st_path);
@@ -1490,14 +1492,24 @@ int main(int argc, char **argv) {
             /* 3. Dense or Sparse-Linear Attention */
             if (use_cuda_interop && use_cuda_attn) {
                 double tc0 = h3_now_s();
+                wubumm_vk_queue_wait(vk);
                 int nr = cuda_h3_qknorm_rope(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                              bw.norm_q, bw.norm_k, dit_rope_cos_sin,
                                              total_tokens, HEADS, HDIM, 48);
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);
-                int rc = cuda_h3_attn_device(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
-                                             gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
-                                             total_tokens, HEADS, HDIM);
+                int rc = use_cuda_exact
+                    ? cuda_h3_attn_device_exact(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                                gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                                total_tokens, HEADS, HDIM, IH)
+                    : use_cuda_fp32
+                    ? cuda_h3_attn_device_f32(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                              gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                              total_tokens, HEADS, HDIM)
+                    : cuda_h3_attn_device(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                          gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                          total_tokens, HEADS, HDIM);
                 if (rc) fprintf(stderr, "CUDA_INTEROP: attention failed rc=%d\n", rc);
+                wubumm_vk_queue_wait(vk);
                 fprintf(stderr, "CUDA_INTEROP: host-side call %.1f ms\n", (h3_now_s()-tc0)*1000.0);
             } else if (use_cuda_attn) {
                 size_t ab = qkv_bytes;

@@ -52,6 +52,19 @@ VERDICT: promising kernel, NOT promoted. Needs Vulkan↔CUDA buffer interop or
 an in-engine tensor-core path plus a correct input handoff before it can be
 trusted. Default remains dense Vulkan.
 
+## CUDA interop v2 — real VRAM handoff works, full-run 1:1 still FAILS
+`H3_CUDA_INTEROP=1` exports the four Q/K/V/O Vulkan buffers as Win32 KMT
+handles and imports them into CUDA via `cudaImportExternalMemory`. GPU QK-norm+
+RoPE and cuBLAS FP16 tensor-core attention replaced the CPU round-trip.
+1-block gate: compute `3.55s -> 0.60s`, attn `3.18s -> 0.22s`, output cos
+`0.99999994` / maxdiff `0.024` vs dense (FP16 floor).
+Full 50-block run: compute `150s -> 27s`, wall `231s -> 121s` (FP16) or
+`108s` (FP32), but output cos `0.58-0.79` vs a fresh deterministic dense
+run. An exact-shape CUDA kernel mirroring the shader gets attn maxdiff
+`6.7e-6` at 1 block but still drifts at 50 blocks. Full 1:1 is NOT met.
+VERDICT: fast path preserved behind opt-in env flags, default remains dense.
+Do not claim end-to-end correctness until bitwise parity is solved.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.

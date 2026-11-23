@@ -11,6 +11,17 @@
 #define CHECK_CU(x) do { cudaError_t e=(x); if(e!=cudaSuccess) return (int)e+1000; } while(0)
 #define CHECK_CB(x) do { cublasStatus_t e=(x); if(e!=CUBLAS_STATUS_SUCCESS) return (int)e+2000; } while(0)
 
+
+__global__ void h3_softmax_f32(const float* S, float* P, int N, int heads, float scale) {
+    int hi=blockIdx.x/N, i=blockIdx.x%N;
+    const float* Sh=S+(size_t)hi*N*N; float* Ph=P+(size_t)hi*N*N;
+    float mx=-1e30f;
+    for(int j=0;j<N;j++) mx=fmaxf(mx,Sh[(size_t)j*N+i]*scale);
+    float sum=0.f; for(int j=0;j<N;j++) sum+=expf(Sh[(size_t)j*N+i]*scale-mx);
+    float inv=1.f/sum;
+    for(int j=0;j<N;j++) Ph[(size_t)i*N+j]=expf(Sh[(size_t)j*N+i]*scale-mx)*inv;
+}
+
 __global__ void h3_softmax(const float* S, __half* P, int N, int heads, float scale) {
     int hi = blockIdx.x / N;
     int i = blockIdx.x % N;
@@ -224,4 +235,128 @@ extern "C" int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
     CHECK_CU(cudaDeviceSynchronize());
     cudaFree(dnq);cudaFree(dnk);cudaFree(dcs);
     return 0;
+}
+
+
+__global__ void h3_to_col_f32(const float *in, float *out, int H, int D, int N) {
+    size_t idx=(size_t)blockIdx.x*blockDim.x+threadIdx.x;
+    size_t total=(size_t)N*H*D; if(idx>=total) return;
+    int d=idx%D; int h=(idx/D)%H; int t=idx/(H*D);
+    out[(size_t)h*D*N + d + (size_t)t*D] = in[idx];
+}
+__global__ void h3_from_col_f32(const float *in, float *out, int H, int D, int N) {
+    size_t idx=(size_t)blockIdx.x*blockDim.x+threadIdx.x;
+    size_t total=(size_t)N*H*D; if(idx>=total) return;
+    int d=idx%D; int h=(idx/D)%H; int t=idx/(H*D);
+    out[idx] = in[(size_t)h*D*N + d + (size_t)t*D];
+}
+extern "C" int cuda_h3_attn_device_f32(const void *Q, const void *K, const void *V,
+                                       void *O, int N, int H, int D) {
+    if (!Q || !K || !V || !O || N <= 0 || H <= 0 || D <= 0) return -1;
+    const size_t elems=(size_t)N*H*D, per_head=(size_t)D*N, sc=(size_t)H*N*N;
+    float *q=NULL,*k=NULL,*v=NULL,*o=NULL,*s=NULL,*p=NULL;
+    CHECK_CU(cudaMalloc(&q,elems*4)); CHECK_CU(cudaMalloc(&k,elems*4));
+    CHECK_CU(cudaMalloc(&v,elems*4)); CHECK_CU(cudaMalloc(&o,elems*4));
+    CHECK_CU(cudaMalloc(&s,sc*4)); CHECK_CU(cudaMalloc(&p,sc*4));
+    int threads=256, blocks=(int)((elems+threads-1)/threads);
+    h3_to_col_f32<<<blocks,threads>>>((const float*)Q,q,H,D,N);
+    h3_to_col_f32<<<blocks,threads>>>((const float*)K,k,H,D,N);
+    h3_to_col_f32<<<blocks,threads>>>((const float*)V,v,H,D,N);
+    cublasHandle_t handle; CHECK_CB(cublasCreate(&handle));
+    float alpha=1.f,beta=0.f;
+    CHECK_CB(cublasGemmStridedBatchedEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,
+        N,N,D,&alpha,q,CUDA_R_32F,D,(long long)per_head,
+        k,CUDA_R_32F,D,(long long)per_head,&beta,
+        s,CUDA_R_32F,N,(long long)N*N,H,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    /* softmax from F32 scores into F32 probabilities */
+    h3_softmax_f32<<<H*N,256>>>(s,p,N,H,1.0f/sqrtf((float)D));
+    CHECK_CB(cublasGemmStridedBatchedEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,
+        D,N,N,&alpha,v,CUDA_R_32F,D,(long long)per_head,
+        p,CUDA_R_32F,N,(long long)N*N,&beta,
+        o,CUDA_R_32F,D,(long long)per_head,H,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    h3_from_col_f32<<<blocks,threads>>>(o,(float*)O,H,D,N);
+    CHECK_CU(cudaDeviceSynchronize());
+    cublasDestroy(handle);
+    cudaFree(q);cudaFree(k);cudaFree(v);cudaFree(o);cudaFree(s);cudaFree(p);
+    return 0;
+}
+
+
+__global__ void h3_attn_exact_kernel(const float* __restrict__ Q,
+                                     const float* __restrict__ K,
+                                     const float* __restrict__ V,
+                                     float* __restrict__ Out,
+                                     int HEADS, int HDIM, int STRIDE, int N,
+                                     int start_q, int n_q) {
+    extern __shared__ float shmem[];
+    float* sh_scores = shmem;          // [1024]
+    float* sh_partial = shmem + 1024;  // [128]
+    float* sh_max = sh_partial + 128;
+    float* sh_sum = sh_max + 1;
+
+    int qi = start_q + blockIdx.x;
+    int h = blockIdx.y;
+    int d = threadIdx.x;
+    if (qi >= start_q + n_q || h >= HEADS) return;
+
+    const float* qbase = Q + (size_t)qi*STRIDE + (size_t)h*HDIM;
+    float inv_sqrt = 1.0f / sqrtf((float)HDIM);
+    float local_max = -1e30f;
+    for (int k = d; k < N; k += 128) {
+        const float* kbase = K + (size_t)k*STRIDE + (size_t)h*HDIM;
+        float dot = 0.0f;
+        for (int dd = 0; dd < HDIM; dd++) dot += qbase[dd] * kbase[dd];
+        float score = dot * inv_sqrt;
+        sh_scores[k] = score;
+        if (score > local_max) local_max = score;
+    }
+    __syncthreads();
+    sh_partial[d] = local_max;
+    __syncthreads();
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (d < stride) sh_partial[d] = fmaxf(sh_partial[d], sh_partial[d+stride]);
+        __syncthreads();
+    }
+    if (d == 0) *sh_max = sh_partial[0];
+    __syncthreads();
+    float gmax = *sh_max;
+
+    float local_sum = 0.0f;
+    for (int k = d; k < N; k += 128) {
+        float e = __expf(sh_scores[k] - gmax);
+        sh_scores[k] = e;
+        local_sum += e;
+    }
+    __syncthreads();
+    sh_partial[d] = local_sum;
+    __syncthreads();
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (d < stride) sh_partial[d] += sh_partial[d+stride];
+        __syncthreads();
+    }
+    if (d == 0) *sh_sum = sh_partial[0];
+    __syncthreads();
+    float gsum = 1.0f / (*sh_sum + 1e-10f);
+
+    if (d < HDIM) {
+        float acc = 0.0f;
+        for (int k = 0; k < N; k++) {
+            acc += sh_scores[k] * V[(size_t)k*STRIDE + (size_t)h*HDIM + d];
+        }
+        Out[(size_t)qi*STRIDE + (size_t)h*HDIM + d] = acc * gsum;
+    }
+}
+
+extern "C" int cuda_h3_attn_device_exact(const void *Q, const void *K, const void *V,
+                                         void *O, int N, int H, int D, int S) {
+    if (!Q || !K || !V || !O || N <= 0 || H <= 0 || D <= 0 || S < D) return -1;
+    int chunk = 200;
+    for (int sq = 0; sq < N; sq += chunk) {
+        int eq = sq + chunk; if (eq > N) eq = N;
+        dim3 grid(eq-sq, H, 1);
+        size_t smem = (1024 + 128 + 2) * sizeof(float);
+        h3_attn_exact_kernel<<<grid,128,smem>>>((const float*)Q,(const float*)K,
+            (const float*)V,(float*)O,H,D,S,N,sq,eq-sq);
+    }
+    return cudaDeviceSynchronize() == cudaSuccess ? 0 : -2;
 }
