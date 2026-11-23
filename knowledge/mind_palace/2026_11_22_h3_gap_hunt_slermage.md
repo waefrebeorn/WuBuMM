@@ -67,6 +67,15 @@ Cloned into `C:\Users\eman5\WuBuMM\reference\` (depth 1):
 - REVERTED the fuse: full run 5m07s, frame byte-identical to verified coherent
   version. Lesson: block cos 1.0 is NOT enough; check maxdiff + latent rms.
 
+## 4-step native path FAILS 1:1 gate (2026-11-22)
+- Full 4-step run completed (19m41s), latent rms 2.338, VAE/MP4 succeeded.
+- Visual inspection: noisy mosaic, NOT a coherent scene. The earlier
+  "multi-step more coherent" judgement was a vision-model inconsistency;
+  under 1:1 standard the multi-step trajectory is rejected.
+- 1-step remains the only native path with an independently inspected coherent
+  frame; even that is not a 1:1 reference match yet.
+- Audio-row and spec-rope paths remain rejected for the same reason.
+
 ## Audio-row integration (experimental, H3_AUDIO_ROWS=1) — NOT visual-passing
 - Added 84 channel-major audio rows (42 latents x 2) between text and video,
   audio_patch_proj embedding, tag 2 AdaLN, audio rotary positions, separate
