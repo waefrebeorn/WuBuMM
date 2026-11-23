@@ -8,7 +8,8 @@ launch flags `--port 8189 --disable-pinned-memory --lowvram`.
 | `pi3_test_2step_00001_` | 864x480 / 124 | 42 | coherent fox, audible audio | 1h01m18s |
 | `pi3_warm2_` | same prompt/seed, only prefix changed | 42 | cache hit, instant re-save | ~2s |
 | `pi3_small_` | 448x256 / 39 | 43 | coherent fox | 38.34s total, 14.52s/step |
-| `pi3_warmfull_` | 864x480 / 124 | 44 | IN FLIGHT | pending |
+| `pi3_warmfull_` | 864x480 / 124 | 44 | INTERRUPTED after step 1 | step 1 8m07s, step 2 >22m |
+| `pi3_nodup_small_` | 448x256 / 39 | 43 | coherent fox (slightly softer) | 44.16s total, 13.72s/step |
 
 Conclusions (evidence ladder):
 - Cold first run spends ~29m23s in "Model Initializing ..." before step 1.
@@ -16,13 +17,15 @@ Conclusions (evidence ladder):
   per-step cost: the small cached job did 2 steps in 29s.
 - Identical prompt replays are fully cache hits; only the SaveVideo node runs.
 - Changing seed forces the sampler to rerun but model nodes can stay cached.
-- Full-resolution warm timing is NOT yet measured. Do not claim a speedup
-  until `pi3_warmfull_` completes and its two step times are read from the log.
-- `--disable-pinned-memory` is a suspect for slow dynamic-VRAM weight staging;
-  A/B it only after the warm-cache baseline is known.
-- Duplicate adapter load (`LoraLoaderModelOnly` + `Load LakonLab Adapter`) is
-  present in the reference workflow; removing it is an untested hypothesis,
-  not a fix. Test only with a visual gate.
+- Full-resolution warm timing is INCONCLUSIVE/NEGATIVE: step 1 improved from
+  29m23s to 8m07s after Triton cache warmup, but step 2 exceeded 22m and the
+  job was interrupted at 30m. Do not claim a full-res speedup.
+- Duplicate adapter load A/B is CLOSED: removing `LoraLoaderModelOnly` still
+  gives a coherent fox, but it is NOT faster (44.16s vs 38.34s at 448x256/39f).
+  Reject this as a speed fix; keep the reference workflow unchanged.
+- `--disable-pinned-memory` remains the next A/B suspect. Restart the server
+  without that flag and repeat the 448x256/39f gate; compare total wall time
+  and step time against 38.34s / 14.52s.
 
 Accepted next actions: finish warmfull measurement; then A/B pinned memory and
 duplicate adapter removal at 448x256/39f (fast gate), and only promote a change
