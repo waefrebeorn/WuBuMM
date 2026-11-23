@@ -37,6 +37,21 @@ bench), but the shader's per-sparse-token LUT loops and linear term cost far
 more than the dense path on this GPU. Kept behind the env flag as a documented
 negative; default remains dense.
 
+## CUDA/cuBLAS attention — FAST BUT NOT YET CORRECT
+`tools/bench_cuda_h3_attn.cu` uses cuBLAS strided-batched FP16 tensor-core
+GEMMs for QK^T and PV with a softmax kernel. On the real shape (N=800,H=56,
+D=128) it runs in **~75-98ms vs 3190ms dense Vulkan (~33x)** and matches an
+independent FP32 naive CUDA kernel at cos 0.992 / maxdiff 0.009 (FP16 floor).
+`cuda_h3_attn.cu` wraps this as an F32 host-ABI function and `H3_CUDA_ATTN=1`
+integrates it into the native pipeline via Vulkan buffer download/upload.
+Replay gate (`tools/replay_cuda_attn.cpp`) against Vulkan debug Q/K/V dumps:
+cos 0.025 — the dumps do not correspond to the actual Vulkan attention inputs
+(extra in-place processing after the dump). The integrated run was also
+**8.0s** (host round-trip) and cos 0.942 vs dense output.
+VERDICT: promising kernel, NOT promoted. Needs Vulkan↔CUDA buffer interop or
+an in-engine tensor-core path plus a correct input handoff before it can be
+trusted. Default remains dense Vulkan.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.

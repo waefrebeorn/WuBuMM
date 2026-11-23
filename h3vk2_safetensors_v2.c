@@ -36,6 +36,7 @@ static double h3_now_s(void) {
 
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
+#include "cuda_h3_attn.h"
 #include "h3_blockmap.h"
 
 /* ---- DiT dimensions (MiniMax H3 Turbo) ---- */
@@ -670,6 +671,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_sla_h = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * HDIM * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_sla_z = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * sizeof(float), 0);
     int use_sla = getenv("H3_SLA") ? atoi(getenv("H3_SLA")) : 0;
+    int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN")) : 0;
     wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
@@ -1468,10 +1470,37 @@ int main(int argc, char **argv) {
             }
 
             /* 3. Dense or Sparse-Linear Attention */
-            if (use_sla)
+            if (use_cuda_attn) {
+                size_t ab = qkv_bytes;
+                float *hq = (float *)malloc(ab), *hk = (float *)malloc(ab),
+                      *hv = (float *)malloc(ab), *ho = (float *)malloc(ab);
+                if (hq && hk && hv && ho) {
+                    wubumm_vk_buf_download(vk, gpu_q, hq, ab);
+                    wubumm_vk_buf_download(vk, gpu_k, hk, ab);
+                    wubumm_vk_buf_download(vk, gpu_v, hv, ab);
+                    int rc = cuda_h3_attn_f32(hq, hk, hv, ho, total_tokens, HEADS, HDIM);
+                    if (rc == 0) wubumm_vk_buf_upload(vk, gpu_attn_buf, ho, ab);
+                    else fprintf(stderr, "CUDA_ATTN: failed rc=%d\n", rc);
+                }
+                free(hq); free(hk); free(hv); free(ho);
+            } else if (use_sla) {
                 sla_precompute(vk, gpu_q, gpu_k, gpu_v, gpu_sla_lut, gpu_sla_h, gpu_sla_z,
                                total_tokens, HEADS, HDIM, IH, qkv_bytes);
-            { int N = total_tokens;
+                { int N = total_tokens;
+                  int chunk_N = getenv("H3_ATTN_CHUNK") ? atoi(getenv("H3_ATTN_CHUNK")) : 200;
+                  if (chunk_N < 1) chunk_N = 200;
+                  int n_chunks = (N + chunk_N - 1) / chunk_N;
+                  for (int c = 0; c < n_chunks; c++) {
+                      int sq = c * chunk_N, eq = sq + chunk_N; if (eq > N) eq = N;
+                      uint32_t sp[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM,
+                                       (uint32_t)IH, (uint32_t)N, (uint32_t)SLA_TOPK, (uint32_t)SLA_BLK};
+                      wubumm_vk_buf_t *sb[] = {gpu_q, gpu_k, gpu_v, gpu_sla_lut,
+                                               gpu_sla_h, gpu_sla_z, gpu_attn_buf};
+                      wubumm_vk_dispatch(vk, SHADER_SLA_ATTN, sb, 7, sp, 8, eq-sq, HEADS, 1);
+                  }
+                }
+            } else {
+                { int N = total_tokens;
               int chunk_N = getenv("H3_ATTN_CHUNK") ? atoi(getenv("H3_ATTN_CHUNK")) : 200;
               if (chunk_N < 1) chunk_N = 200;
               int n_chunks = (N + chunk_N - 1) / chunk_N;
@@ -1479,16 +1508,9 @@ int main(int argc, char **argv) {
                   int sq = c * chunk_N, eq = sq + chunk_N; if (eq > N) eq = N;
                   uint32_t p[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM, (uint32_t)IH, (uint32_t)N};
                   wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_v, gpu_attn_buf};
-                  if (use_sla) {
-                      uint32_t sp[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM,
-                                       (uint32_t)IH, (uint32_t)N, (uint32_t)SLA_TOPK, (uint32_t)SLA_BLK};
-                      wubumm_vk_buf_t *sb[] = {gpu_q, gpu_k, gpu_v, gpu_sla_lut,
-                                               gpu_sla_h, gpu_sla_z, gpu_attn_buf};
-                      wubumm_vk_dispatch(vk, SHADER_SLA_ATTN, sb, 7, sp, 8, eq-sq, HEADS, 1);
-                  } else {
                       wubumm_vk_dispatch(vk, SHADER_H3_ATTN_V6, bufs, 4, p, 6, eq-sq, HEADS, 1);
-                  }
               }
+            }
             }
                   double t_out0 = h3_now_s();
 
