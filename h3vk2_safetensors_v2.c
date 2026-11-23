@@ -1605,10 +1605,12 @@ int main(int argc, char **argv) {
                 float base_next = 1.0f - (float)(step+1) / (float)t_count;
                 float sa = 3.0f * base / (1.0f + 2.0f * base);
                 float san = 3.0f * base_next / (1.0f + 2.0f * base_next);
-                float slope = 3.0f * (1.0f + 11.0f*base) * (1.0f + 11.0f*base) /
-                              (12.0f * (1.0f + 2.0f*base) * (1.0f + 2.0f*base));
+                /* MiniMaxH3.__call__ returns raw audio velocity: advance it
+                 * directly from sigma_audio to sigma_audio_next. Applying
+                 * d(sigma_audio)/d(sigma_video) here double-converts the
+                 * velocity (mlx-h3 docs/porting.md, pitfall 7). */
                 for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++)
-                    audio_latents[i] += audio[i] * slope * (sa - san);
+                    audio_latents[i] += audio[i] * (sa - san);
             }
             FILE *fa = fopen("build/h3_dit_audio_latent.bin", "wb");
             if (fa) { int hd[2] = {audio_rows > 0 ? audio_rows : NUM_PATCHES, AUDIO_CH};
