@@ -13,6 +13,17 @@ from safetensors import safe_open
 MODEL = r"D:\code\Wan2GP\models\minimax_h3\MiniMax-H3-FL2VA-pruned_rank8_int8_convrot.safetensors"
 H, IH, FD, HD, NH, EPS, BLK = 5376, 7168, 14336, 128, 56, 1e-5, int(os.environ.get("H3_BLOCK", "0"))
 DT = torch.float64 if os.environ.get("H3_F64") else torch.float32
+SPEC_GEMM = bool(os.environ.get("H3_SPEC_GEMM"))
+
+
+def gemm(a, b):
+    """F32 GEMM in the Vulkan tiled shader's exact sequential-K order."""
+    if not SPEC_GEMM:
+        return a @ b.T
+    out = torch.zeros(a.shape[0], b.shape[0], dtype=a.dtype)
+    for k in range(a.shape[1]):
+        out += a[:, k:k+1] * b[:, k:k+1].T
+    return out
 
 
 def load():
@@ -71,7 +82,7 @@ def main():
     h = torch.empty_like(x)
     for a, b, r in runs:
         h[a:b] = rms(x[a:b], w["n1"]) * (1 + sc1[r]) + sh1[r]
-    qkv = h @ w["qkv"].T
+    qkv = gemm(h, w["qkv"])
     q, k, v = qkv.split(IH, dim=-1)
     qkv[:784, :IH].numpy().tofile("build/ind_q.bin")
     q = torch.stack([rms(q.view(N, NH, HD)[:, i], w["nq"]) for i in range(NH)], 1).reshape(N, IH)
@@ -88,7 +99,7 @@ def main():
     else:
         att = torch.nn.functional.scaled_dot_product_attention(qh, kh, vh)
     att[:, :784].transpose(0, 1).reshape(784, IH).numpy().tofile("build/ind_att.bin")
-    att = att.transpose(0, 1).reshape(N, IH) @ w["out"].T
+    att = gemm(att.transpose(0, 1).reshape(N, IH), w["out"])
     att[:784].numpy().tofile("build/ind_out.bin")
     x1 = torch.empty_like(x)
     for a, b, r in runs:
@@ -100,9 +111,10 @@ def main():
     h2 = torch.empty_like(x1)
     for a, b, r in runs:
         h2[a:b] = rms(x1[a:b], w["n2"]) * (1 + sc2[r]) + sh2[r]
-    f = h2 @ w["fc1"].T
+    h2.numpy().tofile("build/ind_h2.bin")
+    f = gemm(h2, w["fc1"])
     g, up = f.split(FD, dim=-1)
-    mlp = (torch.nn.functional.silu(g) * up) @ w["fc2"].T
+    mlp = gemm(torch.nn.functional.silu(g) * up, w["fc2"])
     f[:784, :FD].numpy().tofile("build/ind_ffn_gate.bin")
     f[:784, FD:].numpy().tofile("build/ind_ffn_up.bin")
     mlp.numpy().tofile("build/ind_ffn_down.bin")
