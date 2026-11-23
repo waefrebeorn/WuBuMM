@@ -798,9 +798,10 @@ int main(int argc, char **argv) {
     /* ===== Compute sigmas for flow matching (shift=12) ===== */
     const int *t_ptr = timesteps_4;
     int t_count = num_steps < 4 ? num_steps : 4;
-    float sigmas[5];
-    for (int i = 0; i <= t_count; i++) {
-        float base = 1.0f - (float)i / t_count;
+    float sigmas[64];
+    /* Comfy BasicScheduler("simple"): index floor(i*1000/steps), terminal 0. */
+    for (int i = 0; i <= t_count && i < 64; i++) {
+        float base = (1000.0f - (float)((int)(i * 1000.0f / t_count))) / 1000.0f;
         sigmas[i] = 12.0f * base / (1.0f + 11.0f * base);
     }
     fprintf(stderr, "Sigmas: ");
@@ -808,6 +809,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "\n");
 
     /* Text embeddings will be added inside the step loop */
+
+    /* RES multistep state (optional H3_RES=1); arrays follow patches_cpu row count. */
+    int use_res = getenv("H3_RES") ? atoi(getenv("H3_RES")) : 0;
+    float *denoised = use_res ? malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float)) : NULL;
+    float *old_denoised = use_res ? calloc((size_t)NUM_PATCHES * VIDEO_CH, sizeof(float)) : NULL;
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
     for (int step = 0; step < t_count; step++) {
@@ -1635,8 +1641,8 @@ int main(int argc, char **argv) {
               fwrite(emb, sizeof(float), TE, fe); fclose(fe); }
             if (audio_rows > 0 && audio_latents) {
                 /* Audio uses its own shift=3 sigma schedule; Euler-update the latent. */
-                float base = 1.0f - (float)step / (float)t_count;
-                float base_next = 1.0f - (float)(step+1) / (float)t_count;
+                float base = (1000.0f - (float)((int)(step * 1000.0f / t_count))) / 1000.0f;
+                float base_next = (1000.0f - (float)((int)((step+1) * 1000.0f / t_count))) / 1000.0f;
                 float sa = 3.0f * base / (1.0f + 2.0f * base);
                 float san = 3.0f * base_next / (1.0f + 2.0f * base_next);
                 /* MiniMaxH3.__call__ returns raw audio velocity: advance it
@@ -1652,10 +1658,26 @@ int main(int argc, char **argv) {
                       fwrite(hd,sizeof(int),2,fa); fwrite(dump,sizeof(float),(size_t)hd[0]*AUDIO_CH,fa); fclose(fa); }
             free(audio); free(ahn); free(fm); free(audio_x);
         }
-        /* Euler step: patches += velocity * (sigma - sigma_next) */
         float step_size = sigma - sigma_next;
-        for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
-            patches_cpu[i] += velocity[i] * step_size;
+        if (use_res && step > 0 && step + 1 < t_count) {
+            /* RES second-order multistep; Euler for first and last updates. */
+            float t = -logf(sigma), tn = -logf(sigma_next), tp = -logf(sigmas[step-1]);
+            float h = tn - t, c2 = (tp - t) / h;
+            float phi1 = expm1f(-h) / (-h);
+            float phi2 = (phi1 - 1.0f) / (-h);
+            float b1 = phi1 - phi2 / c2, b2 = phi2 / c2;
+            float decay = expf(-h);
+            for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
+                denoised[i] = patches_cpu[i] + velocity[i] * sigma;
+                patches_cpu[i] = decay * patches_cpu[i] + h * (b1 * denoised[i] + b2 * old_denoised[i]);
+            }
+            memcpy(old_denoised, denoised, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
+        } else {
+            for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
+                if (use_res) denoised[i] = patches_cpu[i] + velocity[i] * sigma;
+                patches_cpu[i] += velocity[i] * step_size;
+            }
+            if (use_res) memcpy(old_denoised, denoised, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
         }
         free(velocity);
 
@@ -1669,6 +1691,7 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "  Step %d done (step_size=%.4f)\n", step+1, step_size);
     } /* end outer step loop */
+    free(denoised); free(old_denoised);
     free(patch_b);
 
     /* ===== Save final output ===== */
