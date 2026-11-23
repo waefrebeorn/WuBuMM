@@ -12,6 +12,7 @@ launch flags `--port 8189 --disable-pinned-memory --lowvram`.
 | `pi3_nodup_small_` | 448x256 / 39 | 43 | coherent fox (slightly softer) | 44.16s total, 13.72s/step |
 | `pi3_pinned_small_` | 448x256 / 39 | 43 | coherent | 45.65s cold, 22s sampling |
 | `pi3_pinned_warm_` | 448x256 / 39 | 44 | coherent fox | 22.63s total, 10.71s/step |
+| `pi3_pinned_full_` | 864x480 / 124 | 45 | coherent fox, audio -21.8/-10.4 dBFS | 13m36s total, 403.33s/step |
 
 Conclusions (evidence ladder):
 - Cold first run spends ~29m23s in "Model Initializing ..." before step 1.
@@ -25,6 +26,10 @@ Conclusions (evidence ladder):
 - Duplicate adapter load A/B is CLOSED: removing `LoraLoaderModelOnly` still
   gives a coherent fox, but it is NOT faster (44.16s vs 38.34s at 448x256/39f).
   Reject this as a speed fix; keep the reference workflow unchanged.
+- FULL-RES PINNED RESULT: 13m36s total (2 steps at ~400s/step) for 864x480/124f,
+  a coherent fox frame and audible audio (-21.8 mean / -10.4 peak dBFS).
+  Versus the original cold 61m18s this is 4.5x faster. It is still far from
+  the published 34.6s on an unlocked 3090; do not call it "fast" yet.
 - PINNED MEMORY A/B CLOSED: `--disable-pinned-memory` was the bottleneck.
   With pinned memory enabled (removed the flag), warm 448x256/39f run = 22.63s
   total / 10.71s per step vs no-pinned 38.34s / 14.52s. That is 26% faster
