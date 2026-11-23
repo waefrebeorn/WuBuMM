@@ -56,3 +56,9 @@ Any claim of "working" without that artifact is rejected.
 
 Status: IN-FLIGHT (owner WuBuDesk, worktree C:/AI_NVMe/pi3,
 gate = ComfyUI 0.45 node registration + 2-step DWD clip).
+
+Live update: ComfyUI 0.45 core + venv installed (torch 2.9.0+cu128);
+`pi-Flow Scheduler`, `DWD Decode`, `Load LakonLab Adapter` all register in
+`object_info`; no import failures. API job `fe50123a-3823-4d6f-b6b1-68caaf95f7cc`
+was accepted (`node_errors {}`) and is running 2 steps with both
+MiniMaxH3DWD (612MB) and MiniMaxH3 (21.6GB) staged for dynamic VRAM loading.
