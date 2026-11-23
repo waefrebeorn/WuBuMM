@@ -56,6 +56,12 @@ docs/code read locally; rung 4 NOT reproduced on our rig.
 - DECIDE: VERIFIED_NEGATIVE for our production rig. Never apply without a
   dedicated test machine and a blind-run integrity gate.
 
+## Local measurement after the study
+`nvidia-smi -q` on this machine: `BAR1 Memory Usage / Total : 256 MiB` on
+`NVIDIA GeForce RTX 2080 SUPER` (PCI VEN_10DE DEV_1E81). That is exactly the
+Turing keyhole described in the thread. It is now an explicit hardware fact in
+the `wubumm-engine` skill. No resize attempted on this Windows production box.
+
 ## Project rules extracted
 1. Record BAR1/window size in the hardware inventory. It caps host-visible
    VRAM and therefore zero-copy staging designs.
