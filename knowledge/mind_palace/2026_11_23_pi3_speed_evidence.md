@@ -10,6 +10,8 @@ launch flags `--port 8189 --disable-pinned-memory --lowvram`.
 | `pi3_small_` | 448x256 / 39 | 43 | coherent fox | 38.34s total, 14.52s/step |
 | `pi3_warmfull_` | 864x480 / 124 | 44 | INTERRUPTED after step 1 | step 1 8m07s, step 2 >22m |
 | `pi3_nodup_small_` | 448x256 / 39 | 43 | coherent fox (slightly softer) | 44.16s total, 13.72s/step |
+| `pi3_pinned_small_` | 448x256 / 39 | 43 | coherent | 45.65s cold, 22s sampling |
+| `pi3_pinned_warm_` | 448x256 / 39 | 44 | coherent fox | 22.63s total, 10.71s/step |
 
 Conclusions (evidence ladder):
 - Cold first run spends ~29m23s in "Model Initializing ..." before step 1.
@@ -23,9 +25,11 @@ Conclusions (evidence ladder):
 - Duplicate adapter load A/B is CLOSED: removing `LoraLoaderModelOnly` still
   gives a coherent fox, but it is NOT faster (44.16s vs 38.34s at 448x256/39f).
   Reject this as a speed fix; keep the reference workflow unchanged.
-- `--disable-pinned-memory` remains the next A/B suspect. Restart the server
-  without that flag and repeat the 448x256/39f gate; compare total wall time
-  and step time against 38.34s / 14.52s.
+- PINNED MEMORY A/B CLOSED: `--disable-pinned-memory` was the bottleneck.
+  With pinned memory enabled (removed the flag), warm 448x256/39f run = 22.63s
+  total / 10.71s per step vs no-pinned 38.34s / 14.52s. That is 26% faster
+  sampling and 41% faster wall clock; the frame is still a coherent fox.
+  Use `--lowvram` WITHOUT `--disable-pinned-memory` from now on.
 
 Accepted next actions: finish warmfull measurement; then A/B pinned memory and
 duplicate adapter removal at 448x256/39f (fast gate), and only promote a change
