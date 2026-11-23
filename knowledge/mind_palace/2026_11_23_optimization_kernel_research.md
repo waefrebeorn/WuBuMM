@@ -58,8 +58,20 @@ Sources checked directly this session (plus four parallel research agents):
 - External speedups are hypotheses until a local runtime artifact exists.
 - No H3-Tiny/NVFP4 weights were acquired: MiniMax H3 license excludes the USA.
 
+## Parallel agent results (folded)
+All four research agents returned. Detailed kernel findings live in
+`2026_11_23_kernel_research_deep.md`; inference-engine findings reinforce the
+ranked list above:
+- Persistent pinned staging pool (extends our measured 26% win) and CUDA
+  graphs keyed by shape are the next host-side levers.
+- sm75-specific quant layouts: W8A8 INT8 / W4A16 FP16, never BF16/FP8/FP4.
+- FlashAttention-2, official Sol-Attn, WGMMA/TMA and Triton ≥3.3 are sm80+;
+  rejected on this GPU. Community sm75 FA/Sage paths exist but need local gates.
+- Prefix KV cache is high-ROI but our existing `wubu_prefix_cache.c` is ~1 GB
+  of host nodes; a slim hive-backed variant is required first.
+
 ## Open
-- Aggregate the four parallel research agent outputs into this doc.
+- Aggregate the four parallel research agent outputs into this doc. ✅ done.
 - Build a slim hive-backed prefix cache and gate it on an identical-prefix
   text-encode run.
 - Choose one kernel tile experiment and A/B it against the current F32 GEMM.
