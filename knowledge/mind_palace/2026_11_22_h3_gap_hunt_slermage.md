@@ -59,3 +59,10 @@ Cloned into `C:\Users\eman5\WuBuMM\reference\` (depth 1):
   sparse attention have no SM75 measurement, INT8 ConvRot attention is
   known-broken on Turing. Only Spectrum has a local 1.76x result (GPL-3.0,
   clean-room port only).
+
+## Fused-elementwise DA result (2026-11-22)
+- Ported shader 47 (fused modulation + gated residual). Block-level cos stayed
+  1.0 on blocks 0/25/49, but full-run latent rms changed 2.466 -> 2.815 and
+  maxdiff at block0 was 0.12 (rms 32.6) from HLSL FMA contraction.
+- REVERTED the fuse: full run 5m07s, frame byte-identical to verified coherent
+  version. Lesson: block cos 1.0 is NOT enough; check maxdiff + latent rms.
