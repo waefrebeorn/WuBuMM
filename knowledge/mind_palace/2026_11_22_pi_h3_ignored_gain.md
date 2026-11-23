@@ -43,6 +43,19 @@ modularity means we can port/refiner-evaluate without Spark kernels. The right
 move was to stage the adapters and run a measured A/B, not to keep grinding on
 Euler parity.
 
+## Engine progress (same session, after the correction)
+- Downloaded `pi_h3_4step_dwd_adapter_int8_convrot.safetensors` to
+  `C:\AI_NVMe\models` (2,192,176,240 B, SHA-256
+  `a2fa1caae2cd4a12f85cc3eccd2a360fe9dabf430623d47deca619605e96ee6d`).
+- Added `H3_PI3_ADAPTER` / `H3_PI3_SCALE` to `h3vk2_safetensors_v2.c`: the
+  native Vulkan engine now merges the pi-H3 LoRA (rank 64, out_proj/fc1/fc2)
+  and replaces the rank-8 AdaLN projection at weight-load time.
+- Verified 1-block: adapter ON changes output (cos to base 0.999073), and the
+  independent PyTorch oracle with the same LoRA gives cos 1.0017 /
+  maxdiff 0.0098 / rms 31.9930 — the same F32 floor as the non-adapter path.
+  So scale=1 is correct for this INT8 ConvRot adapter.
+- DWD pixel head + refiner is the remaining pi-H3 gain to port.
+
 ## Immediate next actions when work resumes
 1. Download the two DWD adapters and the base int8-convrot DiT (verify SHA-256),
    stage hot files on `C:\AI_NVMe\models`.

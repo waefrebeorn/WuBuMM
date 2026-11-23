@@ -58,6 +58,32 @@
 #define SHADER_GEMM_I8        27  /* gemm_i8: INT8 dequant+GEMM, 4 buffers {A,B_packed,scale,C}, push{6} */
 #define SHADER_ADD_BIAS       13  /* add_bias: c = a + bias, 3 buffers, push{4} */
 
+/* pi-H3 adapter: LoRA merged into the native engine weights at load time.
+ * Set H3_PI3_ADAPTER to the pi_h3_*_dwd_adapter_int8_convrot.safetensors path. */
+static wubumm_st_t *pi3_adapter = NULL;
+static float pi3_scale = 1.0f;
+
+static void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
+    if (!pi3_adapter) return;
+    char name[256];
+    snprintf(name, sizeof(name), "%s.lora_A.weight", base_name);
+    int64_t ca = 0; float *a = wubumm_st_get_f32(pi3_adapter, name, &ca);
+    snprintf(name, sizeof(name), "%s.lora_B.weight", base_name);
+    int64_t cb = 0; float *b = wubumm_st_get_f32(pi3_adapter, name, &cb);
+    if (!a || !b || ca != (int64_t)rank * in_dim || cb != (int64_t)out_dim * rank) {
+        fprintf(stderr, "WARN: pi3 LoRA shape mismatch %s A=%lld B=%lld\n", base_name, (long long)ca, (long long)cb);
+    } else {
+        for (int o = 0; o < out_dim; o++) {
+            for (int i = 0; i < in_dim; i++) {
+                double d = 0.0;
+                for (int r = 0; r < rank; r++) d += (double)b[(size_t)o*rank+r] * a[(size_t)r*in_dim+i];
+                w[(size_t)o*in_dim+i] += (float)(d * pi3_scale);
+            }
+        }
+    }
+    free(a); free(b);
+}
+
 /* ---- Timesteps for 4-step generation ---- */
 static const int timesteps_4[] = {1024, 996, 945, 819};
 
@@ -199,6 +225,25 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
 
     free(tmp_out); free(tmp_fc1); free(tmp_fc2);
 
+    if (pi3_adapter) {
+        char lname[256];
+        snprintf(lname, sizeof(lname), "blocks.%d.attn.out_proj", bi);
+        pi3_apply_lora(lname, bw->out, H, IH, 64);
+        snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc1", bi);
+        pi3_apply_lora(lname, bw->fc1, 2*FD, H, 64);
+        snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc2", bi);
+        pi3_apply_lora(lname, bw->fc2, H, FD, 64);
+        /* pi-H3 replaces the full AdaLN projection (rank 8). */
+        snprintf(lname, sizeof(lname), "blocks.%d.adaln_proj.linear.weight", bi);
+        int64_t acnt = 0;
+        float *aw = wubumm_st_get_f32(pi3_adapter, lname, &acnt);
+        if (aw && acnt == ADALN_SZ * TE) {
+            memcpy(bw->adaln_w, aw, (size_t)ADALN_SZ * TE * sizeof(float));
+            fprintf(stderr, "pi3: merged LoRA + AdaLN into block %d\n", bi);
+        } else fprintf(stderr, "WARN: pi3 AdaLN missing for block %d\n", bi);
+        free(aw);
+    }
+
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);
     if (wubumm_st_get_f32_direct(st, name, bw->adaln_w, ADALN_SZ * TE) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
@@ -242,12 +287,21 @@ int main(int argc, char **argv) {
     const char *st_path = argv[1];
     int num_steps = atoi(argv[2]);
     if (num_steps < 1) num_steps = 1;
-    if (num_steps > 4) num_steps = 4;
+    if (num_steps > 63) num_steps = 63;
 
     /* Open safetensors */
     wubumm_st_t *st = wubumm_st_open(st_path);
     if (!st) { fprintf(stderr, "FAIL: cannot open %s\n", st_path); return 1; }
     fprintf(stderr, "Opened %s: %d tensors\n", st_path, st->num_tensors);
+    { const char *ap = getenv("H3_PI3_ADAPTER");
+      if (ap && *ap) {
+          pi3_adapter = wubumm_st_open(ap);
+          const char *sc = getenv("H3_PI3_SCALE");
+          if (sc) pi3_scale = (float)atof(sc);
+          if (pi3_adapter) fprintf(stderr, "pi3: adapter %s (%d tensors), scale %.3f\n", ap, pi3_adapter->num_tensors, pi3_scale);
+          else fprintf(stderr, "WARN: cannot open pi3 adapter %s\n", ap);
+      }
+    }
 
     /* Create Vulkan context */
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
@@ -797,7 +851,7 @@ int main(int argc, char **argv) {
 
     /* ===== Compute sigmas for flow matching (shift=12) ===== */
     const int *t_ptr = timesteps_4;
-    int t_count = num_steps < 4 ? num_steps : 4;
+    int t_count = num_steps;
     float sigmas[64];
     /* Comfy BasicScheduler("simple"): index floor(i*1000/steps), terminal 0. */
     for (int i = 0; i <= t_count && i < 64; i++) {

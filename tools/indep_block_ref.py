@@ -43,6 +43,18 @@ def load():
         "n1": t(p+"norm1.weight").float(), "n2": t(p+"norm2.weight").float(),
         "nq": t(p+"attn.q_norm.weight").float(), "nk": t(p+"attn.k_norm.weight").float(),
     }
+    adp = os.environ.get("H3_PI3_ADAPTER")
+    if adp:
+        aw = safe_open(adp, framework="pt", device="cpu")
+        scale = float(os.environ.get("H3_PI3_SCALE", "1.0"))
+        def merge(name, key, rank):
+            a = aw.get_tensor(f"blocks.{BLK}.{name}.lora_A.weight").float()
+            b = aw.get_tensor(f"blocks.{BLK}.{name}.lora_B.weight").float()
+            w[key] += scale * (b @ a)
+        merge("attn.out_proj", "out", 64)
+        merge("mlp.fc1", "fc1", 64)
+        merge("mlp.fc2", "fc2", 64)
+        print("pi3 oracle: merged LoRA for block", BLK)
     if DT == torch.float64:
         for k in w: w[k] = w[k].double()
     return w
