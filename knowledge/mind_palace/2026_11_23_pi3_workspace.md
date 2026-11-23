@@ -18,16 +18,22 @@ manifest is complete. Workspace: `C:\AI_NVMe\pi3` (NVMe, not HDD).
   `triton-windows` 3.9.0 installed in `.venv_wubumm`.
 - ComfyUI `extra_model_paths.yaml` has a `pi3:` root pointing at the workspace.
 
-## Downloading in parallel (proc_92bdc58d62f7)
-- `models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` — 20,970,379,616 B
-- `models/vae/minimax_h3_video_vae_int8_convrot.safetensors` — 2,811,065,184 B
-- `models/loras/pi_h3_2step_dwd_adapter_int8_convrot.safetensors` — 2,192,176,240 B
-- audio VAE recheck (already complete)
-- `logs/acquire.log` records size + SHA-256 for every file and ends with
-  `ACQUIRE DONE`.
+## Acquisition complete
+- Base DiT: 20,970,379,616 B, sha256
+  `e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a`.
+- Video VAE int8 convrot: 2,811,065,184 B, sha256
+  `52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e`.
+- 2-step adapter: 2,192,176,240 B, sha256
+  `ef98527409eee4eaec8183265f4ee22d265680524237fae7149dbc203e11e739`.
+- Audio VAE: 605,254,808 B, sha256
+  `8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48`.
+- Parallel/sequential scripts failed for the two large files (`got=0`); direct
+  sequential `curl.exe -L` retries succeeded. Record this: scripted parallel
+  HF downloads are unreliable on this host, direct one-at-a-time works.
+- `verify_manifest.py` checks all six sizes + hashes, workflows and custom nodes.
 
 ## Rules
-- Do not start generation until every file's size line says `match=YES`.
+- Generation gate: `verify_manifest.py` must print `PI3 WORKSPACE COMPLETE`.
 - Use the KJ-Sol BF16 workflow, not built-in INT8 Sol (quality fix 9f211e98).
 - Native WuBuMM engine already merges the pi-H3 LoRA via `H3_PI3_ADAPTER`;
   DWD pixel head/refiner remains the port target.
