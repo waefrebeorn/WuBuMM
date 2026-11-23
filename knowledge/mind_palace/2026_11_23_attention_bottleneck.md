@@ -28,6 +28,15 @@ kernel with sm75 `mma.sync` + warp-specialized tile scheduling (or the sparse
 SLA path with CPU LUT/H/Z precompute) is required for a material gain. Those
 change reduction order/output and must be gated visually, not just by cos.
 
+## Sparse-Linear Attention experiment — VERIFIED_NEGATIVE
+`H3_SLA=1` enables `h3_sla_attention.slang` with CPU precompute of the top-k
+LUT and H=K^T@V / Z=sum(K) (`sla_precompute()` in `h3vk2_safetensors_v2.c`).
+Gate result: attention 7.65s vs dense 3.19s (2.4x slower) and output diverges
+(cos 0.965, maxdiff 105). The CPU precompute is fast (~10ms in an AVX2 micro-
+bench), but the shader's per-sparse-token LUT loops and linear term cost far
+more than the dense path on this GPU. Kept behind the env flag as a documented
+negative; default remains dense.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.

@@ -71,6 +71,7 @@ static double h3_now_s(void) {
 #define SHADER_ELEMWISE_MUL   8   /* elementwise_mul: c = a * b, 3 buffers, push{4} */
 #define SHADER_ADALN_MOD      17  /* adaln_modulate: rmsnorm(x)*gamma+beta, 3 buffers, push{5} */
 #define SHADER_H3_ATTN_V6     24  /* h3_attention_v6: chunked attention, 4 buffers, push{4} */
+#define SHADER_SLA_ATTN       34  /* sparse-linear attention, 7 buffers, push{8} */
 #define SHADER_GEMM_I8        27  /* gemm_i8: INT8 dequant+GEMM, 4 buffers {A,B_packed,scale,C}, push{6} */
 #define SHADER_ADD_BIAS       13  /* add_bias: c = a + bias, 3 buffers, push{4} */
 
@@ -294,6 +295,93 @@ static void free_block_weights(BlockWeights *bw) {
     free(bw->adaln_w); free(bw->adaln_b);
     free(bw->norm1); free(bw->norm2);
     free(bw->norm_q); free(bw->norm_k);
+}
+
+/* Sparse-Linear Attention precompute: top-k key block LUT + H=K^T@V, Z=sum(K).
+ * Mirrors h3_sla_attention.slang. Caller owns GPU buffers and passes their
+ * byte sizes. Approximates dense attention; must be visually gated. */
+#define SLA_TOPK 6
+#define SLA_BLK 64
+static void sla_precompute(wubumm_vk_ctx_t *vk,
+                           wubumm_vk_buf_t *gq, wubumm_vk_buf_t *gk, wubumm_vk_buf_t *gv,
+                           wubumm_vk_buf_t *glut, wubumm_vk_buf_t *gh, wubumm_vk_buf_t *gz,
+                           int tokens, int heads, int hdim, int stride, size_t qkv_bytes)
+{
+    float *Q = (float *)malloc(qkv_bytes);
+    float *K = (float *)malloc(qkv_bytes);
+    float *V = (float *)malloc(qkv_bytes);
+    if (!Q || !K || !V) { free(Q); free(K); free(V); return; }
+    wubumm_vk_buf_download(vk, gq, Q, qkv_bytes);
+    wubumm_vk_buf_download(vk, gk, K, qkv_bytes);
+    wubumm_vk_buf_download(vk, gv, V, qkv_bytes);
+
+    int nblk = (tokens + SLA_BLK - 1) / SLA_BLK;
+    int *lut = (int *)calloc((size_t)nblk * SLA_TOPK, sizeof(int));
+    float *mq = (float *)calloc((size_t)nblk * heads * hdim, sizeof(float));
+    float *mk = (float *)calloc((size_t)nblk * heads * hdim, sizeof(float));
+    float *hacc = (float *)calloc((size_t)heads * hdim * hdim, sizeof(float));
+    float *Z = (float *)calloc((size_t)heads * hdim, sizeof(float));
+    if (!lut || !mq || !mk || !hacc || !Z) goto sla_cleanup;
+
+    /* Mean-pooled Q/K per (block, head, dim). */
+    for (int b = 0; b < nblk; b++) {
+        int t0 = b * SLA_BLK, t1 = t0 + SLA_BLK; if (t1 > tokens) t1 = tokens;
+        int cnt = t1 - t0; if (cnt <= 0) continue;
+        for (int t = t0; t < t1; t++) {
+            for (int h = 0; h < heads; h++) {
+                const float *q = Q + (size_t)t * stride + h * hdim;
+                const float *k = K + (size_t)t * stride + h * hdim;
+                float *oq = mq + ((size_t)b * heads + h) * hdim;
+                float *ok = mk + ((size_t)b * heads + h) * hdim;
+                for (int d = 0; d < hdim; d++) { oq[d] += q[d] / cnt; ok[d] += k[d] / cnt; }
+            }
+        }
+    }
+
+    /* Top-k key blocks by pooled Q·K score (summed over heads). */
+    for (int b = 0; b < nblk; b++) {
+        int best[SLA_TOPK]; float bestv[SLA_TOPK];
+        for (int i = 0; i < SLA_TOPK; i++) { best[i] = -1; bestv[i] = -1e30f; }
+        for (int kb = 0; kb < nblk; kb++) {
+            float score = 0.0f;
+            for (int h = 0; h < heads; h++) {
+                const float *a = mq + ((size_t)b * heads + h) * hdim;
+                const float *c = mk + ((size_t)kb * heads + h) * hdim;
+                for (int d = 0; d < hdim; d++) score += a[d] * c[d];
+            }
+            for (int i = 0; i < SLA_TOPK; i++) {
+                if (score > bestv[i]) {
+                    for (int j = SLA_TOPK - 1; j > i; j--) { bestv[j] = bestv[j-1]; best[j] = best[j-1]; }
+                    bestv[i] = score; best[i] = kb; break;
+                }
+            }
+        }
+        for (int i = 0; i < SLA_TOPK; i++) lut[(size_t)b * SLA_TOPK + i] = best[i];
+    }
+
+    /* Linear attention accumulators: H[h]=K^T@V, Z[h]=sum(K). */
+    for (int h = 0; h < heads; h++) {
+        float *Hh = hacc + (size_t)h * hdim * hdim;
+        float *Zh = Z + (size_t)h * hdim;
+        for (int t = 0; t < tokens; t++) {
+            const float *k = K + (size_t)t * stride + h * hdim;
+            const float *v = V + (size_t)t * stride + h * hdim;
+            for (int d = 0; d < hdim; d++) Zh[d] += k[d];
+            for (int i = 0; i < hdim; i++) {
+                float kv = k[i];
+                float *row = Hh + (size_t)i * hdim;
+                for (int j = 0; j < hdim; j++) row[j] += kv * v[j];
+            }
+        }
+    }
+
+    wubumm_vk_buf_upload(vk, glut, lut, (size_t)nblk * SLA_TOPK * sizeof(int));
+    wubumm_vk_buf_upload(vk, gh, hacc, (size_t)heads * hdim * hdim * sizeof(float));
+    wubumm_vk_buf_upload(vk, gz, Z, (size_t)heads * hdim * sizeof(float));
+
+sla_cleanup:
+    free(lut); free(mq); free(mk); free(hacc); free(Z);
+    free(Q); free(K); free(V);
 }
 
 int main(int argc, char **argv) {
@@ -577,6 +665,11 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, qkv_bytes, 0);
     wubumm_vk_buf_t *gpu_qkw = wubumm_vk_buf_create(vk, 2 * HDIM * sizeof(float), 0); /* q_norm + k_norm */
     wubumm_vk_buf_t *gpu_attn_buf = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    int sla_nblk = (total_tokens + SLA_BLK - 1) / SLA_BLK;
+    wubumm_vk_buf_t *gpu_sla_lut = wubumm_vk_buf_create(vk, (size_t)sla_nblk * SLA_TOPK * sizeof(int), 0);
+    wubumm_vk_buf_t *gpu_sla_h = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * HDIM * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_sla_z = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * sizeof(float), 0);
+    int use_sla = getenv("H3_SLA") ? atoi(getenv("H3_SLA")) : 0;
     wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
@@ -1374,7 +1467,10 @@ int main(int argc, char **argv) {
                 free(dbg_q);
             }
 
-            /* 3. Dense Attention */
+            /* 3. Dense or Sparse-Linear Attention */
+            if (use_sla)
+                sla_precompute(vk, gpu_q, gpu_k, gpu_v, gpu_sla_lut, gpu_sla_h, gpu_sla_z,
+                               total_tokens, HEADS, HDIM, IH, qkv_bytes);
             { int N = total_tokens;
               int chunk_N = getenv("H3_ATTN_CHUNK") ? atoi(getenv("H3_ATTN_CHUNK")) : 200;
               if (chunk_N < 1) chunk_N = 200;
@@ -1383,7 +1479,15 @@ int main(int argc, char **argv) {
                   int sq = c * chunk_N, eq = sq + chunk_N; if (eq > N) eq = N;
                   uint32_t p[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM, (uint32_t)IH, (uint32_t)N};
                   wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_v, gpu_attn_buf};
-                  wubumm_vk_dispatch(vk, SHADER_H3_ATTN_V6, bufs, 4, p, 6, eq-sq, HEADS, 1);
+                  if (use_sla) {
+                      uint32_t sp[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM,
+                                       (uint32_t)IH, (uint32_t)N, (uint32_t)SLA_TOPK, (uint32_t)SLA_BLK};
+                      wubumm_vk_buf_t *sb[] = {gpu_q, gpu_k, gpu_v, gpu_sla_lut,
+                                               gpu_sla_h, gpu_sla_z, gpu_attn_buf};
+                      wubumm_vk_dispatch(vk, SHADER_SLA_ATTN, sb, 7, sp, 8, eq-sq, HEADS, 1);
+                  } else {
+                      wubumm_vk_dispatch(vk, SHADER_H3_ATTN_V6, bufs, 4, p, 6, eq-sq, HEADS, 1);
+                  }
               }
             }
                   double t_out0 = h3_now_s();
