@@ -12,6 +12,7 @@ from safetensors import safe_open
 
 MODEL = r"D:\code\Wan2GP\models\minimax_h3\MiniMax-H3-FL2VA-pruned_rank8_int8_convrot.safetensors"
 H, IH, FD, HD, NH, EPS, BLK = 5376, 7168, 14336, 128, 56, 1e-5, int(os.environ.get("H3_BLOCK", "0"))
+DT = torch.float64 if os.environ.get("H3_F64") else torch.float32
 
 
 def load():
@@ -23,7 +24,7 @@ def load():
     def deq(name, scale, shape):
         return i8(name, shape) * t(scale).to(torch.float32).reshape(-1, 1)
     p = f"blocks.{BLK}."
-    return {
+    w = {
         "qkv": deq(p+"attn.qkv_proj.weight", p+"attn.qkv_proj.weight_scale", (3*IH, H)),
         "out": deq(p+"attn.out_proj.weight", p+"attn.out_proj.weight_scale", (H, IH)),
         "fc1": deq(p+"mlp.fc1.weight", p+"mlp.fc1.weight_scale", (2*FD, H)),
@@ -31,6 +32,9 @@ def load():
         "n1": t(p+"norm1.weight").float(), "n2": t(p+"norm2.weight").float(),
         "nq": t(p+"attn.q_norm.weight").float(), "nk": t(p+"attn.k_norm.weight").float(),
     }
+    if DT == torch.float64:
+        for k in w: w[k] = w[k].double()
+    return w
 
 
 def rms(x, w):
@@ -51,7 +55,8 @@ def main():
     w = load()
     x = torch.from_numpy(np.fromfile("build/c_block_input_full.bin", np.float32).reshape(-1, H))
     cs = torch.from_numpy(np.fromfile("build/c_cos_sin.bin", np.float32).reshape(-1, 96))
-    p = torch.from_numpy(np.fromfile("build/c_block_params.bin", np.float32).reshape(3, 6, H))
+    p = torch.from_numpy(np.fromfile("build/c_block_params.bin", np.float32).reshape(3, 6, H)).to(DT)
+    x, cs = x.to(DT), cs.to(DT)
     N, S = x.shape[0], 100
     runs = [(0, S, 1), (S, N, 0)]  # text=run1, video=run0
 
