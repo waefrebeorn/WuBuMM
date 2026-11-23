@@ -1375,15 +1375,17 @@ int main(int argc, char **argv) {
             }
 
             /* 3. Dense Attention */
-            wubumm_vk_wait(vk); /* Ensure QKV GEMM completes before attention reads Q/K/V */
-            { int N = total_tokens, chunk_N = 200, n_chunks = (N + chunk_N - 1) / chunk_N;
+            { int N = total_tokens;
+              int chunk_N = getenv("H3_ATTN_CHUNK") ? atoi(getenv("H3_ATTN_CHUNK")) : 200;
+              if (chunk_N < 1) chunk_N = 200;
+              int n_chunks = (N + chunk_N - 1) / chunk_N;
               for (int c = 0; c < n_chunks; c++) {
                   int sq = c * chunk_N, eq = sq + chunk_N; if (eq > N) eq = N;
                   uint32_t p[] = {(uint32_t)sq, (uint32_t)eq, (uint32_t)HEADS, (uint32_t)HDIM, (uint32_t)IH, (uint32_t)N};
                   wubumm_vk_buf_t *bufs[] = {gpu_q, gpu_k, gpu_v, gpu_attn_buf};
                   wubumm_vk_dispatch(vk, SHADER_H3_ATTN_V6, bufs, 4, p, 6, eq-sq, HEADS, 1);
-                  }
-                  }
+              }
+            }
                   double t_out0 = h3_now_s();
 
                   /* Debug: after attention */

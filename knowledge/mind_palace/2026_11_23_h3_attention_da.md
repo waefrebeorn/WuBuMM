@@ -29,6 +29,13 @@ compute), so it is deprioritized.
    header/dispatch/exe restored and re-verified byte-identical.
    Sources: `src/vulkan/h3_attention_v6_4q.slang` + generated header.
 
+## Dispatch-count control
+`H3_ATTN_CHUNK` now sets the query chunk size (default 200). With 1024 (a
+single attention dispatch for this shape) and the redundant pre-attention
+`wubumm_vk_wait` removed, the output is byte-identical (cos 1.0, maxdiff 0.0)
+but attention stays ~3.19s. The cost is inside the shader, not in dispatch
+count or synchronization. Default remains 200 for TDR safety.
+
 ## Next target
 Attention's 3.2s with ~800 tokens and 56 heads needs a real tiled online-softmax
 kernel (FA2-class with sm75 `mma.sync`), not more bookkeeping tweaks. The
