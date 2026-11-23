@@ -52,6 +52,23 @@ def rms(x, w):
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * w
 
 
+def norm_generic(x, w):
+    """Bit-order match of rmsnorm_generic.comp: 256-lane tree sum, sqrt, eps 1e-6."""
+    h = x.shape[1]
+    sums = torch.zeros(x.shape[0], 256, dtype=x.dtype)
+    for lid in range(256):
+        sums[:, lid] = (x[:, lid::256] ** 2).sum(1)
+    s = sums[:, :256]
+    for stride in [128, 64, 32, 16, 8, 4, 2, 1]:
+        s[:, :stride] += s[:, stride:2*stride]
+    denom = torch.sqrt(s[:, :1] / float(h) + 1e-6)
+    return (x / denom) * w
+
+
+def modulate(x, scale, shift):
+    return x * (1.0 + scale) + shift
+
+
 def rope(v, cs):
     out = v.clone()
     c = cs[:, :48].unsqueeze(1)
@@ -81,7 +98,7 @@ def main():
     sh1, sc1, g1 = p[:, 0], p[:, 1], p[:, 2]
     h = torch.empty_like(x)
     for a, b, r in runs:
-        h[a:b] = rms(x[a:b], w["n1"]) * (1 + sc1[r]) + sh1[r]
+        h[a:b] = modulate(norm_generic(x[a:b], w["n1"]), sc1[r], sh1[r])
     qkv = gemm(h, w["qkv"])
     q, k, v = qkv.split(IH, dim=-1)
     qkv[:784, :IH].numpy().tofile("build/ind_q.bin")
@@ -110,7 +127,7 @@ def main():
     sh2, sc2, g2 = p[:, 3], p[:, 4], p[:, 5]
     h2 = torch.empty_like(x1)
     for a, b, r in runs:
-        h2[a:b] = rms(x1[a:b], w["n2"]) * (1 + sc2[r]) + sh2[r]
+        h2[a:b] = modulate(norm_generic(x1[a:b], w["n2"]), sc2[r], sh2[r])
     h2.numpy().tofile("build/ind_h2.bin")
     f = gemm(h2, w["fc1"])
     g, up = f.split(FD, dim=-1)
