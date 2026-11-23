@@ -76,7 +76,11 @@ Hybrid default (`H3_CUDA_INTEROP` + `H3_CUDA_QKNORM_ONLY`, both on unless
 keeps the exact dense attention shader.
 - Full 50 blocks: **compute 150s -> 30s**, wall `231s -> 108s` (2.1x).
 - Output vs fresh dense run: **cos 1.0, maxdiff 0.0, ndiff 0** — byte-identical.
-- Escape hatches: `H3_NO_CUDA_INTEROP=1`, `H3_NO_CUDA_QKNORM=1`.
+-  Escape hatches: `H3_NO_CUDA_INTEROP=1`, `H3_NO_CUDA_QKNORM=1`.
+  Second promoted layer: background Win32 thread prefetches the next block's
+  weights from the mmap'd safetensors while the current block computes.
+  Full 50-block gate: load `77s -> 41s`, wall `108s -> 71s`, still byte-identical
+  (cos 1.0, maxdiff 0.0). Escape hatch: `H3_NO_PREFETCH=1`.
 
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as

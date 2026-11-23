@@ -37,6 +37,7 @@ static double h3_now_s(void) {
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
 #include "cuda_h3_attn.h"
+#include <windows.h>
 #include "h3_blockmap.h"
 
 /* ---- DiT dimensions (MiniMax H3 Turbo) ---- */
@@ -298,6 +299,23 @@ static void free_block_weights(BlockWeights *bw) {
     free(bw->norm_q); free(bw->norm_k);
 }
 
+/* Background weight prefetch: mmap'd safetensors is read-only/thread-safe. */
+typedef struct {
+    wubumm_st_t *st;
+    int bi;
+    BlockWeights *bw;
+} PrefetchCtx;
+static DWORD WINAPI prefetch_thread(LPVOID p) {
+    PrefetchCtx *c = (PrefetchCtx *)p;
+    fprintf(stderr, "PREFETCH thread start block %d\n", c->bi+1);
+    if (load_block_weights(c->st, c->bi, c->bw) < 0) {
+        fprintf(stderr, "PREFETCH: failed block %d\n", c->bi + 1);
+        memset(c->bw, 0, sizeof(*c->bw));
+    }
+    fprintf(stderr, "PREFETCH thread done block %d\n", c->bi+1);
+    return 0;
+}
+
 /* Sparse-Linear Attention precompute: top-k key block LUT + H=K^T@V, Z=sum(K).
  * Mirrors h3_sla_attention.slang. Caller owns GPU buffers and passes their
  * byte sizes. Approximates dense attention; must be visually gated. */
@@ -399,6 +417,7 @@ int main(int argc, char **argv) {
                            : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 1);
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
     int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
+    int use_prefetch = getenv("H3_NO_PREFETCH") ? 0 : 1;
     int use_cuda_qknorm_only = getenv("H3_NO_CUDA_QKNORM") ? 0
                                : (getenv("H3_CUDA_QKNORM_ONLY") ? atoi(getenv("H3_CUDA_QKNORM_ONLY")) : 1);
 
@@ -1080,6 +1099,9 @@ int main(int argc, char **argv) {
         if (drop[0] || drop[LAYERS-1]) {
             fprintf(stderr, "WARNING: H3-Tiny plan must never drop block 0 or the final block\n");
         }
+        HANDLE hPrefetch = NULL;
+        BlockWeights prefetch_bw;
+        int prefetch_bi = -1;
         int n_passes = ((n_layers - start_bl) + block_split - 1) / block_split;
         for (int pass = 0; pass < n_passes; pass++) {
             int bl_start = start_bl + pass * block_split;
@@ -1102,13 +1124,20 @@ int main(int argc, char **argv) {
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
             double t_load0 = h3_now_s();
 
-            /* Load block weights */
+            /* Load block weights (one block ahead, overlapped with compute) */
             BlockWeights bw;
-            if (load_block_weights(st, bl, &bw) < 0) {
+            if (hPrefetch && prefetch_bi == bl) {
+                fprintf(stderr, "PREFETCH consume block %d\n", bl+1);
+                WaitForSingleObject(hPrefetch, INFINITE);
+                CloseHandle(hPrefetch); hPrefetch = NULL;
+                bw = prefetch_bw;
+            } else if (load_block_weights(st, bl, &bw) < 0) {
                 fprintf(stderr, "  ERROR: failed to load block %d\n", bl);
                 break;
             }
 
+            double t_read_done = h3_now_s();
+            fprintf(stderr, "LOADSPLIT block %d read=%.1fms\n", bl+1, (t_read_done-t_load0)*1000.0);
             /* Upload block weights (FP32 for SHADER_GEMM_SIMPLE) */
             /* QKV: upload raw FP32 — bw.qkv is [3*IH, H] float */
             {   size_t qkv_bytes = (size_t)IH * H * sizeof(float);
@@ -1154,6 +1183,14 @@ int main(int argc, char **argv) {
             }
 
             double t_upload_done = h3_now_s();
+            if (use_prefetch && bl_logical + 1 < bl_end && !hPrefetch) {
+                PrefetchCtx *pc = (PrefetchCtx *)malloc(sizeof(*pc));
+                pc->st = st; pc->bi = phys[bl_logical + 1]; pc->bw = &prefetch_bw;
+                prefetch_bi = pc->bi;
+                fprintf(stderr, "PREFETCH start physical %d\n", pc->bi + 1);
+                hPrefetch = CreateThread(NULL, 0, prefetch_thread, pc, 0, NULL);
+                if (!hPrefetch) { fprintf(stderr, "PREFETCH: CreateThread failed\n"); free(pc); }
+            }
             double t_compute0 = t_upload_done;
 
             /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
