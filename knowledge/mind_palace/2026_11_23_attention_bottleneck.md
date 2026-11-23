@@ -65,6 +65,19 @@ run. An exact-shape CUDA kernel mirroring the shader gets attn maxdiff
 VERDICT: fast path preserved behind opt-in env flags, default remains dense.
 Do not claim end-to-end correctness until bitwise parity is solved.
 
+## CUDA interop v3 — PROMOTED: GPU QK-norm only, Vulkan attention kept
+After v2's full-run drift, root cause was isolated: QK-norm+RoPE differed by
+~2e-6 per element (CUDA FMA). Compiling the CUDA side with `-fmad=false`
+made Q/K **bitwise identical** to the CPU spec path. The remaining attention
+drift (4.8e-6 at 1 block, exponential over 50) still fails 1:1, so the CUDA
+attention variants stay opt-in and unpromoted.
+Hybrid default (`H3_CUDA_INTEROP` + `H3_CUDA_QKNORM_ONLY`, both on unless
+`H3_NO_*` set): CUDA does QK-norm+RoPE on the exported device buffers, Vulkan
+keeps the exact dense attention shader.
+- Full 50 blocks: **compute 150s -> 30s**, wall `231s -> 108s` (2.1x).
+- Output vs fresh dense run: **cos 1.0, maxdiff 0.0, ndiff 0** — byte-identical.
+- Escape hatches: `H3_NO_CUDA_INTEROP=1`, `H3_NO_CUDA_QKNORM=1`.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.

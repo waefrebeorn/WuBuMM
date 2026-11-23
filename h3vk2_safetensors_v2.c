@@ -395,9 +395,12 @@ int main(int argc, char **argv) {
     if (num_steps < 1) num_steps = 1;
     if (num_steps > 63) num_steps = 63;
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN")) : 0;
-    int use_cuda_interop = getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 0;
+    int use_cuda_interop = getenv("H3_NO_CUDA_INTEROP") ? 0
+                           : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 1);
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
     int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
+    int use_cuda_qknorm_only = getenv("H3_NO_CUDA_QKNORM") ? 0
+                               : (getenv("H3_CUDA_QKNORM_ONLY") ? atoi(getenv("H3_CUDA_QKNORM_ONLY")) : 1);
 
     /* Open safetensors */
     wubumm_st_t *st = wubumm_st_open(st_path);
@@ -1490,6 +1493,12 @@ int main(int argc, char **argv) {
             }
 
             /* 3. Dense or Sparse-Linear Attention */
+            if (use_cuda_interop && use_cuda_qknorm_only && !use_cuda_attn) {
+                int nr = cuda_h3_qknorm_rope(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                             bw.norm_q, bw.norm_k, dit_rope_cos_sin,
+                                             total_tokens, HEADS, HDIM, 48);
+                if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm-only failed rc=%d\n", nr);
+            }
             if (use_cuda_interop && use_cuda_attn) {
                 double tc0 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
@@ -1497,6 +1506,14 @@ int main(int argc, char **argv) {
                                              bw.norm_q, bw.norm_k, dit_rope_cos_sin,
                                              total_tokens, HEADS, HDIM, 48);
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);
+                if (do_debug) {
+                    float *dq = malloc((size_t)total_tokens*IH*sizeof(float));
+                    wubumm_vk_buf_download(vk, gpu_q, dq, (size_t)total_tokens*IH*sizeof(float));
+                    FILE *fq=fopen("build/c_cuda_q.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fq); fclose(fq);
+                    wubumm_vk_buf_download(vk, gpu_k, dq, (size_t)total_tokens*IH*sizeof(float));
+                    FILE *fk=fopen("build/c_cuda_k.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fk); fclose(fk);
+                    free(dq);
+                }
                 int rc = use_cuda_exact
                     ? cuda_h3_attn_device_exact(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                                 gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
