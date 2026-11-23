@@ -55,9 +55,12 @@ Sources: `reference/mlx-h3/docs/porting.md`, `docs/architecture.md`,
   `knowledge/mind_palace/2026_11_22_block_parts_matched.md`.
 - ✅ Proper RMSNorm generic emulation (256-lane tree sum, eps 1e-6), QK norm
   before rope, half-split rope, shader-order GEMM oracle.
-- ❌ No layout fixture check yet. Highest-value next verification.
-- ❌ No DiT block fixture check yet. Need to locate/download the two fixture
-  files and write a loader, then assert `h_out`.
+- ✅ Layout fixture check: `tools/check_h3_layout_fixture.py` — ALL PASS,
+  worst sigma-slope delta 0.000003. Fixture from
+  `reference/mlx-serve/src/fixtures/minimax_h3_layout.json` (golden, ComfyUI).
+- ✅ DiT block fixture check: `tools/check_h3_dit_fixture.py` — ALL PASS,
+  `h_out` rel 6.022e-08. Fixture
+  `reference/mlx-serve/src/fixtures/minimax_h3_dit.safetensors`.
 - ❌ Noise RNG order not spec (pitfall 5).
 - ❌ Base profile uses Euler, not `res_multistep` (pitfall 6).
 
