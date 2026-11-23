@@ -10,12 +10,16 @@ float4 variant of `h3_attention_v6.slang` without touching the live executable:
 - `src/vulkan/h3_attention_v6_float4_shader.h` regenerated with slangc
   (1772 SPIR-V words).
 
-Gate plan (after the background full42 run finishes):
-1. Save current v6 header.
-2. Swap in float4 header, rebuild, run `H3_SEED=42 H3_NBLOCKS=1
-   H3_NO_DEBUG=1 H3_TIMING=1 H3_STAGE_TIMING=1`, compare cos/maxdiff and
-   attention ms against the 1-query parallel-reduction baseline
-   (attn ~3.19s, cos 1.0 locally).
-3. Restore baseline header if cos < 1.0 (or maxdiff materially worse) or if
-   the timing gain is within noise. Do not report it as an improvement
-   without a clean oracle.
+## Gate result (2026-11-23)
+- Full 42-block run: no-drop 230.92s (load 80.99s + compute 149.92s);
+  H3-Tiny block-drop plan 214.41s (load 63.95s + compute 150.46s).
+  Block-drop saves ~17s of load time (7.2% wall) and does not change compute,
+  as expected; output is intentionally different because blocks are removed.
+- Float4 32-thread attention: output **byte-identical** to baseline (cos 1.0,
+  maxdiff 0.0) with attention 3175.98ms vs baseline 3199.47ms (~0.7%, within
+  noise). Kept as a verified alternative, NOT claimed as a speedup.
+- Baseline header and executable restored after the A/B; byte-identical
+  rerun confirmed.
+- Real remaining target is a tiled online-softmax/FA2-class kernel: attention
+  is ~3.2s of a ~3.6s block and neither reduction nor float4 vectorization
+  moved it materially.
