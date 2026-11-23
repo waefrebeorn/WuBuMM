@@ -14,6 +14,21 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <windows.h>
+static double h3_now_s(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+#else
+static double h3_now_s(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -966,6 +981,7 @@ int main(int argc, char **argv) {
                 }
             if (bl < start_bl) continue;
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
+            double t_load0 = h3_now_s();
 
             /* Load block weights */
             BlockWeights bw;
@@ -1017,6 +1033,12 @@ int main(int argc, char **argv) {
             {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
                 wubumm_vk_buf_upload(vk, bf2, bw.fc2, fc2_bytes);
             }
+
+            double t_upload_done = h3_now_s();
+            if (getenv("H3_TIMING"))
+                fprintf(stderr, "    TIMING block %d load+upload=%.2fms\n",
+                        bl + 1, (t_upload_done - t_load0) * 1000.0);
+            double t_compute0 = t_upload_done;
 
             /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
             float *params = malloc(ADALN_SZ * sizeof(float));
@@ -1529,6 +1551,10 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+            double t_compute_done = h3_now_s();
+            if (getenv("H3_TIMING"))
+                fprintf(stderr, "    TIMING block %d compute=%.2fms\n",
+                        bl + 1, (t_compute_done - t_compute0) * 1000.0);
             free_block_weights(&bw);
 
 
