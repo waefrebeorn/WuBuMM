@@ -709,6 +709,16 @@ int main(int argc, char **argv) {
             dit_rope_cos_sin[n * 96 + 48 + i] = sinf(angles[i]);
         }
     }
+    if (audio_rows > 0 && getenv("H3_SPEC_ROPE")) {
+        FILE *fsp = fopen("build/c_cos_sin_spec.bin", "rb");
+        if (fsp) {
+            size_t need = (size_t)total_tokens * 96 * sizeof(float);
+            if (fread(dit_rope_cos_sin, 1, need, fsp) == need)
+                fprintf(stderr, "Loaded spec rotary table (%d tokens)\\n", total_tokens);
+            else fprintf(stderr, "WARNING: spec rotary table short\\n");
+            fclose(fsp);
+        } else fprintf(stderr, "WARNING: spec rotary table missing\\n");
+    }
     wubumm_vk_buf_upload(vk, gpu_cos_sin, dit_rope_cos_sin, (size_t)total_tokens * 96 * sizeof(float));
 
     // Save cos_sin for debugging
