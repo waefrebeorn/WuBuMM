@@ -35,3 +35,27 @@ Cloned into `C:\Users\eman5\WuBuMM\reference\` (depth 1):
 - Rapid-H3 3–5× (DGX Spark sm_121, not Turing).
 - rdna4 14.9 min clip (RDNA4 16 GB, not Turing).
 - h3-tensorfold-rtx NVFP4 path (Blackwell).
+
+## Delegated research results integrated (2026-11-22)
+- Verified 15 repos; highest-value code targets now cloned into `reference/`:
+  `sd-cpp` (MIT, HEAD `0d71f963af9c`) contains native C/C++ H3 audio VAE
+  (`src/model/vae/minimax_h3_audio_vae.hpp`), video VAE, GGUF loader and
+  Vulkan convrot quant shaders; `ai-toolkit` has a verified standalone
+  `audio_vae.py` with `fold_audio_vae_weight_norm` and strict state-dict load
+  (0 missing/unexpected keys, 151,282,160 params, decode verified).
+- Audio decode path is VERIFIED by the audio research: diffusers >= 0.43
+  `AutoencoderKLMiniMaxH3Audio`, local fp32 safetensors is a passthrough,
+  config at `scratch/h3audio_verify/audio_vae_diffusers/config.json`,
+  script `scratch/h3audio_verify/decode_h3_audio_latent.py`.
+  Cross-check vs ai-toolkit decode max_abs_diff 4.67e-5. Our own latent is
+  still video-row output, not real audio rows — pipeline verified, content not.
+- slermes audit: no arena allocator, no real thread pool, no Vulkan wrappers
+  in the local snapshot. Only low-risk patterns worth porting: dynamic-array
+  lifecycle from `src/agent_context.c`, storage vtable/worker lifecycle from
+  `src/hermes_memory.h`, bounded string/JSON telemetry from
+  `src/tool_executor_full.c`. Do not double-port duplicated
+  `agent_loop_full.c`.
+- Do NOT chase SM86+/NVFP4 kernels on this CC7.5 8GB rig: Spark/Sol/Sage
+  sparse attention have no SM75 measurement, INT8 ConvRot attention is
+  known-broken on Turing. Only Spectrum has a local 1.76x result (GPL-3.0,
+  clean-room port only).
