@@ -668,7 +668,7 @@ int main(int argc, char **argv) {
     float *dit_rope_cos_sin = malloc((size_t)total_tokens * 96 * sizeof(float));
     for (int n = 0; n < total_tokens; n++) {
         float pos[3];
-        if (audio_rows > 0) {
+        if (audio_rows > 0 && !getenv("H3_OLD_ROPE")) {
             if (n >= video_start) {
                 int vn = n - video_start;
                 int t = vn / (8 * 14);
