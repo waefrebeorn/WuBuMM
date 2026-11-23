@@ -63,6 +63,28 @@ static const int timesteps_4[] = {1024, 996, 945, 819};
 
 /* ---- Gaussian noise helpers ---- */
 static unsigned int _gauss_seed = 42;
+
+/* One generator for all noise draws, per diffusers MiniMaxH3PrepareLatentsStep:
+ * conditioning -> video latent tensor -> audio rows. H3_SEED enables it. */
+static uint32_t spec_rng_state = 0;
+static void spec_rng_seed(uint32_t seed) { spec_rng_state = seed; }
+static uint32_t spec_rng_next(void) {
+    spec_rng_state = spec_rng_state * 1664525u + 1013904223u;
+    return spec_rng_state;
+}
+static float spec_gauss(void) {
+    static int has_spare = 0;
+    static float spare = 0.0f;
+    if (has_spare) { has_spare = 0; return spare; }
+    float u1 = (float)(spec_rng_next() >> 8) / 16777216.0f;
+    if (u1 < 1e-7f) u1 = 1e-7f;
+    float u2 = (float)(spec_rng_next() >> 8) / 16777216.0f;
+    float mag = sqrtf(-2.0f * logf(u1));
+    spare = mag * sinf(2.0f * 3.14159265f * u2);
+    has_spare = 1;
+    return mag * cosf(2.0f * 3.14159265f * u2);
+}
+
 static float gauss_rand(void) {
     static int has_spare = 0;
     static float spare;
@@ -419,18 +441,24 @@ int main(int argc, char **argv) {
     size_t latent_elems = (size_t)LATENT_C * LATENT_T * LATENT_H * LATENT_W;
     float *latent = malloc(latent_elems * sizeof(float));
     
-    /* Try loading noise from file first (for reproducibility with Python reference) */
-    FILE *f_noise = fopen("build/c_noise_input.bin", "rb");
-    if (f_noise) {
-        fread(latent, sizeof(float), latent_elems, f_noise);
-        fclose(f_noise);
-        fprintf(stderr, "Loaded noise from file: %zu elements\n", latent_elems);
+    /* One generator, draw order: video latent tensor, then audio rows. */
+    const char *seed_env = getenv("H3_SEED");
+    int spec_seed = seed_env ? atoi(seed_env) : 0;
+    if (spec_seed > 0) {
+        spec_rng_seed((uint32_t)spec_seed);
+        for (size_t i = 0; i < latent_elems; i++) latent[i] = spec_gauss();
+        fprintf(stderr, "Spec noise: single generator seed %d -> video %zu elems first\n", spec_seed, latent_elems);
     } else {
-        /* Fallback: generate with Box-Muller */
-        srand(42);
-        for (size_t i = 0; i < latent_elems; i++)
-            latent[i] = gauss_rand();
-        fprintf(stderr, "Generated noise with gauss_rand()\n");
+        FILE *f_noise = fopen("build/c_noise_input.bin", "rb");
+        if (f_noise) {
+            fread(latent, sizeof(float), latent_elems, f_noise);
+            fclose(f_noise);
+            fprintf(stderr, "Loaded noise from file: %zu elements\n", latent_elems);
+        } else {
+            srand(42);
+            for (size_t i = 0; i < latent_elems; i++) latent[i] = gauss_rand();
+            fprintf(stderr, "Generated noise with gauss_rand()\n");
+        }
     }
 
     // Save latent for Python reference comparison
@@ -594,16 +622,21 @@ int main(int argc, char **argv) {
         float *ab = wubumm_st_get_f32(st, "audio_patch_proj.bias", &acnt);     /* [H] */
         if (aw && ab) {
             float *an = audio_latents = malloc((size_t)audio_rows * AUDIO_CH * sizeof(float));
-            uint32_t seed = 1234;
-            for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i += 2) {
-                seed = seed * 1664525u + 1013904223u;
-                double u1 = (double)(seed >> 8) / 16777216.0; if (u1 < 1e-7) u1 = 1e-7;
-                seed = seed * 1664525u + 1013904223u;
-                double u2 = (double)(seed >> 8) / 16777216.0;
-                double mag = sqrt(-2.0 * log(u1));
-                an[i] = (float)(mag * cos(2.0 * 3.141592653589793 * u2));
-                if (i + 1 < (size_t)audio_rows * AUDIO_CH)
-                    an[i+1] = (float)(mag * sin(2.0 * 3.141592653589793 * u2));
+            if (spec_seed > 0) {
+                for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++) an[i] = spec_gauss();
+                fprintf(stderr, "Spec noise: single generator -> audio %d rows after video\n", audio_rows);
+            } else {
+                uint32_t seed = 1234;
+                for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i += 2) {
+                    seed = seed * 1664525u + 1013904223u;
+                    double u1 = (double)(seed >> 8) / 16777216.0; if (u1 < 1e-7) u1 = 1e-7;
+                    seed = seed * 1664525u + 1013904223u;
+                    double u2 = (double)(seed >> 8) / 16777216.0;
+                    double mag = sqrt(-2.0 * log(u1));
+                    an[i] = (float)(mag * cos(2.0 * 3.141592653589793 * u2));
+                    if (i + 1 < (size_t)audio_rows * AUDIO_CH)
+                        an[i+1] = (float)(mag * sin(2.0 * 3.141592653589793 * u2));
+                }
             }
             { FILE *f = fopen("build/audio_noise.bin", "wb");
               fwrite(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f); fclose(f); }

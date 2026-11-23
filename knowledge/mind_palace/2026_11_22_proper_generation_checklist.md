@@ -61,7 +61,11 @@ Sources: `reference/mlx-h3/docs/porting.md`, `docs/architecture.md`,
 - ✅ DiT block fixture check: `tools/check_h3_dit_fixture.py` — ALL PASS,
   `h_out` rel 6.022e-08. Fixture
   `reference/mlx-serve/src/fixtures/minimax_h3_dit.safetensors`.
-- ❌ Noise RNG order not spec (pitfall 5).
+- ✅ Noise RNG order: `H3_SEED=<n>` enables one LCG/Box-Muller generator that
+  draws the video latent tensor first, then the 84 audio rows
+  (`reference/Diffusers_minimax-h3/.../before_denoise.py`). Exact torch
+  MT19937 seed equivalence is NOT implemented; default path still loads the
+  video noise file and uses a separate audio LCG for backwards compatibility.
 - ❌ Base profile uses Euler, not `res_multistep` (pitfall 6).
 
 ## Concrete next steps
