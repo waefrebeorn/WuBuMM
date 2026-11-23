@@ -20,10 +20,14 @@ compute), so it is deprioritized.
    `h3_attention_v6.slang`: output cos 1.0 vs baseline, maxdiff 4.3e-4;
    attention 3.186s vs 3.220s (~1%, within noise). Kept because it removes an
    O(N) serial path, but NOT claimed as a speedup.
-2. 4-query-per-workgroup reuse shader (512 threads, shared K/V, 4x fewer
-   global loads): attention 3.153s (~1% vs parallel-reduction baseline) AND
-   output diverged (cos 0.962, maxdiff 258). REJECTED and reverted; header and
-   dispatch restored. Byte-identical output restored after revert.
+2. 4-query-per-workgroup reuse shader: first attempt used `SV_DispatchThreadID`
+   for the local index, which includes `gid.x*512` and broke every group after
+   the first (cos 0.962, maxdiff 258) — the exact pitfall from the wubumm-engine
+   skill. Corrected version uses `SV_GroupThreadID` and is **byte-identical** to
+   baseline (cos 1.0, maxdiff 0.0), but attention 3.179s vs baseline 3.199s is
+   within noise. Kept as a verified alternative, NOT a speedup. Baseline
+   header/dispatch/exe restored and re-verified byte-identical.
+   Sources: `src/vulkan/h3_attention_v6_4q.slang` + generated header.
 
 ## Next target
 Attention's 3.2s with ~800 tokens and 56 heads needs a real tiled online-softmax
