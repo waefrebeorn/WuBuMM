@@ -371,6 +371,15 @@ int main(int argc, char **argv) {
     wubumm_st_get_f32_direct(st, "final_layer.video_out.weight", final_layer_weight, VIDEO_CH * H);
     float *final_layer_bias = malloc(VIDEO_CH * sizeof(float));
     wubumm_st_get_f32_direct(st, "final_layer.video_out.bias", final_layer_bias, VIDEO_CH);
+    /* Audio head (spec FinalLayer): norm + AdaLN + audio_out [32,H] */
+    #define AUDIO_CH 32
+    /* These tensors can be F16/BF16 in the checkpoint: use dtype-aware loader. */
+    int64_t audio_cnt = 0;
+    float *fl_norm_w = wubumm_st_get_f32(st, "final_layer.norm.weight", &audio_cnt);
+    float *fl_adaln_w = wubumm_st_get_f32(st, "final_layer.adaln_proj.linear.weight", &audio_cnt);
+    float *fl_adaln_b = wubumm_st_get_f32(st, "final_layer.adaln_proj.linear.bias", &audio_cnt);
+    float *audio_out_w = wubumm_st_get_f32(st, "final_layer.audio_out.weight", &audio_cnt);
+    float *audio_out_b = wubumm_st_get_f32(st, "final_layer.audio_out.bias", &audio_cnt);
 
     /* Load text embeddings - condition_proj applied later (only if not already computed from raw file above) */
     if (!text_emb) {
@@ -970,9 +979,9 @@ int main(int argc, char **argv) {
 
             /* 1b. Modulate: x = x * (1 + scale_msa) + shift_msa */
             /* First: x *= (1 + scale) using elementwise_mul with (1+scale) */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_msa, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 1, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_msa, gpu_sc_msa, gpu_x};
+              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after scale */
             if (bl == start_bl) {
@@ -983,11 +992,6 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "    After scale: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
                 free(dbg);
             }
-
-            /* Then: x += shift using elementwise_add */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_msa, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after shift */
             if (bl == start_bl) {
@@ -1180,11 +1184,8 @@ int main(int argc, char **argv) {
 
             /* 5. Gated residual: x += gate * o */
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_g_msa, gpu_o, gpu_temp};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_g_msa, gpu_o, gpu_x};
+              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
             wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes); /* keep res1 for MLP residual */
 
             /* Debug: after attn residual */
@@ -1212,12 +1213,9 @@ int main(int argc, char **argv) {
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
             /* 6b. Modulate: x = x * (1 + scale_mlp) + shift_mlp */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_mlp, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_mlp, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { uint32_t p[] = {(uint32_t)(total_tokens * H), 1, 0, 0};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_mlp, gpu_sc_mlp, gpu_x};
+              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after second AdaLN modulate */
             if (bl == start_bl) {
@@ -1289,11 +1287,8 @@ int main(int argc, char **argv) {
 
             /* 10. Gated residual */
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_g_mlp, gpu_o, gpu_temp};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_g_mlp, gpu_o, gpu_x};
+              wubumm_vk_dispatch(vk, 47, bufs, 4, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after mlp residual */
             if (bl == start_bl) {
@@ -1438,6 +1433,53 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_destroy(vk, gpu_fl_w);
             wubumm_vk_buf_destroy(vk, gpu_fl_b);
         }
+        /* CPU spec-exact audio head: RMSNorm -> AdaLN(video row) -> audio_out[32] */
+        if (fl_norm_w && fl_adaln_w && fl_adaln_b && audio_out_w && audio_out_b) {
+            float *fm = (float*)calloc((size_t)2 * H, sizeof(float));
+            for (int j = 0; j < 2 * H; j++) {
+                double acc = fl_adaln_b[j];
+                for (int t = 0; t < TE; t++) acc += (double)emb[t] * fl_adaln_w[(size_t)j * TE + t];
+                fm[j] = (float)acc;
+            }
+            float *ahn = (float*)malloc(H * sizeof(float));
+            float *audio = (float*)malloc((size_t)NUM_PATCHES * AUDIO_CH * sizeof(float));
+            /* Final layer operates on gpu_x (H per token), NOT patches_cpu (96 per patch). */
+            float *audio_x = (float*)malloc(x_bytes);
+            /* Reliable readback: storage -> storage -> host-visible (shader 42) */
+            {
+                wubumm_vk_buf_t *ac = wubumm_vk_buf_create(vk, x_bytes, 0);
+                wubumm_vk_buf_t *ar = wubumm_vk_buf_create(vk, x_bytes, 1);
+                uint32_t ap[] = {(uint32_t)(total_tokens * H)};
+                wubumm_vk_buf_t *ab0[] = {gpu_x, ac};
+                wubumm_vk_dispatch(vk, 42, ab0, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_wait(vk);
+                wubumm_vk_buf_t *ab1[] = {ac, ar};
+                wubumm_vk_dispatch(vk, 42, ab1, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_wait(vk);
+                wubumm_vk_buf_download(vk, ar, audio_x, x_bytes);
+                wubumm_vk_buf_destroy(vk, ac); wubumm_vk_buf_destroy(vk, ar);
+            }
+            const float *audio_xv = audio_x + (size_t)text_len * H;
+            for (int q = 0; q < NUM_PATCHES; q++) {
+                const float *xi = audio_xv + (size_t)q * H;
+                double ss = 0; for (int i = 0; i < H; i++) ss += (double)xi[i]*xi[i];
+                float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
+                for (int i = 0; i < H; i++) ahn[i] = xi[i] * inv * fl_norm_w[i] * (1.0f + fm[H+i]) + fm[i];
+                for (int j = 0; j < AUDIO_CH; j++) {
+                    double acc = audio_out_b[j];
+                    for (int i = 0; i < H; i++) acc += (double)audio_out_w[(size_t)j*H+i] * ahn[i];
+                    audio[(size_t)q*AUDIO_CH+j] = (float)acc;
+                }
+            }
+            { FILE *fx = fopen("build/vulkan_final_x.bin", "wb");
+              fwrite(audio_xv, sizeof(float), (size_t)NUM_PATCHES*H, fx); fclose(fx); }
+            { FILE *fe = fopen("build/vulkan_final_emb.bin", "wb");
+              fwrite(emb, sizeof(float), TE, fe); fclose(fe); }
+            FILE *fa = fopen("build/h3_dit_audio_latent.bin", "wb");
+            if (fa) { int hd[2] = {NUM_PATCHES, AUDIO_CH};
+                      fwrite(hd,sizeof(int),2,fa); fwrite(audio,sizeof(float),(size_t)NUM_PATCHES*AUDIO_CH,fa); fclose(fa); }
+            free(audio); free(ahn); free(fm); free(audio_x);
+        }
         /* Euler step: patches += velocity * (sigma - sigma_next) */
         float step_size = sigma - sigma_next;
         for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
@@ -1499,7 +1541,7 @@ int main(int argc, char **argv) {
 
     /* Cleanup */
     free(vae_input); free(patches_cpu);
-    free(final_layer_weight); free(final_layer_bias);
+    free(final_layer_weight); free(final_layer_bias); free(fl_norm_w); free(fl_adaln_w); free(fl_adaln_b); free(audio_out_w); free(audio_out_b);
     free(adaln_table); free(text_emb_backup);
     free(dit_rope_cos_sin);
     /* NOTE: rope_inv_freq is stack-allocated, do NOT free it */

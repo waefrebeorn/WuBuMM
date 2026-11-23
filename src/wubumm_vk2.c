@@ -1026,6 +1026,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* Final layer v2: simple per-thread RMSNorm + matmul (shader 46) */
     #include "vulkan/final_layer2_shader.h"
     register_shader(ctx, final_layer2_shader_data, (size_t)final_layer2_shader_size, 4, 4);
+    /* H3 fused elementwise (shader 47): gated residual / modulation / SwiGLU */
+    #include "vulkan/h3_fuse_shader.h"
+    register_shader(ctx, h3_fuse_shader_data, (size_t)h3_fuse_shader_size, 4, 4);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
