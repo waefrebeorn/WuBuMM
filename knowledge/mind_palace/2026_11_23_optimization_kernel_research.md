@@ -70,8 +70,23 @@ ranked list above:
 - Prefix KV cache is high-ROI but our existing `wubu_prefix_cache.c` is ~1 GB
   of host nodes; a slim hive-backed variant is required first.
 
+## Strata weight-streaming delta (landed)
+- Studied Strata paper + Strata-LLM batched-DMA notes + HF expert-streaming
+  blog. Core pattern: hot weights stay in VRAM, all experts in pinned RAM,
+  huge lookup table on SSD read a step ahead; GPU/CPU/copy-engine work
+  concurrently through a pinned "doorbell".
+- Negative control from Strata: batched DMA cut submission latency 82.7% but
+  total transfer only 1.3% and full-model tok/s did not improve. Measure
+  end-to-end chunk delivery, not enqueue time.
+- Added `wubu_weight_stream` C11 core in wubuwizard: tandem stage A = SSD read
+  into host ring, stage B = upload callback into VRAM; chunk metadata in the
+  hive. Byte-exact 8-chunk gate PASS (`ehead37f`).
+- Added slim prefix cache (exact token match, LRU, hive-backed, ~4 KB/entry
+  instead of ~1 GB) with gate PASS (`989529d`). This closes the prefix-KV
+  action from the Highdrama thread.
+
 ## Open
 - Aggregate the four parallel research agent outputs into this doc. ✅ done.
 - Build a slim hive-backed prefix cache and gate it on an identical-prefix
-  text-encode run.
+  text-encode run. ✅ cache built and gated; H3 text-encode wiring still open.
 - Choose one kernel tile experiment and A/B it against the current F32 GEMM.
