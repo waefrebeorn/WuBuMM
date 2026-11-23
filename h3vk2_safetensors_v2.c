@@ -1322,6 +1322,8 @@ int main(int argc, char **argv) {
             if (bl == start_bl) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                { FILE *fh = fopen("build/c_h2.bin", "wb");
+                  fwrite(dbg, 1, x_bytes, fh); fclose(fh); }
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * H; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After AdaLN MLP: full range=[%.4f, %.4f]\n", dmin, dmax);
