@@ -115,6 +115,12 @@ Tried shader 38 (`gemm_i8_tiled`) on the FFN down projection, consuming raw
 INT8 weights/scales directly and skipping dequant. Result: cos 0.051 and
 compute 0.66s/block (vs 0.59s) — wrong and slower. Reverted.
 
+## Batch dispatch recorder made correct, but no wall gain
+Fixed `wubumm_vk_batch` to submit with a fence and add initial/final memory
+barriers. Batched the three QKV GEMMs behind `H3_BATCH_DISPATCH=1`.
+Full run: `38.50s` vs `38.38s` baseline, byte-identical — within noise.
+Kept opt-in as correct infrastructure for future whole-block batching.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.

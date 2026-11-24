@@ -1400,6 +1400,13 @@ wubumm_vk_batch_t *wubumm_vk_batch_begin(wubumm_vk_ctx_t *ctx) {
     cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(b->cmd, &cbi);
+    /* Initial barrier: make prior uploads/transfers visible to first shader. */
+    VkMemoryBarrier mb0 = {0};
+    mb0.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb0.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    mb0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(b->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb0, 0, NULL, 0, NULL);
     return b;
 }
 
@@ -1474,12 +1481,26 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
 int wubumm_vk_batch_submit(wubumm_vk_batch_t *b) {
     if (!b) return -1;
     wubumm_vk_ctx_t *ctx = b->ctx;
+    /* Final barrier: compute writes visible to host readback / next transfer. */
+    VkMemoryBarrier mbf = {0};
+    mbf.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mbf.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mbf.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(b->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &mbf, 0, NULL, 0, NULL);
     vkEndCommandBuffer(b->cmd);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &b->cmd;
-    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
-    /* DON'T wait — let multiple batches queue up. Call wubumm_vk_wait() when done. */
+    VkFence fence;
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) return -1;
+    if (vkQueueSubmit(ctx->queue, 1, &si, fence) != VK_SUCCESS) {
+        vkDestroyFence(ctx->device, fence, NULL); return -2;
+    }
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL);
+    vkDestroyFence(ctx->device, fence, NULL);
     for (int i = 0; i < b->n; i++)
         vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &b->ds_list[i]);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &b->cmd);

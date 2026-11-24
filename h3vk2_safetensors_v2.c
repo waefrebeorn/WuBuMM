@@ -430,6 +430,7 @@ int main(int argc, char **argv) {
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
     int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
     int use_prefetch = getenv("H3_NO_PREFETCH") ? 0 : 1;
+    int use_batch = getenv("H3_BATCH_DISPATCH") ? atoi(getenv("H3_BATCH_DISPATCH")) : 0;
     int use_cuda_qknorm_only = getenv("H3_NO_CUDA_QKNORM") ? 0
                                : (getenv("H3_CUDA_QKNORM_ONLY") ? atoi(getenv("H3_CUDA_QKNORM_ONLY")) : 1);
 
@@ -1454,10 +1455,22 @@ int main(int argc, char **argv) {
 
             double t_qkv0 = h3_now_s();
             /* 2. QKV projections */
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, bq, gpu_q};
-              int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
-              if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
+            if (use_batch) {
+                uint32_t pq[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+                wubumm_vk_batch_t *bt = wubumm_vk_batch_begin(vk);
+                wubumm_vk_buf_t *bqb[] = {gpu_x, bq, gpu_q};
+                wubumm_vk_buf_t *bkb[] = {gpu_x, bk, gpu_k};
+                wubumm_vk_buf_t *bvb[] = {gpu_x, bv, gpu_v};
+                wubumm_vk_batch_add(bt, 33, bqb, 3, pq, 6, (IH+63)/64, (total_tokens+63)/64, 1);
+                wubumm_vk_batch_add(bt, 33, bkb, 3, pq, 6, (IH+63)/64, (total_tokens+63)/64, 1);
+                wubumm_vk_batch_add(bt, 33, bvb, 3, pq, 6, (IH+63)/64, (total_tokens+63)/64, 1);
+                wubumm_vk_batch_submit(bt);
+            } else {
+                { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+                  wubumm_vk_buf_t *bufs[] = {gpu_x, bq, gpu_q};
+                  int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
+                  if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
+            }
             double t_att0 = h3_now_s();
             /* Debug: check Q weight */
             if (do_debug) {
@@ -1508,12 +1521,14 @@ int main(int argc, char **argv) {
                 fclose(f);
                 free(dbg);
             }
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, bk, gpu_k};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, bv, gpu_v};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+            if (!use_batch) {
+                { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+                  wubumm_vk_buf_t *bufs[] = {gpu_x, bk, gpu_k};
+                  wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+                { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
+                  wubumm_vk_buf_t *bufs[] = {gpu_x, bv, gpu_v};
+                  wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
+            }
 
             /* Debug: check Q output */
             if (do_debug) {
