@@ -32,8 +32,16 @@ def main():
     print("DiT latent [%d,%d] range [%.4f, %.4f]" % (rows, cols, data.min(), data.max()))
     assert cols == mean.size, (cols, mean.size)
 
-    denorm = (data * std[None, :] + mean[None, :]).astype(np.float32)
-    print("denormalized range [%.4f, %.4f] rms %.4f" % (
+    rms = float(np.sqrt((data.astype(np.float64) ** 2).mean()))
+    # h3vk2_safetensors_v2.exe denormalizes internally; a second denorm doubles
+    # the latent and the VAE decodes saturated mosaic tiles.
+    if rms < 1.6:
+        denorm = (data * std[None, :] + mean[None, :]).astype(np.float32)
+        print("raw DiT space (rms %.3f) -> denormalized" % rms)
+    else:
+        denorm = data.astype(np.float32)
+        print("already VAE input space (rms %.3f) -> copied as-is" % rms)
+    print("range [%.4f, %.4f] rms %.4f" % (
         denorm.min(), denorm.max(), float(np.sqrt((denorm.astype(np.float64) ** 2).mean()))))
     with open(dst, "wb") as f:
         f.write(struct.pack("ii", rows, cols))
