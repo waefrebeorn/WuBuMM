@@ -64,12 +64,18 @@ def main():
     for i in range(frames.shape[0]):
         Image.fromarray((np.clip(frames[i], 0, 1) * 255).astype(np.uint8)).save(
             '%s_f%02d.png' % (args.out_prefix, i))
+    # ffmpeg from the PNG sequence (moviepy is not installed here)
+    import subprocess
+    import shutil
+    ff = shutil.which('ffmpeg') or 'ffmpeg'
+    cmd = [ff, '-y', '-loglevel', 'error', '-framerate', str(args.fps),
+           '-i', '%s_f%%02d.png' % args.out_prefix,
+           '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '16',
+           args.out_prefix + '.mp4']
     try:
-        from moviepy.video.io.ImageSequenceClip import ImageSequenceClip
-        ImageSequenceClip([np.clip(f, 0, 1) * 255 for f in frames], fps=args.fps).write_videofile(
-            args.out_prefix + '.mp4', codec='libx264', audio=False, logger=None)
+        subprocess.run(cmd, check=True)
     except Exception as exc:            # noqa: BLE001
-        print('mp4 skipped: %s' % exc)
+        print('mp4 failed: %s' % exc)
     print('wrote %s_raw.f32, %d frames, %s.mp4' % (args.out_prefix, frames.shape[0], args.out_prefix))
 
 
