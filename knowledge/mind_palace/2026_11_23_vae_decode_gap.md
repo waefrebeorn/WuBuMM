@@ -13,6 +13,13 @@ Native `build/h3_vae_st.exe` loads the acquired
 a missing `MiniMax-H3-video_vae_fp16.safetensors`. So the native DiT output
 cannot yet be decoded to frames/MP4 on this machine.
 
+## Fixed: auto-dtype INT8 VAE loader
+`wubumm_h3_vae_st.c` now detects tensor dtype at load time: F32, F16, BF16,
+or INT8 with neighboring `*_weight_scale` dequantization. The acquired int8
+VAE's head layers are F32 (not F16) and transformer weights are row-scaled I8.
+Full 36-block decode started and completed block 24/36 within the first 600s
+run; restarted in background for the full result.
+
 ## Rule
 DiT latent parity is not video parity. Do not claim a generated video until
 the VAE decoder produces frames and those frames pass visual/audio gates.
