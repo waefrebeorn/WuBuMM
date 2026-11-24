@@ -1850,7 +1850,7 @@ int main(int argc, char **argv) {
             free_block_weights(&bw);
 
 
-            if (bl_logical == start_bl || bl == 0 || bl == 1 || bl == 49) {
+            if (!getenv("H3_NO_DEBUG") && (bl_logical == start_bl || bl == 0 || bl == 1 || bl == 49)) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin = 1e30f, dmax = -1e30f;
