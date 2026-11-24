@@ -120,7 +120,9 @@ def main():
     tags[args.n_text:args.n_text + args.n_audio] = 2
     mods = []
     for g in range(6):
-        mods.append(params[tags, g, :].to(dt))   # [N, H]
+        # modulation rows are indexed by combined_indices (= tag here, one
+        # timestep), so the tensors must be [modalities, H], NOT [N, H].
+        mods.append(params[:, g, :].to(dt).contiguous())
     modulation = tuple(mods)
 
     # _apply_rope_qk expects the packed cache [S, cos48 | sin48] (it splits in
@@ -137,9 +139,17 @@ def main():
         residual = hidden
         normed = _modulate_scale_shift(blk.norm1(hidden).clone(), shift_att, scale_att, tags)
         np.asarray(normed.float().cpu()).tofile(args.engine_out + ".ref_norm1.f32")
+        _cap = {}
+        _h1 = blk.attn.to_qkv.register_forward_hook(lambda m, i, o: _cap.__setitem__('qkv', o.detach()))
+        _h2 = blk.attn.to_out.register_forward_hook(lambda m, i, o: _cap.__setitem__('pre', i[0].detach()))
         attended = blk.attn(normed, rope_cache=rope_cache, cu_seqlens=cu,
                             max_seqlen=N, cu_seqlens_bounds=(0, N, N))
         np.asarray(attended.float().cpu()).reshape(N, -1).tofile(args.engine_out + ".ref_attn.f32")
+        if 'qkv' in _cap:
+            np.asarray(_cap['qkv'].float().cpu()).reshape(N, -1).tofile(args.engine_out + ".ref_qkv.f32")
+        if 'pre' in _cap:
+            np.asarray(_cap['pre'].float().cpu()).reshape(N, -1).tofile(args.engine_out + ".ref_attn_pre.f32")
+        _h1.remove(); _h2.remove()
         h1 = _modulate_gate(residual.clone(), gate_att, attended, tags)
         normed2 = _modulate_scale_shift(blk.norm2(h1).clone(), shift_mlp, scale_mlp, tags)
         mlp_out = blk.mlp(normed2)

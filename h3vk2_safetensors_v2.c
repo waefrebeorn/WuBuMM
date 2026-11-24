@@ -91,13 +91,70 @@ static int gpu_dequant = 0;
 static int convrot = 0;
 static float pi3_scale = 1.0f;
 
+/* pi-H3 adapters come in two key dialects:
+ *   DWD / int8_convrot : blocks.N.attn.out_proj, blocks.N.mlp.fc1|fc2, final_layer.*
+ *   plain (diffusers)  : transformer_blocks.N.attn.to_out.0, ff.net.0.proj, ff.net.2,
+ *                        norm_out.*, proj_out.*, audio_proj_out.*
+ * pi3_key() maps a canonical (DWD) name onto whichever dialect is present. */
+static const char *pi3_alt_name(const char *n, char *buf, size_t sz) {
+    if (!strncmp(n, "blocks.", 7)) {
+        const char *rest = n + 7;
+        const char *dot = strchr(rest, '.');
+        if (!dot) return NULL;
+        int bi = atoi(rest);
+        const char *sub = dot + 1;
+        if (!strncmp(sub, "attn.out_proj", 13))
+            snprintf(buf, sz, "transformer_blocks.%d.attn.to_out.0%s", bi, sub + 13);
+        else if (!strncmp(sub, "mlp.fc1", 7))
+            snprintf(buf, sz, "transformer_blocks.%d.ff.net.0.proj%s", bi, sub + 7);
+        else if (!strncmp(sub, "mlp.fc2", 7))
+            snprintf(buf, sz, "transformer_blocks.%d.ff.net.2%s", bi, sub + 7);
+        else if (!strncmp(sub, "adaln_proj.linear", 17))
+            snprintf(buf, sz, "transformer_blocks.%d.adaln_proj.linear%s", bi, sub + 17);
+        else return NULL;
+        return buf;
+    }
+    if (!strncmp(n, "final_layer.", 12)) {
+        const char *sub = n + 12;
+        if (!strcmp(sub, "video_out.weight")) snprintf(buf, sz, "proj_out.weight");
+        else if (!strcmp(sub, "video_out.bias")) snprintf(buf, sz, "proj_out.bias");
+        else if (!strcmp(sub, "audio_out.weight")) snprintf(buf, sz, "audio_proj_out.weight");
+        else if (!strcmp(sub, "audio_out.bias")) snprintf(buf, sz, "audio_proj_out.bias");
+        else if (!strcmp(sub, "norm.weight")) snprintf(buf, sz, "norm_out.norm.weight");
+        else if (!strcmp(sub, "adaln_proj.linear.weight")) snprintf(buf, sz, "norm_out.linear.weight");
+        else if (!strcmp(sub, "adaln_proj.linear.bias")) snprintf(buf, sz, "norm_out.linear.bias");
+        else return NULL;
+        return buf;
+    }
+    return NULL;
+}
+
+/* Resolve a canonical tensor name against the adapter, following the alias.
+ * Returns the key to use inside pi3_adapter, or NULL when the adapter has no
+ * such tensor (caller then falls back to the base checkpoint). */
+static const char *pi3_key(const char *name, char *buf, size_t sz) {
+    if (!pi3_adapter) return NULL;
+    if (wubumm_st_find(pi3_adapter, name)) return name;
+    const char *alt = pi3_alt_name(name, buf, sz);
+    if (alt && wubumm_st_find(pi3_adapter, alt)) return alt;
+    return NULL;
+}
+
+static int pi3_has(const char *name) {
+    char buf[256];
+    return pi3_key(name, buf, sizeof(buf)) != NULL;
+}
+
 static void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
     if (!pi3_adapter) return;
-    char name[256];
+    char name[256], kb[256];
     snprintf(name, sizeof(name), "%s.lora_A.weight", base_name);
-    int64_t ca = 0; float *a = wubumm_st_get_f32(pi3_adapter, name, &ca);
+    const char *ka = pi3_key(name, kb, sizeof(kb));
+    if (!ka) return;  /* blocks 46-49 ship full INT8 weights instead */
+    int64_t ca = 0; float *a = wubumm_st_get_f32(pi3_adapter, ka, &ca);
     snprintf(name, sizeof(name), "%s.lora_B.weight", base_name);
-    int64_t cb = 0; float *b = wubumm_st_get_f32(pi3_adapter, name, &cb);
+    const char *kbb = pi3_key(name, kb, sizeof(kb));
+    int64_t cb = 0; float *b = kbb ? wubumm_st_get_f32(pi3_adapter, kbb, &cb) : NULL;
     if (!a || !b || ca != (int64_t)rank * in_dim || cb != (int64_t)out_dim * rank) {
         fprintf(stderr, "WARN: pi3 LoRA shape mismatch %s A=%lld B=%lld\n", base_name, (long long)ca, (long long)cb);
     } else {
@@ -247,27 +304,30 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     /* Output projection: load INT8, dequantize to FP32 */
     int8_t *tmp_out = malloc(wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
-    load_st_i8(st, name, tmp_out, wq_bytes);
+    wubumm_st_t *st_out = pi3_has(name) ? pi3_adapter : st;
+    load_st_i8(st_out, name, tmp_out, wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
-    wubumm_st_get_f32_direct(st, name, bw->out_scale, H);
+    wubumm_st_get_f32_direct(st_out, name, bw->out_scale, H);
     if (gpu_dequant) bw->out_i8 = tmp_out;
     else dequant_i8_rows(bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
 
     /* FFN fc1: load INT8, dequantize to FP32 */
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
-    load_st_i8(st, name, tmp_fc1, 2 * wf_bytes);
+    wubumm_st_t *st_fc1 = pi3_has(name) ? pi3_adapter : st;
+    load_st_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
-    wubumm_st_get_f32_direct(st, name, bw->fc1_scale, 2 * FD);
+    wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
     else dequant_i8_rows(bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
 
     /* FFN fc2: load INT8, dequantize to FP32 */
     int8_t *tmp_fc2 = malloc(wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
-    load_st_i8(st, name, tmp_fc2, wf_bytes);
+    wubumm_st_t *st_fc2 = pi3_has(name) ? pi3_adapter : st;
+    load_st_i8(st_fc2, name, tmp_fc2, wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
-    wubumm_st_get_f32_direct(st, name, bw->fc2_scale, H);
+    wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
     else dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
 
@@ -281,15 +341,6 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
         pi3_apply_lora(lname, bw->fc1, 2*FD, H, 64);
         snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc2", bi);
         pi3_apply_lora(lname, bw->fc2, H, FD, 64);
-        /* pi-H3 replaces the full AdaLN projection (rank 8). */
-        snprintf(lname, sizeof(lname), "blocks.%d.adaln_proj.linear.weight", bi);
-        int64_t acnt = 0;
-        float *aw = wubumm_st_get_f32(pi3_adapter, lname, &acnt);
-        if (aw && acnt == ADALN_SZ * TE) {
-            memcpy(bw->adaln_w, aw, (size_t)ADALN_SZ * TE * sizeof(float));
-            fprintf(stderr, "pi3: merged LoRA + AdaLN into block %d\n", bi);
-        } else fprintf(stderr, "WARN: pi3 AdaLN missing for block %d\n", bi);
-        free(aw);
     }
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);
@@ -300,6 +351,32 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.bias", bi);
     if (wubumm_st_get_f16_as_f32(st, name, bw->adaln_b, ADALN_SZ) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
+
+    /* pi-H3 overrides every block's AdaLN projection (rank-8 table) and the
+     * bias for blocks 46-49. This has to run AFTER the base load or the base
+     * table silently wins. */
+    if (pi3_adapter) {
+        char lname[256];
+        snprintf(lname, sizeof(lname), "blocks.%d.adaln_proj.linear.weight", bi);
+        int64_t acnt = 0;
+        char kb2[256];
+        const char *kaw = pi3_key(lname, kb2, sizeof(kb2));
+        float *aw = kaw ? wubumm_st_get_f32(pi3_adapter, kaw, &acnt) : NULL;
+        if (aw && acnt == (int64_t)ADALN_SZ * TE)
+            memcpy(bw->adaln_w, aw, (size_t)ADALN_SZ * TE * sizeof(float));
+        else fprintf(stderr, "WARN: pi3 AdaLN weight missing for block %d\n", bi);
+        free(aw);
+        snprintf(lname, sizeof(lname), "blocks.%d.adaln_proj.linear.bias", bi);
+        char kb3[256];
+        const char *kab = pi3_key(lname, kb3, sizeof(kb3));
+        if (kab) {
+            int64_t bcnt = 0;
+            float *ab = wubumm_st_get_f32(pi3_adapter, kab, &bcnt);
+            if (ab && bcnt == (int64_t)ADALN_SZ) memcpy(bw->adaln_b, ab, (size_t)ADALN_SZ * sizeof(float));
+            else fprintf(stderr, "WARN: pi3 AdaLN bias shape %lld for block %d\n", (long long)bcnt, bi);
+            free(ab);
+        }
+    }
 
     snprintf(name, 256, "blocks.%d.norm1.weight", bi);
     if (wubumm_st_get_bf16_as_f32(st, name, bw->norm1, H) < 0)
@@ -571,7 +648,9 @@ int main(int argc, char **argv) {
                 if (text_emb && refined) {
                     memcpy(text_emb, refined, (size_t)text_len * H * sizeof(float));
                     free(refined);
-                    fprintf(stderr, "Text conditioning: condition_proj + 2 token-refiner blocks + final_norm (%d tokens)\n", text_len);
+                    { double acc = 0; float amax = 0;
+                      for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)text_emb[ii]*text_emb[ii]; if (fabsf(text_emb[ii]) > amax) amax = text_emb[ii]; }
+                      fprintf(stderr, "Text conditioning: refiner out rms=%.4f absmax=%.2f (%d tokens)\n", sqrt(acc/((double)text_len*H)), amax, text_len); }
                 } else {
                     fprintf(stderr, "WARN: token refiner unavailable, falling back to condition_proj only\n");
                     free(refined);
@@ -632,18 +711,36 @@ int main(int argc, char **argv) {
     }
 
     /* Final layer weights (used per-step for Euler update) */
+    /* pi-H3 replaces the whole final layer (distilled heads + AdaLN table). */
+    wubumm_st_t *fl_st = pi3_has("final_layer.video_out.weight") ? pi3_adapter : st;
+    if (fl_st != st) fprintf(stderr, "pi3: final layer from adapter\n");
     float *final_layer_weight = malloc((size_t)VIDEO_CH * H * sizeof(float));
-    wubumm_st_get_f32_direct(st, "final_layer.video_out.weight", final_layer_weight, VIDEO_CH * H);
+    { int64_t vc = 0; char fb[256];
+      const char *kw = (fl_st != st) ? pi3_key("final_layer.video_out.weight", fb, sizeof(fb)) : "final_layer.video_out.weight";
+      float *vw = kw ? wubumm_st_get_f32(fl_st, kw, &vc) : NULL;
+      if (vw && vc == (int64_t)VIDEO_CH * H) memcpy(final_layer_weight, vw, (size_t)VIDEO_CH * H * sizeof(float));
+      else fprintf(stderr, "FAIL: final_layer.video_out.weight from %s (count %lld)\n", fl_st == st ? "base" : "adapter", (long long)vc);
+      free(vw); }
     float *final_layer_bias = malloc(VIDEO_CH * sizeof(float));
-    wubumm_st_get_f32_direct(st, "final_layer.video_out.bias", final_layer_bias, VIDEO_CH);
+    { int64_t vc = 0; char fb2[256];
+      const char *kb = (fl_st != st) ? pi3_key("final_layer.video_out.bias", fb2, sizeof(fb2)) : "final_layer.video_out.bias";
+      float *vb = kb ? wubumm_st_get_f32(fl_st, kb, &vc) : NULL;
+      if (vb && vc == (int64_t)VIDEO_CH) memcpy(final_layer_bias, vb, VIDEO_CH * sizeof(float));
+      else fprintf(stderr, "FAIL: final_layer.video_out.bias (count %lld)\n", (long long)vc);
+      free(vb); }
     /* Audio head (spec FinalLayer): norm + AdaLN + audio_out [32,H] */
     /* These tensors can be F16/BF16 in the checkpoint: use dtype-aware loader. */
     int64_t audio_cnt = 0;
-    float *fl_norm_w = wubumm_st_get_f32(st, "final_layer.norm.weight", &audio_cnt);
-    float *fl_adaln_w = wubumm_st_get_f32(st, "final_layer.adaln_proj.linear.weight", &audio_cnt);
-    float *fl_adaln_b = wubumm_st_get_f32(st, "final_layer.adaln_proj.linear.bias", &audio_cnt);
-    float *audio_out_w = wubumm_st_get_f32(st, "final_layer.audio_out.weight", &audio_cnt);
-    float *audio_out_b = wubumm_st_get_f32(st, "final_layer.audio_out.bias", &audio_cnt);
+    char fbn[256];
+    #define FL_GET(dst, nm) do { const char *k_ = (fl_st != st) ? pi3_key((nm), fbn, sizeof(fbn)) : (nm); \
+        (dst) = k_ ? wubumm_st_get_f32(fl_st, k_, &audio_cnt) : NULL; } while (0)
+    float *fl_norm_w; float *fl_adaln_w; float *fl_adaln_b; float *audio_out_w; float *audio_out_b;
+    FL_GET(fl_norm_w,   "final_layer.norm.weight");
+    FL_GET(fl_adaln_w,  "final_layer.adaln_proj.linear.weight");
+    FL_GET(fl_adaln_b,  "final_layer.adaln_proj.linear.bias");
+    FL_GET(audio_out_w, "final_layer.audio_out.weight");
+    FL_GET(audio_out_b, "final_layer.audio_out.bias");
+    #undef FL_GET
 
     /* Load text embeddings - condition_proj applied later (only if not already computed from raw file above) */
     if (!text_emb) {
@@ -869,8 +966,10 @@ int main(int argc, char **argv) {
         memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
         wubumm_vk_buf_flush(vk, gpu_x_staging);
         wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+        { double acc = 0; float amx = 0;
+          for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)cpu_x[ii]*cpu_x[ii]; if (fabsf(cpu_x[ii])>amx) amx=cpu_x[ii]; }
+          fprintf(stderr, "Added %d text tokens (scale=%.4f) rms=%.4f absmax=%.2f\n", text_len, text_scale, sqrt(acc/((double)text_len*H)), amx); }
         free(cpu_x);
-        fprintf(stderr, "Added %d text tokens (scale=%.4f) to hidden tensor\n", text_len, text_scale);
     }
 
     /* Optional H3 audio rows: channel-major noise projected by audio_patch_proj.
@@ -1082,27 +1181,45 @@ int main(int argc, char **argv) {
     const int *t_ptr = timesteps_4;
     int t_count = num_steps;
     float sigmas[64];
-    /* Sigma grid. The shift lives in TIMESTEP space, not sigma space:
-     * ComfyUI samples t = 1 - sigma and the H3 scheduler applies the flow shift
-     * to that t (pi-Flow's max_raw_t is a raw-t truncation for the same reason):
-     *     raw_t  = i / N            (0 -> 1)
-     *     t_shift = shift*raw_t / (1 + (shift-1)*raw_t)
-     *     sigma   = 1 - t_shift
-     * Shifting SIGMA instead (the old code) put the tiny steps at sigma ~ 1 and
-     * left ONE huge step at the end (0.387 -> 0), so all detail had to come from a
-     * single prediction at high noise and every render came out flat.  Set
-     * H3_SCHED=sigma to reproduce the old grid.
+    /* Sigma grid, in three modes.
+     *
+     * simple (default) -- ComfyUI's basic_scheduler + SigmaShift, which is what
+     *   the released H3 workflows run: sigma_k = warp_t(k/N), warp_t(x) =
+     *   shift*x/(1+(shift-1)*x), shift = 12. Verified against ComfyUI:
+     *   sigma(timestep) = time_snr_shift(shift, timestep/multiplier) and
+     *   simple_scheduler indexes that table down from 1.0, so a 10-step grid
+     *   ends 1.0 .. 0.5714 .. 0 (warp_t(0.1) = 0.5714 exactly).
+     * lowbias -- the same shift applied to 1 - t instead, so the fine steps sit
+     *   at low sigma (warp_t(0.9) = 0.9877 -> sigma 0.0123). An experiment, not
+     *   the reference grid.
+     * pi -- LakonLab's pi-Flow scheduler for the pi-H3 adapters:
+     *   raw_t = linspace(max_raw_t, (max-min)*fss/(N-1+fss)+min, N),
+     *   sigma = warp_t(raw_t), then 0. max_raw_t is 0.93 for 2 steps,
+     *   0.96 for 4 steps, fss = 0.6 (ComfyUI-piFlow get_piflow_schedule).
      */
-    int sched_t = 1;
-    if (getenv("H3_SCHED") && !strcmp(getenv("H3_SCHED"), "sigma")) sched_t = 0;
-    for (int i = 0; i <= t_count && i < 64; i++) {
-        float raw_t = (float)i / (float)t_count;
-        if (sched_t) {
-            float ts = 12.0f * raw_t / (1.0f + 11.0f * raw_t);
-            sigmas[i] = 1.0f - ts;
-        } else {
-            float base = (1000.0f - (float)((int)(i * 1000.0f / t_count))) / 1000.0f;
-            sigmas[i] = 12.0f * base / (1.0f + 11.0f * base);
+    const char *sched_env = getenv("H3_SCHED");
+    int sched_mode = 0;
+    if (sched_env && !strcmp(sched_env, "sigma")) sched_mode = 1;      /* the pre-2026-11-24 grid */
+    else if (sched_env && !strcmp(sched_env, "lowbias")) sched_mode = 2;
+    else if (sched_env && !strcmp(sched_env, "pi")) sched_mode = 3;
+    if (sched_mode == 3) {
+        float max_raw = getenv("H3_MAX_RAW_T") ? (float)atof(getenv("H3_MAX_RAW_T")) : 0.93f;
+        float min_raw = getenv("H3_MIN_RAW_T") ? (float)atof(getenv("H3_MIN_RAW_T")) : 0.0f;
+        float fss = getenv("H3_FINAL_STEP_SCALE") ? (float)atof(getenv("H3_FINAL_STEP_SCALE")) : 0.6f;
+        float denom = (t_count > 1) ? ((float)t_count - 1.0f + fss) : fss;
+        float raw_end = (max_raw - min_raw) * fss / denom + min_raw;
+        for (int i = 0; i <= t_count && i < 64; i++) {
+            if (i == t_count) { sigmas[i] = 0.0f; break; }
+            float frac = (t_count > 1) ? (float)i / ((float)t_count - 1.0f) : 0.0f;
+            float raw_t = max_raw + (raw_end - max_raw) * frac;
+            sigmas[i] = 12.0f * raw_t / (1.0f + 11.0f * raw_t);
+        }
+    } else {
+        for (int i = 0; i <= t_count && i < 64; i++) {
+            float base = 1.0f - (float)i / (float)t_count;
+            if (sched_mode == 2) base = (float)i / (float)t_count;
+            float ts = 12.0f * base / (1.0f + 11.0f * base);
+            sigmas[i] = (sched_mode == 2) ? (1.0f - ts) : ts;
         }
     }
     fprintf(stderr, "Sigmas: ");
@@ -1239,6 +1356,10 @@ int main(int argc, char **argv) {
                 if (do_debug) {
                     float *xin = malloc(x_bytes);
                     wubumm_vk_buf_download(vk, gpu_x, xin, x_bytes);
+                    { double acc = 0; float amx = 0;
+                      for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)xin[ii]*xin[ii]; if (fabsf(xin[ii])>amx) amx=xin[ii]; }
+                      fprintf(stderr, "BLOCK0 INPUT: text rows rms=%.4f absmax=%.2f (text_len=%d video_start=%d total=%d)\n",
+                              sqrt(acc/((double)text_len*H)), amx, text_len, video_start, total_tokens); }
                     FILE *fx = fopen("build/c_block_input_full.bin", "wb");
                     fwrite(xin, 1, x_bytes, fx);
                     fclose(fx);
@@ -1562,7 +1683,8 @@ int main(int argc, char **argv) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 FILE *f = fopen("build/c_modulated.bin", "wb");
-                fwrite(dbg, sizeof(float), NUM_PATCHES * H, f);
+                /* video rows start at video_start; the buffer also holds text+audio */
+                fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, f);
                 fclose(f);
                 fprintf(stderr, "    Saved c_modulated.bin (first 10: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f)\n",
                     dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8], dbg[9]);
@@ -2170,11 +2292,16 @@ int main(int argc, char **argv) {
             { FILE *fe = fopen("build/vulkan_final_emb.bin", "wb");
               fwrite(emb, sizeof(float), TE, fe); fclose(fe); }
             if (audio_rows > 0 && audio_latents) {
-                /* Audio uses its own shift=3 sigma schedule; Euler-update the latent. */
-                float base = (1000.0f - (float)((int)(step * 1000.0f / t_count))) / 1000.0f;
-                float base_next = (1000.0f - (float)((int)((step+1) * 1000.0f / t_count))) / 1000.0f;
-                float sa = 3.0f * base / (1.0f + 2.0f * base);
-                float san = 3.0f * base_next / (1.0f + 2.0f * base_next);
+                /* Audio carries its own shift=3 schedule. HF's reference builds it as a
+                 * second FlowEulerODEScheduler(shift=3.0, max_raw_t, final_step_size_scale),
+                 * i.e. the same raw_t as video, warped with shift 3 instead of 12:
+                 *     raw_t   = unwarp_12(sigma_v)
+                 *     sigma_a = warp_3(raw_t) = 3*sigma_v / (12 - 9*sigma_v)
+                 * Deriving it from the *actual* sigmas keeps every schedule mode (simple,
+                 * lowbias, pi) consistent -- the old code recomputed a sigma-space grid
+                 * and silently disagreed with the video schedule under H3_SCHED=pi. */
+                float sa  = 3.0f * sigma      / (12.0f - 9.0f * sigma);
+                float san = 3.0f * sigma_next / (12.0f - 9.0f * sigma_next);
                 /* MiniMaxH3.__call__ returns raw audio velocity: advance it
                  * directly from sigma_audio to sigma_audio_next. Applying
                  * d(sigma_audio)/d(sigma_video) here double-converts the
