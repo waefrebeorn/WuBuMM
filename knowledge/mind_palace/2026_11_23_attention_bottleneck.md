@@ -110,6 +110,11 @@ Tried a single tiled GEMM computing gate and up together into one
 compute 2.9s/block (vs 0.59s) — the large-N tiled dispatch is both wrong and
 much slower here. Reverted from git; byte-identical baseline restored.
 
+## Rejected: direct INT8 tiled GEMM for FFN down
+Tried shader 38 (`gemm_i8_tiled`) on the FFN down projection, consuming raw
+INT8 weights/scales directly and skipping dequant. Result: cos 0.051 and
+compute 0.66s/block (vs 0.59s) — wrong and slower. Reverted.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.
