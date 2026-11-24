@@ -145,6 +145,27 @@ static int pi3_has(const char *name) {
     return pi3_key(name, buf, sizeof(buf)) != NULL;
 }
 
+/* Float checkpoints (tools/export_checkpoint_f16.py) carry already dequantised,
+ * already un-rotated weights, so the INT8+ConvRot path must be skipped entirely:
+ * the C un-rotation disagrees with the reference dequant (block-0 qkv cos 0.785),
+ * which showed up as an attention output at ~0.5x the vendor's magnitude. */
+static int st_is_i8(wubumm_st_t *st, const char *name) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    return ti && ti->dtype == ST_DTYPE_I8;
+}
+static int load_float_matrix(wubumm_st_t *st, const char *name, float *dst, int64_t rows, int64_t cols) {
+    int64_t cnt = 0;
+    float *w = wubumm_st_get_f32(st, name, &cnt);
+    if (!w || cnt != rows * cols) {
+        fprintf(stderr, "FAIL: %s float load (got %lld want %lld)\n", name, (long long)cnt, (long long)(rows * cols));
+        free(w);
+        return -1;
+    }
+    memcpy(dst, w, sizeof(float) * (size_t)cnt);
+    free(w);
+    return 0;
+}
+
 static void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
     if (!pi3_adapter) return;
     char name[256], kb[256];
@@ -290,6 +311,10 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     float *sc = malloc(3 * IH * sizeof(float));
 
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight", bi);
+    if (!st_is_i8(st, name)) {
+        if (load_float_matrix(st, name, bw->qkv, 3 * IH, H) < 0) return -1;
+        free(tmp); tmp = NULL; free(sc); sc = NULL;
+    } else {
     if (load_st_i8(st, name, tmp, 3 * wq_bytes) < 0) return -1;
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, sc, 3 * IH);
@@ -299,39 +324,56 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     } else {
         dequant_i8_rows(bw->qkv, (const int8_t *)tmp, sc, 3 * IH, H);
     }
+    }
 
 
     /* Output projection: load INT8, dequantize to FP32 */
     int8_t *tmp_out = malloc(wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
     wubumm_st_t *st_out = pi3_has(name) ? pi3_adapter : st;
+    if (!st_is_i8(st_out, name)) {
+        if (load_float_matrix(st_out, name, bw->out, H, IH) < 0) return -1;
+        free(tmp_out); tmp_out = NULL;
+    } else {
     load_st_i8(st_out, name, tmp_out, wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st_out, name, bw->out_scale, H);
     if (gpu_dequant) bw->out_i8 = tmp_out;
     else dequant_i8_rows(bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
+    }
 
     /* FFN fc1: load INT8, dequantize to FP32 */
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
     wubumm_st_t *st_fc1 = pi3_has(name) ? pi3_adapter : st;
+    if (!st_is_i8(st_fc1, name)) {
+        if (load_float_matrix(st_fc1, name, bw->fc1, 2 * FD, H) < 0) return -1;
+        free(tmp_fc1); tmp_fc1 = NULL;
+    } else {
     load_st_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
     else dequant_i8_rows(bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
+    }
 
     /* FFN fc2: load INT8, dequantize to FP32 */
     int8_t *tmp_fc2 = malloc(wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
     wubumm_st_t *st_fc2 = pi3_has(name) ? pi3_adapter : st;
+    if (!st_is_i8(st_fc2, name)) {
+        if (load_float_matrix(st_fc2, name, bw->fc2, H, FD) < 0) return -1;
+        free(tmp_fc2); tmp_fc2 = NULL;
+    } else {
     load_st_i8(st_fc2, name, tmp_fc2, wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
     else dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
+    }
 
     if (!gpu_dequant) { free(tmp_out); free(tmp_fc1); free(tmp_fc2); }
+    (void)0;
 
     if (pi3_adapter) {
         char lname[256];
@@ -392,7 +434,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (wubumm_st_get_bf16_as_f32(st, name, bw->norm_k, HDIM) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
 
-    if (!gpu_dequant) { free(tmp); free(sc); }
+    free(tmp); free(sc);
     return 0;
 }
 
