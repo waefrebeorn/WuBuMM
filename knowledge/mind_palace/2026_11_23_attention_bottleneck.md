@@ -121,6 +121,12 @@ barriers. Batched the three QKV GEMMs behind `H3_BATCH_DISPATCH=1`.
 Full run: `38.50s` vs `38.38s` baseline, byte-identical — within noise.
 Kept opt-in as correct infrastructure for future whole-block batching.
 
+## Rejected: whole-block batch dispatch
+Tried recording every per-block dispatch into one command buffer with a single
+submit. Result: cos 0.157 — single-submit batch path still races even with
+full `MEMORY_WRITE/READ` barriers and fence wait. The per-dispatch submit+wait
+path remains the only bit-exact path. Reverted from git.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.
