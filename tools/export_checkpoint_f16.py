@@ -11,8 +11,11 @@ Every non-quantised tensor is copied through unchanged. Layout, names and shapes
 are identical to the source, so the engine loads the result with the same code
 path; only I8+weight_scale pairs become F16 `*.weight` tensors.
 
+With an optional adapter it also folds the adapter's LoRA deltas in while the
+weights are still float (one pass instead of merge-then-dequant):
+
 Usage:
-  python tools/export_checkpoint_f16.py <in.safetensors> <out.safetensors>
+  python tools/export_checkpoint_f16.py <in.safetensors> <out.safetensors> [adapter.safetensors]
 """
 import json
 import os
@@ -22,7 +25,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from merge_pi3_adapter import ST, dequant, GROUP  # noqa: E402
+from merge_pi3_adapter import ST, dequant, GROUP, LORA_TARGETS, adapter_key  # noqa: E402
 
 DT_BYTES = {'F32': 4, 'F16': 2, 'BF16': 2, 'I8': 1, 'U8': 1}
 
@@ -33,6 +36,9 @@ def main():
         return 1
     src = ST(sys.argv[1])
     out_path = sys.argv[2]
+    ad = ST(sys.argv[3]) if len(sys.argv) > 3 else None
+    if ad is not None:
+        print('folding adapter %s' % sys.argv[3])
 
     # ---- plan: every I8 `*.weight` with a `*.weight_scale` sibling -> F16
     plan = []          # (name, dtype, shape, kind)
@@ -69,6 +75,18 @@ def main():
             if kind == 'quant':
                 rows, cols = quantised[name]
                 w = dequant(src, name, rows, cols)        # verified path
+                if ad is not None and name.startswith('blocks.'):
+                    bi = int(name.split('.')[1])
+                    kind2 = 'attn.out_proj' if '.attn.out_proj.' in name else ('mlp.fc1' if '.fc1.' in name else 'mlp.fc2')
+                    plain, dwd = LORA_TARGETS[kind2]
+                    sk = adapter_key(ad, [plain % bi, dwd % bi])
+                    if sk:
+                        a = ad.f32(sk + '.lora_A.weight'); b = ad.f32(sk + '.lora_B.weight')
+                        if a.shape == (64, cols) and b.shape == (rows, 64):
+                            w += b @ a
+                elif ad is not None:
+                    sk = adapter_key(ad, ['transformer_blocks.%d.attn.to_out.0' % 0])
+                    _ = sk
                 data = w.astype(np.float16).tobytes()
                 if i % 40 == 0:
                     print('  [%d/%d] %-46s rms %.6f' % (i, len(plan), name, float(np.sqrt((w.astype(np.float64) ** 2).mean()))), flush=True)
