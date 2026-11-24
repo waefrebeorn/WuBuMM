@@ -98,6 +98,12 @@ Result: full run `74.5s` vs `71.3s` for the existing per-buffer upload path,
 still byte-identical. Larger staging hurt memcpy locality; reverted. Keep the
 existing upload path + prefetch.
 
+## Rejected: gemm_tiled tile tuning
+Tried `BK=32` (from 16) and `TM=TN=8` (from 4) in `gemm_tiled.slang`.
+Both stayed byte-identical at 1 and 50 blocks, but full-run totals were
+`38.31s` (BK32) and `40.87s` (TM/TN8) vs `38.38s` baseline — no gain / worse.
+Reverted. Existing 64x64x16 / TM=TN=4 tile remains best.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.
