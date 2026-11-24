@@ -20,6 +20,17 @@ VAE's head layers are F32 (not F16) and transformer weights are row-scaled I8.
 Full 36-block decode started and completed block 24/36 within the first 600s
 run; restarted in background for the full result.
 
+## Decode completed but visual gate FAILS
+Auto-dtype loader worked: all 36 VAE blocks completed, output `[3136, 3072]`
+(range `[-3.66, 3.57]`). Two reconstruction layouts were tried:
+- `decode_vae_to_video.py` (Wan2GP 4×16×16 packing): 28 frames 256×448.
+- `decode_vae_to_video_final.py` (planar R/G/B, 7 frames 512×896).
+Both MP4s were produced, but frame inspection shows a regular mosaic/pixel-grid
+with no coherent subject or scene. **Visual gate FAIL.**
+Root cause is still open: either the VAE output layout/denormalization is wrong
+or the DiT latent itself (despite bitwise block parity) does not match the
+reference generation path. Do not claim native video until this passes.
+
 ## Rule
 DiT latent parity is not video parity. Do not claim a generated video until
 the VAE decoder produces frames and those frames pass visual/audio gates.
