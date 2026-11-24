@@ -590,6 +590,10 @@ int main(int argc, char **argv) {
                     free(tw); free(tb);
                 }
                 fprintf(stderr, "Computed text embedding: %d tokens from raw embedding\n", text_len);
+                if (getenv("H3_DEBUG_TEXT")) {
+                    FILE *ft = fopen("build/c_text_emb.bin", "wb");
+                    if (ft) { fwrite(text_emb, sizeof(float), (size_t)text_len * H, ft); fclose(ft); }
+                }
                 fflush(stderr);
                 free(raw_emb);
             } else {
@@ -1995,15 +1999,14 @@ int main(int argc, char **argv) {
             // if (bl % 10 == 9)
             //     wubumm_vk_wait(vk);
 
-            /* Per-block RMS normalization on GPU (prevents exponential growth) */
-            /* Use rmsnorm_generic (shader 43) with weight = target_rms */
-            {
-                uint32_t p[] = {(uint32_t)total_tokens, H, 0};
-                wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_rms_weight, gpu_rms_out};
-                wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
-            }
-            /* Swap: gpu_x = gpu_rms_out for next iteration */
-            { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
+            /* Per-block RMS normalization: REMOVED (2026-11-24).
+             * The reference DiT has no such step — the residual stream must be
+             * allowed to grow (a verified block-0 output has std ~89). Forcing
+             * every block's output to RMS 2.0 destroyed the learned magnitudes
+             * and left each token dominated by its own patch embedding, which
+             * is the mosaic. Do not re-add without matching the reference. */
+            /* (dispatch of shader 43 with rms_weight=2.0 and the buffer swap
+             *  that accompanied it are intentionally gone.) */
             /* Periodic GPU sync — DISABLED (causes readback NaN on Turing) */
             // if (bl % 10 == 9)
             //     wubumm_vk_wait(vk);
@@ -2060,39 +2063,16 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_destroy(vk, gpu_rb_dbg);
                 free(dbg);
             }
-            size_t vel_bytes = (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float);
-            wubumm_vk_buf_t *gpu_vel = wubumm_vk_buf_create(vk, vel_bytes, 0);
-            wubumm_vk_buf_t *gpu_fl_w = wubumm_vk_buf_create(vk, (size_t)VIDEO_CH * H * sizeof(float), 0);
-            wubumm_vk_buf_t *gpu_fl_b = wubumm_vk_buf_create(vk, (size_t)VIDEO_CH * sizeof(float), 0);
-            wubumm_vk_buf_upload(vk, gpu_fl_w, final_layer_weight, (size_t)VIDEO_CH * H * sizeof(float));
-            wubumm_vk_buf_upload(vk, gpu_fl_b, final_layer_bias, (size_t)VIDEO_CH * sizeof(float));
-            uint32_t p[] = {(uint32_t)H, (uint32_t)NUM_PATCHES, (uint32_t)VIDEO_CH, (uint32_t)video_start};
-            wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_fl_w, gpu_fl_b, gpu_vel};
-            wubumm_vk_dispatch(vk, 46, bufs, 4, p, 4, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
-            /* Read back velocity via readback shader */
-            wubumm_vk_buf_t *gpu_copy = wubumm_vk_buf_create(vk, vel_bytes, 0);
-            wubumm_vk_buf_t *gpu_rb = wubumm_vk_buf_create(vk, vel_bytes, 1);
-            uint32_t rb_p[] = {(uint32_t)(NUM_PATCHES * VIDEO_CH)};
-            wubumm_vk_buf_t *cp_bufs[] = {gpu_vel, gpu_copy};
-            wubumm_vk_dispatch(vk, 42, cp_bufs, 2, rb_p, 1, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
-            wubumm_vk_wait(vk);
-            wubumm_vk_buf_t *rb_bufs[] = {gpu_copy, gpu_rb};
-            wubumm_vk_dispatch(vk, 42, rb_bufs, 2, rb_p, 1, (NUM_PATCHES*VIDEO_CH+255)/256, 1, 1);
-            wubumm_vk_buf_download(vk, gpu_rb, velocity, vel_bytes);
-            /* Debug: check velocity */
-            float vmin=1e30f, vmax=-1e30f, vmean=0;
-            for (uint32_t i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
-                if (velocity[i] < vmin) vmin = velocity[i];
-                if (velocity[i] > vmax) vmax = velocity[i];
-                vmean += velocity[i];
-            }
-            vmean /= (NUM_PATCHES * VIDEO_CH);
-            fprintf(stderr, "    Velocity: range=[%.6f, %.6f], mean=%.6f\n", vmin, vmax, vmean);
-            wubumm_vk_buf_destroy(vk, gpu_copy);
-            wubumm_vk_buf_destroy(vk, gpu_rb);
-            wubumm_vk_buf_destroy(vk, gpu_vel);
-            wubumm_vk_buf_destroy(vk, gpu_fl_w);
-            wubumm_vk_buf_destroy(vk, gpu_fl_b);
+            /* FINAL LAYER (reference FinalLayer.forward):
+             *   h = rmsnorm(x, final_layer.norm.weight, eps=1e-5)
+             *   h = h * (1 + scale) + shift        [shift/scale = adaln_proj at t]
+             *   v = video_out @ h + bias
+             * The old shader-46 path computed only rmsnorm-without-weight then
+             * video_out: it dropped the learned norm weight AND the whole AdaLN
+             * modulation, whose `shift` contributes a constant global velocity.
+             * The correct math runs in the CPU final-layer block below, which
+             * already has to read gpu_x back for the audio head.
+             */
         }
         /* CPU spec-exact audio head: RMSNorm -> AdaLN(video row) -> audio_out[32] */
         if (fl_norm_w && fl_adaln_w && fl_adaln_b && audio_out_w && audio_out_b) {
@@ -2121,6 +2101,31 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_destroy(vk, ac); wubumm_vk_buf_destroy(vk, ar);
             }
             const float *audio_xv = audio_x + (size_t)text_len * H;
+
+            /* ---- VIDEO HEAD: identical reference FinalLayer math to the audio head ---- */
+            if (velocity) {
+                const float *vx = audio_x + (size_t)video_start * H;
+                int q;
+                #pragma omp parallel for schedule(static)
+                for (q = 0; q < NUM_PATCHES; q++) {
+                    const float *xi = vx + (size_t)q * H;
+                    float *vhn = (float*)malloc(H * sizeof(float));
+                    double ss = 0; for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
+                    float inv = (float)(1.0 / sqrt(ss / (double)H + 1e-5));
+                    for (int i = 0; i < H; i++)
+                        vhn[i] = xi[i] * inv * fl_norm_w[i] * (1.0f + fm[H + i]) + fm[i];
+                    for (int j = 0; j < VIDEO_CH; j++) {
+                        double acc = final_layer_bias[j];
+                        for (int i = 0; i < H; i++) acc += (double)final_layer_weight[(size_t)j * H + i] * vhn[i];
+                        velocity[(size_t)q * VIDEO_CH + j] = (float)acc;
+                    }
+                    free(vhn);
+                }
+                { double vr = 0, vm = 0; size_t nv = (size_t)NUM_PATCHES * VIDEO_CH;
+                  for (size_t i = 0; i < nv; i++) { vr += (double)velocity[i] * velocity[i]; vm += velocity[i]; }
+                  fprintf(stderr, "    Velocity: rms=%.5f mean=%.5f (reference expects ~1.0 / ~0)\n",
+                          sqrt(vr / (double)nv), vm / (double)nv); }
+            }
             int a_count = audio_rows > 0 ? audio_rows : NUM_PATCHES;
             for (int q = 0; q < a_count; q++) {
                 const float *xi = audio_xv + (size_t)q * H;
