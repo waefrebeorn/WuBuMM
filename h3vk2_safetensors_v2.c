@@ -1081,9 +1081,19 @@ int main(int argc, char **argv) {
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
     for (int step = 0; step < t_count; step++) {
-        int t_idx = t_ptr[step];
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
+        /* AdaLN curve timestep. The reference feeds t = 1 - sigma (sampler_core:
+         * video_timestep = 1.0 - sigma_video) and adaln_t_table is [1025, k]
+         * sampled on t in [0,1] (adaln_curve.py). The old code indexed a
+         * hardcoded 4-entry table by step number — inverted, and out of bounds
+         * for any step count > 4. */
+        float t_norm = 1.0f - sigma;
+        if (t_norm < 0.0f) t_norm = 0.0f;
+        if (t_norm > 1.0f) t_norm = 1.0f;
+        int t_idx = (int)lroundf(t_norm * 1024.0f);
+        if (t_idx < 0) t_idx = 0;
+        if (t_idx > 1024) t_idx = 1024;
         fprintf(stderr, "\n=== Step %d/%d (sigma=%.4f -> %.4f) ===\n", step+1, t_count, sigma, sigma_next);
 
         /* Re-apply patch projection with updated patches (Euler-updated from previous step) */
