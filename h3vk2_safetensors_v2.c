@@ -1163,16 +1163,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "LOADSPLIT block %d read=%.1fms\n", bl+1, (t_read_done-t_load0)*1000.0);
             /* Upload block weights: INT8 + GPU dequant, or legacy FP32 */
             if (gpu_dequant && bw.qkv_i8) {
-                fprintf(stderr, "GPUDQ: start qkv_i8=%p sc=%p bufs=%p,%p\n", (void*)bw.qkv_i8, (void*)bw.qkv_scale,(void*)i8_qkv,(void*)sc_qkv);
-                fprintf(stderr, "GPUDQ: uploading raw\n");
                 wubumm_vk_buf_upload(vk, i8_qkv, bw.qkv_i8, (size_t)3*IH*H);
-                fprintf(stderr, "GPUDQ: raw done\n");
                 wubumm_vk_buf_upload(vk, sc_qkv, bw.qkv_scale, (size_t)3*IH*sizeof(float));
-                fprintf(stderr, "GPUDQ: scale done\n");
                 for (int qi = 0; qi < 3; qi++) {
                     uint32_t dp[] = {(uint32_t)(qi*IH*H), 0, (uint32_t)(IH*H), (uint32_t)H};
                     wubumm_vk_buf_t *db[] = {i8_qkv, sc_qkv, qi==0?bq:(qi==1?bk:bv)};
-                    fprintf(stderr, "GPUDQ: dispatch q %d\n", qi);
                     wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db, 3, dp, 4,
                                        ((uint32_t)(IH*H)+255)/256, 1, 1);
                 }
