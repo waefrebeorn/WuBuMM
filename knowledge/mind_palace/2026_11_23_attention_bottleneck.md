@@ -127,6 +127,11 @@ submit. Result: cos 0.157 — single-submit batch path still races even with
 full `MEMORY_WRITE/READ` barriers and fence wait. The per-dispatch submit+wait
 path remains the only bit-exact path. Reverted from git.
 
+## Rejected: CUDA exact-attention exp2f rewrite
+Tried replacing CUDA `expf`/`__expf` with `exp2f(x*log2e)` to mirror GLSL
+`exp`. 1-block attention maxdiff stayed 4.77e-6 / 4.66M differing elements —
+no parity gain. Reverted.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.
