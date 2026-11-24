@@ -1157,6 +1157,26 @@ int main(int argc, char **argv) {
         int t_clamped = t_idx < 0 ? 0 : (t_idx > 1024 ? 1024 : t_idx);
         for (int i = 0; i < TE; i++)
             emb[i] = adaln_table[t_clamped * TE + i];
+
+        /* Audio rows run on their own schedule (comfy/ldm/minimax/model.py:
+         * time_shift_sigma(sigma, from_shift=12, to_shift=3)); their AdaLN rows
+         * must use t_audio = 1 - sigma_audio, not the video timestep. */
+        float emb_a[TE];
+        {
+            float base_a = sigma / (12.0f + sigma * (1.0f - 12.0f));
+            float sa = 3.0f * base_a / (1.0f + 2.0f * base_a);
+            float ta = 1.0f - sa;
+            if (ta < 0.0f) ta = 0.0f;
+            if (ta > 1.0f) ta = 1.0f;
+            int ia = (int)lroundf(ta * 1024.0f);
+            if (ia < 0) ia = 0;
+            if (ia > 1024) ia = 1024;
+            for (int i = 0; i < TE; i++)
+                emb_a[i] = adaln_table[ia * TE + i];
+            if (getenv("H3_DEBUG_ADA")) 
+                fprintf(stderr, "    adaL: sigma=%.4f t_video=%.4f t_audio=%.4f (row %d)\n",
+                        sigma, (double)t_idx / 1024.0, (double)ta, ia);
+        }
         wubumm_vk_buf_upload(vk, gpu_temb, emb, TE * sizeof(float));
 
         /* ===== Inner loop: over blocks (50) ===== */
@@ -1312,11 +1332,27 @@ int main(int argc, char **argv) {
 
             /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
             float *params = malloc(ADALN_SZ * sizeof(float));
+            float *params_a = NULL;   /* audio-modality rows use the audio timestep */
             for (int i = 0; i < ADALN_SZ; i++) {
                 float sum = bw.adaln_b[i];
                 for (int k = 0; k < TE; k++)
                     sum += bw.adaln_w[i * TE + k] * emb[k];
                 params[i] = sum;
+            }
+            if (audio_rows > 0) {
+                params_a = malloc(ADALN_SZ * sizeof(float));
+                for (int i = 0; i < ADALN_SZ; i++) {
+                    float sum = bw.adaln_b[i];
+                    for (int k = 0; k < TE; k++)
+                        sum += bw.adaln_w[i * TE + k] * emb_a[k];
+                    params_a[i] = sum;
+                }
+                /* Audio rows select modality tag 2; every broadcast site reads
+                 * params[go*6*H + ...], so fold the audio-timestep parameters
+                 * into the tag-2 block instead of touching six loops. */
+                memcpy(params + 2 * 6 * H, params_a + 2 * 6 * H, 6 * H * sizeof(float));
+                free(params_a);
+                params_a = NULL;
             }
             /* Debug: check AdaLN params */
             if (do_debug) {
