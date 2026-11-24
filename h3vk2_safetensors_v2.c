@@ -1407,6 +1407,19 @@ int main(int argc, char **argv) {
                     fclose(fx);
                     free(xin);
                 }
+                { const char *db = getenv("H3_DUMP_BLOCKS");
+                  if (db && bl_logical > 0) {
+                      char list[128]; snprintf(list, sizeof(list), ",%s,", db);
+                      char tok[16]; snprintf(tok, sizeof(tok), ",%d,", bl_logical);
+                      if (strstr(list, tok)) {
+                          float *xin2 = malloc(x_bytes);
+                          wubumm_vk_buf_download(vk, gpu_x, xin2, x_bytes);
+                          char fn[128]; snprintf(fn, sizeof(fn), "build/c_bin_blk%02d.bin", bl_logical);
+                          FILE *f2 = fopen(fn, "wb"); fwrite(xin2, 1, x_bytes, f2); fclose(f2);
+                          fprintf(stderr, "DUMP block %d input -> ", bl_logical); fputs(fn, stderr); fputc(10, stderr);
+                          free(xin2);
+                      }
+                  } }
             if (bl < start_bl) continue;
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
             double t_load0 = h3_now_s();
