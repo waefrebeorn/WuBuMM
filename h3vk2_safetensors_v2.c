@@ -1082,10 +1082,28 @@ int main(int argc, char **argv) {
     const int *t_ptr = timesteps_4;
     int t_count = num_steps;
     float sigmas[64];
-    /* Comfy BasicScheduler("simple"): index floor(i*1000/steps), terminal 0. */
+    /* Sigma grid. The shift lives in TIMESTEP space, not sigma space:
+     * ComfyUI samples t = 1 - sigma and the H3 scheduler applies the flow shift
+     * to that t (pi-Flow's max_raw_t is a raw-t truncation for the same reason):
+     *     raw_t  = i / N            (0 -> 1)
+     *     t_shift = shift*raw_t / (1 + (shift-1)*raw_t)
+     *     sigma   = 1 - t_shift
+     * Shifting SIGMA instead (the old code) put the tiny steps at sigma ~ 1 and
+     * left ONE huge step at the end (0.387 -> 0), so all detail had to come from a
+     * single prediction at high noise and every render came out flat.  Set
+     * H3_SCHED=sigma to reproduce the old grid.
+     */
+    int sched_t = 1;
+    if (getenv("H3_SCHED") && !strcmp(getenv("H3_SCHED"), "sigma")) sched_t = 0;
     for (int i = 0; i <= t_count && i < 64; i++) {
-        float base = (1000.0f - (float)((int)(i * 1000.0f / t_count))) / 1000.0f;
-        sigmas[i] = 12.0f * base / (1.0f + 11.0f * base);
+        float raw_t = (float)i / (float)t_count;
+        if (sched_t) {
+            float ts = 12.0f * raw_t / (1.0f + 11.0f * raw_t);
+            sigmas[i] = 1.0f - ts;
+        } else {
+            float base = (1000.0f - (float)((int)(i * 1000.0f / t_count))) / 1000.0f;
+            sigmas[i] = 12.0f * base / (1.0f + 11.0f * base);
+        }
     }
     fprintf(stderr, "Sigmas: ");
     for (int i = 0; i <= t_count; i++) fprintf(stderr, "%.4f ", sigmas[i]);
