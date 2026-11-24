@@ -31,6 +31,14 @@ Root cause is still open: either the VAE output layout/denormalization is wrong
 or the DiT latent itself (despite bitwise block parity) does not match the
 reference generation path. Do not claim native video until this passes.
 
+## RESOLVED (2026-11-23, later session)
+See `2026_11_23_convrot_root_cause.md`. The mosaic was three stacked bugs:
+(1) ConvRot INT8 weights dequantized without the Hadamard-256 un-rotation in both
+VAE and DiT, (2) a stale `vae_core.obj` (old QK-norm/RoPE), (3) token-major
+SwiGLU gate/up indexing. After the fixes block-0 parity vs the fp32 vendor
+reference is cos 1.0000000 (maxabs 1e-6) and the full 36-block decode matches the
+torch fp16 reference at cos 0.9999998.
+
 ## Rule
 DiT latent parity is not video parity. Do not claim a generated video until
 the VAE decoder produces frames and those frames pass visual/audio gates.

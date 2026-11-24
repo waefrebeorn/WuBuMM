@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "wubumm_safetensors.h"
+#include "wubumm_convrot.h"
 
 /* Shared core functions from vae_core.c */
 extern void vae_matmul_tiled(float *out, const float *x, const float *w, int M, int N, int K);
@@ -51,13 +52,6 @@ static float silu(float x) {
     return x / (1.0f + expf(-x));
 }
 
-/* rmsnorm_noscale is kept for QK norm (not in shared core) */
-static void rmsnorm_noscale(float *out, const float *x, int n) {
-    float ss = 0;
-    for (int i = 0; i < n; i++) ss += x[i] * x[i];
-    float scale = 1.0f / sqrtf(ss / n + 1e-6f);
-    for (int i = 0; i < n; i++) out[i] = x[i] * scale;
-}
 
 /* ---- VAE Decoder ---- */
 typedef struct {
@@ -86,6 +80,7 @@ typedef struct {
     float *x, *norm1, *norm2, *qkv, *attn_out, *ff1, *ff2, *tmp;
     float *q_buf, *k_buf;
     int seq;
+    int convrot;   /* INT8 linears are ConvRot (Hadamard-rotated) weights */
 } VAE;
 
 static int st_raw_i8(wubumm_st_t *st, const st_tensor_info_t *ti, int8_t *dst, int64_t count) {
@@ -134,6 +129,13 @@ static int vae_load(VAE *v, const char *safetensors_path) {
         return -1;
     }
     fprintf(stderr, "  opened OK, %d tensors\n", v->st->num_tensors);
+    fflush(stderr);
+
+    /* Comfy-Org INT8 repacks store ConvRot (Hadamard-rotated) linear weights.
+     * The activation of every quantized linear must be rotated by H(256)
+     * before the GEMM, or the layer computes a different linear map. */
+    v->convrot = wubumm_st_find(v->st, "decoder.transformer_blocks.0.attn.to_qkv.comfy_quant") ? 1 : 0;
+    fprintf(stderr, "  convrot INT8 linears: %s\n", v->convrot ? "YES (Hadamard-256 rotation on activations)" : "no");
     fflush(stderr);
 
     /* Allocate and load weights */
@@ -264,6 +266,10 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
     for (int s = 0; s < seq; s++)
         vae_rmsnorm(n1 + s * VAE_HIDDEN, x + s * VAE_HIDDEN, v->bn1[blk], VAE_HIDDEN);
 
+    /* ConvRot: qkv_proj weights are stored Hadamard-rotated along the input
+     * dim, so rotate the activation per 256-group before the GEMM. */
+    if (v->convrot) wubumm_convrot_rotate(n1, (int64_t)seq * VAE_HIDDEN);
+
     /* QKV projection */
     vae_linear_layer(qkv_buf, n1, v->bqkv_w[blk], v->bqkv_b[blk], seq, 3 * VAE_HIDDEN, VAE_HIDDEN);
 
@@ -356,19 +362,27 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
     free(v_layout);
 
     /* Output proj + residual (with scale1) */
+    if (v->convrot) wubumm_convrot_rotate(ao, (int64_t)seq * VAE_HIDDEN);
     vae_linear_layer(tmp, ao, v->bout_w[blk], v->bout_b[blk], seq, VAE_HIDDEN, VAE_HIDDEN);
     for (int i = 0; i < seq * VAE_HIDDEN; i++) x[i] += tmp[i] * v->scale1[blk][i % VAE_HIDDEN];
 
     /* RMSNorm 2 */
     for (int s = 0; s < seq; s++)
         vae_rmsnorm(n2 + s * VAE_HIDDEN, x + s * VAE_HIDDEN, v->bn2[blk], VAE_HIDDEN);
+    if (v->convrot) wubumm_convrot_rotate(n2, (int64_t)seq * VAE_HIDDEN);
 
-    /* FFN: SwiGLU with SiLU */
+    /* FFN: SwiGLU with SiLU. f1 is row-major [seq, 2*inner]: per token the
+     * first half is the gate, the second half the up projection. */
     vae_linear_layer(f1, n2, v->bw1_w[blk], v->bw1_b[blk], seq, VAE_FF_OUT, VAE_HIDDEN);
-    for (int i = 0; i < seq * VAE_FF_HID; i++)
-        f2[i] = silu(f1[i]) * f1[i + seq * VAE_FF_HID];
+    for (int s = 0; s < seq; s++) {
+        const float *g = f1 + (size_t)s * VAE_FF_OUT;
+        const float *u = g + VAE_FF_HID;
+        float *o = f2 + (size_t)s * VAE_FF_HID;
+        for (int j = 0; j < VAE_FF_HID; j++) o[j] = silu(g[j]) * u[j];
+    }
 
     /* Down proj + residual (with scale2) */
+    if (v->convrot) wubumm_convrot_rotate(f2, (int64_t)seq * VAE_FF_HID);
     vae_linear_layer(tmp, f2, v->bw2_w[blk], v->bw2_b[blk], seq, VAE_HIDDEN, VAE_FF_HID);
     for (int i = 0; i < seq * VAE_HIDDEN; i++) x[i] += tmp[i] * v->scale2[blk][i % VAE_HIDDEN];
 }

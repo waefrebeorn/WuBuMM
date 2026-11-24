@@ -36,6 +36,7 @@ static double h3_now_s(void) {
 
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
+#include "wubumm_convrot.h"
 #include "cuda_h3_attn.h"
 #define SHADER_DEQUANT_I8 48
 #include <windows.h>
@@ -82,6 +83,11 @@ static double h3_now_s(void) {
  * Set H3_PI3_ADAPTER to the pi_h3_*_dwd_adapter_int8_convrot.safetensors path. */
 static wubumm_st_t *pi3_adapter = NULL;
 static int gpu_dequant = 0;
+/* Comfy-Org INT8 repacks store ConvRot (Hadamard-rotated) linear weights.
+ * They must be un-rotated after dequant or every quantized linear computes a
+ * different map; the GPU raw-INT8 dequant shader cannot do that, so convrot
+ * checkpoints use the host dequant path. */
+static int convrot = 0;
 static float pi3_scale = 1.0f;
 
 static void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
@@ -179,6 +185,21 @@ typedef struct {
     float *norm_q, *norm_k; /* QK per-head-dim RMSNorm weights */
 } BlockWeights;
 
+/* ConvRot-aware INT8 -> F32 dequant: w = q * scale[row], then Hadamard
+ * un-rotate per 256-feature group (Comfy-Org INT8 ConvRot checkpoints). */
+static void dequant_i8_rows(float *dst, const int8_t *src, const float *scale,
+                            int rows, int cols) {
+    int row, col;
+    #pragma omp parallel for schedule(static)
+    for (row = 0; row < rows; row++) {
+        const float s = scale[row];
+        const int8_t *sr = src + (size_t)row * cols;
+        float *dr = dst + (size_t)row * cols;
+        for (col = 0; col < cols; col++) dr[col] = (float)sr[col] * s;
+    }
+    if (convrot) wubumm_convrot_rotate_rows(dst, rows, cols);
+}
+
 static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     char name[256];
     int wq_bytes = IH * H;
@@ -191,6 +212,11 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     bw->out = malloc(wq_bytes * sizeof(float));
     bw->fc1 = malloc(2 * wf_bytes * sizeof(float));
     bw->fc2 = malloc(wf_bytes * sizeof(float));
+    if (!bw->out || !bw->fc1 || !bw->fc2) {
+        fprintf(stderr, "FAIL: malloc block %d weights failed (need %zu MB host)\n",
+                bi, (3 * wq_bytes + wq_bytes + 2 * wf_bytes + wf_bytes) / 1024 / 1024);
+        return -1;
+    }
     bw->qkv_scale = malloc(3 * IH * sizeof(float));
     bw->out_scale = malloc(H * sizeof(float));
     bw->fc1_scale = malloc(2 * FD * sizeof(float));
@@ -213,10 +239,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (gpu_dequant) {
         bw->qkv_i8 = tmp;
     } else {
-        // Dequantize: float_val = int8_val * scale[row]
-        for (int row = 0; row < 3 * IH; row++)
-            for (int col = 0; col < H; col++)
-                bw->qkv[row * H + col] = (float)(int8_t)tmp[row * H + col] * sc[row];
+        dequant_i8_rows(bw->qkv, (const int8_t *)tmp, sc, 3 * IH, H);
     }
 
 
@@ -227,9 +250,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, bw->out_scale, H);
     if (gpu_dequant) bw->out_i8 = tmp_out;
-    else for (int row = 0; row < H; row++)
-        for (int col = 0; col < IH; col++)
-            bw->out[row * IH + col] = (float)(int8_t)tmp_out[row * IH + col] * bw->out_scale[row];
+    else dequant_i8_rows(bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
 
     /* FFN fc1: load INT8, dequantize to FP32 */
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
@@ -238,9 +259,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, bw->fc1_scale, 2 * FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
-    else for (int row = 0; row < 2 * FD; row++)
-        for (int col = 0; col < H; col++)
-            bw->fc1[row * H + col] = (float)(int8_t)tmp_fc1[row * H + col] * bw->fc1_scale[row];
+    else dequant_i8_rows(bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
 
     /* FFN fc2: load INT8, dequantize to FP32 */
     int8_t *tmp_fc2 = malloc(wf_bytes);
@@ -249,9 +268,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
     wubumm_st_get_f32_direct(st, name, bw->fc2_scale, H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
-    else for (int row = 0; row < H; row++)
-        for (int col = 0; col < FD; col++)
-            bw->fc2[row * FD + col] = (float)(int8_t)tmp_fc2[row * FD + col] * bw->fc2_scale[row];
+    else dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
 
     if (!gpu_dequant) { free(tmp_out); free(tmp_fc1); free(tmp_fc2); }
 
@@ -448,7 +465,12 @@ int main(int argc, char **argv) {
       }
     }
     gpu_dequant = !getenv("H3_NO_GPU_DEQUANT") && !pi3_adapter;
-    fprintf(stderr, "WEIGHT_DEQUANT: %s\n", gpu_dequant ? "GPU" : "CPU");
+    convrot = wubumm_st_find(st, "blocks.0.attn.qkv_proj.comfy_quant") ? 1 : 0;
+    if (convrot && gpu_dequant) {
+        gpu_dequant = 0;
+        fprintf(stderr, "CONVROT: INT8 linears are Hadamard-rotated; host dequant + unrotate forced (GPU INT8 dequant cannot rotate)\n");
+    }
+    fprintf(stderr, "WEIGHT_DEQUANT: %s%s\n", gpu_dequant ? "GPU" : "CPU", convrot ? " + CONVROT UNROTATE" : "");
 
     /* Create Vulkan context */
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
