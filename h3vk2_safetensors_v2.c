@@ -954,47 +954,62 @@ int main(int argc, char **argv) {
         rope_inv_freq[i] = 1.0f / powf(10000.0f, (float)i / 16.0f);
     
     float *dit_rope_cos_sin = malloc((size_t)total_tokens * 96 * sizeof(float));
-    for (int n = 0; n < total_tokens; n++) {
-        float pos[3];
-        if (audio_rows > 0 && !getenv("H3_OLD_ROPE")) {
-            if (n >= video_start) {
-                int vn = n - video_start;
-                int t = vn / (8 * 14);
-                int rem = vn % (8 * 14);
-                pos[0] = (float)t;
-                pos[1] = (float)(rem / 14);
-                pos[2] = (float)(rem % 14);
-            } else if (n >= text_len) {
+    /* Exact ComfyUI position scheme (comfy/ldm/minimax/model.py::PackedLayout):
+     *   text rows   : (t=i, h=0, w=0) for i < text_len
+     *   audio rows  : (t=cursor+frame, h=0, w=w_grid[0] for ch0 / w_grid[-1] for ch1)
+     *   video rows  : (t=cursor + exclusive-cumsum(FRAME_RESCALE*FRAME_PER_TOKEN[k%5]),
+     *                  h/w from the sqrt-area-normalised 32-scaled patch grid)
+     * with cursor = text_len, FRAME_PER_TOKEN=(1,4,4,4,4), FRAME_RESCALE=5/3.
+     * The old integer (t, h, w) indices are a different RoPE entirely. */
+    {
+        const int nh = LATENT_H / 2, nw = LATENT_W / 2;
+        const double area = sqrt((double)LATENT_H * (double)LATENT_W);
+        const double hr = (double)LATENT_H / area, wr = (double)LATENT_W / area;
+        double hpos[64], wpos[64], tpos[64];
+        for (int i = 0; i < nh; i++) hpos[i] = ((double)i * (hr / nh) + (1.0 - hr) / 2.0) * 32.0;
+        for (int i = 0; i < nw; i++) wpos[i] = ((double)i * (wr / nw) + (1.0 - wr) / 2.0) * 32.0;
+        static const double frame_per_token[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
+        const double frame_rescale = 5.0 / 3.0;
+        const double cursor = (double)text_len;
+        double acc = cursor;
+        for (int k = 0; k < LATENT_T && k < 64; k++) {
+            tpos[k] = acc;
+            acc += frame_rescale * frame_per_token[k % 5];
+        }
+        if (getenv("H3_DEBUG_POS")) {
+            fprintf(stderr, "POS: h[0..%d]=%.3f..%.3f w[0..%d]=%.3f..%.3f t[0..%d]=%.3f..%.3f cursor=%.1f\n",
+                    nh - 1, hpos[0], hpos[nh - 1], nw - 1, wpos[0], wpos[nw - 1],
+                    LATENT_T - 1, tpos[0], tpos[LATENT_T - 1], cursor);
+        }
+        for (int n = 0; n < total_tokens; n++) {
+            double pos[3] = {0.0, 0.0, 0.0};
+            if (n < text_len) {
+                pos[0] = (double)n;
+            } else if (n < video_start) {
                 int ai = n - text_len;
                 int lat = ai % AUDIO_LATENTS;
-                pos[0] = (float)(text_len + lat);
-                pos[1] = 0.0f;
-                pos[2] = (ai < AUDIO_LATENTS) ? 0.0f : 13.0f;
+                int ch = ai / AUDIO_LATENTS;
+                pos[0] = cursor + (double)lat;
+                pos[1] = 0.0;
+                pos[2] = (ch == 0) ? wpos[0] : wpos[nw - 1];
             } else {
-                pos[0] = pos[1] = pos[2] = 0.0f;
+                int vn = n - video_start;
+                int per_frame = nh * nw;
+                int k = vn / per_frame;
+                int rem = vn % per_frame;
+                if (k >= LATENT_T) k = LATENT_T - 1;
+                pos[0] = tpos[k];
+                pos[1] = hpos[rem / nw];
+                pos[2] = wpos[rem % nw];
             }
-        } else {
-            if (n >= NUM_PATCHES) {
-                pos[0] = pos[1] = pos[2] = 0.0f;
-            } else {
-                int vn = n;
-                int t = vn / (8 * 14);
-                int rem = vn % (8 * 14);
-                pos[0] = (float)t;
-                pos[1] = (float)(rem / 14);
-                pos[2] = (float)(rem % 14);
+            float angles[48];
+            for (int ax = 0; ax < 3; ax++)
+                for (int f = 0; f < 16; f++)
+                    angles[ax * 16 + f] = (float)pos[ax] * rope_inv_freq[f];
+            for (int i = 0; i < 48; i++) {
+                dit_rope_cos_sin[n * 96 + i] = cosf(angles[i]);
+                dit_rope_cos_sin[n * 96 + 48 + i] = sinf(angles[i]);
             }
-        }
-        // Compute angles: angle[axis][freq] = pos[axis] * inv_freq[freq]
-        // Concatenate: [t*f0..t*f15, h*f0..h*f15, w*f0..w*f15] = 48 values
-        float angles[48];
-        for (int ax = 0; ax < 3; ax++)
-            for (int f = 0; f < 16; f++)
-                angles[ax * 16 + f] = pos[ax] * rope_inv_freq[f];
-        // Store as [cos_0..cos_47, sin_0..sin_47]
-        for (int i = 0; i < 48; i++) {
-            dit_rope_cos_sin[n * 96 + i] = cosf(angles[i]);
-            dit_rope_cos_sin[n * 96 + 48 + i] = sinf(angles[i]);
         }
     }
     if (audio_rows > 0 && getenv("H3_SPEC_ROPE")) {
