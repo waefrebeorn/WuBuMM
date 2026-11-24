@@ -1,0 +1,199 @@
+"""h3_encode_text.py — encode a prompt with H3's real Qwen3-VL text encoder.
+
+The shipped H3 encoder (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`) is a
+Qwen3-VL-32B finetune truncated to 50 layers, with `model.norm.weight` ABSENT:
+H3 consumes the **UNNORMALIZED** hidden state after layer 49 (vllm.cpp H3 spec,
+`encoder.py` gates: truncation + unnormalized output + DeepStack).
+
+Quant formats (verified by tools/h3_enc_probe2.py, all rms in the expected band):
+  * linears: U8 [N, K/2] E2M1 nibbles + F8_E4M3 [N, K/16] + F32 per-tensor scale
+  * embed_tokens: I8 [V, H] + F32 per-row scale
+
+Usage:
+  h3_encode_text.py "<prompt>" [out.bin] [--raw] [--max-tokens N]
+Writes <out>.bin (f32 [T, 5120]) and <out>_meta.txt ("shape=Tx5120").
+"""
+import argparse
+import json
+import os
+import struct
+import sys
+import time
+
+import numpy as np
+import torch
+
+CK = 'C:/AI_NVMe/pi3/models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors'
+TOK = 'reference/qwen3vl_tok/tokenizer.json'
+H = 5120
+NH, NKV, HD = 64, 8, 128
+INTER = 25600
+EPS = 1e-6
+THETA = 5_000_000.0
+FP4 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=torch.float32)
+
+
+class Reader:
+    def __init__(self, path):
+        self.f = open(path, 'rb')
+        n = struct.unpack('<Q', self.f.read(8))[0]
+        self.hdr = json.loads(self.f.read(n))
+        self.base = 8 + n
+        self.hdr.pop('__metadata__', None)
+
+    def raw(self, name):
+        a, b = self.hdr[name]['data_offsets']
+        self.f.seek(self.base + a)
+        return self.f.read(b - a)
+
+    def tensor(self, name, np_dtype=None):
+        info = self.hdr[name]
+        shp = tuple(info['shape']) if info['shape'] else ()
+        dt = np_dtype or {'F32': np.float32, 'F16': np.float16, 'I8': np.int8,
+                          'U8': np.uint8, 'BF16': np.uint16}[info['dtype']]
+        return np.frombuffer(self.raw(name), dtype=dt).reshape(shp)
+
+    def fp8(self, name):
+        info = self.hdr[name]
+        u = torch.frombuffer(bytearray(self.raw(name)), dtype=torch.uint8)
+        return u.view(torch.float8_e4m3fn).float().reshape(tuple(info['shape']))
+
+    def f32(self, name):
+        """Any dtype -> float32 numpy, with the BF16/F16 conversions done right."""
+        info = self.hdr[name]
+        shp = tuple(info['shape']) if info['shape'] else ()
+        dt = info['dtype']
+        if dt == 'F32':
+            return np.frombuffer(self.raw(name), dtype=np.float32).reshape(shp).copy()
+        if dt == 'F16':
+            return np.frombuffer(self.raw(name), dtype=np.float16).reshape(shp).astype(np.float32)
+        if dt == 'BF16':
+            u = np.frombuffer(self.raw(name), dtype=np.uint16).reshape(shp).astype(np.uint32)
+            return (u << 16).view(np.float32).copy()
+        raise SystemExit('f32(): unsupported dtype %s for %s' % (dt, name))
+
+
+def dequant_linear(r, base, dev, dtype):
+    q = torch.frombuffer(bytearray(r.raw(base + '.weight')), dtype=torch.uint8)
+    shp = r.hdr[base + '.weight']['shape']
+    q = q.reshape(shp[0], shp[1])
+    lo = FP4[(q & 0x0F).long()]
+    hi = FP4[(q >> 4).long()]
+    n, k2 = q.shape
+    k = k2 * 2
+    w = torch.empty((n, k), dtype=torch.float32)
+    w[:, 0::2] = lo
+    w[:, 1::2] = hi
+    sc = r.fp8(base + '.weight_scale')
+    w *= sc.repeat_interleave(16, dim=1)[:, :k]
+    if base + '.weight_scale_2' in r.hdr:
+        w *= float(r.tensor(base + '.weight_scale_2').reshape(-1)[0])
+    return w.to(dev, dtype)
+
+
+def rmsnorm(x, w, eps=EPS):
+    xf = x.float()
+    n = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return n.to(x.dtype) * w
+
+
+def rope_tables(T, dev, dtype):
+    inv = 1.0 / (THETA ** (torch.arange(0, HD, 2, dtype=torch.float32, device=dev) / HD))
+    pos = torch.arange(T, dtype=torch.float32, device=dev)
+    ang = torch.outer(pos, inv)                      # [T, HD/2]
+    cos = torch.cat([ang.cos(), ang.cos()], dim=-1).to(dtype)
+    sin = torch.cat([ang.sin(), ang.sin()], dim=-1).to(dtype)
+    return cos, sin
+
+
+def rotate_half(x):
+    h = x.shape[-1] // 2
+    return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('prompt')
+    ap.add_argument('out', nargs='?', default='build/text_embeds_raw.bin')
+    ap.add_argument('--raw', action='store_true', help='no chat template')
+    ap.add_argument('--cpu', action='store_true')
+    args = ap.parse_args()
+
+    dev = torch.device('cpu' if args.cpu else 'cuda')
+    dtype = torch.bfloat16 if dev.type == 'cuda' else torch.float32
+
+    from tokenizers import Tokenizer
+    tk = Tokenizer.from_file(TOK)
+    if args.raw:
+        text = args.prompt
+    else:
+        text = ("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+                "<|im_start|>user\n" + args.prompt + "<|im_end|>\n<|im_start|>assistant\n")
+    ids = tk.encode(text).ids
+    print('prompt tokens: %d' % len(ids))
+    if len(ids) > 2048:
+        ids = ids[:2048]
+    T = len(ids)
+    t0 = time.time()
+
+    r = Reader(CK)
+    emb_q = torch.from_numpy(r.tensor('model.embed_tokens.weight', np.int8).copy()).float()
+    emb_s = torch.from_numpy(r.tensor('model.embed_tokens.weight_scale').copy()).float().reshape(-1, 1)
+    idx = torch.tensor(ids, dtype=torch.long)
+    h = (emb_q[idx] * emb_s[idx]).to(dev, dtype)          # [T, H]
+    del emb_q, emb_s
+    print('embedding ready, rms %.4f (%.1fs)' % (float(h.float().pow(2).mean().sqrt()), time.time() - t0))
+
+    cos, sin = rope_tables(T, dev, dtype)
+
+    for L in range(50):
+        pre = 'model.layers.%d.' % L
+        w_in = torch.from_numpy(r.f32(pre + 'input_layernorm.weight')).to(dev, dtype)
+        w_pa = torch.from_numpy(r.f32(pre + 'post_attention_layernorm.weight')).to(dev, dtype)
+        w_qn = torch.from_numpy(r.f32(pre + 'self_attn.q_norm.weight')).to(dev, dtype)
+        w_kn = torch.from_numpy(r.f32(pre + 'self_attn.k_norm.weight')).to(dev, dtype)
+        Wq = dequant_linear(r, pre + 'self_attn.q_proj', dev, dtype)
+        Wk = dequant_linear(r, pre + 'self_attn.k_proj', dev, dtype)
+        Wv = dequant_linear(r, pre + 'self_attn.v_proj', dev, dtype)
+        Wo = dequant_linear(r, pre + 'self_attn.o_proj', dev, dtype)
+        Wg = dequant_linear(r, pre + 'mlp.gate_proj', dev, dtype)
+        Wu = dequant_linear(r, pre + 'mlp.up_proj', dev, dtype)
+        Wd = dequant_linear(r, pre + 'mlp.down_proj', dev, dtype)
+
+        x = rmsnorm(h, w_in)
+        q = (x @ Wq.T).view(T, NH, HD)
+        k = (x @ Wk.T).view(T, NKV, HD)
+        v = (x @ Wv.T).view(T, NKV, HD)
+        qn = rmsnorm(q, w_qn)
+        kn = rmsnorm(k, w_kn)
+        q = qn * cos[:, None, :] + rotate_half(qn) * sin[:, None, :]
+        k = kn * cos[:, None, :] + rotate_half(kn) * sin[:, None, :]
+        k = k.repeat_interleave(NH // NKV, dim=1)
+        vt = v.repeat_interleave(NH // NKV, dim=1)
+        scores = torch.einsum('thd,shd->hts', q, k) * (HD ** -0.5)
+        att = torch.softmax(scores.float(), dim=-1).to(dtype)
+        o = torch.einsum('hts,shd->thd', att, vt).reshape(T, NH * HD)
+        h = h + o @ Wo.T
+
+        x = rmsnorm(h, w_pa)
+        h = h + ((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) @ Wd.T
+
+        if L % 10 == 9 or L == 49:
+            print('layer %2d done  hidden rms %.4f  (%.0fs)' %
+                  (L, float(h.float().pow(2).mean().sqrt()), time.time() - t0), flush=True)
+        del Wq, Wk, Wv, Wo, Wg, Wu, Wd, w_in, w_pa, w_qn, w_kn
+
+    out = h.float().cpu().numpy()
+    print('output %s rms %.4f  mean %.4f  (UNNORMALIZED, no final norm)' %
+          (out.shape, float(np.sqrt((out ** 2).mean())), float(out.mean())))
+    os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
+    out.astype(np.float32).tofile(args.out)
+    with open(args.out.replace('.bin', '_meta.txt'), 'w') as f:
+        f.write('shape=%dx%d\n' % (out.shape[0], out.shape[1]))
+        f.write('dtype=float32\n')
+    print('wrote %s + meta' % args.out)
+
+
+if __name__ == '__main__':
+    main()
