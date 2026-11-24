@@ -37,6 +37,7 @@ static double h3_now_s(void) {
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
+#include "wubumm_h3_text.h"
 #include "cuda_h3_attn.h"
 #define SHADER_DEQUANT_I8 48
 #include <windows.h>
@@ -559,31 +560,38 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "DEBUG: raw embedding loaded, applying condition_proj...\n");
                 fflush(stderr);
 
-                /* Apply condition_proj */
-                float *tw = malloc((size_t)H * 5120 * sizeof(float));
-                float *tb = malloc(H * sizeof(float));
-                fprintf(stderr, "DEBUG: loading condition_proj weight (BF16!)...\n");
-                fflush(stderr);
-                // FIX: condition_proj.weight is BF16, not F16!
-                int ret_w = wubumm_st_get_bf16_as_f32(st, "condition_proj.weight", tw, H * 5120);
-                int ret_b = wubumm_st_get_bf16_as_f32(st, "condition_proj.bias", tb, H);
-                fprintf(stderr, "DEBUG: condition_proj load ret=%d,%d\n", ret_w, ret_b);
-                fflush(stderr);
-
+                /* Spec conditioning: the reference does NOT feed raw Qwen hidden
+                 * states to the DiT. It runs condition_proj -> 2 token-refiner
+                 * transformer blocks -> final_norm (runtime/dit/_impl.py
+                 * refine_prompt_embeds). Skipping this yields mosaic video. */
                 text_len = seq_len;
                 text_emb = malloc((size_t)text_len * H * sizeof(float));
-                fprintf(stderr, "DEBUG: computing matrix multiply (%d x %d x %d)...\n", text_len, H, 5120);
-                fflush(stderr);
-                for (int i = 0; i < text_len; i++)
-                    for (int j = 0; j < H; j++) {
-                        float s = tb[j];
-                        for (int k = 0; k < 5120; k++)
-                            s += raw_emb[i * 5120 + k] * tw[j * 5120 + k];
-                        text_emb[i * H + j] = s;
-                    }
+                float *refined = wubumm_h3_text_refine(st, raw_emb, seq_len, 5120,
+                                                       H, HEADS, HDIM, FD, 1e-5f);
+                if (text_emb && refined) {
+                    memcpy(text_emb, refined, (size_t)text_len * H * sizeof(float));
+                    free(refined);
+                    fprintf(stderr, "Text conditioning: condition_proj + 2 token-refiner blocks + final_norm (%d tokens)\n", text_len);
+                } else {
+                    fprintf(stderr, "WARN: token refiner unavailable, falling back to condition_proj only\n");
+                    free(refined);
+                    float *tw = malloc((size_t)H * 5120 * sizeof(float));
+                    float *tb = malloc(H * sizeof(float));
+                    int ret_w = wubumm_st_get_bf16_as_f32(st, "condition_proj.weight", tw, H * 5120);
+                    int ret_b = wubumm_st_get_bf16_as_f32(st, "condition_proj.bias", tb, H);
+                    fprintf(stderr, "DEBUG: condition_proj load ret=%d,%d\n", ret_w, ret_b);
+                    for (int i = 0; i < text_len; i++)
+                        for (int j = 0; j < H; j++) {
+                            float s = tb[j];
+                            for (int k = 0; k < 5120; k++)
+                                s += raw_emb[i * 5120 + k] * tw[j * 5120 + k];
+                            text_emb[i * H + j] = s;
+                        }
+                    free(tw); free(tb);
+                }
                 fprintf(stderr, "Computed text embedding: %d tokens from raw embedding\n", text_len);
                 fflush(stderr);
-                free(raw_emb); free(tw); free(tb);
+                free(raw_emb);
             } else {
                 fprintf(stderr, "DEBUG: seq_len=0, skipping\n");
                 fflush(stderr);
@@ -848,7 +856,9 @@ int main(int argc, char **argv) {
         // Shift patch data to make room for text embeddings
         memmove(cpu_x + (size_t)video_start * H, cpu_x, (size_t)NUM_PATCHES * H * sizeof(float));
         // Scale text embeddings to match video token magnitude
-        float text_scale = 0.04f;
+        /* The reference adds the refined text rows un-scaled
+         * (_impl.py::_embed does embeddings.index_add_(text_positions, text_embeddings)). */
+        const float text_scale = 1.0f;
         for (int i = 0; i < (size_t)text_len * H; i++)
             cpu_x[i] = text_emb[i] * text_scale;
         // Copy to GPU via staging buffer (CPU write → staging → vkCmdCopyBuffer → gpu_x)
@@ -1114,13 +1124,14 @@ int main(int argc, char **argv) {
             free(dbg_x);
         }
 
-        /* Compute time embedding */
+        /* Time embedding: the pruned curve-table checkpoint stores the already
+         * SiLU-activated curve in adaln_t_table [1025, k]; the reference passes
+         * apply_silu=False in that case (runtime/dit/_impl.py, adaln_curve.py),
+         * so do NOT apply SiLU again here. */
         float emb[TE];
         int t_clamped = t_idx < 0 ? 0 : (t_idx > 1024 ? 1024 : t_idx);
         for (int i = 0; i < TE; i++)
             emb[i] = adaln_table[t_clamped * TE + i];
-        for (int i = 0; i < TE; i++)
-            emb[i] = emb[i] / (1.0f + expf(-emb[i]));
         wubumm_vk_buf_upload(vk, gpu_temb, emb, TE * sizeof(float));
 
         /* ===== Inner loop: over blocks (50) ===== */

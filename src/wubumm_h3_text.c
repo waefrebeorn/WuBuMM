@@ -1,0 +1,226 @@
+/* wubumm_h3_text.c — see wubumm_h3_text.h.
+ *
+ * Pure CPU (the text sequence is ~100 rows, so this runs once per generation and
+ * never touches the step loop). Weights are BF16 in the checkpoint; each is
+ * loaded to F32, used, and freed so peak host memory stays ~1.6 GB.
+ */
+#include "wubumm_h3_text.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float *load_bf16(wubumm_st_t *st, const char *name, int64_t n) {
+    float *buf = (float *)malloc((size_t)n * sizeof(float));
+    if (!buf) { fprintf(stderr, "text_refiner: malloc %lld failed for %s\n", (long long)n, name); return NULL; }
+    if (wubumm_st_get_bf16_as_f32(st, name, buf, n) != 0) {
+        fprintf(stderr, "text_refiner: missing/!BF16 tensor %s\n", name);
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+/* out[M,N] = x[M,K] @ w[N,K]^T
+ * NOTE: inner indices are declared INSIDE the parallel loop so they are private
+ * (OpenMP only privatizes the loop index; function-level locals stay shared). */
+static void linear_t(float *out, const float *x, const float *w, int M, int N, int K) {
+    int m;
+    #pragma omp parallel for schedule(static)
+    for (m = 0; m < M; m++) {
+        const float *xm = x + (size_t)m * K;
+        float *om = out + (size_t)m * N;
+        for (int n = 0; n < N; n++) {
+            const float *wn = w + (size_t)n * K;
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++) acc += xm[k] * wn[k];
+            om[n] = acc;
+        }
+    }
+}
+
+/* out = x * w / rms(x)  (per row, n = hidden) */
+static void rmsnorm_t(float *out, const float *x, const float *w, int rows, int n, float eps) {
+    int r;
+    #pragma omp parallel for schedule(static)
+    for (r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * n;
+        float *orow = out + (size_t)r * n;
+        float ss = 0.0f;
+        for (int i = 0; i < n; i++) ss += xr[i] * xr[i];
+        const float inv = 1.0f / sqrtf(ss / (float)n + eps);
+        if (w) for (int i = 0; i < n; i++) orow[i] = xr[i] * inv * w[i];
+        else   for (int i = 0; i < n; i++) orow[i] = xr[i] * inv;
+    }
+}
+
+static float silu_t(float x) { return x / (1.0f + expf(-x)); }
+
+/* qkv[T, heads, 3*hd] -> out[T, heads*hd]; full self-attention over T, no rope. */
+static void attn_t(float *out, const float *qkv, int T, int heads, int hd) {
+    const float scale = 1.0f / sqrtf((float)hd);
+    int h;
+    #pragma omp parallel for schedule(static)
+    for (h = 0; h < heads; h++) {
+        float *scores = (float *)malloc((size_t)T * T * sizeof(float));
+        if (!scores) continue;
+        for (int i = 0; i < T; i++) {
+            const float *qi = qkv + ((size_t)i * heads + h) * 3 * hd;
+            for (int j = 0; j < T; j++) {
+                const float *kj = qkv + ((size_t)j * heads + h) * 3 * hd + hd;
+                float dot = 0.0f;
+                for (int d = 0; d < hd; d++) dot += qi[d] * kj[d];
+                scores[(size_t)i * T + j] = dot * scale;
+            }
+        }
+        for (int i = 0; i < T; i++) {
+            float *row = scores + (size_t)i * T;
+            float mx = row[0];
+            for (int j = 1; j < T; j++) if (row[j] > mx) mx = row[j];
+            float sum = 0.0f;
+            for (int j = 0; j < T; j++) { row[j] = expf(row[j] - mx); sum += row[j]; }
+            const float inv = 1.0f / (sum + 1e-10f);
+            for (int j = 0; j < T; j++) row[j] *= inv;
+        }
+        for (int i = 0; i < T; i++) {
+            float *oi = out + ((size_t)i * heads + h) * hd;
+            const float *sr = scores + (size_t)i * T;
+            memset(oi, 0, (size_t)hd * sizeof(float));
+            for (int j = 0; j < T; j++) {
+                const float *vj = qkv + ((size_t)j * heads + h) * 3 * hd + 2 * hd;
+                const float wgt = sr[j];
+                for (int d = 0; d < hd; d++) oi[d] += wgt * vj[d];
+            }
+        }
+        free(scores);
+    }
+}
+
+float *wubumm_h3_text_refine(wubumm_st_t *st,
+                             const float *raw, int tokens, int text_dim,
+                             int hidden, int heads, int head_dim, int ffn,
+                             float eps) {
+    if (!st || !raw || tokens <= 0) return NULL;
+    const int ih = heads * head_dim;
+    float *x = NULL, *tmp = NULL, *w = NULL;
+
+    /* 1. condition_proj: [text_dim] -> [hidden], with bias */
+    {
+        float *wp = load_bf16(st, "condition_proj.weight", (int64_t)hidden * text_dim);
+        float *bp = load_bf16(st, "condition_proj.bias", hidden);
+        if (!wp || !bp) { free(wp); free(bp); return NULL; }
+        x = (float *)malloc((size_t)tokens * hidden * sizeof(float));
+        if (!x) { free(wp); free(bp); return NULL; }
+        linear_t(x, raw, wp, tokens, hidden, text_dim);
+        for (int r = 0; r < tokens; r++)
+            for (int i = 0; i < hidden; i++) x[(size_t)r * hidden + i] += bp[i];
+        free(wp); free(bp);
+    }
+
+    for (int blk = 0; blk < 2; blk++) {
+        char name[256];
+        float *n1 = (float *)malloc((size_t)tokens * hidden * sizeof(float));
+        float *n2 = (float *)malloc((size_t)tokens * hidden * sizeof(float));
+        float *o = (float *)malloc((size_t)tokens * hidden * sizeof(float));
+        float *qkv = (float *)malloc((size_t)tokens * 3 * ih * sizeof(float));
+        float *att = (float *)malloc((size_t)tokens * ih * sizeof(float));
+        float *ff = (float *)malloc((size_t)tokens * 2 * ffn * sizeof(float));
+        float *ffo = (float *)malloc((size_t)tokens * ffn * sizeof(float));
+        float *qn = (float *)malloc((size_t)head_dim * sizeof(float));
+        float *kn = (float *)malloc((size_t)head_dim * sizeof(float));
+        float *nh = NULL;
+        int ok = n1 && n2 && o && qkv && att && ff && ffo && qn && kn;
+        if (!ok) { fprintf(stderr, "text_refiner: malloc failed in block %d\n", blk); goto cleanup; }
+
+        /* norm1 */
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.norm1.weight", blk);
+        w = load_bf16(st, name, hidden);
+        fprintf(stderr, "  refiner b%d: norm1 loaded\n", blk); fflush(stderr);
+        if (!w) goto cleanup;
+        rmsnorm_t(n1, x, w, tokens, hidden, eps);
+        free(w); w = NULL;
+
+        /* qkv */
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.qkv_proj.weight", blk);
+        w = load_bf16(st, name, (int64_t)3 * ih * hidden);
+        if (!w) goto cleanup;
+        linear_t(qkv, n1, w, tokens, 3 * ih, hidden);
+        free(w); w = NULL;
+        fprintf(stderr, "  refiner b%d: qkv gemm done\n", blk); fflush(stderr);
+
+        /* per-head QK RMSNorm (affine), then attention (no rope) */
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.q_norm.weight", blk);
+        nh = load_bf16(st, name, head_dim);
+        if (!nh) goto cleanup;
+        memcpy(qn, nh, (size_t)head_dim * sizeof(float));
+        free(nh); nh = NULL;
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.k_norm.weight", blk);
+        nh = load_bf16(st, name, head_dim);
+        if (!nh) goto cleanup;
+        memcpy(kn, nh, (size_t)head_dim * sizeof(float));
+        free(nh); nh = NULL;
+
+        for (int r = 0; r < tokens; r++) {
+            for (int hh = 0; hh < heads; hh++) {
+                float *q = qkv + ((size_t)r * heads + hh) * 3 * head_dim;
+                float *k = q + head_dim;
+                float ssq = 0.0f, ssk = 0.0f;
+                for (int d = 0; d < head_dim; d++) { ssq += q[d] * q[d]; ssk += k[d] * k[d]; }
+                const float iq = 1.0f / sqrtf(ssq / (float)head_dim + eps);
+                const float ik = 1.0f / sqrtf(ssk / (float)head_dim + eps);
+                for (int d = 0; d < head_dim; d++) { q[d] *= iq * qn[d]; k[d] *= ik * kn[d]; }
+            }
+        }
+        attn_t(att, qkv, tokens, heads, head_dim);
+
+        /* out_proj + residual */
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.out_proj.weight", blk);
+        w = load_bf16(st, name, (int64_t)hidden * ih);
+        if (!w) goto cleanup;
+        linear_t(o, att, w, tokens, hidden, ih);
+        free(w); w = NULL;
+        for (size_t i = 0; i < (size_t)tokens * hidden; i++) x[i] += o[i];
+
+        /* norm2 */
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.norm2.weight", blk);
+        w = load_bf16(st, name, hidden);
+        if (!w) goto cleanup;
+        rmsnorm_t(n2, x, w, tokens, hidden, eps);
+        free(w); w = NULL;
+
+        /* mlp: fc1 -> silu(gate)*up -> fc2 + residual */
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.mlp.fc1.weight", blk);
+        w = load_bf16(st, name, (int64_t)2 * ffn * hidden);
+        if (!w) goto cleanup;
+        linear_t(ff, n2, w, tokens, 2 * ffn, hidden);
+        free(w); w = NULL;
+        for (int r = 0; r < tokens; r++) {
+            const float *g = ff + (size_t)r * 2 * ffn;
+            const float *u = g + ffn;
+            float *dst = ffo + (size_t)r * ffn;
+            for (int j = 0; j < ffn; j++) dst[j] = silu_t(g[j]) * u[j];
+        }
+        snprintf(name, sizeof(name), "token_refiner.blocks.%d.mlp.fc2.weight", blk);
+        w = load_bf16(st, name, (int64_t)hidden * ffn);
+        if (!w) goto cleanup;
+        linear_t(o, ffo, w, tokens, hidden, ffn);
+        free(w); w = NULL;
+        for (size_t i = 0; i < (size_t)tokens * hidden; i++) x[i] += o[i];
+
+        /* no rope in the refiner (reference passes rope_cache=None) */
+cleanup:
+        free(n1); free(n2); free(o); free(qkv); free(att); free(ff); free(ffo);
+        free(qn); free(kn); free(nh); free(w);
+        if (!ok) { free(x); return NULL; }
+    }
+
+    /* final_norm */
+    w = load_bf16(st, "token_refiner.final_norm.weight", hidden);
+    if (!w) { free(x); return NULL; }
+    tmp = (float *)malloc((size_t)tokens * hidden * sizeof(float));
+    if (!tmp) { free(w); free(x); return NULL; }
+    rmsnorm_t(tmp, x, w, tokens, hidden, eps);
+    free(w); free(x);
+    return tmp;
+}

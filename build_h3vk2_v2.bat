@@ -11,6 +11,7 @@ if errorlevel 1 exit /b 1
    src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^
+   src\wubumm_h3_text.c ^
    build\cuda_h3_attn.obj ^
    /I src /I src\vulkan ^
    /link vulkan-1.lib cudart.lib cublas.lib
