@@ -2103,6 +2103,8 @@ int main(int argc, char **argv) {
             const float *audio_xv = audio_x + (size_t)text_len * H;
 
             /* ---- VIDEO HEAD: identical reference FinalLayer math to the audio head ---- */
+            { FILE *f1=fopen("build/c_fm.bin","wb"); if(f1){ fwrite(fm,sizeof(float),2*H,f1); fclose(f1);}
+              FILE *f2=fopen("build/c_flnw.bin","wb"); if(f2){ fwrite(fl_norm_w,sizeof(float),H,f2); fclose(f2);} }
             if (velocity) {
                 const float *vx = audio_x + (size_t)video_start * H;
                 int q;
@@ -2119,10 +2121,14 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < H; i++) acc += (double)final_layer_weight[(size_t)j * H + i] * vhn[i];
                         velocity[(size_t)q * VIDEO_CH + j] = (float)acc;
                     }
+                    if (q == NUM_PATCHES - 1) { FILE *f3=fopen("build/c_vhn_last.bin","wb"); if(f3){ fwrite(vhn,sizeof(float),H,f3); fclose(f3);} }
+                    if (q == NUM_PATCHES - 1) { FILE *f4=fopen("build/c_xi_last.bin","wb"); if(f4){ fwrite(xi,sizeof(float),H,f4); fclose(f4);} }
                     free(vhn);
                 }
                 { double vr = 0, vm = 0; size_t nv = (size_t)NUM_PATCHES * VIDEO_CH;
                   for (size_t i = 0; i < nv; i++) { vr += (double)velocity[i] * velocity[i]; vm += velocity[i]; }
+                  { FILE *fv = fopen("build/c_velocity.bin", "wb");
+                    if (fv) { fwrite(velocity, sizeof(float), nv, fv); fclose(fv); } }
                   fprintf(stderr, "    Velocity: rms=%.5f mean=%.5f (reference expects ~1.0 / ~0)\n",
                           sqrt(vr / (double)nv), vm / (double)nv); }
             }
@@ -2138,8 +2144,11 @@ int main(int argc, char **argv) {
                     audio[(size_t)q*AUDIO_CH+j] = (float)acc;
                 }
             }
+            /* Dump the VIDEO rows (the final layer only consumes these); dumping from
+             * audio_xv truncated the window and made 1:1 comparisons read the
+             * wrong tokens. */
             { FILE *fx = fopen("build/vulkan_final_x.bin", "wb");
-              fwrite(audio_xv, sizeof(float), (size_t)NUM_PATCHES*H, fx); fclose(fx); }
+              fwrite(audio_x + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES*H, fx); fclose(fx); }
             { FILE *fe = fopen("build/vulkan_final_emb.bin", "wb");
               fwrite(emb, sizeof(float), TE, fe); fclose(fe); }
             if (audio_rows > 0 && audio_latents) {
