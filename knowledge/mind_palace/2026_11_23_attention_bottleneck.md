@@ -104,6 +104,12 @@ Both stayed byte-identical at 1 and 50 blocks, but full-run totals were
 `38.31s` (BK32) and `40.87s` (TM/TN8) vs `38.38s` baseline — no gain / worse.
 Reverted. Existing 64x64x16 / TM=TN=4 tile remains best.
 
+## Rejected: fused FFN gate+up GEMM
+Tried a single tiled GEMM computing gate and up together into one
+`[N, 2*FD]` buffer, with SwiGLU reading offset slices. Result: cos 0.024 and
+compute 2.9s/block (vs 0.59s) — the large-N tiled dispatch is both wrong and
+much slower here. Reverted from git; byte-identical baseline restored.
+
 ## Rule
 Do not keep claiming "kernel optimized" from <2% timing deltas. Report them as
 verified alternatives at the F32 floor and continue to the algorithmic change.
