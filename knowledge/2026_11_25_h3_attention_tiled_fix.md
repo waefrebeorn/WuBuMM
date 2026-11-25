@@ -165,3 +165,29 @@ Two conclusions, both negative:
 
 So the I/O lever has to come from elsewhere: staging the 40 GB f16 on NVMe, or
 loading each block's weights once per step instead of once per block per step.
+
+## Correction: the step is NOT disk-bound — the per-block upload is
+
+I claimed "~86% of a step is reading the checkpoint off the HDD" and moved the
+40 GB f16 checkpoint to the C: NVMe (copy verified byte-identical size, C: went
+from 18 GB to 56 GB free by junctioning the two 21 GB int8 checkpoints out to
+D:). The result contradicts the claim:
+
+| checkpoint location | full 1-step wall | per-block load+upload |
+|---|---|---|
+| D: HDD (141 MB/s) | 126 s | 1852 ms |
+| C: NVMe (5.9 GB/s) | **167 s** | **2138 ms** |
+
+A 40x faster medium made it slower. So the ~1.9-2.1 s per block is not the file
+read: it is the weight *upload/convert* path — many per-tensor transfers with a
+fence after each (the known "batch uploads crash, use per-weight uploads with
+fence sync" constraint). 50 blocks x ~2 s is ~100 s of the 126 s step.
+
+Next lever is therefore upload batching / pinned staging / VRAM residency (8 GB
+holds several blocks' weights at int8), not disk and not more kernel tuning.
+Measure with `H3_TIMING=1 H3_NBLOCKS=1` and read the `load+upload` field.
+
+Disk cleanup done in the same pass: C: 411 GB used -> 409 GB with the 40 GB
+checkpoint added, because `C:/AI_NVMe/pi3/models/diffusion_models` (two 21 GB
+int8 files) was moved to `D:/models/h3/pi3_diffusion_models` and junctioned back,
+leaving C: at 88% with 56 GB free.
