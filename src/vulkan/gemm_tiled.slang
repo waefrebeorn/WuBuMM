@@ -1,7 +1,7 @@
 // gemm_tiled.slang — Tiled FP32 GEMM with shared memory (coalesced + padded)
 // C[M,N] = A[M,K] * B[N,K]  (B is row-major [N][K], i.e. transposed vs BLAS)
 //
-// BM=64, BN=64, BK=16, TM=4, TN=4, 256 threads, 16 accumulators/thread.
+// BM=64, BN=64, BK=32, TM=4, TN=4, 256 threads, 16 accumulators/thread.
 //
 // 2026-11-25: the tile loads were uncoalesced. Indexing used
 // `m_local = idx % BM; k_local = idx / BM`, so consecutive threads read
@@ -23,7 +23,7 @@
 
 #define BM 64
 #define BN 64
-#define BK 16
+#define BK 32
 #define TM 4
 #define TN 4
 #define NTHREADS ((BM/TM)*(BN/TN))

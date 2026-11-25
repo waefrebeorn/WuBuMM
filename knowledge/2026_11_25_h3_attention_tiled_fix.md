@@ -78,3 +78,40 @@ dequant path for the projections, then VAE decode. Attention is no longer the
 bottleneck and sparse-attention work (Sol3) should stay parked until the token
 count is large enough for sparsity to pay (see
 `2026_11_25_sol3_verdict.md`).
+
+## Same day, second finding: the GEMM tile loads were uncoalesced
+
+After the attention fix the block was 523 ms and the FFN was the biggest stage.
+`FFNSPLIT` instrumentation (added under `H3_STAGE_TIMING`) showed it was pure
+GEMM time: gate+up 146.5 ms, swiglu 0.6 ms, down 74.1 ms, residual 0.6 ms. All
+GEMMs ran at ~2.0 TFLOPS fp32 (my earlier "qkv does 5.9 TFLOPS" was wrong: I used
+the fused weight width 21504 instead of the dispatch's N=7168; every GEMM was at
+the same ~2.0 TFLOPS).
+
+Cause: `gemm_tiled.slang` loaded its tiles with `m_local = idx % BM;
+k_local = idx / BM`, so consecutive threads read addresses K floats apart. Every
+4-byte element pulled its own 32-byte sector (~8x amplification).
+
+Fix: consecutive threads walk `k` (contiguous), and the shared tiles are padded
+by one float (`As[BM][BK+PAD]`) so the compute-phase column reads do not all hit
+one bank.
+
+| config | block | ffn | qkv | outproj | GEMM TFLOPS |
+|---|---|---|---|---|---|
+| 64x64, BK16, uncoalesced | 523 ms | 230.5 | 36.6 | 38.4 | 2.0 |
+| 64x64, BK16, coalesced | 387 ms | 150.8 | 24.3 | 22.5 | 3.0 |
+| 64x64, **BK32**, coalesced | **347 ms** | **120.5** | **18.1** | **18.9** | **3.6** |
+| 128x128, BK32, TM/TN 8 | 342 ms | 122.6 | 20.2 | 18.5 | 3.6 |
+
+Every one of those runs produced a **bit-identical** latent (all 75266 words,
+maxabs 0.0) because only the load order changed, never the accumulation order.
+The 128x128/TM=TN=8 tile bought nothing over 64x64/BK32, so it was reverted to
+keep the dispatch sites at the simpler `(N+63)/64, (M+63)/64`.
+
+Session total on one block: **3977 ms -> 347 ms (11.5x)**.
+
+Remaining block budget at this point: ffn 120.5, attn 75.4 (attention kernel
+~16-34 ms; the rest is `cuda_h3_qknorm_rope` + interop overhead, still
+unexplained), qkv 18.1, outproj 18.5, and ~106 ms of "other" inside
+`compute` that no stage bucket accounts for (elementwise/norm/copies) — that
+106 ms is the next thing to instrument.
