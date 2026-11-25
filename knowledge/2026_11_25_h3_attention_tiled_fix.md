@@ -115,3 +115,28 @@ Remaining block budget at this point: ffn 120.5, attn 75.4 (attention kernel
 unexplained), qkv 18.1, outproj 18.5, and ~106 ms of "other" inside
 `compute` that no stage bucket accounts for (elementwise/norm/copies) — that
 106 ms is the next thing to instrument.
+
+## Third finding: AdaLN modulation was expanded on the CPU, per token
+
+`PREQKV` instrumentation (added under `H3_STAGE_TIMING`) showed the missing
+109 ms was all before the qkv GEMM: `adaln=98.18ms copy=0.39ms norm=7.23ms
+mod=0.48ms`. Each block expanded six per-modality parameter rows (3 tags x
+5376 floats) into six `total_tokens*H` buffers with a nested loop that also
+recomputed the modality tag per element, malloc'd/memset 20 MB each time, and
+uploaded 120 MB per block.
+
+Fix: `h3_fill_bcast()` builds the three rows once and replicates one row per
+token with `memcpy` (20 MB per buffer, no per-element branch). The unconditional
+full-buffer debug scan was also gated behind `do_debug`.
+
+- adaln stage: **98.2 -> 64.6 ms**
+- block compute: 338.6 -> **303.2 ms**
+- latent still **bit-identical**
+
+What remains in that 64.6 ms is the six 20 MB uploads (120 MB per block, ~7 ms
+each with a blocking staging copy). The real fix is to stop broadcasting at all:
+pass the 3x5376 parameter rows plus `text_len`/`video_start` and index them by
+modality inside a modulate shader. That is the next step and should remove
+~60 ms/block.
+
+Session total on one block: **3977 -> 303 ms (13.1x)**.

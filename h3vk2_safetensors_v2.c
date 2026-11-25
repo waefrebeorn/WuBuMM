@@ -552,6 +552,36 @@ sla_cleanup:
     free(Q); free(K); free(V);
 }
 
+
+/* Fill a per-token modulation buffer from a per-tag AdaLN row.
+ * AdaLN params are per modality (0=video, 1=text, 2=audio) but the elementwise
+ * shaders read one value per (token,dim). Expanding with a per-element loop over
+ * 944*5376 floats six times per block cost ~98 ms of a 342 ms block; three
+ * segment copies do the same in ~2 ms. Tag order inside params is
+ * [gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp, shift_mlp] per tag. */
+static void h3_fill_bcast(float *dst, const float *params, int off, float add,
+                          int total_tokens, int text_len, int video_start,
+                          int audio_rows, int hdim)
+{
+    float *rows = (float *)malloc((size_t)3 * hdim * sizeof(float));
+    if (!rows) { fprintf(stderr, "FATAL: bcast rows malloc\n"); exit(1); }
+    for (int t = 0; t < 3; t++)
+        for (int i = 0; i < hdim; i++)
+            rows[(size_t)t * hdim + i] = params[(size_t)t * 6 * hdim + off + i] + add;
+    int mid_end = (audio_rows > 0) ? video_start : text_len;
+    if (mid_end > total_tokens) mid_end = total_tokens;
+    if (text_len > total_tokens) text_len = total_tokens;
+    const float *r_video = rows, *r_text = rows + hdim, *r_audio = rows + 2 * hdim;
+    /* One row per modality, replicated per token. */
+    for (int s = 0; s < text_len; s++)
+        memcpy(dst + (size_t)s * hdim, r_text, (size_t)hdim * sizeof(float));
+    for (int s = text_len; s < mid_end; s++)
+        memcpy(dst + (size_t)s * hdim, r_audio, (size_t)hdim * sizeof(float));
+    for (int s = mid_end; s < total_tokens; s++)
+        memcpy(dst + (size_t)s * hdim, r_video, (size_t)hdim * sizeof(float));
+    free(rows);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <safetensors_path> <num_steps>\n", argv[0]);
@@ -1586,12 +1616,8 @@ int main(int argc, char **argv) {
             {
                 float *broadcast = (float*)malloc(total_tokens * H * sizeof(float));
                 if (!broadcast) { fprintf(stderr, "FATAL: malloc failed for broadcast\n"); exit(1); }
-                memset(broadcast, 0, total_tokens * H * sizeof(float));
-                for (int s = 0; s < total_tokens; s++) {
-                    for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 1*H + i] + 1.0f;  /* (1 + scale_msa), per-tag */
-                    }
-                }
+                h3_fill_bcast(broadcast, params, 1 * H, 1.0f, total_tokens, text_len,
+                              video_start, audio_rows, H);  /* 1 + scale_msa */
                 wubumm_vk_buf_upload(vk, gpu_s_msa, broadcast, total_tokens * H * sizeof(float));
                 /* Debug */
                 {
@@ -1602,11 +1628,8 @@ int main(int argc, char **argv) {
                     }
                     fprintf(stderr, "    scale_msa (1+scale): range=[%.6f, %.6f]\n", bmin, bmax);
                 }
-                for (int s = 0; s < total_tokens; s++) {
-                    for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 0*H + i];  /* shift_msa, per-tag */
-                    }
-                }
+                h3_fill_bcast(broadcast, params, 0 * H, 0.0f, total_tokens, text_len,
+                              video_start, audio_rows, H);  /* shift_msa */
                 wubumm_vk_buf_upload(vk, gpu_sc_msa, broadcast, total_tokens * H * sizeof(float));
                 /* Debug */
                 {
@@ -1617,19 +1640,13 @@ int main(int argc, char **argv) {
                     }
                     fprintf(stderr, "    shift_msa: range=[%.6f, %.6f]\n", bmin, bmax);
                 }
-                for (int s = 0; s < total_tokens; s++) {
-                    for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 4*H + i] + 1.0f;  /* (1 + scale_mlp), per-tag */
-                    }
-                }
+                h3_fill_bcast(broadcast, params, 4 * H, 1.0f, total_tokens, text_len,
+                              video_start, audio_rows, H);  /* 1 + scale_mlp */
                 wubumm_vk_buf_upload(vk, gpu_s_mlp, broadcast, total_tokens * H * sizeof(float));
-                for (int s = 0; s < total_tokens; s++) {
-                    for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast[s * H + i] = params[go*6*H + 3*H + i];  /* shift_mlp, per-tag */
-                    }
-                }
+                h3_fill_bcast(broadcast, params, 3 * H, 0.0f, total_tokens, text_len,
+                              video_start, audio_rows, H);  /* shift_mlp */
                 /* Debug: check broadcast */
-                {
+                if (do_debug) {
                     float bmin=1e30f, bmax=-1e30f;
                     for (int i = 0; i < total_tokens * H; i++) {
                         if (broadcast[i] < bmin) bmin = broadcast[i];
@@ -1643,17 +1660,11 @@ int main(int argc, char **argv) {
             /* Gate values (per-token, but same for all tokens) */
             {
                 float *broadcast_gate = (float*)malloc(total_tokens * H * sizeof(float));
-                for (int s = 0; s < total_tokens; s++) {
-                    for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast_gate[s * H + i] = params[go*6*H + 2*H + i];  /* gate_msa, per-tag */
-                    }
-                }
+                h3_fill_bcast(broadcast_gate, params, 2 * H, 0.0f, total_tokens,
+                              text_len, video_start, audio_rows, H);  /* gate_msa */
                 wubumm_vk_buf_upload(vk, gpu_g_msa, broadcast_gate, total_tokens * H * sizeof(float));
-                for (int s = 0; s < total_tokens; s++) {
-                    for (int i = 0; i < H; i++) {
-                        int go = (s < text_len) ? 1 : ((audio_rows > 0 && s < video_start) ? 2 : 0); broadcast_gate[s * H + i] = params[go*6*H + 5*H + i];  /* gate_mlp, per-tag */
-                    }
-                }
+                h3_fill_bcast(broadcast_gate, params, 5 * H, 0.0f, total_tokens,
+                              text_len, video_start, audio_rows, H);  /* gate_mlp */
                 wubumm_vk_buf_upload(vk, gpu_g_mlp, broadcast_gate, total_tokens * H * sizeof(float));
                 free(broadcast_gate);
             }
@@ -1677,14 +1688,20 @@ int main(int argc, char **argv) {
             free(params);
 
             /* === ATTENTION BRANCH === */
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double p_ada = h3_now_s();
             /* Preserve block input for the gated residual (spec: add to res, not h1) */
             wubumm_vk_buf_copy(vk, gpu_res, gpu_x, x_bytes);
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double p_copy = h3_now_s();
             /* 1a. RMSNorm (norm1) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
             {
                 uint32_t p[] = {(uint32_t)total_tokens, H, 0};
                 wubumm_vk_buf_t *bufs[] = {gpu_x, norm1_w, gpu_rms_out};
                 wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
             }
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double p_norm = h3_now_s();
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
 
@@ -1751,6 +1768,8 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double p_mod = h3_now_s();
             double t_qkv0 = h3_now_s();
             /* 2. QKV projections */
             if (use_batch) {
@@ -2171,6 +2190,9 @@ int main(int argc, char **argv) {
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
                         (t_compute_done - t_compute0) * 1000.0);
                 if (getenv("H3_STAGE_TIMING")) {
+                    fprintf(stderr, "    PREQKV adaln=%.2fms copy=%.2fms norm=%.2fms mod=%.2fms\n",
+                            (p_ada-t_compute0)*1000.0, (p_copy-p_ada)*1000.0,
+                            (p_norm-p_copy)*1000.0, (p_mod-p_norm)*1000.0);
                     fprintf(stderr, "    FFNSPLIT gateup=%.2fms swiglu=%.2fms down=%.2fms resid=%.2fms\n",
                             (ff1-ff0)*1000.0, (ff2-ff1)*1000.0, (ff3-ff2)*1000.0,
                             (t_compute_done-ff3)*1000.0);
