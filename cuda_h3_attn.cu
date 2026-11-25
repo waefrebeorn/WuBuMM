@@ -223,17 +223,33 @@ extern "C" int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
                                    int tokens, int heads, int dim, int rot_dim) {
     if (!Q || !K || !norm_q || !norm_k || !cs) return -1;
     if (rot_dim <= 0 || rot_dim*2 > dim) return -2;
-    float *dnq=NULL,*dnk=NULL,*dcs=NULL;
-    CHECK_CU(cudaMalloc(&dnq,dim*sizeof(float)));
-    CHECK_CU(cudaMalloc(&dnk,dim*sizeof(float)));
-    CHECK_CU(cudaMalloc(&dcs,(size_t)tokens*2*rot_dim*sizeof(float)));
+    /* Cache the device staging buffers: called once per block per step, and
+     * re-allocating + re-uploading the tables cost ~90 ms of a 110 ms stage. */
+    static float *dnq = NULL, *dnk = NULL, *dcs = NULL;
+    static size_t cap_nq = 0, cap_nk = 0, cap_cs = 0;
+    if (cap_nq < (size_t)dim) {
+        if (dnq) cudaFree(dnq);
+        if (cudaMalloc(&dnq, dim*sizeof(float)) != cudaSuccess) return -3;
+        cap_nq = (size_t)dim;
+    }
+    if (cap_nk < (size_t)dim) {
+        if (dnk) cudaFree(dnk);
+        if (cudaMalloc(&dnk, dim*sizeof(float)) != cudaSuccess) return -3;
+        cap_nk = (size_t)dim;
+    }
+    size_t need_cs = (size_t)tokens*2*rot_dim*sizeof(float);
+    if (cap_cs < need_cs) {
+        if (dcs) cudaFree(dcs);
+        if (cudaMalloc(&dcs, need_cs) != cudaSuccess) return -3;
+        cap_cs = need_cs;
+    }
     CHECK_CU(cudaMemcpy(dnq,norm_q,dim*sizeof(float),cudaMemcpyHostToDevice));
     CHECK_CU(cudaMemcpy(dnk,norm_k,dim*sizeof(float),cudaMemcpyHostToDevice));
-    CHECK_CU(cudaMemcpy(dcs,cs,(size_t)tokens*2*rot_dim*sizeof(float),cudaMemcpyHostToDevice));
+    CHECK_CU(cudaMemcpy(dcs,cs,need_cs,cudaMemcpyHostToDevice));
     dim3 blk(64,1,1), grid((heads+63)/64,tokens,1);
     h3_qknorm_rope<<<grid,blk>>>((float*)Q,(float*)K,dnq,dnk,dcs,heads,dim,rot_dim);
-    CHECK_CU(cudaDeviceSynchronize());
-    cudaFree(dnq);cudaFree(dnk);cudaFree(dcs);
+    /* No device-wide sync: the attention kernel is enqueued on the same stream
+     * right after and syncs before anything reads the Vulkan alias. */
     return 0;
 }
 

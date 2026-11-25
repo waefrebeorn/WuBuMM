@@ -692,6 +692,7 @@ int main(int argc, char **argv) {
                     free(refined);
                     { double acc = 0; float amax = 0;
                       for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)text_emb[ii]*text_emb[ii]; if (fabsf(text_emb[ii]) > amax) amax = text_emb[ii]; }
+                    { FILE *ft = fopen("build/c_text_refined.bin", "wb"); if (ft) { fwrite(text_emb, sizeof(float), (size_t)text_len*H, ft); fclose(ft); } }
                       fprintf(stderr, "Text conditioning: refiner out rms=%.4f absmax=%.2f (%d tokens)\n", sqrt(acc/((double)text_len*H)), amax, text_len); }
                 } else {
                     fprintf(stderr, "WARN: token refiner unavailable, falling back to condition_proj only\n");
@@ -1764,6 +1765,7 @@ int main(int argc, char **argv) {
                   int ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1);
                   if (bl == 0) fprintf(stderr, "    Q GEMM dispatch returned %d\n", ret); }
             }
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_att0 = h3_now_s();
             /* Debug: check Q weight */
             if (do_debug) {
@@ -1917,7 +1919,12 @@ int main(int argc, char **argv) {
                     FILE *fk=fopen("build/c_cuda_k.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fk); fclose(fk);
                     free(dq);
                 }
-                int rc = use_cuda_exact
+                double tk0 = h3_now_s();
+                int rc = (use_cuda_attn >= 2)
+                    ? cuda_h3_attn_device_tiled(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                                gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                                total_tokens, HEADS, HDIM)
+                    : use_cuda_exact
                     ? cuda_h3_attn_device_exact(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                                 gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
                                                 total_tokens, HEADS, HDIM, IH)
@@ -1928,6 +1935,8 @@ int main(int argc, char **argv) {
                     : cuda_h3_attn_device(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                           gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
                                           total_tokens, HEADS, HDIM);
+                fprintf(stderr, "CUDA_INTEROP: attn call %.2f ms (mode=%d)\n",
+                        (h3_now_s()-tk0)*1000.0, use_cuda_attn);
                 if (rc) fprintf(stderr, "CUDA_INTEROP: attention failed rc=%d\n", rc);
                 wubumm_vk_queue_wait(vk);
                 fprintf(stderr, "CUDA_INTEROP: host-side call %.1f ms\n", (h3_now_s()-tc0)*1000.0);
@@ -1973,6 +1982,7 @@ int main(int argc, char **argv) {
               }
             }
             }
+                  if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
                   double t_out0 = h3_now_s();
 
                   /* Debug: after attention */
@@ -1991,6 +2001,7 @@ int main(int argc, char **argv) {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_ffn0 = h3_now_s();
 
             /* Debug: after output proj */
@@ -2142,6 +2153,7 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_compute_done = h3_now_s();
             if (getenv("H3_TIMING")) {
                 fprintf(stderr, "    TIMING block %d load+upload=%.2fms compute=%.2fms\n",

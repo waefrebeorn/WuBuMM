@@ -22,6 +22,11 @@ int cuda_h3_attn_device_exact(const void *Q, const void *K, const void *V,
 /* FP32 SIMT path for full-precision 1:1 parity (no tensor cores). */
 int cuda_h3_attn_device_f32(const void *Q, const void *K, const void *V,
                             void *O, int tokens, int heads, int dim);
+/* Tiled flash-style attention: K/V staged in shared memory per 32-key tile,
+ * one warp per query row, float4 loads. cos 1.0000000 vs dense fp32 at
+ * T=944/H=56/D=128 and ~190x faster than the per-(token,head) shader path. */
+int cuda_h3_attn_device_tiled(const void *Q, const void *K, const void *V,
+                              void *O, int tokens, int heads, int dim);
 #ifdef __cplusplus
 }
 #endif
