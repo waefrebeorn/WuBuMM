@@ -140,3 +140,28 @@ modality inside a modulate shader. That is the next step and should remove
 ~60 ms/block.
 
 Session total on one block: **3977 -> 303 ms (13.1x)**.
+
+## Negative result: the 21 GB int8 checkpoint is neither faster nor equivalent
+
+The remaining hypothesis was that I/O dominates, so a half-size int8 checkpoint on
+the C: NVMe (`minimax_h3_pi2step_merged_int8_convrot.safetensors`, 21 GB, I8 +
+comfy_quant convrot, 1082 tensors) should beat the 40 GB f16 on the D: HDD.
+
+Full 50-block 1-step, same flags/seed:
+
+| checkpoint | medium | wall | 1-step latent vs f16 |
+|---|---|---|---|
+| `minimax_h3_pi2step_f16` (40 GB) | D: HDD | **126 s** | - |
+| `..._pi2step_merged_int8_convrot` (21 GB) | C: NVMe | **180 s** | cos 0.5408, rms 2.91 vs 3.62 |
+| same int8 file, `H3_NO_GPU_DEQUANT=1`, 1 block | C: NVMe | - | cos 0.9149, maxabs 366, rms 88.4 vs 118.4 |
+
+Two conclusions, both negative:
+1. The int8 path is **slower** despite half the bytes and the faster disk — the
+   per-block dequant costs more than the I/O it saves.
+2. That int8 file is **not a quantisation of this f16 model**. Even with CPU
+   dequant (no GPU-dequant path involved) the latent lands at cos 0.91 with a
+   25% lower rms, which is a different model/lineage, not quantisation noise.
+   Do not substitute it for `minimax_h3_pi2step_f16`.
+
+So the I/O lever has to come from elsewhere: staging the 40 GB f16 on NVMe, or
+loading each block's weights once per step instead of once per block per step.
