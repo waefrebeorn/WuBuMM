@@ -51,3 +51,22 @@ this base.
    already implements the rotation used by the DiT. Supporting Kijai's int8 VAE
    means wiring that rotation into the VAE loader plus per-row `weight_scale`
    dequant — a code change, not a download.
+
+## End-to-end check: the folded checkpoint runs
+
+`pi2step_f16_mtvedit.safetensors` — same byte size as the base
+(40,245,865,760), header and all tensors present.
+
+Engine, one block, same seed/flags:
+
+    ./build/h3vk2_pi_tiled.exe D:/models/h3/breakingdarules/pi2step_f16_mtvedit.safetensors 1 ...
+    Step 1 done (step_size=0.9938)   exit=0
+
+Latent vs the unmerged base: **cos 0.99975146**, maxabs 16.93, rms 118.37 vs
+119.42. The fold therefore changed the weights and the trajectory (it is not a
+no-op), while one block at high noise only moves the latent slightly — expected.
+
+Write throughput note: the fold took ~45 min for 40 GB because the tool
+mmap-reads the base while writing a second 40 GB file on the same HDD (~13 MB/s).
+Fix next time: hardlink the base to the output and rewrite only the touched
+tensors, or stage on another spindle.
