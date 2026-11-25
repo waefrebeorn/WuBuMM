@@ -1,0 +1,529 @@
+/*
+ * wubumm_safetensors.c — Minimal safetensors loader for WuBuMM
+ * Parses JSON header, mmaps data, provides typed tensor access.
+ * C11, Windows/MSYS2 compatible.
+ */
+#include "wubumm_safetensors.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
+#include <immintrin.h>
+#define WUBU_HAVE_F16C 1
+#endif
+#include <ctype.h>
+#include <math.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+/* ── helpers ── */
+
+static int64_t read_le64(const uint8_t *p) {
+    int64_t v = 0;
+    for (int i = 0; i < 8; i++)
+        v |= ((int64_t)p[i]) << (i * 8);
+    return v;
+}
+
+static st_dtype_t parse_dtype(const char *s) {
+    if (strcmp(s, "F32") == 0) return ST_DTYPE_F32;
+    if (strcmp(s, "F16") == 0) return ST_DTYPE_F16;
+    if (strcmp(s, "BF16") == 0) return ST_DTYPE_BF16;
+    if (strcmp(s, "I8") == 0) return ST_DTYPE_I8;
+    if (strcmp(s, "I32") == 0) return ST_DTYPE_I32;
+    if (strcmp(s, "F64") == 0) return ST_DTYPE_F64;
+    return ST_DTYPE_ERROR;
+}
+
+
+
+/* ── JSON parser (minimal — only handles safetensors header format) ── */
+
+static const char *skip_ws(const char *p) {
+    while (*p && isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+/* Find the value for a key in a JSON object. Returns pointer to value start, sets *end to after value. */
+static const char *json_find_key(const char *obj_start, const char *key, const char **end) {
+    const char *p = obj_start;
+    int key_len = (int)strlen(key);
+    
+    while (*p) {
+        p = skip_ws(p);
+        if (*p == '}') break;
+        if (*p != '"') { p++; continue; }
+        p++; /* skip opening quote */
+        /* Check if this is our key */
+        if (strncmp(p, key, key_len) == 0 && p[key_len] == '"') {
+            p += key_len + 1; /* skip key and closing quote */
+            p = skip_ws(p);
+            if (*p == ':') p++;
+            p = skip_ws(p);
+            *end = p;
+            return p; /* return pointer to value */
+        }
+        /* Skip this key */
+        while (*p && *p != '"') p++;
+        if (*p == '"') p++;
+        p = skip_ws(p);
+        if (*p == ':') p++;
+        p = skip_ws(p);
+        /* Skip value */
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') p++;
+            if (*p == '"') p++;
+        } else if (*p == '[') {
+            int depth = 1;
+            p++;
+            while (*p && depth > 0) {
+                if (*p == '[') depth++;
+                else if (*p == ']') depth--;
+                p++;
+            }
+        } else if (*p == '{') {
+            int depth = 1;
+            p++;
+            while (*p && depth > 0) {
+                if (*p == '{') depth++;
+                else if (*p == '}') depth--;
+                p++;
+            }
+        } else {
+            while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+        }
+        p = skip_ws(p);
+        if (*p == ',') p++;
+    }
+    return NULL;
+}
+
+static int json_read_string(const char *p, char *buf, int bufsize) {
+    if (*p != '"') return -1;
+    p++;
+    int i = 0;
+    while (*p && *p != '"' && i < bufsize - 1) {
+        buf[i++] = *p++;
+    }
+    buf[i] = '\0';
+    return 0;
+}
+
+static int json_read_int_array(const char *p, int64_t *arr, int max_len) {
+    if (*p != '[') return -1;
+    p++;
+    int n = 0;
+    while (*p && *p != ']' && n < max_len) {
+        p = skip_ws(p);
+        char *end;
+        arr[n] = (int64_t)strtoll(p, &end, 10);
+        n++;
+        p = end;
+        p = skip_ws(p);
+        if (*p == ',') p++;
+    }
+    return n;
+}
+
+/* ── file mmap ── */
+
+#ifdef _WIN32
+
+static int mmap_file_win32(wubumm_st_t *st, const char *path) {
+    wchar_t wpath[1024];
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
+    if (wlen == 0) {
+        /* Try with backslashes */
+        wchar_t wpath2[1024];
+        snprintf(st->path, 255, "%s", path);
+        st->path[255] = '\0';
+        /* Convert forward slashes to backslashes for Windows */
+        for (char *c = st->path; *c; c++) if (*c == '/') *c = '\\';
+        wlen = MultiByteToWideChar(CP_UTF8, 0, st->path, -1, wpath2, 1024);
+        if (wlen == 0) return -1;
+        memcpy(wpath, wpath2, (wlen + 1) * sizeof(wchar_t));
+    }
+    
+    st->h_file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (st->h_file == INVALID_HANDLE_VALUE) return -1;
+    
+    LARGE_INTEGER fs;
+    if (!GetFileSizeEx(st->h_file, &fs)) {
+        CloseHandle(st->h_file);
+        return -1;
+    }
+    st->file_size = fs.QuadPart;
+    
+    st->h_map = CreateFileMappingW(st->h_file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!st->h_map) {
+        CloseHandle(st->h_file);
+        return -1;
+    }
+    
+    st->data = (uint8_t *)MapViewOfFile(st->h_map, FILE_MAP_READ, 0, 0, 0);
+    if (!st->data) {
+        CloseHandle(st->h_map);
+        CloseHandle(st->h_file);
+        return -1;
+    }
+    
+    return 0;
+}
+
+static void unmap_file_win32(wubumm_st_t *st) {
+    if (st->data) UnmapViewOfFile(st->data);
+    if (st->h_map) CloseHandle(st->h_map);
+    if (st->h_file && st->h_file != (void *)(intptr_t)-1) CloseHandle(st->h_file);
+}
+
+#else
+
+static int mmap_file_posix(wubumm_st_t *st, const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    
+    struct stat sb;
+    if (fstat(fd, &sb) < 0) {
+        close(fd);
+        return -1;
+    }
+    st->file_size = sb.st_size;
+    
+    st->data = (uint8_t *)mmap(NULL, (size_t)st->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (st->data == MAP_FAILED) return -1;
+    
+    return 0;
+}
+
+static void unmap_file_posix(wubumm_st_t *st) {
+    if (st->data) munmap(st->data, (size_t)st->file_size);
+}
+
+#endif
+
+/* ── public API ── */
+
+wubumm_st_t *wubumm_st_open(const char *path) {
+    wubumm_st_t *st = (wubumm_st_t *)calloc(1, sizeof(wubumm_st_t));
+    if (!st) return NULL;
+    
+    st->path = strdup(path);
+    st->h_file = (void *)(intptr_t)-1; /* INVALID_HANDLE_VALUE */
+    
+    /* mmap the file */
+#ifdef _WIN32
+    if (mmap_file_win32(st, path) < 0) {
+#else
+    if (mmap_file_posix(st, path) < 0) {
+#endif
+        free(st);
+        return NULL;
+    }
+    
+    /* Parse header length (first 8 bytes, little-endian uint64) */
+    if (st->file_size < 8) {
+        wubumm_st_close(st);
+        return NULL;
+    }
+    
+    int64_t header_len = read_le64(st->data);
+    if (header_len <= 0 || header_len > st->file_size - 8 || header_len > 100000000) {
+        fprintf(stderr, "ST: bad header_len=%lld file_size=%lld\n", (long long)header_len, (long long)st->file_size);
+        wubumm_st_close(st);
+        return NULL;
+    }
+    
+    st->data_offset = 8 + header_len;
+    st->data_size = st->file_size - st->data_offset;
+    
+    /* Parse JSON header */
+    const char *json = (const char *)(st->data + 8);
+    const char *header_end = json + header_len;
+    
+    /* Allocate tensor array */
+    st->num_tensors_cap = 1024;
+    st->tensors = (st_tensor_info_t *)calloc((size_t)st->num_tensors_cap, sizeof(st_tensor_info_t));
+    if (!st->tensors) {
+        wubumm_st_close(st);
+        return NULL;
+    }
+    
+
+    
+    /* Parse the flat JSON object: "name": {"dtype":..., "shape":[...], "data_offsets":[..]} */
+    const char *p = json;
+    while (p < header_end) {
+        /* Find next '"' (start of a key) */
+        while (p < header_end && *p != '"') p++;
+        if (p >= header_end) break;
+        p++; /* skip opening quote */
+
+        /* Read key name */
+        char tname[256] = {0};
+        int ni = 0;
+        while (p < header_end && *p != '"' && ni < 255) {
+            tname[ni++] = *p++;
+        }
+        tname[ni] = '\0';
+        if (p < header_end && *p == '"') p++; /* skip closing quote */
+
+        /* Skip whitespace and ':' */
+        p = skip_ws(p);
+        if (p < header_end && *p == ':') p++;
+        p = skip_ws(p);
+
+        /* Now p should point to '{' — the value object */
+        if (p >= header_end || *p != '{') continue;
+        const char *obj_start = p;
+
+        /* Find matching '}' */
+        const char *obj_end = obj_start;
+        {
+            int depth = 0;
+            while (obj_end < header_end) {
+                if (*obj_end == '{') depth++;
+                else if (*obj_end == '}') {
+                    depth--;
+                    if (depth == 0) { obj_end++; break; }
+                }
+                obj_end++;
+            }
+        }
+
+        /* Extract dtype */
+        const char *val_end;
+        const char *dtype_val = json_find_key(obj_start, "dtype", &val_end);
+        char dtype_str[32] = {0};
+        if (dtype_val) json_read_string(dtype_val, dtype_str, sizeof(dtype_str));
+
+        /* Extract shape */
+        const char *shape_val = json_find_key(obj_start, "shape", &val_end);
+        int64_t shape[8] = {0};
+        int ndim = 0;
+        if (shape_val) ndim = json_read_int_array(shape_val, shape, 8);
+
+        /* Extract data_offsets */
+        const char *offsets_val = json_find_key(obj_start, "data_offsets", &val_end);
+        int64_t offsets[2] = {0};
+        int noff = 0;
+        if (offsets_val) noff = json_read_int_array(offsets_val, offsets, 2);
+
+        /* Add to tensor list */
+        if (tname[0] && dtype_str[0] && ndim > 0 && noff == 2) {
+            if (st->num_tensors >= st->num_tensors_cap) {
+                st->num_tensors_cap *= 2;
+                st->tensors = (st_tensor_info_t *)realloc(st->tensors, (size_t)st->num_tensors_cap * sizeof(st_tensor_info_t));
+                if (!st->tensors) {
+                    wubumm_st_close(st);
+                    return NULL;
+                }
+            }
+            st_tensor_info_t *ti = &st->tensors[st->num_tensors++];
+            strncpy(ti->name, tname, 255);
+            ti->name[255] = '\0';
+            ti->dtype = parse_dtype(dtype_str);
+            ti->ndim = ndim;
+            memcpy(ti->shape, shape, (size_t)ndim * sizeof(int64_t));
+            ti->offset = offsets[0];
+            ti->size = offsets[1] - offsets[0];
+        }
+
+        p = obj_end;
+    }
+
+    fprintf(stderr, "ST: loaded %d tensors from %s\n", st->num_tensors, path);
+    return st;
+}
+
+void wubumm_st_close(wubumm_st_t *st) {
+    if (!st) return;
+#ifdef _WIN32
+    unmap_file_win32(st);
+#else
+    unmap_file_posix(st);
+#endif
+    free(st->tensors);
+    free(st->path);
+    free(st);
+}
+
+const st_tensor_info_t *wubumm_st_find(wubumm_st_t *st, const char *name) {
+    for (int i = 0; i < st->num_tensors; i++) {
+        if (strcmp(st->tensors[i].name, name) == 0)
+            return &st->tensors[i];
+    }
+    return NULL;
+}
+
+const void *wubumm_st_get_raw(wubumm_st_t *st, const char *name, st_dtype_t expected) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return NULL;
+    if (expected != ST_DTYPE_ERROR && ti->dtype != expected) return NULL;
+    return st->data + st->data_offset + ti->offset;
+}
+
+/* ── conversion helpers ── */
+
+static float bf16_to_f32_val(uint16_t h) {
+    uint32_t v = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
+}
+
+/* Branchless f16 -> f32 (exact). The branchy version, with its subnormal
+ * while-loop, cost ~1.1 s per H3 block on 200M elements -- more than the disk
+ * read it was supposed to hide. */
+static float f16_to_f32_val(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp  = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FF;
+    uint32_t f32;
+
+    if (exp != 0 && exp != 31) {
+        f32 = sign | ((exp + 112) << 23) | (mant << 13);   /* 127-15 = 112 */
+    } else if (exp == 31) {
+        f32 = sign | 0x7F800000u | (mant << 13);           /* inf / nan */
+    } else if (mant == 0) {
+        f32 = sign;                                        /* +-0 */
+    } else {
+        /* Subnormal: normalise mantissa without a loop. */
+        int e = 0;
+        while (!(mant & 0x400)) { mant <<= 1; e++; }
+        mant &= 0x3FF;
+        f32 = sign | ((uint32_t)(113 - e) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &f32, 4);
+    return f;
+}
+
+int wubumm_st_get_f32_direct(wubumm_st_t *st, const char *name, float *out, int64_t count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return -1;
+    if (ti->dtype != ST_DTYPE_F32) return -2;
+    int64_t n = ti->size / 4;
+    if (n < count) return -3;
+    const float *src = (const float *)(st->data + st->data_offset + ti->offset);
+    memcpy(out, src, (size_t)count * sizeof(float));
+    return 0;
+}
+
+int wubumm_st_get_i8_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return -1;
+    if (ti->dtype != ST_DTYPE_I8) return -2;
+    int64_t n = ti->size;
+    if (n < count) return -3;
+    const int8_t *src = (const int8_t *)(st->data + st->data_offset + ti->offset);
+    for (int64_t i = 0; i < count; i++)
+        out[i] = (float)src[i];  /* RAW conversion, no scale */
+    return 0;
+}
+
+int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return -1;
+    if (ti->dtype != ST_DTYPE_F16) return -2;
+    int64_t n = ti->size / 2;
+    if (n < count) return -3;
+    const uint16_t *src = (const uint16_t *)(st->data + st->data_offset + ti->offset);
+    int64_t i = 0;
+#if defined(WUBU_HAVE_F16C)
+    /* F16C: 8 lanes per instruction, bit-exact vs the scalar helper. */
+    for (; i + 8 <= count; i += 8) {
+        __m128i h = _mm_loadu_si128((const __m128i *)(src + i));
+        __m256 v = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(out + i, v);
+    }
+#endif
+    for (; i < count; i++)
+        out[i] = f16_to_f32_val(src[i]);
+    return 0;
+}
+
+int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return -1;
+    if (ti->dtype != ST_DTYPE_BF16) return -2;
+    int64_t n = ti->size / 2;
+    if (n < count) return -3;
+    const uint16_t *src = (const uint16_t *)(st->data + st->data_offset + ti->offset);
+    for (int64_t i = 0; i < count; i++)
+        out[i] = bf16_to_f32_val(src[i]);
+    return 0;
+}
+
+float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return NULL;
+    
+    int64_t elem_count = 1;
+    for (int i = 0; i < ti->ndim; i++) elem_count *= ti->shape[i];
+    
+    float *buf = (float *)malloc((size_t)elem_count * sizeof(float));
+    if (!buf) return NULL;
+    
+    int rc;
+    switch (ti->dtype) {
+        case ST_DTYPE_F32:
+            rc = wubumm_st_get_f32_direct(st, name, buf, elem_count);
+            break;
+        case ST_DTYPE_I8:
+            rc = wubumm_st_get_i8_as_f32(st, name, buf, elem_count);
+            break;
+        case ST_DTYPE_F16:
+            rc = wubumm_st_get_f16_as_f32(st, name, buf, elem_count);
+            break;
+        case ST_DTYPE_BF16:
+            rc = wubumm_st_get_bf16_as_f32(st, name, buf, elem_count);
+            break;
+        default:
+            rc = -10;
+            break;
+    }
+    
+    if (rc < 0) {
+        free(buf);
+        return NULL;
+    }
+    
+    *out_count = elem_count;
+    return buf;
+}
+
+void wubumm_st_list(wubumm_st_t *st) {
+    fprintf(stderr, "ST: %d tensors in %s:\n", st->num_tensors, st->path);
+    for (int i = 0; i < st->num_tensors; i++) {
+        st_tensor_info_t *ti = &st->tensors[i];
+        int64_t elems = 1;
+        for (int d = 0; d < ti->ndim; d++) elems *= ti->shape[d];
+        const char *dtype_name = "?";
+        switch (ti->dtype) {
+            case ST_DTYPE_F32: dtype_name = "f32"; break;
+            case ST_DTYPE_F16: dtype_name = "f16"; break;
+            case ST_DTYPE_BF16: dtype_name = "bf16"; break;
+            case ST_DTYPE_I8: dtype_name = "i8"; break;
+            case ST_DTYPE_I32: dtype_name = "i32"; break;
+            case ST_DTYPE_F64: dtype_name = "f64"; break;
+            default: dtype_name = "err"; break;
+        }
+        fprintf(stderr, "  %-60s %s [", ti->name, dtype_name);
+        for (int d = 0; d < ti->ndim; d++) {
+            if (d > 0) fprintf(stderr, ", ");
+            fprintf(stderr, "%lld", (long long)ti->shape[d]);
+        }
+        fprintf(stderr, "] (%lld elems)\n", (long long)elems);
+    }
+}

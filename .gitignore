@@ -24,3 +24,4 @@ eng_final
 # Per-language model cache (not source)
 tools/__pycache__/
 nul/
+*.obj
