@@ -74,3 +74,43 @@ ref2va; identical keys do not make a ref2va adapter valid on an fl2va run. The
 engine's own loader (`pi3_apply_lora`) is hard-coded to rank 64 and
 `lora_A/lora_B` on `out_proj/fc1/fc2` only, so anything else must be folded
 offline with this tool until the runtime loader is generalised.
+
+## License verdict (checked before acquiring anything)
+
+`MiniMaxAI/MiniMax-H3` ships the **MiniMax H3 Community License**. Section 3:
+"Applicable Territory" = worldwide **excluding** the Excluded Territories, and
+Section 5 defines those as the **European Union, the United Kingdom, the Republic
+of Korea and the United States of America**. Section IV.4: "You may not use,
+reproduce, modify, distribute, or display the MiniMax H3 Works or any of their
+Outputs or results outside the Applicable Territory."
+
+HF metadata for the five leads:
+
+| repo | license tag | status |
+|---|---|---|
+| `Kijai/MiniMax-H3-experimental` (mt_video_vae_int8_convrot) | none | H3 derivative -> excluded territory |
+| `lovartai/MTVEdit-H3` | other (H3 Community License, stated on card) | excluded territory |
+| `lovartai/H3-VAE-MT` | other | excluded territory |
+| `lightx2v/Minimax-H3-Turbo-Fusion` | other | excluded territory |
+| `Alissonerdx/Qwen3.5-9B-Minimax-H3` | **apache-2.0** | not blocked |
+
+Consequence: the VAE, the multi-turn editing LoRA, H3-MT-VAE and the Turbo
+Fusion adapter were **not downloaded**. Code/technique study is unaffected;
+Sol3 (Apache-2.0) and the Qwen3.5-9B encoder (Apache-2.0) are the only two
+artifacts from this batch that can be acquired here. The license text is saved
+at `build/h3_license.txt`; this is a recorded legal flag, not an engineering
+conclusion.
+
+## FFN is now the block's biggest stage (measured split, 1 block)
+
+| op | ms | GFLOP | TFLOPS |
+|---|---|---|---|
+| gate + up GEMM (2x 5376->14336) | 146.5 | 290.8 | 1.99 |
+| SwiGLU | 0.6 | - | - |
+| down GEMM (14336->5376) | 74.1 | 145.4 | 1.96 |
+| gated residual | 0.6 | - | - |
+
+The qkv GEMM on the same block runs at ~5.9 TFLOPS with the same shader 33 and
+the same M=944, so the FFN shapes are losing ~2x efficiency somewhere in the
+dispatch/tiling (unresolved). That is the next real target: 221 ms of the
+523 ms block.

@@ -2075,6 +2075,7 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+            double ff0 = h3_now_s();
             /* 7. FFN gate + up */
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
@@ -2083,6 +2084,8 @@ int main(int argc, char **argv) {
               wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
 
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double ff1 = h3_now_s();
             /* Debug: after FFN gate/up */
             if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
@@ -2106,6 +2109,8 @@ int main(int argc, char **argv) {
               wubumm_vk_buf_t *bufs[] = {gpu_gate, gpu_up, gpu_ff};
               wubumm_vk_dispatch(vk, SHADER_SWIGLU, bufs, 3, p, 4, (total_tokens*FD+255)/256, 1, 1); }
 
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double ff2 = h3_now_s();
             /* Debug: after SwiGLU */
             if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
@@ -2123,6 +2128,8 @@ int main(int argc, char **argv) {
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
 
+            if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            double ff3 = h3_now_s();
             /* Debug: after FFN down and gate */
             if (do_debug) {
                 float *dbg = malloc(x_bytes);
@@ -2164,6 +2171,9 @@ int main(int argc, char **argv) {
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
                         (t_compute_done - t_compute0) * 1000.0);
                 if (getenv("H3_STAGE_TIMING")) {
+                    fprintf(stderr, "    FFNSPLIT gateup=%.2fms swiglu=%.2fms down=%.2fms resid=%.2fms\n",
+                            (ff1-ff0)*1000.0, (ff2-ff1)*1000.0, (ff3-ff2)*1000.0,
+                            (t_compute_done-ff3)*1000.0);
                     fprintf(stderr, "    STAGE qkv=%.2fms attn=%.2fms outproj=%.2fms ffn=%.2fms\n",
                             (t_att0 - t_qkv0) * 1000.0,
                             (t_out0 - t_att0) * 1000.0,
