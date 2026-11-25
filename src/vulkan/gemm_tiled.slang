@@ -1,13 +1,15 @@
-// gemm_tiled.slang — Tiled FP32 GEMM with shared memory
-// C[M,N] = A[M,K] * B[N,K]  (B is transposed relative to standard BLAS)
-// Each block computes a BM x BN tile of C
-// Each thread computes TM x TN elements of the tile
+// gemm_tiled.slang — Tiled FP32 GEMM with shared memory (coalesced + padded)
+// C[M,N] = A[M,K] * B[N,K]  (B is row-major [N][K], i.e. transposed vs BLAS)
 //
-// Tuning params for RTX 2080 SUPER (Turing, 96KB shared mem per SM):
-// BM = 64, BN = 64, BK = 16, TM = 4, TN = 4
-// Threads per block: (BM/TM) * (BN/TN) = 16 * 16 = 256
-// Shared mem: (BM*BK + BN*BK) * 4 = (64*16 + 64*16) * 4 = 8192 bytes
-// Registers: TM*TN = 16 per thread
+// BM=64, BN=64, BK=16, TM=4, TN=4, 256 threads, 16 accumulators/thread.
+//
+// 2026-11-25: the tile loads were uncoalesced. Indexing used
+// `m_local = idx % BM; k_local = idx / BM`, so consecutive threads read
+// addresses K floats apart and every 4-byte load pulled its own 32-byte
+// sector: ~8x read amplification on the dominant GEMMs (FFN 221 ms/block,
+// qkv 36 ms, out-proj 38 ms at ~2 TFLOPS). Now consecutive threads walk k
+// (contiguous in memory) and the shared tiles are padded by one float so the
+// compute-phase column reads do not collide in a bank.
 //
 // Push: {M, N, K, offset_A, offset_B, offset_C} (6 uint32s)
 // Binding 0: A [M*K] float
@@ -24,9 +26,11 @@
 #define BK 16
 #define TM 4
 #define TN 4
+#define NTHREADS ((BM/TM)*(BN/TN))
+#define PAD 1
 
-groupshared float As[BK][BM];   // transposed: As[k][m] for coalesced access
-groupshared float Bs[BK][BN];
+groupshared float As[BM][BK + PAD];
+groupshared float Bs[BN][BK + PAD];
 
 [numthreads((BM/TM)*(BN/TN), 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
@@ -37,76 +41,57 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 ltid : 
     uint offset_B = params[4];
     uint offset_C = params[5];
 
-    // Block indices
-    uint bx = gid.x;  // N dimension (columns of C)
-    uint by = gid.y;  // M dimension (rows of C)
+    uint bx = gid.x;   // tile along N
+    uint by = gid.y;   // tile along M
 
-    // Thread indices within block
-    uint tid_flat = ltid.x;  // LOCAL 0..255; SV_DispatchThreadID includes gid.x*256
-    uint ty = tid_flat / (BN / TN);  // row within tile (0..BM/TM-1)
-    uint tx = tid_flat % (BN / TN);  // col within tile (0..BN/TN-1)
+    uint tid_flat = ltid.x;               /* LOCAL index: SV_DispatchThreadID includes gid.x*NTHREADS */
+    uint ty = tid_flat / (BN / TN);       /* 0..15 -> rows of the C tile */
+    uint tx = tid_flat % (BN / TN);       /* 0..15 -> cols of the C tile */
 
-    // Starting position in A and B
-    uint row = by * BM + ty * TM;  // starting row in A/C
-    uint col = bx * BN + tx * TN;  // starting col in B/C
+    uint row = by * BM + ty * TM;
+    uint col = bx * BN + tx * TN;
 
     float acc[TM][TN];
     for (uint i = 0; i < TM; i++)
         for (uint j = 0; j < TN; j++)
             acc[i][j] = 0.0;
 
-    // Loop over K dimension in tiles of BK
     for (uint k_tile = 0; k_tile < K; k_tile += BK) {
-        // Load tile of A into shared memory (transposed)
-        // Each thread loads multiple elements
-        uint num_loads_a = (BM * BK) / ((BM/TM)*(BN/TN));
-        uint load_idx_a = tid_flat;
+        /* A tile: consecutive threads take consecutive k (coalesced reads). */
+        uint num_loads_a = (BM * BK) / NTHREADS;
         for (uint load = 0; load < num_loads_a; load++) {
-            uint idx = load * ((BM/TM)*(BN/TN)) + load_idx_a;
-            if (idx < BM * BK) {
-                uint m_local = idx % BM;
-                uint k_local = idx / BM;
-                uint m_global = by * BM + m_local;
-                uint k_global = k_tile + k_local;
-                if (m_global < M && k_global < K)
-                    As[k_local][m_local] = A[offset_A + m_global * K + k_global];
-                else
-                    As[k_local][m_local] = 0.0;
-            }
+            uint idx = load * NTHREADS + tid_flat;
+            uint m_local = idx / BK;
+            uint k_local = idx % BK;
+            uint m_global = by * BM + m_local;
+            uint k_global = k_tile + k_local;
+            As[m_local][k_local] =
+                (m_global < M && k_global < K) ? A[offset_A + m_global * K + k_global] : 0.0;
         }
 
-        // Load tile of B into shared memory
-        uint num_loads_b = (BN * BK) / ((BM/TM)*(BN/TN));
-        uint load_idx_b = tid_flat;
+        /* B tile: same pattern, B is [N][K]. */
+        uint num_loads_b = (BN * BK) / NTHREADS;
         for (uint load = 0; load < num_loads_b; load++) {
-            uint idx = load * ((BM/TM)*(BN/TN)) + load_idx_b;
-            if (idx < BN * BK) {
-                uint n_local = idx % BN;
-                uint k_local = idx / BN;
-                uint k_global = k_tile + k_local;
-                uint n_global = bx * BN + n_local;
-                if (k_global < K && n_global < N)
-                    Bs[k_local][n_local] = B[offset_B + n_global * K + k_global];
-                else
-                    Bs[k_local][n_local] = 0.0;
-            }
+            uint idx = load * NTHREADS + tid_flat;
+            uint n_local = idx / BK;
+            uint k_local = idx % BK;
+            uint n_global = bx * BN + n_local;
+            uint k_global = k_tile + k_local;
+            Bs[n_local][k_local] =
+                (k_global < K && n_global < N) ? B[offset_B + n_global * K + k_global] : 0.0;
         }
 
         GroupMemoryBarrierWithGroupSync();
 
-        // Compute partial dot products
         for (uint k = 0; k < BK; k++) {
-            // Load A values for this thread's row
             float a_vals[TM];
             for (uint i = 0; i < TM; i++)
-                a_vals[i] = As[k][ty * TM + i];
+                a_vals[i] = As[ty * TM + i][k];
 
-            // Load B values for this thread's column
             float b_vals[TN];
             for (uint j = 0; j < TN; j++)
-                b_vals[j] = Bs[k][tx * TN + j];
+                b_vals[j] = Bs[tx * TN + j][k];
 
-            // Accumulate
             for (uint i = 0; i < TM; i++)
                 for (uint j = 0; j < TN; j++)
                     acc[i][j] += a_vals[i] * b_vals[j];
@@ -115,7 +100,6 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 ltid : 
         GroupMemoryBarrierWithGroupSync();
     }
 
-    // Write results
     for (uint i = 0; i < TM; i++) {
         for (uint j = 0; j < TN; j++) {
             uint m_out = row + i;
