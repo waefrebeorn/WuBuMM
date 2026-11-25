@@ -561,7 +561,11 @@ int main(int argc, char **argv) {
     int num_steps = atoi(argv[2]);
     if (num_steps < 1) num_steps = 1;
     if (num_steps > 63) num_steps = 63;
-    int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN")) : 0;
+    /* Tiled CUDA attention is the default: full-step latent matches the Vulkan
+     * shader at cos 1.0000000 (maxabs 5.6e-4) and the block is 7.7x faster.
+     * H3_ATTN_VK=1 forces the old Vulkan shader; H3_CUDA_ATTN overrides. */
+    int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN"))
+                        : (getenv("H3_ATTN_VK") ? 0 : 2);
     int use_cuda_interop = getenv("H3_NO_CUDA_INTEROP") ? 0
                            : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 1);
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
