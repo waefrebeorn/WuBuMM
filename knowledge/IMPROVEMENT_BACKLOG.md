@@ -265,3 +265,23 @@ Ranked, with the new numbers:
    (3.94 -> ~13 GB/s effective). If it is in a chipset/M.2-riser x4 slot or a x4
    physical slot, moving it to a x16 slot is ~18 s/step for free, on every future
    model, with no code change. Verify the slot before writing more transfer code.
+
+### Where the 1536 MB/block actually comes from (checkpoint accounting)
+`minimax_h3_pi2step_f16.safetensors`, block 0, straight from the header:
+
+- on disk: **737.1 MB per block, 736.7 MB of it F16** (only 0.4 MB F32; no I8 data)
+- expanded to F32 for the GEMM: **1473.7 MB per block**  <-- what crosses the link today
+- uploaded as F16 instead: **~737 MB/block**
+
+The checkpoint has 200 `comfy_quant` marker tensors even though every weight is F16,
+and `h3vk2_safetensors_v2.c:652` sets `convrot = 1` globally if **any** of them exists
+-> `WEIGHT_DEQUANT: CPU + CONVROT UNROTATE` on every run. So the tool dequantizes/
+unrotates on the CPU, widens f16 to f32, and stages 2x more bytes than the file holds.
+
+**Next implementation (highest value at any link width): upload F16 and widen on the
+GPU.** A `f16_to_f32` compute shader (model it on the existing `bf16_read_shader`,
+registered as shader 2) plus a persistent device-local F16 scratch (~800 MB, 4.5 GB
+free): host->scratch copy of 737 MB instead of 1473 MB, then a convert dispatch into
+the F32 weight buffer. Halves transfer: 482 ms -> ~241 ms/block, **-12 s/step at
+Gen3 x4**, and it also removes the CPU f16->f32 widen from the read stage.
+Bigger prize later: an F16 GEMM keeps weights at half size in VRAM too.
