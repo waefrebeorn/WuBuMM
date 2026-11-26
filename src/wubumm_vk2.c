@@ -61,6 +61,10 @@ struct wubumm_vk_ctx {
         uint32_t push_size;
     } shaders[MAX_SHADERS];
     int num_shaders;
+    /* Persistent pipeline cache: Turing recompiles every compute pipeline
+     * from SPIR-V on each process start, and the first dispatch of each shader
+     * absorbs that compile (~43 s in block 1 of the H3 DiT). */
+    VkPipelineCache pipe_cache;
     
     char device_name[256];
     wubumm_vk_buf_t *staging;  /* reusable host-visible staging buffer for uploads/downloads */
@@ -866,7 +870,7 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
     cp_info.stage.module = mod;
     cp_info.stage.pName = "main";
     VkPipeline pipeline;
-    VkResult pipeResult = vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &pipeline);
+    VkResult pipeResult = vkCreateComputePipelines(ctx->device, ctx->pipe_cache, 1, &cp_info, NULL, &pipeline);
     if (pipeResult != VK_SUCCESS) {
         fprintf(stderr, "VK: shader %d FAILED pipeline creation (result=%d, VK_SUCCESS=0, VK_ERROR_OUT_OF_HOST_MEMORY=-1, VK_ERROR_OUT_OF_DEVICE_MEMORY=-2, VK_ERROR_INVALID_SHADER_NV=-3)\n", id, (int)pipeResult);
         vkDestroyPipelineLayout(ctx->device, layout, NULL);
@@ -956,7 +960,41 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         fprintf(stderr, "VK: failed to create device\n"); goto fail;
     }
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
-    
+
+    /* Persistent pipeline cache. Turing compiles every compute pipeline from
+     * SPIR-V at first use, and H3's first DiT block absorbed ~43 s of it.
+     * Loading a serialized cache at startup makes later runs skip the compile. */
+    {
+        const char *cpath = getenv("WUBU_VK_CACHE");
+        if (!cpath) cpath = "build/vk_pipe_cache.bin";
+        size_t csz = 0;
+        void *cdata = NULL;
+        FILE *cf = fopen(cpath, "rb");
+        if (cf) {
+            fseek(cf, 0, SEEK_END);
+            long n = ftell(cf);
+            fseek(cf, 0, SEEK_SET);
+            if (n > 0) {
+                cdata = malloc((size_t)n);
+                if (cdata && fread(cdata, 1, (size_t)n, cf) == (size_t)n) csz = (size_t)n;
+                else { free(cdata); cdata = NULL; }
+            }
+            fclose(cf);
+        }
+        VkPipelineCacheCreateInfo pci = {0};
+        pci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pci.initialDataSize = csz;
+        pci.pInitialData = cdata;
+        if (vkCreatePipelineCache(ctx->device, &pci, NULL, &ctx->pipe_cache) != VK_SUCCESS) {
+            ctx->pipe_cache = VK_NULL_HANDLE;
+            fprintf(stderr, "VK: pipeline cache unavailable, compiling from scratch\n");
+        } else {
+            fprintf(stderr, "VK: pipeline cache %s (%zu KB)\n",
+                    csz ? "loaded" : "cold", csz >> 10);
+        }
+        free(cdata);
+    }
+
     /* Command pool */
     VkCommandPoolCreateInfo cp_info = {0};
     cp_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1139,6 +1177,26 @@ void wubumm_vk2_destroy(wubumm_vk_ctx_t *ctx) {
     if (!ctx) return;
     if (ctx->device) {
         vkDeviceWaitIdle(ctx->device);
+        /* serialize the pipeline cache so the next process skips the compile */
+        if (ctx->pipe_cache) {
+            size_t psz = 0;
+            if (vkGetPipelineCacheData(ctx->device, ctx->pipe_cache, &psz, NULL) == VK_SUCCESS && psz) {
+                void *pd = malloc(psz);
+                if (pd && vkGetPipelineCacheData(ctx->device, ctx->pipe_cache, &psz, pd) == VK_SUCCESS) {
+                    const char *cpath = getenv("WUBU_VK_CACHE");
+                    if (!cpath) cpath = "build/vk_pipe_cache.bin";
+                    FILE *pf = fopen(cpath, "wb");
+                    if (pf) {
+                        fwrite(pd, 1, psz, pf);
+                        fclose(pf);
+                        fprintf(stderr, "VK: pipeline cache saved (%zu KB)\n", psz >> 10);
+                    }
+                }
+                free(pd);
+            }
+            vkDestroyPipelineCache(ctx->device, ctx->pipe_cache, NULL);
+            ctx->pipe_cache = VK_NULL_HANDLE;
+        }
         for (int i = 0; i < ctx->num_shaders; i++) {
             if (ctx->shaders[i].pipeline) vkDestroyPipeline(ctx->device, ctx->shaders[i].pipeline, NULL);
             if (ctx->shaders[i].layout) vkDestroyPipelineLayout(ctx->device, ctx->shaders[i].layout, NULL);

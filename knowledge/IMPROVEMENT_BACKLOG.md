@@ -194,3 +194,19 @@ Ranked next levers (measured cost each would remove):
 3. **Find the 43.8 s first-block cost** — 40 % of a 1-step run and paid on every run.
    Cheapest win if it is JIT/pipeline creation (move it before the step timer).
 4. Host-resident weight cache — reads are only 449 ms/block, so this is last.
+
+### Tested negatives for the 43.8 s first-block cost (2026-11-26)
+- **Pipeline-cache hypothesis: FALSIFIED.** `vkCreateComputePipelines` was called with
+  `VK_NULL_HANDLE`, so a persistent `VkPipelineCache` (serialized to
+  `build/vk_pipe_cache.bin`) was added. It loads (537 KB) and saves correctly, the
+  latent stays bit-identical (`eebe29c5…`), and block 1 compute is **unchanged:
+  43.55 s cold vs 43.77 s warm** (total 2m27.7 s both). The cache is kept (correct,
+  harmless, helps other drivers/paths) but it is NOT the fix — do not claim it as one.
+- **CUDA-interop hypothesis: FALSIFIED, and it went the other way.** With
+  `H3_NO_CUDA_INTEROP=1`, block 1 got *worse* (48.4 s) and block 2 went from 289 ms
+  to **7839 ms**, so interop is a large win. Never disable it to chase this bug.
+- Remaining suspects, in order: GPU clock ramp / first-touch VRAM commit on the
+  ~1.5 GB weight buffers (block 1 is slow in EVERY stage: attn 21.5 s, ffn 15.5 s,
+  mod 4.3 s, outproj 1.4 s — a uniform multiplier, not one hot kernel), or the
+  weight-buffer first-touch page faults. Test by pinning clocks and by pre-touching
+  the buffers with a dummy 1-byte dispatch per buffer before the step timer starts.
