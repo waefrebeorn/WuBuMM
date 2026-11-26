@@ -174,3 +174,23 @@ Harness: `build/h3vk2_pi_tiled.exe <ckpt.safetensors> 1`, one Euler step,
   RAM, so a host-resident weight cache (the repo already has `wubu_pinned_pool` /
   `wubu_weight_stream`) serves every step after the first from RAM; failing that,
   the baked-INT8 checkpoint halves the bytes to re-read.
+
+### Per-block budget after batching (1 step, f16 ckpt on C: NVMe, warm cache)
+50 blocks, medians: read **449 ms** + upload **591 ms** + compute **290 ms** = **1330 ms**
+→ 66.5 s of real block work per step, plus a **~43.8 s one-time cost in block 1's
+compute stage** (block 2 onward is 287-291 ms; no `bl == 0` init block exists in the
+compute path, so it is driver-side — pipeline/JIT/CUDA-interop first use).
+
+Ranked next levers (measured cost each would remove):
+1. **Upload fewer bytes** — 591 ms/block is 1.5 GB of FP32 per block. INT8 + GPU
+   dequant (`SHADER_DEQUANT_I8`, 385 MB) would cut it to ~150 ms: −22 s/step. The
+   convrot checkpoints force host dequant+unrotate today; a pre-unrotated int8
+   checkpoint (or GPU-side unrotate) unlocks the fast path. NOTE: it will not be
+   bit-identical to the f32 path — gate it against the real reference, not a hash.
+2. **Overlap upload with compute** — `upload_end` does `vkQueueWaitIdle`, so copies
+   and compute never overlap. Double-buffer the weight set (2 x 1.5 GB VRAM, rig has
+   ~4.5 GB free) + async submit: block time → max(591, 290) ms, ~−14 s/step.
+   `h3vk_doublebuf.c` already demonstrates the pattern with batch_upload_async.
+3. **Find the 43.8 s first-block cost** — 40 % of a 1-step run and paid on every run.
+   Cheapest win if it is JIT/pipeline creation (move it before the step timer).
+4. Host-resident weight cache — reads are only 449 ms/block, so this is last.
