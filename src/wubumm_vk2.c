@@ -9,6 +9,14 @@
  * and dispatch is done via wubumm_vk_dispatch(shader_id, buffers, push_constants).
  */
 #include "wubumm_vk2.h"
+#include <windows.h>
+/* Upload split instrumentation (H3_UPLOAD_SPLIT=1): how much of an upload is
+ * the CPU staging memcpy vs the actual GPU transfer+wait. */
+static double up_cpu_ms = 0.0, up_gpu_ms = 0.0;
+static double up_now_ms(void) {
+    LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
+}
 #include "vulkan/gemm_shader.h"
 #include "vulkan/gemv_shader.h"
 #include "vulkan/conv1d_shader.h"
@@ -341,7 +349,9 @@ void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
         }
     }
     /* Copy data into staging buffer */
+    double up_t0 = up_now_ms();
     memcpy((uint8_t*)upload_stg_ptr + upload_stg_used, data, size);
+    up_cpu_ms += up_now_ms() - up_t0;
     /* Record copy command */
     VkBufferCopy copy = {0};
     copy.srcOffset = upload_stg_used;
@@ -364,10 +374,15 @@ void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &upload_cmd;
+    double up_g0 = up_now_ms();
     vkQueueSubmit(upload_queue, 1, &si, fence);
     vkWaitForFences(upload_dev, 1, &fence, VK_TRUE, 60000000000ULL);
     vkDestroyFence(upload_dev, fence, NULL);
+    up_gpu_ms += up_now_ms() - up_g0;
     fprintf(stderr, "VK-UPLOAD-BATCH: %d copies, %zu bytes\n", upload_count, upload_stg_used);
+    if (getenv("H3_UPLOAD_SPLIT"))
+        fprintf(stderr, "VK-UPLOAD-SPLIT: cpu memcpy %.1fms, gpu submit+wait %.1fms (cumulative)\n",
+                up_cpu_ms, up_gpu_ms);
 }
 
 /* Legacy single-upload function (uses batch path internally) */

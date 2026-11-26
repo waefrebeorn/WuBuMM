@@ -232,3 +232,36 @@ once per process, and the GPU stays busy between blocks).
 Next test (not yet run): `H3_STAGE_TIMING=1` on a 2-step run and compare block 1 vs
 block 51 stage splits (attn/ffn/mod/outproj). Same split => a uniform wait;
 one dominant stage => a specific barrier. Instrument before changing anything else.
+
+## 2026-11-26 — upload cost is the PCIe link, not software
+
+Instrumented `wubumm_vk_upload_add`/`_end` (`H3_UPLOAD_SPLIT=1`), production path
+(`H3_NO_DEBUG=1`), 1 step, f16 ckpt on C: NVMe, latent bit-identical (`eebe29c5…`):
+
+| | total | per block |
+|---|---|---|
+| CPU staging memcpy | **5.44 s** | 109 ms (14.1 GB/s — fine) |
+| GPU submit + fence wait | **24.11 s** | 482 ms |
+| batch count | 150 (3/block) | ~512 MB/copy |
+
+76.8 GB uploaded per step at **3.19 GB/s**.
+
+**Root cause: the card is running PCIe Gen 3.0 x4** — `nvidia-smi` reports
+`pcie.link.width.current = 4` against `max = 16`. Gen3 x4 raw is 3.94 GB/s, so the
+transfer path is already at ~81 % of the physical link. No batching, staging or
+queue change can beat this: **the only software wins left reduce the number of bytes
+crossing the link.**
+
+Ranked, with the new numbers:
+1. **Fewer bytes** — the baked-INT8 path uploads 385 MB/block instead of 1536 MB
+   (GPU dequant, `SHADER_DEQUANT_I8`): ~124 ms/block, **−18 s/step**. Blocked on a
+   37.5 GB checkpoint conversion, and it will NOT be bit-identical — gate it against
+   the reference with cos >= 0.999, not a hash.
+2. **Overlap transfer with compute** — double-buffer the weight set (2 x ~1.3 GB
+   VRAM, 4.5 GB free) and stop `vkQueueWaitIdle`ing per block: per block becomes
+   max(482, 290) instead of 482+290, **−14.5 s/step**. Works at x4 because compute
+   is small enough to hide under the transfer.
+3. **Hardware (tell the user, not the compiler)** — the 2080 SUPER supports Gen3 x16
+   (3.94 -> ~13 GB/s effective). If it is in a chipset/M.2-riser x4 slot or a x4
+   physical slot, moving it to a x16 slot is ~18 s/step for free, on every future
+   model, with no code change. Verify the slot before writing more transfer code.
