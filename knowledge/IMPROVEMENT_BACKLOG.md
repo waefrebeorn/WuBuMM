@@ -285,3 +285,32 @@ free): host->scratch copy of 737 MB instead of 1473 MB, then a convert dispatch 
 the F32 weight buffer. Halves transfer: 482 ms -> ~241 ms/block, **-12 s/step at
 Gen3 x4**, and it also removes the CPU f16->f32 widen from the read stage.
 Bigger prize later: an F16 GEMM keeps weights at half size in VRAM too.
+
+## 2026-11-26 — WHY the link is x4: the card is in the chipset slot (PRIME X570-P)
+
+Board: **ASUS PRIME X570-P**, BIOS 3001 (2020-12-03), Ryzen 5 3600, RTX 2080 SUPER.
+
+Per the ASUS manual the board has exactly one CPU slot and one chipset x16-length
+slot: slot 2 = `PCIe 4.0/3.0 x16_1` (CPU, x16 mode), slot 3 = `PCIe 4.0 x16_2`
+(chipset, **max at x4 mode**), plus 3 x1 slots.
+
+Evidence the card is in **PCIEX16_2 (chipset)**:
+- Windows location path: `PCIROOT(0)#PCI(0102)#PCI(0000)#PCI(0200)#PCI(0000)`;
+  ACPI `_SB.PCI0.BXBR.BYUP.BYD2.BYS2`. It hangs off `0102` = the CPU->X570 chipset
+  bridge (ACPI `BXBR`), not the CPU root port (`0101`, ACPI `GPP0`).
+- `pci.bus_id = 00000000:04:00.0`. The CPU x16 slot enumerates at bus 01.
+- Link width is 4x **under load** (sampled at 41-75% GPU utilisation, 30 samples,
+  never above 4x) — so this is not PCIe idle downshift.
+- 3.19 GB/s measured vs 3.94 GB/s raw Gen3 x4 ceiling. Consistent.
+
+Consequences: (a) uploads are capped at the x4 slot; (b) worse, everything crosses
+the CPU<->chipset uplink (Gen4 x4 = ~7.9 GB/s) which is shared with NVMe, USB, SATA
+and LAN — the GPU transfer is competing with the rest of the machine.
+
+**Fix (hardware, user action):** move the card to `PCIEX16_1` — the long slot
+nearest the CPU (it sits directly under the top x1 slot). Verify after boot with
+`nvidia-smi --query-gpu=pci.bus_id,pcie.link.width.current`: expect `01:00.0` and
+`16x`, and ~12.6 GB/s effective (Gen3 x16; the 2080 SUPER is a Gen3 card). Expect
+upload 482 ms -> ~120 ms per block, i.e. roughly -18 s/step, plus no more contention
+with the chipset devices. In BIOS also check `PCIEX16_1 Bandwidth` is not set to
+[X8 Mode]/[PCIe RAID Mode].
