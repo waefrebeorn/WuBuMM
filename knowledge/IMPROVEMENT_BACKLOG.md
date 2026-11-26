@@ -161,3 +161,16 @@ Harness: `build/h3vk2_pi_tiled.exe <ckpt.safetensors> 1`, one Euler step,
   in the dequant/GEMM shader, or drive the baked-INT8 checkpoint with GPU dequant
   (`H3_NO_GPU_DEQUANT` unset; note convrot checkpoints force host dequant +
   unrotate today, so they still pay the full 1.5 GB).
+
+### 2-step run (same binary, C: NVMe) — 4m25.4s total
+- reads are NOT the barrier once the page cache is warm: step1 22.8 s, step2 12.8 s
+  (median 236-442 ms/block) for a 37.5 GB checkpoint in 64 GB RAM.
+- wall: 1 step 1m42.4s, 2 steps 4m25.4s -> the second step costs ~163 s, i.e. the
+  per-step cost is NOT flat: every step re-reads and re-uploads all 50 blocks.
+- stage attribution in the 2-step run is UNRELIABLE (`compute` jumped from
+  0.29 s/block to ~0.73 s/block without the queue draining at the boundary):
+  always pass `H3_SYNC_STAGES=1` before quoting per-stage numbers.
+- next lever: stop re-reading 38.5 GB per step. 38.5 GB fits in this rig's 64 GB
+  RAM, so a host-resident weight cache (the repo already has `wubu_pinned_pool` /
+  `wubu_weight_stream`) serves every step after the first from RAM; failing that,
+  the baked-INT8 checkpoint halves the bytes to re-read.
