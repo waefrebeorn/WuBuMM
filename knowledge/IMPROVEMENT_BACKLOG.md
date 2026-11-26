@@ -210,3 +210,25 @@ Ranked next levers (measured cost each would remove):
   mod 4.3 s, outproj 1.4 s — a uniform multiplier, not one hot kernel), or the
   weight-buffer first-touch page faults. Test by pinning clocks and by pre-touching
   the buffers with a dummy 1-byte dispatch per buffer before the step timer starts.
+
+### CORRECTION (same day): the ~43.8 s cost is PER STEP, not one-time per process
+Block-level compute from the 2-step run (`build/two_step.log`):
+
+| block | compute |
+|---|---|
+| step1 blk1 | **43.800 s** |
+| step1 blk2-50 median | 290 ms |
+| **step2 blk1 (block 51)** | **43.855 s** |
+| step2 blk2-50 median | 295 ms |
+
+So every step pays ~43.8 s on its first block, and the two values agree to 55 ms.
+That kills the "one-time process init" framing in the earlier notes (and is why the
+pipeline cache made no difference — it is not compilation). A fixed per-step cost
+that repeats to 0.1 % is much more likely a *wait* than variable work: suspect a
+fence/semaphore wait, a descriptor/command-pool reset that scales with the set count
+from the previous step, or interop synchronization — NOT clock ramp (that would be
+once per process, and the GPU stays busy between blocks).
+
+Next test (not yet run): `H3_STAGE_TIMING=1` on a 2-step run and compare block 1 vs
+block 51 stage splits (attn/ffn/mod/outproj). Same split => a uniform wait;
+one dominant stage => a specific barrier. Instrument before changing anything else.
