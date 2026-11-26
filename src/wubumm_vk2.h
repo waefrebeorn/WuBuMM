@@ -43,6 +43,9 @@ void wubumm_vk_reset_pool(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_reset_pool_no_wait(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_wait_uploads(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx);
+/* Allocate the staging buffer up-front so it never has to grow (and destroy a
+ * buffer that a recording command buffer already references) mid-batch. */
+void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need);
 void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);

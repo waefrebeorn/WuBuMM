@@ -247,47 +247,69 @@ static VkQueue upload_queue = VK_NULL_HANDLE;
 static VkCommandPool upload_pool = VK_NULL_HANDLE;
 static int upload_count = 0;
 
+/* Allocate (or grow) the upload staging buffer. MUST NOT be called while a
+ * command buffer is recording against upload_stg_buf: growing destroys the
+ * old VkBuffer and leaves recorded vkCmdCopyBuffer calls pointing at a freed
+ * handle, which silently corrupts uploaded weights. Callers reserve up-front
+ * (wubumm_vk_upload_reserve) before recording. */
+static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
+    if (upload_stg_buf && upload_stg_size >= need) return 0;
+    if (upload_stg_buf) {
+        vkUnmapMemory(upload_dev, upload_stg_mem);
+        vkDestroyBuffer(upload_dev, upload_stg_buf, NULL);
+        vkFreeMemory(upload_dev, upload_stg_mem, NULL);
+        upload_stg_buf = VK_NULL_HANDLE; upload_stg_mem = VK_NULL_HANDLE;
+        upload_stg_ptr = NULL; upload_stg_size = 0;
+    }
+    upload_stg_size = need;
+    VkBufferCreateInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = upload_stg_size;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateBuffer(ctx->device, &bi, NULL, &upload_stg_buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(ctx->device, upload_stg_buf, &mr);
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = mr.size;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+    ai.memoryTypeIndex = (uint32_t)-1;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((mr.memoryTypeBits & (1u<<i)) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            ai.memoryTypeIndex = i; break;
+        }
+    }
+    if (ai.memoryTypeIndex == (uint32_t)-1) return -1;
+    if (vkAllocateMemory(ctx->device, &ai, NULL, &upload_stg_mem) != VK_SUCCESS) return -1;
+    vkBindBufferMemory(ctx->device, upload_stg_buf, upload_stg_mem, 0);
+    vkMapMemory(ctx->device, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
+    upload_dev = ctx->device; upload_queue = ctx->queue; upload_pool = ctx->cmd_pool;
+    return 0;
+}
+
+void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
+    if (!ctx || need == 0) return;
+    if (upload_stg_alloc(ctx, need) != 0)
+        fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", need >> 20);
+}
+
 void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
     upload_stg_used = 0;
     upload_count = 0;
     if (!upload_cmd) {
-        /* Allocate persistent staging buffer (80MB) and command buffer */
-        upload_stg_size = 80*1024*1024;
-        VkBufferCreateInfo bi = {0};
-        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bi.size = upload_stg_size;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        vkCreateBuffer(ctx->device, &bi, NULL, &upload_stg_buf);
-        VkMemoryRequirements mr;
-        vkGetBufferMemoryRequirements(ctx->device, upload_stg_buf, &mr);
-        VkMemoryAllocateInfo ai = {0};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.allocationSize = mr.size;
-        VkPhysicalDeviceMemoryProperties mp;
-        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-            if ((mr.memoryTypeBits & (1u<<i)) &&
-                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-                ai.memoryTypeIndex = i; break;
-            }
-        }
-        vkAllocateMemory(ctx->device, &ai, NULL, &upload_stg_mem);
-        vkBindBufferMemory(ctx->device, upload_stg_buf, upload_stg_mem, 0);
-        vkMapMemory(ctx->device, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
-        
+        /* persistent staging + one reusable command buffer */
+        if (upload_stg_alloc(ctx, (size_t)80 << 20) != 0)
+            fprintf(stderr, "VK-UPLOAD: staging alloc failed\n");
         VkCommandBufferAllocateInfo cai = {0};
         cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cai.commandPool = ctx->cmd_pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         vkAllocateCommandBuffers(ctx->device, &cai, &upload_cmd);
-        
-        upload_dev = ctx->device;
-        upload_queue = ctx->queue;
-        upload_pool = ctx->cmd_pool;
     }
-    /* Begin command buffer */
     VkCommandBufferBeginInfo bbi = {0};
     bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -297,36 +319,22 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
 void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
     if (!ctx || !buf || !data || !upload_cmd) return;
     if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
-    /* Grow staging buffer if needed */
+    /* Capacity is reserved up-front (wubumm_vk_upload_reserve). Never grow
+     * mid-batch: destroying upload_stg_buf while upload_cmd holds recorded
+     * vkCmdCopyBuffer calls leaves them pointing at a freed handle, which
+     * silently corrupts every weight uploaded earlier in the batch. */
     if (upload_stg_used + size > upload_stg_size) {
-        size_t new_sz = (upload_stg_used + size) * 2;
-        /* Unmap, destroy, reallocate */
-        vkUnmapMemory(upload_dev, upload_stg_mem);
-        vkDestroyBuffer(upload_dev, upload_stg_buf, NULL);
-        vkFreeMemory(upload_dev, upload_stg_mem, NULL);
-        upload_stg_size = new_sz;
-        VkBufferCreateInfo bi = {0};
-        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bi.size = upload_stg_size;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        vkCreateBuffer(upload_dev, &bi, NULL, &upload_stg_buf);
-        VkMemoryRequirements mr;
-        vkGetBufferMemoryRequirements(upload_dev, upload_stg_buf, &mr);
-        VkMemoryAllocateInfo ai = {0};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.allocationSize = mr.size;
-        VkPhysicalDeviceMemoryProperties mp;
-        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-            if ((mr.memoryTypeBits & (1u<<i)) &&
-                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-                (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-                ai.memoryTypeIndex = i; break;
-            }
+        if (upload_count > 0) {
+            fprintf(stderr,
+                    "VK-UPLOAD: BATCH OVERFLOW (%zu + %zu > %zu) with %d copies "
+                    "already recorded - refusing to grow mid-batch\n",
+                    upload_stg_used, size, upload_stg_size, upload_count);
+            return;
         }
-        vkAllocateMemory(upload_dev, &ai, NULL, &upload_stg_mem);
-        vkBindBufferMemory(upload_dev, upload_stg_buf, upload_stg_mem, 0);
-        vkMapMemory(upload_dev, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
+        if (upload_stg_alloc(ctx, upload_stg_used + size + (32u << 20)) != 0) {
+            fprintf(stderr, "VK-UPLOAD: staging grow FAILED\n");
+            return;
+        }
     }
     /* Copy data into staging buffer */
     memcpy((uint8_t*)upload_stg_ptr + upload_stg_used, data, size);

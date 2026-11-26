@@ -37,6 +37,36 @@ static double h3_now_s(void) {
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
+/* --- chunked upload batching ----------------------------------------------
+ * 2026-11-26: the FP32 weight path did 10 x (vkQueueSubmit + waitIdle) per
+ * block and stages ~1.5 GB per block on the f16 checkpoint. Fence round-trips,
+ * not PCIe bandwidth, were eating the block. Batch up to UB_CAP bytes per
+ * submit, flushing automatically so staging never has to hold a whole block.
+ */
+#define UB_CAP (768u << 20)
+static size_t ub_used = 0;
+static int ub_open = 0, ub_count = 0;
+static void ub_begin(wubumm_vk_ctx_t *vk) {
+    /* reserve first: growing inside a recording batch would free the staging
+     * VkBuffer that earlier vkCmdCopyBuffer calls already reference */
+    wubumm_vk_upload_reserve(vk, (size_t)UB_CAP);
+    wubumm_vk_upload_begin(vk);
+    ub_used = 0; ub_count = 0; ub_open = 1;
+}
+static void ub_add(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
+                   const void *d, size_t sz) {
+    if (!ub_open) ub_begin(vk);
+    if (ub_count && ub_used + sz > UB_CAP) {
+        wubumm_vk_upload_end(vk);
+        ub_begin(vk);
+    }
+    wubumm_vk_upload_add(vk, b, d, sz);
+    ub_used += sz; ub_count++;
+}
+static void ub_end(wubumm_vk_ctx_t *vk) {
+    if (ub_open && ub_count) wubumm_vk_upload_end(vk);
+    ub_open = 0; ub_count = 0; ub_used = 0;
+}
 #include "wubumm_h3_text.h"
 #include "cuda_h3_attn.h"
 #define SHADER_DEQUANT_I8 48
@@ -1475,58 +1505,67 @@ int main(int argc, char **argv) {
             fprintf(stderr, "LOADSPLIT block %d read=%.1fms\n", bl+1, (t_read_done-t_load0)*1000.0);
             /* Upload block weights: INT8 + GPU dequant, or legacy FP32 */
             if (gpu_dequant && bw.qkv_i8) {
-                wubumm_vk_buf_upload(vk, i8_qkv, bw.qkv_i8, (size_t)3*IH*H);
-                wubumm_vk_buf_upload(vk, sc_qkv, bw.qkv_scale, (size_t)3*IH*sizeof(float));
+                /* 2026-11-26: ONE submit for the whole block's weights.
+                 * The old path did 8 x (vkQueueSubmit + vkQueueWaitIdle) per
+                 * block, serializing 385 MB of copies against every dequant
+                 * dispatch. The copies are independent transfer ops, so batch
+                 * them into one command buffer and dispatch afterwards. */
+                float qkw[2*HDIM];
+                memcpy(qkw, bw.norm_q, HDIM*sizeof(float));
+                memcpy(qkw+HDIM, bw.norm_k, HDIM*sizeof(float));
+                wubumm_vk_upload_begin(vk);
+                wubumm_vk_upload_add(vk, i8_qkv, bw.qkv_i8, (size_t)3*IH*H);
+                wubumm_vk_upload_add(vk, sc_qkv, bw.qkv_scale, (size_t)3*IH*sizeof(float));
+                wubumm_vk_upload_add(vk, i8_out, bw.out_i8, (size_t)IH*H);
+                wubumm_vk_upload_add(vk, sc_out, bw.out_scale, (size_t)H*sizeof(float));
+                wubumm_vk_upload_add(vk, i8_fc1, bw.fc1_i8, (size_t)2*FD*H);
+                wubumm_vk_upload_add(vk, sc_fc1, bw.fc1_scale, (size_t)2*FD*sizeof(float));
+                wubumm_vk_upload_add(vk, i8_fc2, bw.fc2_i8, (size_t)FD*H);
+                wubumm_vk_upload_add(vk, sc_fc2, bw.fc2_scale, (size_t)H*sizeof(float));
+                wubumm_vk_upload_add(vk, gpu_qkw, qkw, sizeof(qkw));
+                wubumm_vk_upload_add(vk, norm1_w, bw.norm1, H*sizeof(float));
+                wubumm_vk_upload_add(vk, norm2_w, bw.norm2, H*sizeof(float));
+                wubumm_vk_upload_end(vk);
+                /* dequantize what we just landed, then compute */
                 for (int qi = 0; qi < 3; qi++) {
                     uint32_t dp[] = {(uint32_t)(qi*IH*H), 0, (uint32_t)(IH*H), (uint32_t)H};
                     wubumm_vk_buf_t *db[] = {i8_qkv, sc_qkv, qi==0?bq:(qi==1?bk:bv)};
                     wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db, 3, dp, 4,
                                        ((uint32_t)(IH*H)+255)/256, 1, 1);
                 }
-                wubumm_vk_buf_upload(vk, i8_out, bw.out_i8, (size_t)IH*H);
-                wubumm_vk_buf_upload(vk, sc_out, bw.out_scale, (size_t)H*sizeof(float));
                 { uint32_t dp[]={0,0,(uint32_t)(IH*H),(uint32_t)IH};
                   wubumm_vk_buf_t *db[]={i8_out,sc_out,bo};
                   wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(IH*H)+255)/256,1,1); }
-                wubumm_vk_buf_upload(vk, i8_fc1, bw.fc1_i8, (size_t)2*FD*H);
-                wubumm_vk_buf_upload(vk, sc_fc1, bw.fc1_scale, (size_t)2*FD*sizeof(float));
                 { uint32_t dp[]={0,0,(uint32_t)(2*FD*H),(uint32_t)H};
                   wubumm_vk_buf_t *db[]={i8_fc1,sc_fc1,bfg};
                   wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(2*FD*H)+255)/256,1,1); }
                 { uint32_t dp[]={(uint32_t)(FD*H),0,(uint32_t)(FD*H),(uint32_t)H};
                   wubumm_vk_buf_t *db[]={i8_fc1,sc_fc1,bf1};
                   wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
-                wubumm_vk_buf_upload(vk, i8_fc2, bw.fc2_i8, (size_t)FD*H);
-                wubumm_vk_buf_upload(vk, sc_fc2, bw.fc2_scale, (size_t)H*sizeof(float));
                 { uint32_t dp[]={0,0,(uint32_t)(FD*H),(uint32_t)FD};
                   wubumm_vk_buf_t *db[]={i8_fc2,sc_fc2,bf2};
                   wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
-                { float qkw[2*HDIM];
-                  memcpy(qkw, bw.norm_q, HDIM*sizeof(float));
-                  memcpy(qkw+HDIM, bw.norm_k, HDIM*sizeof(float));
-                  wubumm_vk_buf_upload(vk, gpu_qkw, qkw, sizeof(qkw)); }
-                wubumm_vk_buf_upload(vk, norm1_w, bw.norm1, H*sizeof(float));
-                wubumm_vk_buf_upload(vk, norm2_w, bw.norm2, H*sizeof(float));
-            } else {
+                            } else {
+ub_begin(vk);
 /* QKV: upload raw FP32 — bw.qkv is [3*IH, H] float */
             {   size_t qkv_bytes = (size_t)IH * H * sizeof(float);
                 fprintf(stderr, "    Uploading QKV: %zu bytes...\n", qkv_bytes);
                 fprintf(stderr, "    About to call wubumm_vk_buf_upload...\n");
-                wubumm_vk_buf_upload(vk, bq, bw.qkv, qkv_bytes);
+                ub_add(vk, bq, bw.qkv, qkv_bytes);
                 fprintf(stderr, "    QKV upload done\n");
-                wubumm_vk_buf_upload(vk, bk, bw.qkv + (size_t)IH * H, qkv_bytes);
+                ub_add(vk, bk, bw.qkv + (size_t)IH * H, qkv_bytes);
                 fprintf(stderr, "    K upload done\n");
-                wubumm_vk_buf_upload(vk, bv, bw.qkv + 2 * (size_t)IH * H, qkv_bytes);
+                ub_add(vk, bv, bw.qkv + 2 * (size_t)IH * H, qkv_bytes);
                 fprintf(stderr, "    V upload done\n");
                 /* Upload norm1/norm2 weights */
                 {
                     float qkw[2 * HDIM];
                     memcpy(qkw, bw.norm_q, HDIM * sizeof(float));
                     memcpy(qkw + HDIM, bw.norm_k, HDIM * sizeof(float));
-                    wubumm_vk_buf_upload(vk, gpu_qkw, qkw, sizeof(qkw));
+                    ub_add(vk, gpu_qkw, qkw, sizeof(qkw));
                 }
-                wubumm_vk_buf_upload(vk, norm1_w, bw.norm1, H * sizeof(float));
-                wubumm_vk_buf_upload(vk, norm2_w, bw.norm2, H * sizeof(float));
+                ub_add(vk, norm1_w, bw.norm1, H * sizeof(float));
+                ub_add(vk, norm2_w, bw.norm2, H * sizeof(float));
                 /* Debug: check norm weights */
                 if (bl == 0 || bl == 1) {
                     float nmin=1e30f, nmax=-1e30f;
@@ -1539,16 +1578,17 @@ int main(int argc, char **argv) {
             }
             /* Output projection: [H, IH] FP32 */
             {   size_t out_bytes = (size_t)H * IH * sizeof(float);
-                wubumm_vk_buf_upload(vk, bo, bw.out, out_bytes);
+                ub_add(vk, bo, bw.out, out_bytes);
             }
             /* FFN fc1: [2*FD, H] FP32 */
             {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
-                wubumm_vk_buf_upload(vk, bfg, bw.fc1, fc1_bytes);
-                wubumm_vk_buf_upload(vk, bf1, bw.fc1 + (size_t)FD * H, fc1_bytes);
+                ub_add(vk, bfg, bw.fc1, fc1_bytes);
+                ub_add(vk, bf1, bw.fc1 + (size_t)FD * H, fc1_bytes);
             }
             /* FFN fc2: [H, FD] FP32 */
             {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
-                wubumm_vk_buf_upload(vk, bf2, bw.fc2, fc2_bytes);
+                ub_add(vk, bf2, bw.fc2, fc2_bytes);
+            ub_end(vk);
             }
 
             }
