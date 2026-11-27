@@ -65,10 +65,22 @@ int main(int argc, char **argv) {
     printf("device: %s\n", wubumm_vk_device_name(ctx));
 
     char err[256] = {0};
+    /* Profile the dispatch phases before optimising anything: if 'wait' dominates the time is
+     * GPU work, and if desc/rec/sub dominate it is per-dispatch API overhead that batching
+     * would remove. */
+    wubumm_vk_dp_reset();
+    const int dp0 = wubumm_vk_dispatch_count();
     t0 = now_sec();
     int rc = tae_gpu_decode(ctx, t, latent, h, w, gpu, err, sizeof(err));
     double gpu_s = now_sec() - t0;
+    const int dpn = wubumm_vk_dispatch_count() - dp0;
     if (rc != 0) { printf("FAIL: GPU decode: %s\n", err[0] ? err : "(no message)"); return 1; }
+
+    printf("\n== dispatch breakdown (%d dispatches) ==\n", dpn);
+    printf("  descriptor %.1f ms   record %.1f ms   submit %.1f ms\n",
+           wubumm_vk_dp_desc(), wubumm_vk_dp_rec(), wubumm_vk_dp_sub());
+    printf("  wait(GPU)  %.1f ms   cleanup %.1f ms\n",
+           wubumm_vk_dp_wait(), wubumm_vk_dp_clean());
 
     /* agreement ------------------------------------------------------------- */
     double maxabs = 0.0, dot = 0.0, na = 0.0, nb = 0.0, se = 0.0;

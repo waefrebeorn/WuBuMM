@@ -1588,7 +1588,13 @@ void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx) {
 }
 
 void wubumm_vk_upload_batch_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
-    if (!ctx || !buf || !data || !upload_batch_cmd) return;
+    if (!ctx || !buf || !data) return;
+    if (!upload_batch_cmd) {
+        /* This used to return silently, which turned "called add() before begin()" into an
+         * all-zero result with no diagnostic anywhere. Say it out loud. */
+        fprintf(stderr, "UPLOAD BATCH: add() called with no batch open - upload DROPPED\n");
+        return;
+    }
     if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
     /* Copy data into staging buffer at current offset */
     if (upload_batch_staging_used + size > upload_batch_staging_size) {
