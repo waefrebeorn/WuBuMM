@@ -1,0 +1,154 @@
+# H3 Acceleration — verified state, refutations, and ordered plan
+
+Last updated: 2026-11-27 (session with ledger entries L63–L95).
+Purpose: everything measured this session in one place, **including what was disproved**, so it
+can be rechecked without re-deriving it. Every number below came from a command in this document.
+If a number has no command, treat it as unverified.
+
+---
+
+## 1. The one-sentence summary
+
+A 2-step MiniMax-H3 run was **62.4 s**; the engine's own block timing only ever explained
+**29.8 s** of it. The missing ~32 s was measured this session — it is **one CPU transformer**
+(the prompt/token refiner), 88–90% of setup. Fixing that plus caching took setup from **24.0 s to
+2.7 s** (cache hit) or **8.5 s** (fresh prompt), so a run is projected at **~42–45 s**.
+
+---
+
+## 2. Verified wins (with numbers and how to reproduce)
+
+### 2.1 The CPU token refiner was the hidden 32 s
+
+`H3_SETUP_ONLY=1` stops after setup and prints the phase table. It is **CPU/disk-bound**, so it
+costs ~2 s of device time instead of 62 — that is what made this measurable during a stream
+(encoder 43%→36%, VRAM flat at 2.9 GB).
+
+```bash
+H3_TIMING=1 H3_SETUP_ONLY=1 ./build/h3vk2_pi_tiled.exe \
+  "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors" 2 build/out.bin
+```
+
+| phase | time | share |
+|---|---|---|
+| weights mapped (st_open) | 0.00 s | 0.0% |
+| vulkan device ready | 0.47 s | 2.0% |
+| **text conditioning done** | **20.69–22.61 s** | **88.5–89.2%** |
+| rest of setup (weights, adaln, buffers, uploads) | 2.04 s | 8.8% |
+
+### 2.2 `linear_t` was DRAM-bound; blocking beats SIMD
+
+The plain loop re-streams the whole weight matrix **once per token** — for ffn-up
+(N=14336, K=5376, M=76) that is **23 GB per call** at ~13 GB/s.
+
+```bash
+build_bench_linear.bat && ./build/bench_linear_t.exe     # CPU only, 12 threads
+```
+
+| variant | speedup vs naive |
+|---|---|
+| AVX2 8-wide only | **1.23–1.66×** |
+| MB=4 (block tokens) | 3.63–6.11× |
+| **MB=8** | **5.23–9.46×** |
+| MB=16 | 3.75–8.49× (unpredictable; worst case worse than MB=8) |
+
+In the engine (`H3_TEXT_PROFILE=1`), the matmul itself improved **6.48×** (20.292 → 3.128 s).
+`H3_TEXT_FAST=1`, **still opt-in** — gate in §4.
+
+### 2.3 Refiner cache
+
+`H3_TEXT_CACHE=1` wraps the refiner. Miss computes+stores; hit loads and skips.
+
+| | text conditioning | setup total |
+|---|---|---|
+| miss | 21.28 s | 24.04 s |
+| **hit** | **0.01 s** | **2.71 s** |
+
+`sha256` of `build/c_text_refined.bin` identical between miss and hit. Key = magic+version+tokens+
+hidden+source size+mtime+**FNV-1a content hash**. The hash exists because mtime has 1-second
+granularity: same-second, same-size prompt rewrites would otherwise be a **stale hit** (wrong
+prompt, no numerical symptom). Any mismatch falls through to the real refiner, so a bad cache can
+only cost time.
+
+### 2.4 TAE decode (CPU and Vulkan)
+
+CPU `conv_apply` rewritten (pad once, accumulate over contiguous x): 73.4 → **35.9 s** at 512².
+Vulkan ladder for 64→64 3×3 @128²: plain 318 GFLOPS → tiled4 594 → tiled8 852 → **tiled8w 973**.
+Whole-chain GPU vs CPU oracle: **cosine 1.000000000**; on a real 448×256 frame byte-domain
+**0.999999997**, max 1 LSB, 29/344064 bytes differ.
+
+---
+
+## 3. Refutations — do not re-attempt without new evidence
+
+Each of these was a plausible, textbook-correct optimisation that **lost** on measurement.
+
+1. **Output-channel blocking on the CPU TAE conv.** 35.9 → 42.9 s with in-loop guards, 40.4 s
+   branch-free. Bound by destination read-modify-write, not input reads. Comment in the source
+   says do not re-add. (L73)
+2. **x-coarsening / dispatch fusion on the GPU conv chain.** Predicted then measured as a
+   regression; the chain is dispatch-bound at small latents. (L82 retraction)
+3. **`tiled8w` as the universal kernel.** Wins per-kernel (973 GFLOPS) but loses end-to-end at
+   8²/16² latents — gated to `h>=32 && w>=32`.
+4. **AVX2 alone on the refiner matmul.** 1.23–1.66× — the loop is DRAM-bound. (L91)
+5. **SIMD bf16→f32 widening as a speedup.** 2.389 → 2.037 s, inside noise. The cost is memory
+   traffic and page faults (850 MB mmap read + 1.7 GB fresh malloc), not the shift. Kept only
+   because it is exhaustively proven, **not** as a win. (L95)
+6. **Cost model built without reading the dispatch map.** I claimed "DiT ≈ 500 ms/block × 100 ≈
+   50 s of GEMM". Only the FFN is on coopmat; qkv/out_proj still use shader 33; the measured block
+   is ~298 ms. (L89)
+
+**Meta-lesson:** four of these six were caught by asking *what is the binding constraint*
+(bytes/call, barriers, fence count) instead of *what is the textbook optimisation*.
+
+---
+
+## 4. Open gates — what is NOT yet proven
+
+| item | gate needed | cost |
+|---|---|---|
+| `H3_TEXT_FAST=1` (blocked8) | full 100-block latent, cos ≥ 0.999 vs `=0` | ~20 s GPU ×2 |
+| refiner cache | **passed** (byte-identical) | — |
+| bf16-fused matmul | not built; gate would be **bit-identical** to blocked8 | — |
+| im2col implicit GEMM conv | algebra proven on CPU (`tools/im2col_check.py`), no shader | build + verify |
+
+Current evidence for blocked8: conditioning cosine **0.999999940**; 4-of-100-block end-to-end
+cosine **1.000000000000** (rel 3.99e-05). Strong, but **not** the full-depth gate — so it stays
+opt-in and must be described that way.
+
+```bash
+# the outstanding gate, when the GPU is quiet
+for mode in 0 1; do
+  H3_TIMING=1 H3_NO_DEBUG=1 H3_TEXT_FAST=$mode ./build/h3vk2_pi_tiled.exe \
+    "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors" 2 build/gate_full_$mode.bin
+done
+# then cosine(gate_full_0.bin, gate_full_1.bin) must be >= 0.999
+```
+
+---
+
+## 5. Ordered next steps
+
+1. **Run the full-depth gate above** (~40 s GPU total). If cos ≥ 0.999, make `H3_TEXT_FAST`
+   default and delete one env var from the workflow.
+2. **Fuse bf16 into the matmul** (§3.8): read bf16 weights directly, halving weight traffic in the
+   blocked loop and removing the 1.7 GB f32 buffer. Gate is bit-identical to blocked8.
+3. **Then** the 29.8 s of block compute: ffn 12.3 s, attention 7.2 s, adaLN 6.5 s. Attention still
+   has ~40 ms/block of interop + qknorm that is not isolated — that needs a timing probe, not a
+   kernel.
+4. **im2col only if decode latency matters** — it does not move generation time.
+
+---
+
+## 6. Reproduction index
+
+```bash
+./tools/run_tests.sh            # 4 CPU suites, exit 0
+./tools/run_tests.sh --gpu      # + conv, TAE ops, whole-chain oracle
+build_bench_linear.bat && ./build/bench_linear_t.exe
+H3_TIMING=1 H3_SETUP_ONLY=1 H3_TEXT_PROFILE=1 H3_TEXT_FAST=1 <engine> <model> 2 <out>
+```
+
+Ledger: read `docs/LEDGER.md` directly (`tools/record_ledger.py` only appends — it has no
+`--list`; the format is `**Lnn** | value | command | date | commit | note`). Entries **L63–L95**
+cover this session; the last verified id is **L95**.
