@@ -42,7 +42,9 @@ int64_t wst_n_tensors(const wst_ctx_t *ctx);
 const wst_tensor_t *wst_tensor_by_index(const wst_ctx_t *ctx, int64_t idx);
 const wst_tensor_t *wst_find_tensor(const wst_ctx_t *ctx, const char *name);
 
-/* Read a tensor as F32 into out (n_elements floats). Dequantizes F16/BF16/F8. */
+/* Read a tensor as F32 into out (n_elements floats). Dequantizes F16/BF16/F8.
+ * Returns 1 on success, 0 on failure - note the odd polarity: a non-zero return means the
+ * read worked. Callers should test `if (!wst_read_tensor_f32(...))`. */
 int wst_read_tensor_f32(const wst_ctx_t *ctx, const wst_tensor_t *t, float *out);
 
 /* Direct pointer to the raw tensor bytes (zero-copy, mmap'd). */
