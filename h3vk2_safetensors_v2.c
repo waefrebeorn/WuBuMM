@@ -674,6 +674,16 @@ static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_
                        *norm1_w, *norm2_w, *i8_qkv, *sc_qkv, *i8_out, *sc_out,
                        *i8_fc1, *sc_fc1, *i8_fc2, *sc_fc2, *fg16, *f1_16, *f2_16;
 
+/* Offsets of each weight matrix inside scratch_f16, PUBLISHED from prepare_block_weights so the
+ * block loop can build f16 buffer views for the cooperative-matrix path.
+ *
+ * These must be COPIES, not the live cursors: those are per-call locals that reset to 0 for every
+ * block, which is exactly what keeps every block's weights at the same stable offsets. Promoting
+ * sc_elem itself to file scope made it accumulate across blocks and sent block 1's weights past
+ * block 0's - a silent wrong-weights run, not a crash. */
+uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
+int g_f16_weights_ready = 0;
+
 /* Weight preparation for one block: INT8+GPU-dequant branch, or the F16/F32 branch plus
  * the widening passes. Extracted verbatim from the block loop so the same code path can
  * run on the prefetch thread (R2X stage/replay) instead of only inline under compute. */
@@ -735,6 +745,8 @@ uint32_t sc_elem = 0;
         ub_add_off(vk, scratch_f16, (size_t)qkv_src * sizeof(uint16_t),
                    bw->qkv_f16, (size_t)3 * IH * H * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)3 * IH * H);
+        g_qkv_src = qkv_src;          /* publish for the cooperative-matrix view */
+        g_f16_weights_ready = 1;
     } else {
         ub_add(vk, bq, bw->qkv, qkv_bytes);
     }
@@ -1153,7 +1165,14 @@ int main(int argc, char **argv) {
 
     int total_tokens = NUM_PATCHES + video_start;
     size_t x_bytes = (size_t)total_tokens * H * sizeof(float);
-    size_t qkv_bytes = (size_t)total_tokens * IH * sizeof(float);
+    /* Size the qkv buffers at the 64-row padding the cooperative-matrix path requires (M % 64 == 0,
+     * so 860 -> 896) even though the shader-33 path only writes total_tokens rows. The extra rows
+     * are never read downstream: the attention kernels are called with total_tokens and stride IH.
+     * This has to be done HERE because the buffers are created below, while pad_rows appears 200
+     * lines later. Every consumer of qkv_bytes either sizes a buffer (bigger is fine) or
+     * downloads/uploads the whole buffer, so a padded allocation is consistent. */
+    const int pad_rows_qkv = ((total_tokens + 63) / 64) * 64;
+    size_t qkv_bytes = (size_t)pad_rows_qkv * IH * sizeof(float);
     int wq_bytes = IH * H, wf_bytes = FD * H;
 
     float *adaln_table = malloc(1025 * TE * sizeof(float));
@@ -2194,7 +2213,44 @@ int main(int argc, char **argv) {
             double p_mod = h3_now_s();
             double t_qkv0 = h3_now_s();
             /* 2. QKV projections */
-            if (use_batch) {
+            /* Cooperative-matrix f16 path (H3_QKV_CMAT=1). QKV is 78 ms/block at 2.96 TFLOPS on the
+             * f32 tiled shader; the same coopmat kernel measures 5.57-6.11 TFLOPS on the FFN shapes,
+             * which bracket this one, so 34.5 GMAC/GEMM projects to ~12.5 ms instead of 26.
+             *
+             * Weights come straight out of scratch_f16 (where the raw f16 upload already lives) via
+             * buffer offsets, so this skips the f32 widen entirely. Activations go through x16.
+             * Outputs stay f32. Only the INPUTS are f16: measured 2.4e-4 relative, cos 0.99999988.
+             *
+             * The padded rows (860..pad_rows-1) read stale x16 contents and write stale outputs;
+             * nothing downstream reads past total_tokens, and the buffers are sized at pad_rows. */
+            int qkv_cmat_done = 0;
+            {
+                static int qkv_cmat = -1;
+                if (qkv_cmat < 0) {
+                    const char *e = getenv("H3_QKV_CMAT");
+                    qkv_cmat = (e && e[0] && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
+                }
+                if (qkv_cmat && scratch_f16 && x16 && g_f16_weights_ready && pad_rows >= 64) {
+                    const size_t slice = (size_t)IH * H;
+                    wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
+                    wubumm_vk_buf_t wq = *scratch_f16, wk = *scratch_f16, wv = *scratch_f16;
+                    wq.offset += (uint32_t)((size_t)g_qkv_src * sizeof(uint16_t));
+                    wk.offset += (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t));
+                    wv.offset += (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t));
+                    const int r1 = wubumm_vk_gemm_coopmat_v6(vk, gpu_q, x16, &wq,
+                                                             (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
+                    const int r2 = wubumm_vk_gemm_coopmat_v6(vk, gpu_k, x16, &wk,
+                                                             (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
+                    const int r3 = wubumm_vk_gemm_coopmat_v6(vk, gpu_v, x16, &wv,
+                                                             (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
+                    if (r1 == 0 && r2 == 0 && r3 == 0) qkv_cmat_done = 1;
+                    else fprintf(stderr, "QKV-CMAT: coopmat failed (%d/%d/%d) - falling back\n",
+                                 r1, r2, r3);
+                }
+            }
+            if (qkv_cmat_done) {
+                /* already computed above */
+            } else if (use_batch) {
                 uint32_t pq[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
                 wubumm_vk_batch_t *bt = wubumm_vk_batch_begin(vk);
                 wubumm_vk_buf_t *bqb[] = {gpu_x, bq, gpu_q};
@@ -2261,7 +2317,10 @@ int main(int argc, char **argv) {
                 fclose(f);
                 free(dbg);
             }
-            if (!use_batch) {
+            /* K and V live outside the Q branch above, so the coopmat path must suppress them here
+             * too - otherwise QKV is computed twice (once by coopmat, once by shader 33) and the
+             * run gets slower, not faster. That is exactly what the first CMAT measurement showed. */
+            if (!qkv_cmat_done && !use_batch) {
                 { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
                   wubumm_vk_buf_t *bufs[] = {gpu_x, bk, gpu_k};
                   wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (IH + 63) / 64, (total_tokens + 63) / 64, 1); }
