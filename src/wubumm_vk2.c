@@ -24,6 +24,7 @@ static int g_conv2d_tae_id = -1;
 static int g_conv2d_tae_tiled_id = -1;
 static int g_conv2d_tae_tiled8_id = -1;
 static int g_conv2d_tae_tiled8w_id = -1;
+static int g_conv2d_tae_tiled8x4_id = -1;
 static int g_tae_ops_id = -1;
 static double up_now_ms(void) {
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
@@ -37,6 +38,7 @@ static double up_now_ms(void) {
 #include "vulkan/conv2d_tae_tiled_shader.h"
 #include "vulkan/conv2d_tae_tiled8_shader.h"
 #include "vulkan/conv2d_tae_tiled8w_shader.h"
+#include "vulkan/conv2d_tae_tiled8x4_shader.h"
 #include "vulkan/tae_ops_shader.h"
 #include "vulkan/rmsnorm_shader.h"
 #include "vulkan/softmax_shader.h"
@@ -1100,6 +1102,32 @@ int wubumm_vk_conv2d_tae_tiled8w(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
     return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8w_id, bufs, 4, p, 6, gx, gy, gz);
 }
 
+/* tiled8w with x-coarsening by 4: each thread computes four adjacent output pixels, so one
+ * weight vector serves 32 FMAs instead of 8. 64 threads per workgroup instead of 256. */
+int wubumm_vk_conv2d_tae_tiled8x4(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                                  wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                                  uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                                  uint32_t has_bias) {
+    if (!ctx || !out || !in || !wgt || !bias) return -1;
+    if (g_conv2d_tae_tiled8x4_id < 0) {
+        fprintf(stderr, "VK: conv2d_tae_tiled8x4 shader was never registered\n");
+        return -1;
+    }
+    if (ci == 0 || co == 0 || k != 3 || h == 0 || w == 0) return -1;
+    if ((ci % 8u) != 0u || (co % 8u) != 0u) return -2;
+
+    uint32_t p[6];
+    p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+
+    wubumm_vk_buf_t *bufs[4];
+    bufs[0] = in; bufs[1] = wgt; bufs[2] = bias; bufs[3] = out;
+
+    const uint32_t gx = (w + 15u) / 16u;
+    const uint32_t gy = (h + 15u) / 16u;
+    const uint32_t gz = co / 8u;
+    return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8x4_id, bufs, 4, p, 6, gx, gy, gz);
+}
+
 /* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
  * GEMM: glslang 16.4 has no coopMatFill, so the shader initialises its accumulator
  * by loading C from memory (L21). */
@@ -1139,7 +1167,18 @@ int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf
             if (!strcmp(e, "tiled8w")) forced = 1;
             else if (!strcmp(e, "tiled8")) forced = 2;
             else if (!strcmp(e, "plain")) forced = 3;
+            else if (!strcmp(e, "tiled8x4")) forced = 4;
         }
+    }
+    const int oktile = (k == 3u) && (ci % 8u) == 0u && (co % 8u) == 0u;
+    if (forced == 4 && oktile && g_conv2d_tae_tiled8x4_id >= 0) {
+        wubumm_vk_buf_t *bufs4[4];
+        bufs4[0] = in; bufs4[1] = wgt; bufs4[2] = bias; bufs4[3] = out;
+        uint32_t pp[6];
+        pp[0] = ci; pp[1] = co; pp[2] = k; pp[3] = h; pp[4] = w; pp[5] = has_bias ? 1u : 0u;
+        const uint32_t fx = (w + 15u) / 16u, fy = (h + 15u) / 16u, fz = co / 8u;
+        if (b) { wubumm_vk_batch_add(b, g_conv2d_tae_tiled8x4_id, bufs4, 4, pp, 6, fx, fy, fz); return 0; }
+        return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8x4_id, bufs4, 4, pp, 6, fx, fy, fz);
     }
     const int wide_enough = (forced == 1) || (forced == 0 && (h >= 32u) && (w >= 32u));
     if (k == 3u && (ci % 8u) == 0u && (co % 8u) == 0u && wide_enough &&
@@ -2347,6 +2386,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                              (size_t)sizeof(conv2d_tae_tiled8_shader), 4, 6);
     g_conv2d_tae_tiled8w_id = register_shader(ctx, conv2d_tae_tiled8w_shader,
                                               (size_t)sizeof(conv2d_tae_tiled8w_shader), 4, 6);
+    g_conv2d_tae_tiled8x4_id = register_shader(ctx, conv2d_tae_tiled8x4_shader,
+                                               (size_t)sizeof(conv2d_tae_tiled8x4_shader), 4, 6);
     g_tae_ops_id = register_shader(ctx, tae_ops_shader,
                                    (size_t)sizeof(tae_ops_shader), 3, 5);
 

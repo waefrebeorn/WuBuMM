@@ -1,0 +1,128 @@
+#version 450
+// conv2d_tae_tiled8x4.comp — tiled8w plus thread coarsening along x by 4.
+//
+// After tiled8w, the inner loop is 1 shared activation load + 2 shared vec4 weight loads + 8
+// FMAs, i.e. 3 load issues per 8 FMAs. That is still load-heavy on an SM that issues 64 FMA but
+// only a handful of loads per cycle, and it is the same reasoning that turned tiled8 into
+// tiled8w for a measured 1.43x.
+//
+// Here each thread owns FOUR consecutive output pixels in x, so one weight read is reused across
+// 4 spatial positions and 8 channels = 32 FMAs, while the four activation values come from one
+// contiguous run of shared memory:
+//     4 activation loads + 8 weight loads per 32 FMAs  =  12 loads / 32 FMA  (0.375 -> 0.375)
+// The win is not the count but the reuse: a single shared transaction serves 16 bytes of
+// adjacent activations, and the weight vector is loaded once instead of four times.
+//
+// Workgroup stays a 16x16 pixel tile but uses 64 threads (4 in x, 16 in y) instead of 256, so
+// the shared tile sizes are unchanged and no extra memory is needed.
+//
+// Numerics unchanged: bias, then i ascending, then ky, then kx, float throughout.
+
+layout(local_size_x = 4, local_size_y = 16, local_size_z = 1) in;
+layout(constant_id = 0) const uint XCOARSE = 4;
+
+layout(set = 0, binding = 0) readonly buffer Inbuf  { float inx[];  };
+layout(set = 0, binding = 1) readonly buffer Wbuf   { float wgt[];  };
+layout(set = 0, binding = 2) readonly buffer Bbuf   { float bia[];  };
+layout(set = 0, binding = 3) writeonly buffer Outbuf{ float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint ci;
+    uint co;
+    uint k;
+    uint h;
+    uint w;
+    uint has_bias;
+} pc;
+
+shared float stile[8][18][18];
+shared float swgt[8 * 9 * 8];
+
+void main() {
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 gid = ivec2(gl_WorkGroupID.xy);
+    const uint plane = pc.h * pc.w;
+
+    const int base_x = gid.x * 16;
+    const int base_y = gid.y * 16;
+    const uint ob = gl_WorkGroupID.z * 8u;
+
+    // this thread owns x = base_x + 4*lid.x + {0,1,2,3}, y = base_y + lid.y
+    const int tx0 = 4 * lid.x;
+    const int oy = base_y + lid.y;
+    const uint tid = uint(lid.y) * 4u + uint(lid.x);
+
+    vec4 acc[4][2];
+    for (int j = 0; j < 4; j++) {
+        if (pc.has_bias != 0u) {
+            acc[j][0] = vec4(bia[ob + 0u], bia[ob + 1u], bia[ob + 2u], bia[ob + 3u]);
+            acc[j][1] = vec4(bia[ob + 4u], bia[ob + 5u], bia[ob + 6u], bia[ob + 7u]);
+        } else {
+            acc[j][0] = vec4(0.0);
+            acc[j][1] = vec4(0.0);
+        }
+    }
+
+    for (uint ib = 0u; ib < pc.ci; ib += 8u) {
+        // stage activations: 8 * 324 = 2592 over 64 threads
+        for (uint t = tid; t < 2592u; t += 64u) {
+            const uint c  = t / 324u;
+            const uint r  = t % 324u;
+            const int  sy = int(r / 18u);
+            const int  sx = int(r % 18u);
+            const int  gy = base_y + sy - 1;
+            const int  gx = base_x + sx - 1;
+            stile[c][sy][sx] = (gy >= 0 && gy < int(pc.h) && gx >= 0 && gx < int(pc.w))
+                             ? inx[(ib + c) * plane + uint(gy) * pc.w + uint(gx)]
+                             : 0.0;
+        }
+        // stage weights: 576 over 64 threads
+        for (uint t = tid; t < 576u; t += 64u) {
+            const uint c   = t / 72u;
+            const uint r   = t % 72u;
+            const uint tap = r / 8u;
+            const uint o   = r % 8u;
+            swgt[t] = wgt[((ib + c) * 9u + tap) * pc.co + ob + o];
+        }
+        barrier();
+
+        if (oy < int(pc.h)) {
+            for (uint c = 0u; c < 8u; ++c) {
+                for (uint ky = 0u; ky < 3u; ++ky) {
+                    for (uint kx = 0u; kx < 3u; ++kx) {
+                        const uint wbase = c * 72u + (ky * 3u + kx) * 8u;
+                        const vec4 w0 = vec4(swgt[wbase + 0u], swgt[wbase + 1u],
+                                             swgt[wbase + 2u], swgt[wbase + 3u]);
+                        const vec4 w1 = vec4(swgt[wbase + 4u], swgt[wbase + 5u],
+                                             swgt[wbase + 6u], swgt[wbase + 7u]);
+                        const int sy = lid.y + int(ky);
+                        const int sx = tx0 + int(kx);
+                        for (int j = 0; j < 4; j++) {
+                            const float v = stile[c][sy][sx + j];
+                            acc[j][0] += v * w0;
+                            acc[j][1] += v * w1;
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (oy < int(pc.h)) {
+        const uint row = uint(oy) * pc.w;
+        for (int j = 0; j < 4; j++) {
+            const int ox = base_x + tx0 + j;
+            if (ox >= int(pc.w)) break;
+            const uint o = row + uint(ox);
+            outx[(ob + 0u) * plane + o] = acc[j][0].x;
+            outx[(ob + 1u) * plane + o] = acc[j][0].y;
+            outx[(ob + 2u) * plane + o] = acc[j][0].z;
+            outx[(ob + 3u) * plane + o] = acc[j][0].w;
+            outx[(ob + 4u) * plane + o] = acc[j][1].x;
+            outx[(ob + 5u) * plane + o] = acc[j][1].y;
+            outx[(ob + 6u) * plane + o] = acc[j][1].z;
+            outx[(ob + 7u) * plane + o] = acc[j][1].w;
+        }
+    }
+}
