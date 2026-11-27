@@ -274,6 +274,18 @@ static int upload_count = 0;
  * fence wait) does a block cost? Sizes the batching prize. */
 static int vk_dispatch_count = 0;
 int wubumm_vk_dispatch_count(void) { return vk_dispatch_count; }
+
+/* Phase breakdown of one dispatch, in ms: descriptor alloc+write, record, submit
+ * (incl. fence create), fence wait (GPU), and teardown (fence destroy + free command
+ * buffer + free descriptor set). Teardown is the "allocate-and-free" pattern that the
+ * Vulkan command-buffer guidance calls the worst-performing recycling strategy. */
+static double dp_desc_ms, dp_rec_ms, dp_sub_ms, dp_wait_ms, dp_clean_ms;
+double wubumm_vk_dp_desc(void)  { return dp_desc_ms; }
+double wubumm_vk_dp_rec(void)   { return dp_rec_ms; }
+double wubumm_vk_dp_sub(void)   { return dp_sub_ms; }
+double wubumm_vk_dp_wait(void)  { return dp_wait_ms; }
+double wubumm_vk_dp_clean(void) { return dp_clean_ms; }
+void wubumm_vk_dp_reset(void)   { dp_desc_ms = dp_rec_ms = dp_sub_ms = dp_wait_ms = dp_clean_ms = 0.0; }
 void wubumm_vk_dispatch_count_reset(void) { vk_dispatch_count = 0; }
 
 /* ── pipelined upload (H3_UPLOAD_PIPE=1) ──────────────────────────────────────────
@@ -1767,6 +1779,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        const uint32_t *push_constants, uint32_t push_count,
                        uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_dispatch_count++;
+    double dp_t0 = up_now_ms();
     if (!ctx || shader_id < 0 || shader_id >= ctx->num_shaders) {
         fprintf(stderr, "VK-DISPATCH: invalid ctx or shader_id %d/%d\n", shader_id, ctx?ctx->num_shaders:-1);
         return -1;
@@ -1811,8 +1824,10 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         wr[i].pBufferInfo = &bi[i];
     }
     vkUpdateDescriptorSets(ctx->device, num_bufs, wr, 0, NULL);
+    dp_desc_ms += up_now_ms() - dp_t0;
 
     /* Dispatch */
+    double dp_t1 = up_now_ms();
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = ctx->cmd_pool;
@@ -1838,6 +1853,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     }
     vkCmdDispatch(cmd, gx, gy, gz);
     vkEndCommandBuffer(cmd);
+    double dp_t2 = up_now_ms(); dp_rec_ms += dp_t2 - dp_t1;
 
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1855,6 +1871,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         return -1;
     }
     VkResult submitResult = vkQueueSubmit(ctx->queue, 1, &si, fence);
+    double dp_t3 = up_now_ms(); dp_sub_ms += dp_t3 - dp_t2;
     if (submitResult != VK_SUCCESS) {
         fprintf(stderr, "VK: queue submit failed %d\n", (int)submitResult);
         vkDestroyFence(ctx->device, fence, NULL);
@@ -1864,6 +1881,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     }
     /* Wait up to 120 seconds for GPU to finish */
     VkResult waitResult = vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL); /* 300s per dispatch */
+    double dp_t4 = up_now_ms(); dp_wait_ms += dp_t4 - dp_t3;
     if (waitResult == VK_ERROR_DEVICE_LOST) {
         fprintf(stderr, "VK: DEVICE LOST! GPU crashed.\n");
         vkDestroyFence(ctx->device, fence, NULL);
@@ -1882,6 +1900,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
     vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+    dp_clean_ms += up_now_ms() - dp_t4;
 
     return 0;
 }

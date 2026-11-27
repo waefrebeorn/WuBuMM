@@ -2412,6 +2412,10 @@ ub_begin(vk);
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
                         (t_compute_done - t_compute0) * 1000.0,
                         wubumm_vk_dispatch_count());
+                fprintf(stderr, "      DPBLOCK %d desc=%.2f rec=%.2f sub=%.2f wait=%.2f clean=%.2f ms\n",
+                        bl + 1, wubumm_vk_dp_desc(), wubumm_vk_dp_rec(), wubumm_vk_dp_sub(),
+                        wubumm_vk_dp_wait(), wubumm_vk_dp_clean());
+                wubumm_vk_dp_reset();
                 if (getenv("H3_STAGE_TIMING")) {
                     fprintf(stderr, "    PREQKV adaln=%.2fms copy=%.2fms norm=%.2fms mod=%.2fms\n",
                             (p_ada-t_compute0)*1000.0, (p_copy-p_ada)*1000.0,

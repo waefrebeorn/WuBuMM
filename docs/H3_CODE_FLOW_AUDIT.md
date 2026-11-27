@@ -152,3 +152,59 @@ earlier attempts could not reach from the transfer side.
 Micro-optimising the FFN again would be re-arranging furniture: it is 87 ms of genuine tensor
 core work. The 40 ms of elementwise launches and 53 ms of attention handoff are pure overhead,
 and no amount of kernel tuning touches them.
+
+## 6. MEASURED RETRACTION — host-side dispatch cost is negligible; the idle time is on the GPU
+
+I instrumented all five phases of every dispatch (descriptor alloc+write, record, submit incl.
+fence create, fence wait, teardown) and ran 50 blocks on the f16 path.
+
+```
+DPBLOCK 49   desc=0.06  rec=0.56  sub=0.92  wait=138.24  clean=0.47 ms
+DPBLOCK 25   desc=0.05  rec=0.50  sub=2.81  wait=142.20  clean=0.48 ms
+```
+
+**The entire CPU-side cost of the 24-dispatch structure is ~2.0 ms per block** — 0.3% of a
+206 ms compute section and 0.16% of the run. Recording, descriptor churn, submit and the
+allocate-and-free teardown are all noise at this dispatch granularity.
+
+So §4's F1 projection (−1.3 to −3 s/step from batching) is **wrong by more than an order of
+magnitude**, and §2's headline ("structurally unable to keep the GPU fed") does not survive
+contact with these numbers. The citations remain true of the engines they measured — 1144
+dispatches per token, 9K per run, one submit per layer — but this engine issues 24 dispatches
+whose average GPU duration is 5.8 ms.
+
+**What the numbers actually say.** Compute section 206 ms, of which only 138 ms is inside a
+dispatch wait. So:
+
+- 68 ms/block of the compute section is not in a dispatch at all — attention's interop is ~53 ms
+  of it, and that is genuine host work.
+- GPU utilisation of 47% is consistent with 138 ms busy out of a 312 ms block. The GPU is idle
+  ~170 ms per block, and ~106 ms of that is simply the upload, which is serialised against
+  compute by construction.
+
+But there is a second reading that the host timers cannot separate, and it matters:
+`NUM_PATCHES=784`, so qkv's 18 ms matches ~136 GFLOP at the measured f16 rate — genuine work —
+while **adaln costs 33.9 ms for 4.2M elements**, which is roughly 5 ms per small dispatch. At
+that size the kernel is sub-millisecond of arithmetic, so either the fence round-trip is
+serialising the GPU (≈2–3 ms per submit under WDDM, which would land inside `wait`, invisible to
+a host timer) or the per-dispatch full memory barrier is draining the pipeline.
+
+**Deciding that requires GPU timestamps, not host timers** — a `VkQueryPool` around each
+dispatch. That is the correct next measurement, and it is cheap.
+
+## 7. Revised ranking (measured, not argued)
+
+1. **Overlap the upload with compute.** Block = upload 106 + compute 206 = 312 ms today; they are
+   independent work on independent engines (copy engine vs SMs), so the block should be
+   `max(206, 106) = 206 ms` → **~−34%, 62.4 s → ~45 s**. Requires double-buffered weight buffers
+   (1.54 GB VRAM, we have 3.88 GB free), a second `VkQueue` (`qinfo.queueCount = 1` today, but
+   Turing exposes 16 per family) and an upload thread. No unknown physics; this is what P1b always
+   wanted and it no longer needs the compute path to be asynchronous.
+2. **Attention interop**, 53 ms/block ≈ 2.6 s/run of pure host handoff around a 14.4 ms kernel.
+3. **Per-dispatch GPU latency**, if GPU timestamps confirm it — worth ~60 ms/block.
+4. F1/F2 (batching, replay) are demoted: the host cost they remove is ~2 ms/block. They would only
+   pay off through #3, which is a different measurement.
+
+F3 (timeline semaphore) survives with a changed justification: it is the synchronisation
+primitive #1 needs to make the copy engine's completion visible to the compute queue without a
+host round-trip.

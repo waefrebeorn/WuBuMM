@@ -100,6 +100,16 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
                         uint32_t src_elem_off, uint32_t dst_elem_off);
 
 /* Generic dispatch */
+/* Dispatch accounting + per-dispatch phase timings (ms, cumulative since last reset). */
+int  wubumm_vk_dispatch_count(void);
+void wubumm_vk_dispatch_count_reset(void);
+double wubumm_vk_dp_desc(void);
+double wubumm_vk_dp_rec(void);
+double wubumm_vk_dp_sub(void);
+double wubumm_vk_dp_wait(void);
+double wubumm_vk_dp_clean(void);
+void wubumm_vk_dp_reset(void);
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
