@@ -288,14 +288,40 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
     ai.memoryTypeIndex = (uint32_t)-1;
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-        if ((mr.memoryTypeBits & (1u<<i)) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-            (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+    /* CPU staging memory-type selection. MEASURED 2026-11-26 on this rig:
+     *   type 3 (flags 0x6 = HOST_VISIBLE|HOST_COHERENT, not cached, system RAM)
+     *      -> 3.03 GB/s CPU staging
+     *   type 4 (flags 0xe = ...|HOST_CACHED)
+     *      -> 2.69 GB/s, i.e. WORSE. For a pure streaming memcpy the write-combined
+     *      path avoids read-for-ownership traffic, so "cached" is not automatically
+     *      faster. The staging cost is the SOURCE read (5.97 GB/s raw file), not the
+     *      destination.
+     * So: prefer non-device-local host memory (avoids the BAR/write-combined-to-VRAM
+     * trap wubuwizard measured at 193x), and do NOT demand HOST_CACHED.
+     * Pass 1: HOST_VISIBLE|HOST_COHERENT, not DEVICE_LOCAL. Pass 2: any host-visible. */
+    static const VkFlags want[2][2] = {
+        { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT },
+        { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0 },
+    };
+    for (int pass = 0; pass < 2 && ai.memoryTypeIndex == (uint32_t)-1; pass++) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            VkFlags f = mp.memoryTypes[i].propertyFlags;
+            if (!(mr.memoryTypeBits & (1u << i))) continue;
+            if ((f & want[pass][0]) != want[pass][0]) continue;
+            if (want[pass][1] && (f & want[pass][1])) continue;
             ai.memoryTypeIndex = i; break;
         }
     }
     if (ai.memoryTypeIndex == (uint32_t)-1) return -1;
+    {   const VkMemoryType *mt = &mp.memoryTypes[ai.memoryTypeIndex];
+        int dev_local = (mt->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        int wc = (mt->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0;
+        fprintf(stderr, "VK-UPLOAD-STG: memtype %u flags=0x%x %s %s size=%zu MB\n",
+                ai.memoryTypeIndex, (unsigned)mt->propertyFlags,
+                dev_local ? "DEVICE_LOCAL(BAR/write-combined -> SLOW for CPU)" : "system-RAM",
+                wc ? "not-host-cached" : "host-cached", upload_stg_size >> 20);
+    }
     if (vkAllocateMemory(ctx->device, &ai, NULL, &upload_stg_mem) != VK_SUCCESS) return -1;
     vkBindBufferMemory(ctx->device, upload_stg_buf, upload_stg_mem, 0);
     vkMapMemory(ctx->device, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
