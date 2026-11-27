@@ -94,6 +94,52 @@ int main(void) {
     }
     check(same, "matches an independent naive reference");
 
+    /* ---- latent frame transpose ------------------------------------------------------- */
+    printf("\n== token-major -> NCHW ==\n");
+    {
+        enum { TT = 3, HH = 4, WW = 5, CC = 2 };
+        const int seq = TT * HH * WW;
+        float tok[TT * HH * WW * CC];
+        float nchw[CC * HH * WW];
+
+        /* known answer: encode the indices into the value so a swap anywhere is visible */
+        for (int t = 0; t < TT; t++)
+            for (int h = 0; h < HH; h++)
+                for (int w = 0; w < WW; w++)
+                    for (int c = 0; c < CC; c++)
+                        tok[((t * HH + h) * WW + w) * CC + c] =
+                            (float)(c * 100000 + t * 10000 + h * 100 + w);
+
+        tae_latent_frame_to_nchw(tok, TT, HH, WW, CC, 1, nchw);
+
+        int idx_ok = 1;
+        for (int c = 0; c < CC && idx_ok; c++)
+            for (int h = 0; h < HH && idx_ok; h++)
+                for (int w = 0; w < WW && idx_ok; w++) {
+                    const float want = (float)(c * 100000 + 1 * 10000 + h * 100 + w);
+                    if (nchw[(c * HH + h) * WW + w] != want) idx_ok = 0;
+                }
+        check(idx_ok, "index-encoded latent puts every value at the right (c,h,w)");
+
+        /* frame 1 must contain frame 1 only: no bleed from neighbouring frames */
+        int no_bleed = 1;
+        for (int c = 0; c < CC && no_bleed; c++)
+            for (int i = 0; i < HH * WW && no_bleed; i++)
+                if ((int)(nchw[c * HH * WW + i] / 10000.0f) % 10 != 1) no_bleed = 0;
+        check(no_bleed, "no bleed from adjacent frames");
+
+        /* a transposed (h/w swapped) read must be detectable: HH != WW on purpose */
+        int hw_distinct = 1;
+        for (int c = 0; c < CC && hw_distinct; c++)
+            for (int h = 0; h < HH && hw_distinct; h++)
+                for (int w = 0; w < WW && hw_distinct; w++) {
+                    /* value that an h/w-swapped read would have produced */
+                    if (h != w && nchw[(c * HH + h) * WW + w] ==
+                        tok[((1 * HH + w) * WW + h) * CC + c]) hw_distinct = 0;
+                }
+        check(hw_distinct, "h/w transposition is distinguishable (H != W)");
+    }
+
     printf("\n%s (%d failure(s))\n", fails ? "RESULT: FAIL" : "RESULT: PASS", fails);
     return fails ? 1 : 0;
 }

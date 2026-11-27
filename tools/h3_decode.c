@@ -115,13 +115,8 @@ int main(int argc, char **argv) {
     double t_total = 0.0;
     if (max_frames < T) T = max_frames;
     for (int t = 0; t < T; t++) {
-        /* token-major -> NCHW for this frame */
-        for (int c = 0; c < C; c++)
-            for (int h = 0; h < H; h++)
-                for (int w = 0; w < W; w++) {
-                    const size_t tok = ((size_t)t * H + h) * W + w;
-                    nchw[((size_t)c * H + h) * W + w] = data[tok * C + c];
-                }
+        /* token-major -> NCHW, a tested unit (src/tae_render.c) */
+        tae_latent_frame_to_nchw(data, T, H, W, C, t, nchw);
 
         if (ramp_input) {
             /* known answer: convs and upsampling are linear/pointwise, so a ramp decodes to a

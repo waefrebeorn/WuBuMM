@@ -16,4 +16,16 @@
  */
 void tae_rgb_planar_to_interleaved(const float *rgb, size_t plane, unsigned char *out);
 
+/* Slice one frame out of the engine's TOKEN-MAJOR latent dump and lay it out as NCHW.
+ *
+ * The DiT writes data[((t*H + h)*W + w)*C + c]; the decoder wants [C][H][W]. A mistake here is
+ * invisible to every other gate in the pipeline: the CPU decoder and the GPU decoder both read
+ * the same NCHW buffer, so they agree with each other even when the transpose is wrong, and a
+ * random latent produces plausible noise either way. Hence its own test.
+ *
+ * tokens : seq * C floats, seq = T*H*W
+ * nchw   : C*H*W floats, out[c*H*W + h*W + w] = tokens[((t*H + h)*W + w)*C + c]
+ */
+void tae_latent_frame_to_nchw(const float *tokens, int T, int H, int W, int C, int t, float *nchw);
+
 #endif /* TAE_RENDER_H */

@@ -12,3 +12,13 @@ void tae_rgb_planar_to_interleaved(const float *rgb, size_t plane, unsigned char
         }
     }
 }
+
+void tae_latent_frame_to_nchw(const float *tokens, int T, int H, int W, int C, int t, float *nchw) {
+    if (!tokens || !nchw || t < 0 || t >= T || H <= 0 || W <= 0 || C <= 0) return;
+    for (int c = 0; c < C; c++)
+        for (int h = 0; h < H; h++)
+            for (int w = 0; w < W; w++) {
+                const size_t tok = ((size_t)t * H + h) * W + w;
+                nchw[((size_t)c * H + h) * W + w] = tokens[tok * C + c];
+            }
+}
