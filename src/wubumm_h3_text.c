@@ -7,6 +7,8 @@
 #include "wubumm_h3_text.h"
 
 #include <math.h>
+#include <immintrin.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +27,57 @@ static float *load_bf16(wubumm_st_t *st, const char *name, int64_t n) {
 /* out[M,N] = x[M,K] @ w[N,K]^T
  * NOTE: inner indices are declared INSIDE the parallel loop so they are private
  * (OpenMP only privatizes the loop index; function-level locals stay shared). */
+/* MB tokens share each weight load.
+ *
+ * The plain loop below re-streams the entire weight matrix once per token: for the ffn-up shape
+ * (N=14336, K=5376, M=76) that is 23 GB of reads per call at ~13 GB/s. That is why adding AVX2
+ * alone bought only 1.2-1.3x - the loop is DRAM-bound, not FLOP-bound. Benchmarked on this
+ * machine (tools/bench_linear_t.c, the refiner's exact shapes):
+ *     naive 2.7-3.0 GFLOPS | AVX2 only 1.2-1.3x | MB=4 3.6-4.9x | MB=8 6.7-7.4x | MB=16 mixed
+ * so MB=8 is the default fast path.
+ *
+ * This DOES reorder the summation (8-wide FMA lanes plus a horizontal add), so results differ at
+ * ~1e-6 relative rather than being bit-identical. That makes it a precision change: it is opt-in
+ * (H3_TEXT_FAST=1) until the conditioning cosine gate is run against the naive path. */
+static int linear_fast_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = (getenv("H3_TEXT_FAST") != NULL) ? 1 : 0;
+    return cached;
+}
+
+static void linear_blocked8(float *out, const float *x, const float *w, int M, int N, int K) {
+    int m0;
+    #pragma omp parallel for schedule(static)
+    for (m0 = 0; m0 < M; m0 += 8) {
+        const int mb = (M - m0 < 8) ? (M - m0) : 8;
+        __m256 acc[8];
+        for (int n = 0; n < N; n++) {
+            const float *wn = w + (size_t)n * K;
+            for (int j = 0; j < mb; j++) acc[j] = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 wv = _mm256_loadu_ps(wn + k);
+                for (int j = 0; j < mb; j++) {
+                    const __m256 xv = _mm256_loadu_ps(x + (size_t)(m0 + j) * K + k);
+                    acc[j] = _mm256_fmadd_ps(xv, wv, acc[j]);
+                }
+            }
+            for (int j = 0; j < mb; j++) {
+                __m128 lo = _mm256_castps256_ps128(acc[j]);
+                __m128 hi = _mm256_extractf128_ps(acc[j], 1);
+                lo = _mm_add_ps(lo, hi);
+                lo = _mm_hadd_ps(lo, lo);
+                lo = _mm_hadd_ps(lo, lo);
+                float sum = _mm_cvtss_f32(lo);
+                for (int kk = k; kk < K; kk++) sum += x[(size_t)(m0 + j) * K + kk] * wn[kk];
+                out[(size_t)(m0 + j) * N + n] = sum;
+            }
+        }
+    }
+}
+
 static void linear_t(float *out, const float *x, const float *w, int M, int N, int K) {
+    if (linear_fast_enabled()) { linear_blocked8(out, x, w, M, N, K); return; }
     int m;
     #pragma omp parallel for schedule(static)
     for (m = 0; m < M; m++) {
