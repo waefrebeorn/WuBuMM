@@ -50,6 +50,14 @@ void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
 /* Upload into a specific byte offset of `buf` (several regions of one buffer). */
 void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
                               size_t dst_off, const void *data, size_t size);
+/* Tensor cores via VK_KHR_cooperative_matrix (see tools/probe_coopmat.c). */
+int  wubumm_vk_has_coopmat(void);
+int  wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes);
+int  wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
+                          wubumm_vk_buf_t *src_f32, uint32_t n);
+int  wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                            wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                            uint32_t M, uint32_t N, uint32_t K, int zero_c);
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx);

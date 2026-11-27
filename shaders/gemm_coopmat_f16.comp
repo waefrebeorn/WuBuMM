@@ -1,0 +1,58 @@
+#version 450
+// gemm_coopmat_f16.comp — C[M,N] = A[M,K] @ W[N,K]^T on Turing tensor cores.
+//
+// A and W are float16, accumulator is float32 (the 16x16x16 f16/f16/f32/f32 config that
+// tools/probe_coopmat.c reports for this device). One subgroup per 16x16 output tile.
+//
+// H3 GEMM shapes are all multiples of 16 (M=944, N=28672, K=5376), so this version does no
+// edge masking. If a shape ever is not a multiple of 16, pad the buffers instead of adding
+// branches inside the K loop.
+//
+// REQUIRED: the caller must ZERO the C buffer before dispatch. glslang 16.4 has no
+// coopMatFill, so the accumulator is initialised by loading C from memory (L21).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf { float16_t w[]; };
+layout(set = 0, binding = 2) buffer Cbuf { float c[]; };
+
+layout(push_constant) uniform PC {
+    uint M;   // rows of A / C
+    uint N;   // rows of W / cols of C
+    uint K;   // reduction depth
+    uint pad;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.y * 16u;   // row tile (over M)
+    uint j = gl_WorkGroupID.x * 16u;   // col tile (over N)
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C;
+
+    // Accumulator starts from whatever the caller left (zeroed on purpose).
+    coopMatLoad(C, c, i * pc.N + j, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        // A is row-major [M, K]: element (m,k) at m*K + k, leading dim K.
+        coopMatLoad(A, a, i * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        // W is row-major [N, K] == column-major [K, N] with leading dim K, so a
+        // ColumnMajor load gives B[k][n] = W[(j+n)*K + (k0+k)] without a transpose.
+        coopMatLoad(B, w, j * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatMulAdd(A, B, C);
+    }
+
+    coopMatStore(C, c, i * pc.N + j, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+
+    // TEMP PROBE: prove the SSBO reads themselves work in this shader.
+    if (i == 0u && j == 0u) {
+        c[4] = float(a[0]);
+        c[5] = float(w[0]);
+    }
+}

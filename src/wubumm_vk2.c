@@ -13,6 +13,8 @@
 /* Upload split instrumentation (H3_UPLOAD_SPLIT=1): how much of an upload is
  * the CPU staging memcpy vs the actual GPU transfer+wait. */
 static double up_cpu_ms = 0.0, up_gpu_ms = 0.0;
+/* Tensor-core availability, resolved once at device creation (VK_KHR_cooperative_matrix). */
+static int s_has_coopmat = 0;
 static double up_now_ms(void) {
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
@@ -40,6 +42,8 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_simple_shader.h"
 #include "vulkan/dequant_i8_shader.h"
 #include "vulkan/swiglu_shader.h"
+#include "vulkan/f32_to_f16_shader.h"
+#include "vulkan/gemm_coopmat_f16_shader.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -398,6 +402,79 @@ void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
 }
 
 static int s_f16_to_f32_id = -1;
+static int s_f32_to_f16_id = -1;   /* tensor-core operand cast */
+static int s_gemm_cm_id = -1;      /* cooperative-matrix GEMM */
+
+int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
+
+/* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
+ * GEMM: glslang 16.4 has no coopMatFill, so the shader initialises its accumulator
+ * by loading C from memory (L21). */
+int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes) {
+    if (!ctx || !buf || bytes == 0) return -1;
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = ctx->cmd_pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    if (vkAllocateCommandBuffers(ctx->device, &ai, &cmd) != VK_SUCCESS) return -1;
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    vkCmdFillBuffer(cmd, buf->buffer, buf->offset, bytes, 0);
+    VkMemoryBarrier bar = {0};
+    bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &bar, 0, NULL, 0, NULL);
+    vkEndCommandBuffer(cmd);
+    VkFence fence;
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) {
+        vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+        return -1;
+    }
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 60000000000ULL);
+    vkDestroyFence(ctx->device, fence, NULL);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return 0;
+}
+
+/* Narrow a float buffer to float16 for the tensor-core A operand. H3 GEMM inputs are
+ * RMSNorm-bounded (max |x| = 18.83 measured), so no power-of-two scaling is needed. */
+int wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
+                         wubumm_vk_buf_t *src_f32, uint32_t n) {
+    if (!ctx || !dst_f16 || !src_f32 || s_f32_to_f16_id < 0 || n == 0) return -1;
+    uint32_t p[4] = { n, 0, 0, 0 };
+    wubumm_vk_buf_t *bufs[2] = { src_f32, dst_f16 };
+    return wubumm_vk_dispatch(ctx, s_f32_to_f16_id, bufs, 2, p, 4, (n + 255u) / 256u, 1, 1);
+}
+
+/* C[M,N] = A[M,K] @ W[N,K]^T on tensor cores. A and W must already be F16 and C F32;
+ * C is zeroed here because the shader accumulates into whatever is in memory.
+ * M, N and K must be multiples of 16 (the 16x16x16 config). */
+int wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                           wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                           uint32_t M, uint32_t N, uint32_t K, int zero_c) {
+    if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_cm_id < 0) return -1;
+    if ((M % 16) || (N % 16) || (K % 16)) {
+        fprintf(stderr, "VK-COOPMAT: shape %ux%ux%u is not a multiple of 16\n", M, N, K);
+        return -1;
+    }
+    if (zero_c && wubumm_vk_buf_zero(ctx, c_f32, (size_t)M * N * sizeof(float)) != 0) return -1;
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[3] = { a_f16, w_f16, c_f32 };
+    return wubumm_vk_dispatch(ctx, s_gemm_cm_id, bufs, 3, p, 4, N / 16u, M / 16u, 1);
+}
 
 /* Widen src_f16 (packed halves) into dst_f32 at element offset dst_elem_off.
  * Returns 0 on success. The caller must have the F16 data already resident on the
@@ -1008,19 +1085,55 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     qinfo.queueFamilyIndex = ctx->queue_family;
     qinfo.queueCount = 1;
     qinfo.pQueuePriorities = &qprio;
-    const char *dev_exts[] = {
-        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
-        VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
-    };
+    const char *dev_exts[6];
+    uint32_t n_dev_exts = 0;
+    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
+    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME;
+    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+    dev_exts[n_dev_exts++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+
+    /* Tensor cores via VK_KHR_cooperative_matrix (see tools/probe_coopmat.c, L20).
+     * Only enabled when the device both advertises the extension AND reports the
+     * feature as supported -- enabling it blind makes vkCreateDevice fail. */
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_feat = {0};
+    cm_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx->physical, NULL, &n, NULL);
+        VkExtensionProperties *e = (VkExtensionProperties *)calloc(n ? n : 1, sizeof(*e));
+        if (e && n) vkEnumerateDeviceExtensionProperties(ctx->physical, NULL, &n, e);
+        int have_ext = 0;
+        for (uint32_t i = 0; e && i < n; i++)
+            if (strcmp(e[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) have_ext = 1;
+        free(e);
+        if (have_ext) {
+            VkPhysicalDeviceFeatures2 f2 = {0};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &cm_feat;
+            vkGetPhysicalDeviceFeatures2(ctx->physical, &f2);
+            if (cm_feat.cooperativeMatrix) {
+                dev_exts[n_dev_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+                s_has_coopmat = 1;
+                fprintf(stderr, "VK: cooperative matrix enabled (tensor cores)\n");
+            } else {
+                fprintf(stderr, "VK: cooperative matrix EXT present but feature unsupported\n");
+            }
+        } else {
+            fprintf(stderr, "VK: cooperative matrix not available, GEMM stays scalar\n");
+        }
+    }
+
     VkDeviceCreateInfo dev_info = {0};
     dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dev_info.queueCreateInfoCount = 1;
     dev_info.pQueueCreateInfos = &qinfo;
-    dev_info.enabledExtensionCount = (uint32_t)(sizeof(dev_exts)/sizeof(dev_exts[0]));
+    dev_info.enabledExtensionCount = n_dev_exts;
     dev_info.ppEnabledExtensionNames = dev_exts;
+    if (s_has_coopmat) {
+        cm_feat.cooperativeMatrix = VK_TRUE;
+        dev_info.pNext = &cm_feat;
+    }
     if (vkCreateDevice(ctx->physical, &dev_info, NULL, &ctx->device) != VK_SUCCESS) {
         fprintf(stderr, "VK: failed to create device\n"); goto fail;
     }
@@ -1234,6 +1347,16 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * bytes crossing the link. */
     s_f16_to_f32_id = register_shader(ctx, f16_to_f32_shader,
                                       f16_to_f32_shader_size, 2, 4);
+    /* Tensor-core GEMM (Vulkan cooperative matrix, L20/L21). Registered only when the
+     * device enabled VK_KHR_cooperative_matrix, so a non-CoOpMat machine keeps working. */
+    if (s_has_coopmat) {
+        s_f32_to_f16_id = register_shader(ctx, f32_to_f16_shader,
+                                          f32_to_f16_shader_size, 2, 4);
+        s_gemm_cm_id = register_shader(ctx, gemm_coopmat_f16_shader,
+                                       gemm_coopmat_f16_shader_size, 3, 4);
+        fprintf(stderr, "VK: tensor-core GEMM shaders registered (f32_to_f16=%d, gemm=%d)\n",
+                s_f32_to_f16_id, s_gemm_cm_id);
+    }
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;

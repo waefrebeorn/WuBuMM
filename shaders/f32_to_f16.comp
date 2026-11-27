@@ -1,0 +1,23 @@
+#version 450
+// f32_to_f16.comp — widen/narrow a float buffer for the tensor-core GEMM operand.
+// H3 activations are RMSNorm-bounded (max |x| = 18.83 measured), so a straight cast is
+// safe: no power-of-two scaling is needed (unlike a general BF16 case).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float s[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { float16_t d[]; };
+
+layout(push_constant) uniform PC {
+    uint n;      // element count
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) d[i] = float16_t(s[i]);
+}
