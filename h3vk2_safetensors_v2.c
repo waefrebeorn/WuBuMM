@@ -2408,9 +2408,10 @@ ub_begin(vk);
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_compute_done = h3_now_s();
             if (getenv("H3_TIMING")) {
-                fprintf(stderr, "    TIMING block %d load+upload=%.2fms compute=%.2fms\n",
+                fprintf(stderr, "    TIMING block %d load+upload=%.2fms compute=%.2fms dispatches=%d\n",
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
-                        (t_compute_done - t_compute0) * 1000.0);
+                        (t_compute_done - t_compute0) * 1000.0,
+                        wubumm_vk_dispatch_count());
                 if (getenv("H3_STAGE_TIMING")) {
                     fprintf(stderr, "    PREQKV adaln=%.2fms copy=%.2fms norm=%.2fms mod=%.2fms\n",
                             (p_ada-t_compute0)*1000.0, (p_copy-p_ada)*1000.0,

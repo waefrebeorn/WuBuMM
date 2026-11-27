@@ -270,6 +270,12 @@ static VkQueue upload_queue = VK_NULL_HANDLE;
 static VkCommandPool upload_pool = VK_NULL_HANDLE;
 static int upload_count = 0;
 
+/* Instrumentation: how many compute dispatches (each currently one submit + one
+ * fence wait) does a block cost? Sizes the batching prize. */
+static int vk_dispatch_count = 0;
+int wubumm_vk_dispatch_count(void) { return vk_dispatch_count; }
+void wubumm_vk_dispatch_count_reset(void) { vk_dispatch_count = 0; }
+
 /* ── pipelined upload (H3_UPLOAD_PIPE=1) ──────────────────────────────────────────
  * A block's batch currently does every host memcpy (77 ms) and only THEN submits one
  * copy and waits (64 ms): 141 ms serialized per block. With two staging regions we
@@ -1760,6 +1766,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
                        uint32_t gx, uint32_t gy, uint32_t gz) {
+    vk_dispatch_count++;
     if (!ctx || shader_id < 0 || shader_id >= ctx->num_shaders) {
         fprintf(stderr, "VK-DISPATCH: invalid ctx or shader_id %d/%d\n", shader_id, ctx?ctx->num_shaders:-1);
         return -1;
