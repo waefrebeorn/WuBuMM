@@ -189,6 +189,106 @@ extern "C" int cuda_h3_attn_device(const void *Q, const void *K, const void *V,
 }
 
 
+/* Coalesced qknorm+rope.
+ *
+ * The original kernel gives each thread one (token,head) and loops d = 0..D-1. Consecutive
+ * threads then own consecutive HEADS, so a 32-lane load touches 32 addresses strided by
+ * D*4 = 512 bytes: fully uncoalesced. Measured 2.90 GB/s against ~450 GB/s of VRAM
+ * bandwidth - 150x off, and it cost 37.3 ms per block, more than the attention kernel.
+ *
+ * This version maps one block to one (token,head) and one thread to one DIM, so a warp
+ * reads 128 contiguous bytes. The RMS sum becomes a two-level warp reduction instead of a
+ * serial 128-element loop, which is the only numerical change: the summation ORDER differs,
+ * so results are not bit-identical to the old kernel and must be gated at cos >= 0.999.
+ */
+__global__ void h3_qknorm_rope_fast(float *__restrict__ Q, float *__restrict__ K,
+                                    const float *__restrict__ nq, const float *__restrict__ nk,
+                                    const float *__restrict__ cs, int H, int D, int rot) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    if (d >= D) return;
+    float *q = Q + ((size_t)t * H + h) * D;
+    float *k = K + ((size_t)t * H + h) * D;
+
+    const float qv = q[d], kv = k[d];
+    float sq = qv * qv, sk = kv * kv;
+    const int lane = d & 31, warp = d >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sq += __shfl_down_sync(0xffffffffu, sq, o);
+        sk += __shfl_down_sync(0xffffffffu, sk, o);
+    }
+    __shared__ float rq[32], rk[32];
+    if (lane == 0) { rq[warp] = sq; rk[warp] = sk; }
+    __syncthreads();
+    const int nwarp = (D + 31) / 32;
+    sq = (d < nwarp) ? rq[d] : 0.f;
+    sk = (d < nwarp) ? rk[d] : 0.f;
+    if (warp == 0) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sq += __shfl_down_sync(0xffffffffu, sq, o);
+            sk += __shfl_down_sync(0xffffffffu, sk, o);
+        }
+        if (lane == 0) { rq[0] = sq; rk[0] = sk; }
+    }
+    __syncthreads();
+    const float nqf = 1.0f / sqrtf(rq[0] / D + 1e-5f);
+    const float nkf = 1.0f / sqrtf(rk[0] / D + 1e-5f);
+
+    q[d] = qv * nqf * nq[d];
+    k[d] = kv * nkf * nk[d];
+    __syncthreads();                 /* rope reads q[d+rot] written by another thread */
+
+    if (d < rot) {
+        const float c = cs[(size_t)t * 2 * rot + d];
+        const float sn = cs[(size_t)t * 2 * rot + rot + d];
+        const float q0 = q[d], q1 = q[d + rot], k0 = k[d], k1 = k[d + rot];
+        q[d] = q0 * c - q1 * sn; q[d + rot] = q1 * c + q0 * sn;
+        k[d] = k0 * c - k1 * sn; k[d + rot] = k1 * c + k0 * sn;
+    }
+}
+
+extern "C" int cuda_h3_qknorm_rope_fast(void *Q, void *K, const float *norm_q,
+                                        const float *norm_k, const float *cs,
+                                        int tokens, int heads, int dim, int rot_dim) {
+    if (!Q || !K || !norm_q || !norm_k || !cs) return -1;
+    if (rot_dim <= 0 || rot_dim * 2 > dim || dim > 1024) return -2;
+    /* Same caching as the original, plus the rope table is uploaded only when its contents
+       can have changed: it depends on (tokens, rot_dim) alone, never on the block or step. */
+    static float *dnq = NULL, *dnk = NULL, *dcs = NULL;
+    static size_t cap_nq = 0, cap_nk = 0, cap_cs = 0;
+    static const float *last_cs = NULL;
+    static int last_tokens = -1, last_rot = -1;
+    if (cap_nq < (size_t)dim) {
+        if (dnq) cudaFree(dnq);
+        if (cudaMalloc(&dnq, dim * sizeof(float)) != cudaSuccess) return -3;
+        cap_nq = (size_t)dim;
+    }
+    if (cap_nk < (size_t)dim) {
+        if (dnk) cudaFree(dnk);
+        if (cudaMalloc(&dnk, dim * sizeof(float)) != cudaSuccess) return -3;
+        cap_nk = (size_t)dim;
+    }
+    size_t need_cs = (size_t)tokens * 2 * rot_dim * sizeof(float);
+    if (cap_cs < need_cs) {
+        if (dcs) cudaFree(dcs);
+        if (cudaMalloc(&dcs, need_cs) != cudaSuccess) return -3;
+        cap_cs = need_cs;
+        last_cs = NULL;
+    }
+    CHECK_CU(cudaMemcpy(dnq, norm_q, dim * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CU(cudaMemcpy(dnk, norm_k, dim * sizeof(float), cudaMemcpyHostToDevice));
+    if (cs != last_cs || tokens != last_tokens || rot_dim != last_rot) {
+        CHECK_CU(cudaMemcpy(dcs, cs, need_cs, cudaMemcpyHostToDevice));
+        last_cs = cs; last_tokens = tokens; last_rot = rot_dim;
+    }
+    dim3 blk((unsigned)dim, 1, 1), grid((unsigned)heads, (unsigned)tokens, 1);
+    h3_qknorm_rope_fast<<<grid, blk>>>((float *)Q, (float *)K, dnq, dnk, dcs, heads, dim, rot_dim);
+    return 0;
+}
+
 __global__ void h3_qknorm_rope(float *Q, float *K, const float *nq,
                                const float *nk, const float *cs,
                                int H, int D, int rot) {

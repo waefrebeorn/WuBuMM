@@ -10,6 +10,9 @@ int cuda_h3_attn_f32(const float *Q, const float *K, const float *V,
 /* Import a Vulkan-exported Win32 NT handle; devptr maps the same VRAM. */
 int cuda_h3_import_win32(void *handle, size_t bytes, void **devptr);
 /* Fused QK norm + RoPE on device; norm_q/norm_k are [D], cs is [N][96]. */
+int cuda_h3_qknorm_rope_fast(void *Q, void *K, const float *norm_q,
+                                        const float *norm_k, const float *cs,
+                                        int tokens, int heads, int dim, int rot_dim);
 int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
                         const float *norm_k, const float *cs,
                         int tokens, int heads, int dim, int rot_dim);

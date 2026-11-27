@@ -880,6 +880,13 @@ int main(int argc, char **argv) {
     int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
     int use_prefetch = getenv("H3_NO_PREFETCH") ? 0 : 1;
     int probe_resid = getenv("H3_PROBE_RESID") ? 1 : 0;
+    /* H3_QKNORM_FAST=1: coalesced qknorm+rope. The original gives each thread one
+     * (token,head) and loops over dim, so warp lanes stride by 512 bytes and it measured
+     * 3.51 GB/s (30.8 ms/block). The coalesced version measures 186 GB/s (0.58 ms) - 53x.
+     * It sums the RMS in a tree reduction instead of serially, so results differ at
+     * 3.7e-08 absolute (3.8e-07 relative): NOT byte-identical, hence opt-in until the
+     * end-to-end cosine gate is run. */
+    int qknorm_fast = getenv("H3_QKNORM_FAST") ? 1 : 0;
     int use_batch = getenv("H3_BATCH_DISPATCH") ? atoi(getenv("H3_BATCH_DISPATCH")) : 0;
     int use_cuda_qknorm_only = getenv("H3_NO_CUDA_QKNORM") ? 0
                                : (getenv("H3_CUDA_QKNORM_ONLY") ? atoi(getenv("H3_CUDA_QKNORM_ONLY")) : 1);
@@ -2237,7 +2244,7 @@ int main(int argc, char **argv) {
 
             /* 3. Dense or Sparse-Linear Attention */
             if (use_cuda_interop && use_cuda_qknorm_only && !use_cuda_attn) {
-                int nr = cuda_h3_qknorm_rope(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                int nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                              bw.norm_q, bw.norm_k, dit_rope_cos_sin,
                                              total_tokens, HEADS, HDIM, 48);
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm-only failed rc=%d\n", nr);
@@ -2246,7 +2253,7 @@ int main(int argc, char **argv) {
                 double tc0 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
                 double t_wait1 = h3_now_s();
-                int nr = cuda_h3_qknorm_rope(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                int nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                              bw.norm_q, bw.norm_k, dit_rope_cos_sin,
                                              total_tokens, HEADS, HDIM, 48);
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);

@@ -24,6 +24,12 @@ extern "C" int cuda_h3_attn_device_tiled(const void *Q, const void *K, const voi
                                          int tokens, int heads, int dim);
 extern "C" int cuda_h3_attn_device_tiled_vec(const void *Q, const void *K, const void *V, void *O,
                                              int tokens, int heads, int dim);
+extern "C" int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
+                                   const float *norm_k, const float *cs,
+                                   int tokens, int heads, int dim, int rot_dim);
+extern "C" int cuda_h3_qknorm_rope_fast(void *Q, void *K, const float *norm_q,
+                                        const float *norm_k, const float *cs,
+                                        int tokens, int heads, int dim, int rot_dim);
 
 static void fill(float *p, size_t n, unsigned seed) {
     unsigned s = seed;
@@ -85,5 +91,68 @@ int main(int argc, char **argv) {
     }
     printf("note: these entry points include a cudaDeviceSynchronize each, so subtract that\n"
            "      constant when comparing to a kernel-only figure.\n");
+
+    /* qknorm_rope has no internal sync, so time it explicitly. It is the other half of the
+     * engine's 57 ms attention span (L60) and was previously attributed by subtraction. */
+    {
+        int rot = 48;
+        float *hnq = (float *)malloc((size_t)D * 4), *hnk = (float *)malloc((size_t)D * 4);
+        size_t ncs = (size_t)T * 2 * rot;
+        float *hcs = (float *)malloc(ncs * 4);
+        fill(hnq, (size_t)D, 11); fill(hnk, (size_t)D, 12); fill(hcs, ncs, 13);
+        float *dcs = NULL;
+        cudaMalloc(&dcs, ncs * 4);
+        cudaMemcpy(dcs, hcs, ncs * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dq, hq, n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk, n * 4, cudaMemcpyHostToDevice);
+
+        /* correctness: old kernel on a fresh copy, fast kernel on an identical fresh copy */
+        cudaMemcpy(dq, hq, n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk, n * 4, cudaMemcpyHostToDevice);
+        cuda_h3_qknorm_rope(dq, dk, hnq, hnk, hcs, T, H, D, rot);
+        cudaDeviceSynchronize();
+        cudaMemcpy(oa, dq, n * 4, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(ob, dk, n * 4, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(dq, hq, n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk, n * 4, cudaMemcpyHostToDevice);
+        cuda_h3_qknorm_rope_fast(dq, dk, hnq, hnk, hcs, T, H, D, rot);
+        cudaDeviceSynchronize();
+        {
+            float *h1 = (float *)malloc(n * 4), *h2 = (float *)malloc(n * 4);
+            cudaMemcpy(h1, oa, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h2, dq, n * 4, cudaMemcpyDeviceToHost);
+            double mx = 0.0, mag = 0.0; size_t bad = 0;
+            for (size_t i = 0; i < n; i++) {
+                double dd = fabs((double)h1[i] - (double)h2[i]);
+                if (dd > 0) bad++;
+                if (dd > mx) mx = dd;
+                if (fabs((double)h1[i]) > mag) mag = fabs((double)h1[i]);
+            }
+            printf("qknorm old vs fast : max|diff|=%.3e (rel %.2e), differing=%zu/%zu\n",
+                   mx, mx / (mag > 0 ? mag : 1.0), bad, n);
+            free(h1); free(h2);
+        }
+
+        double elems = 2.0 * (double)T * H * D;
+        double bytes = elems * 8.0;
+        for (int which = 0; which < 2; which++) {
+            for (int i = 0; i < 2; i++)
+                which ? cuda_h3_qknorm_rope_fast(dq, dk, hnq, hnk, hcs, T, H, D, rot)
+                      : cuda_h3_qknorm_rope(dq, dk, hnq, hnk, hcs, T, H, D, rot);
+            cudaDeviceSynchronize();
+            cudaEventRecord(e0);
+            for (int i = 0; i < iters; i++)
+                which ? cuda_h3_qknorm_rope_fast(dq, dk, hnq, hnk, hcs, T, H, D, rot)
+                      : cuda_h3_qknorm_rope(dq, dk, hnq, hnk, hcs, T, H, D, rot);
+            cudaEventRecord(e1); cudaEventSynchronize(e1);
+            float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1); ms /= iters;
+            printf("%-15s %8.2f ms   %7.2f GB/s   (%0.0f M elements, read+write)\n",
+                   which ? "qknorm_fast" : "qknorm_old", ms, bytes / (ms * 1e-3) / 1e9, elems / 1e6);
+        }
+        printf("note: this includes three synchronous H2D copies per call (512 B, 512 B, %.0f KB);\n"
+               "      the rope table is invariant across blocks and steps and can be hoisted.\n",
+               (double)T * 2 * rot * 4 / 1024.0);
+        cudaFree(dcs); free(hnq); free(hnk); free(hcs);
+    }
     return 0;
 }
