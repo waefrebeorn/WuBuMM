@@ -451,6 +451,23 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
         bw->qkv_i8 = tmp;
     } else {
         dequant_i8_rows(bw->qkv, (const int8_t *)tmp, sc, 3 * IH, H);
+        /* H3_DUMP_W0=1: print what the engine actually dequantised for block 0's qkv, plus a
+         * checksum, so it can be diffed against the same tensor read straight from the file.
+         * The int8 checkpoint produced by tools/quantize_i8_stream.py verifies at cos 0.999953
+         * in numpy but yields cos 0.464 through the engine, so the disagreement is in this path. */
+        if (getenv("H3_DUMP_W0") && bi == 0) {
+            double sum = 0.0, asum = 0.0;
+            for (int i = 0; i < 1000; i++) { sum += bw->qkv[i]; asum += fabs(bw->qkv[i]); }
+            fprintf(stderr, "DUMP_W0 qkv[0..4] = %.6f %.6f %.6f %.6f %.6f\n",
+                    bw->qkv[0], bw->qkv[1], bw->qkv[2], bw->qkv[3], bw->qkv[4]);
+            fprintf(stderr, "DUMP_W0 qkv sum1000=%.6f abssum1000=%.6f  scale[0..4]=%.6f %.6f %.6f %.6f %.6f\n",
+                    sum, asum, sc[0], sc[1], sc[2], sc[3], sc[4]);
+            fprintf(stderr, "DUMP_W0 i8[0..9] = %d %d %d %d %d %d %d %d %d %d\n",
+                    ((const int8_t *)tmp)[0], ((const int8_t *)tmp)[1], ((const int8_t *)tmp)[2],
+                    ((const int8_t *)tmp)[3], ((const int8_t *)tmp)[4], ((const int8_t *)tmp)[5],
+                    ((const int8_t *)tmp)[6], ((const int8_t *)tmp)[7], ((const int8_t *)tmp)[8],
+                    ((const int8_t *)tmp)[9]);
+        }
     }
     }
 
@@ -472,7 +489,13 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st_out, name, bw->out_scale, H);
     if (gpu_dequant) bw->out_i8 = tmp_out;
-    else dequant_i8_rows(bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
+    else { dequant_i8_rows(bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
+        if (getenv("H3_DUMP_W0") && bi == 0) {
+            double su = 0, au = 0;
+            for (int i = 0; i < 1000; i++) { su += bw->out[i]; au += fabs(bw->out[i]); }
+            fprintf(stderr, "DUMP_W0 out[0..4] = %.6f %.6f %.6f %.6f %.6f sum1000=%.6f abssum1000=%.6f scale0=%.6f\n",
+                    bw->out[0], bw->out[1], bw->out[2], bw->out[3], bw->out[4], su, au, bw->out_scale[0]);
+        } }
     }
 
     /* FFN fc1: load INT8, dequantize to FP32 */
@@ -492,7 +515,18 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
-    else dequant_i8_rows(bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
+    else { dequant_i8_rows(bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
+        if (getenv("H3_DUMP_W0") && bi == 0) {
+            double s1 = 0, a1 = 0;
+            for (int i = 0; i < 1000; i++) { s1 += bw->fc1[i]; a1 += fabs(bw->fc1[i]); }
+            fprintf(stderr, "DUMP_W0 fc1[0..4] = %.6f %.6f %.6f %.6f %.6f sum1000=%.6f abssum1000=%.6f scale0=%.6f\n",
+                    bw->fc1[0], bw->fc1[1], bw->fc1[2], bw->fc1[3], bw->fc1[4], s1, a1, bw->fc1_scale[0]);
+            fprintf(stderr, "DUMP_W0 fc1 idx100=%.6f idx500=%.6f idx999=%.6f idx5376=%.6f (row 1) idx5377=%.6f\n",
+                    bw->fc1[100], bw->fc1[500], bw->fc1[999], bw->fc1[5376], bw->fc1[5377]);
+            fprintf(stderr, "DUMP_W0 fc1 i8 idx0=%d idx100=%d idx500=%d idx999=%d\n",
+                    ((const int8_t *)tmp_fc1)[0], ((const int8_t *)tmp_fc1)[100],
+                    ((const int8_t *)tmp_fc1)[500], ((const int8_t *)tmp_fc1)[999]);
+        } }
     }
 
     /* FFN fc2: load INT8, dequantize to FP32 */
@@ -512,7 +546,13 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
-    else dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
+    else { dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
+        if (getenv("H3_DUMP_W0") && bi == 0) {
+            double s2 = 0, a2 = 0;
+            for (int i = 0; i < 1000; i++) { s2 += bw->fc2[i]; a2 += fabs(bw->fc2[i]); }
+            fprintf(stderr, "DUMP_W0 fc2[0..4] = %.6f %.6f %.6f %.6f %.6f sum1000=%.6f abssum1000=%.6f scale0=%.6f\n",
+                    bw->fc2[0], bw->fc2[1], bw->fc2[2], bw->fc2[3], bw->fc2[4], s2, a2, bw->fc2_scale[0]);
+        } }
     }
 
     if (!gpu_dequant) { free(tmp_out); free(tmp_fc1); free(tmp_fc2); }
