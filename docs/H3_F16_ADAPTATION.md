@@ -100,7 +100,51 @@ Check `isfinite` over the whole latent before computing cos.
 
 ---
 
-## 6. Sources
+## 6. Bit layout, not arithmetic — and why bf16 casts lose on Turing
+
+fp16 is a 16-bit **word**. Converting it is a bit-layout operation (sign / 5-bit exponent /
+10-bit mantissa), and the layout is identical on x86, ARM and every Vulkan/CUDA device.
+Endianness only enters if code reads or writes the two bytes separately; nothing in this
+tree does. What actually breaks converters is treating the pattern as a number.
+
+I audited every f16/bf16 conversion in the tree against IEEE over **all 65,536 patterns**
+(`tests/test_f16_exhaustive.c` + a numpy reference):
+
+| implementation | before | after |
+|---|---|---|
+| `h3_conditioning_bridge_v2.c :: f16_to_f32` | **63,488/65,536 (96.9%)** | **65,536/65,536** |
+| `wubumm_clipproj_textenc.c :: bf16()` | **1/65,536 (0.002%)** | **65,536/65,536** |
+| `wubumm_clipproj_textenc.c :: fp16_to_fp32()` | 65,536/65,536 | unchanged |
+
+The two real bugs:
+- **`f16_to_f32`** multiplied the subnormal mantissa by `6.1e-5f` instead of the exact
+  2⁻¹⁴, putting ~0.06% error on all 2,046 subnormals; and it mapped inf to `±1e30` and then
+  applied the sign **again**, so **−inf came back as +1e30** — a silent finite value where a
+  finite value must never appear.
+- **`bf16()`** was `(float)((uint32_t)x << 16)` — a *numeric* cast of the bit pattern. bf16
+  `1.0` (0x3F80) decoded to `1.065×10⁹`. Only 1 pattern in 65,536 happened to be right.
+
+Both are fixed and both now pass exhaustively. Note that I made the same mistake in my own
+reference implementation first (a numeric cast instead of a bit reinterpretation), which is
+a fair illustration of how easy this error is to write.
+
+**On bf16: Turing has no BF16 hardware at all.** The research for this project states it
+plainly — *"Turing hardware lacks dedicated BF16 circuitry, so gains are FP16-only"* — so
+any bf16 matmul on this card is software-emulated while f16 runs on tensor cores at
+53.8 TFLOPS. Casting bf16 is therefore the wrong direction here: f16 should be over-used,
+not avoided.
+
+Where the bf16 actually is: the checkpoint is **98.4% f16 by bytes** (302 tensors,
+36.8 GB) and 4% bf16 (220 tensors, **1.52 GB**) — and every one of the nine large bf16
+tensors belongs to `token_refiner.blocks.{0,1}`. `h3vk2_safetensors_v2.c` contains **zero**
+references to `token_refiner`, so the main engine never reads them; the bf16 cost is in
+adjacent text/flow paths (`wubumm_flowmodel.c` calls `wubumm_gemm_bf16`). If those paths are
+ever put on the request path, convert their weights to f16 rather than running a bf16 GEMM:
+on this card that is the difference between tensor cores and emulation.
+
+---
+
+## 7. Sources
 
 - `ComfyUI-MiniMaxH3-FP16Safe` DEVELOPMENT_EN.md — the measured magnitudes and the
   fp32-residual + power-of-2-scaling recipe for this exact model
