@@ -45,6 +45,8 @@ static double up_now_ms(void) {
 #include "vulkan/swiglu_shader.h"
 #include "vulkan/f32_to_f16_shader.h"
 #include "vulkan/gemm_coopmat_f16_shader.h"
+#include "vulkan/gemm_coopmat_smem_shader.h"
+#include "vulkan/gemm_coopmat_warp4_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
 
 #include <stdlib.h>
@@ -406,6 +408,8 @@ void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
 static int s_f16_to_f32_id = -1;
 static int s_f32_to_f16_id = -1;   /* tensor-core operand cast */
 static int s_gemm_cm_id = -1;      /* cooperative-matrix GEMM */
+static int s_gemm_smem_id = -1;    /* cooperative-matrix GEMM, shared-memory tiled */
+static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 tile */
 static int s_gemm_cm_nv_id = -1;   /* cooperative-matrix GEMM, NV flavour */
 
 int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
@@ -469,14 +473,48 @@ int wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                            wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                            uint32_t M, uint32_t N, uint32_t K, int zero_c) {
     if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_cm_id < 0) return -1;
-    if ((M % 16) || (N % 16) || (K % 16)) {
-        fprintf(stderr, "VK-COOPMAT: shape %ux%ux%u is not a multiple of 16\n", M, N, K);
+    /* The kernel computes a 16 x 64 output block per workgroup (four 16x16x16
+     * accumulators sharing one A load), so N must be a multiple of 64. */
+    if ((M % 16) || (N % 64) || (K % 16)) {
+        fprintf(stderr, "VK-COOPMAT: shape %ux%ux%u not a multiple of 16/64/16\n", M, N, K);
         return -1;
     }
     if (zero_c && wubumm_vk_buf_zero(ctx, c_f32, (size_t)M * N * sizeof(float)) != 0) return -1;
     uint32_t p[4] = { M, N, K, 0 };
     wubumm_vk_buf_t *bufs[3] = { a_f16, w_f16, c_f32 };
-    return wubumm_vk_dispatch(ctx, s_gemm_cm_id, bufs, 3, p, 4, N / 16u, M / 16u, 1);
+    return wubumm_vk_dispatch(ctx, s_gemm_cm_id, bufs, 3, p, 4, N / 64u, M / 16u, 1);
+}
+
+/* Shared-memory tiled variant: 32x32 output block per workgroup, A and W staged in
+ * workgroup-shared float16 so the MMA is fed from shared instead of strided global
+ * reads. Requires M, N and K to be multiples of 32 (pad the buffers otherwise). */
+int wubumm_vk_gemm_coopmat_smem(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                                wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                                uint32_t M, uint32_t N, uint32_t K, int zero_c) {
+    if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_smem_id < 0) return -1;
+    if ((M % 32u) || (N % 32u) || (K % 32u)) {
+        fprintf(stderr, "VK-COOPMAT-SMEM: shape %ux%ux%u not a multiple of 32\n", M, N, K);
+        return -1;
+    }
+    if (zero_c && wubumm_vk_buf_zero(ctx, c_f32, (size_t)M * N * sizeof(float)) != 0) return -1;
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[3] = { a_f16, w_f16, c_f32 };
+    return wubumm_vk_dispatch(ctx, s_gemm_smem_id, bufs, 3, p, 4, N / 32u, M / 32u, 1);
+}
+
+/* Four-warp, 64x64-tile variant (v4). Needs M%64, N%64, K%32. */
+int wubumm_vk_gemm_coopmat_warp4(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                                 wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                                 uint32_t M, uint32_t N, uint32_t K, int zero_c) {
+    if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_warp4_id < 0) return -1;
+    if ((M % 64u) || (N % 64u) || (K % 32u)) {
+        fprintf(stderr, "VK-COOPMAT-W4: shape %ux%ux%u needs M%64 N%64 K%32\n", M, N, K);
+        return -1;
+    }
+    if (zero_c && wubumm_vk_buf_zero(ctx, c_f32, (size_t)M * N * sizeof(float)) != 0) return -1;
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[3] = { a_f16, w_f16, c_f32 };
+    return wubumm_vk_dispatch(ctx, s_gemm_warp4_id, bufs, 3, p, 4, N / 64u, M / 64u, 1);
 }
 
 /* Same GEMM through GL_NV_cooperative_matrix (NVIDIA's native path). The KHR flavour
@@ -1421,9 +1459,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     if (s_has_coopmat || s_has_coopmat_nv) {
         s_f32_to_f16_id = register_shader(ctx, f32_to_f16_shader,
                                           f32_to_f16_shader_size, 2, 4);
-        if (s_has_coopmat)
+        if (s_has_coopmat) {
             s_gemm_cm_id = register_shader(ctx, gemm_coopmat_f16_shader,
                                            gemm_coopmat_f16_shader_size, 3, 4);
+            s_gemm_smem_id = register_shader(ctx, gemm_coopmat_smem_shader,
+                                             gemm_coopmat_smem_shader_size, 3, 4);
+            s_gemm_warp4_id = register_shader(ctx, gemm_coopmat_warp4_shader,
+                                              gemm_coopmat_warp4_shader_size, 3, 4);
+        }
         if (s_has_coopmat_nv)
             s_gemm_cm_nv_id = register_shader(ctx, gemm_coopmat_nv_shader,
                                               gemm_coopmat_nv_shader_size, 3, 4);

@@ -30,24 +30,38 @@ layout(push_constant) uniform PC {
 
 void main() {
     uint i = gl_WorkGroupID.y * 16u;   // row tile (over M)
-    uint j = gl_WorkGroupID.x * 16u;   // col tile (over N)
+    uint j = gl_WorkGroupID.x * 64u;   // col tile (over N), four 16-wide sub-tiles
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
-    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1, B2, B3;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C0, C1, C2, C3;
 
-    // Accumulator starts from whatever the caller left (zeroed on purpose).
-    coopMatLoad(C, c, i * pc.N + j, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    // Accumulators start from whatever the caller left (zeroed on purpose).
+    coopMatLoad(C0, c, i * pc.N + (j +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C1, c, i * pc.N + (j + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C2, c, i * pc.N + (j + 32u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C3, c, i * pc.N + (j + 48u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
 
     for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
         // A is row-major [M, K]: element (m,k) at m*K + k, leading dim K.
+        // Loaded ONCE and shared across the four N sub-tiles (the naive version reloaded
+        // it per 16-wide tile, so A traffic scaled with N/16 -> 1.96 TFLOPS, L23).
         coopMatLoad(A, a, i * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
         // W is row-major [N, K] == column-major [K, N] with leading dim K, so a
         // ColumnMajor load gives B[k][n] = W[(j+n)*K + (k0+k)] without a transpose.
-        coopMatLoad(B, w, j * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
-        C = coopMatMulAdd(A, B, C);
+        coopMatLoad(B0, w, (j +  0u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B1, w, (j + 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B2, w, (j + 32u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B3, w, (j + 48u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        // coopMatMulAdd RETURNS the result; it does not accumulate in place (L23).
+        C0 = coopMatMulAdd(A, B0, C0);
+        C1 = coopMatMulAdd(A, B1, C1);
+        C2 = coopMatMulAdd(A, B2, C2);
+        C3 = coopMatMulAdd(A, B3, C3);
     }
 
-    coopMatStore(C, c, i * pc.N + j, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-
+    coopMatStore(C0, c, i * pc.N + (j +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C1, c, i * pc.N + (j + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C2, c, i * pc.N + (j + 32u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C3, c, i * pc.N + (j + 48u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
 }

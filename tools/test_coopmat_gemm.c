@@ -165,13 +165,74 @@ int main(int argc, char **argv) {
                7.0 + hR[0], 7.0 + hR[1], 7.0 + hR[2], 7.0 + hR[3]);
         free(seed);
     }
+    /* --- shared-memory tiled arm: 32x32 block per workgroup, needs M,N,K % 32 --- */
+    {
+        int rc5 = wubumm_vk_gemm_coopmat_smem(ctx, c32, a16, w16, M, N, K, 1);
+        if (rc5 == 0) {
+            wubumm_vk_buf_download(ctx, c32, hC, nC * 4);
+            printf("SMEM: gpu[0..3] = %.6f %.6f %.6f %.6f\n", hC[0], hC[1], hC[2], hC[3]);
+            if (do_ref) {
+                double dot3 = 0, na3 = 0, nb3 = 0, mx3 = 0;
+                for (size_t i = 0; i < nC; i++) {
+                    double a = hR[i], b = hC[i];
+                    dot3 += a*b; na3 += a*a; nb3 += b*b;
+                    double d = fabs(a-b); if (d > mx3) mx3 = d;
+                }
+                double cos3 = (na3 > 0 && nb3 > 0) ? dot3/(sqrt(na3)*sqrt(nb3)) : 0.0;
+                printf("SMEM: cos=%.9f  max|diff|=%.6e  -> %s\n", cos3, mx3,
+                       cos3 >= 0.999999 ? "PASS" : "FAIL");
+            }
+        } else {
+            printf("SMEM: rc=%d (shape not a multiple of 32, or shader missing)\n", rc5);
+        }
+    }
+    /* --- v4: four warps, 64x64 tile --- */
+    {
+        int rc6 = wubumm_vk_gemm_coopmat_warp4(ctx, c32, a16, w16, M, N, K, 1);
+        if (rc6 == 0) {
+            wubumm_vk_buf_download(ctx, c32, hC, nC * 4);
+            printf("W4: gpu[0..3] = %.6f %.6f %.6f %.6f\n", hC[0], hC[1], hC[2], hC[3]);
+            if (do_ref) {
+                double dot6 = 0, na6 = 0, nb6 = 0, mx6 = 0;
+                for (size_t i = 0; i < nC; i++) {
+                    double a = hR[i], b = hC[i];
+                    dot6 += a*b; na6 += a*a; nb6 += b*b;
+                    double d = fabs(a-b); if (d > mx6) mx6 = d;
+                }
+                double cos6 = (na6 > 0 && nb6 > 0) ? dot6/(sqrt(na6)*sqrt(nb6)) : 0.0;
+                printf("W4: cos=%.9f  max|diff|=%.6e  -> %s\n", cos6, mx6,
+                       cos6 >= 0.999999 ? "PASS" : "FAIL");
+            }
+        } else {
+            printf("W4: rc=%d (needs M%%64 N%%64 K%%32, or shader missing)\n", rc6);
+        }
+    }
+
     if (iters > 1) {
         double t0 = now_s();
         for (int i = 0; i < iters; i++)
             wubumm_vk_gemm_coopmat(ctx, c32, a16, w16, M, N, K, i == 0);
         double dt = now_s() - t0;
         double fl = 2.0 * (double)M * N * K * iters;
-        printf("time %.3f s for %d iters -> %.2f TFLOPS\n", dt, iters, fl / dt / 1e12);
+        printf("time %.3f s for %d iters -> %.2f TFLOPS\n", dt, iters, fl/dt/1e12);
+        /* same measurement for the shared-memory tiled kernel */
+        if ((M % 32u) == 0 && (N % 32u) == 0 && (K % 32u) == 0) {
+            double t1 = now_s();
+            for (int i = 0; i < iters; i++)
+                wubumm_vk_gemm_coopmat_smem(ctx, c32, a16, w16, M, N, K, 0);
+            double dt1 = now_s() - t1;
+            printf("SMEM time %.3f s for %d iters -> %.2f TFLOPS\n", dt1, iters,
+                   fl/dt1/1e12);
+        }
+        /* v4: four warps, 64x64 tile */
+        if ((M % 64u) == 0 && (N % 64u) == 0 && (K % 32u) == 0) {
+            double t2 = now_s();
+            for (int i = 0; i < iters; i++)
+                wubumm_vk_gemm_coopmat_warp4(ctx, c32, a16, w16, M, N, K, 0);
+            double dt2 = now_s() - t2;
+            printf("W4 time %.3f s for %d iters -> %.2f TFLOPS\n", dt2, iters,
+                   fl/dt2/1e12);
+        }
     }
     printf("VERDICT: %s\n", (cos >= 0.999999 && mx < 1e-3) ? "PASS" : "FAIL");
     return (cos >= 0.999999) ? 0 : 1;
