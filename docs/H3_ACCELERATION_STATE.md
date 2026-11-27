@@ -107,9 +107,9 @@ Each of these was a plausible, textbook-correct optimisation that **lost** on me
 
 | item | gate needed | cost |
 |---|---|---|
-| `H3_TEXT_FAST=1` (blocked8) | full 100-block latent, cos ≥ 0.999 vs `=0` | ~20 s GPU ×2 |
+| `H3_TEXT_FAST=1` (blocked8) / `H3_TEXT_BF16=1` | full 100-block latent, cos ≥ 0.999 vs `=0` | ~20 s GPU ×2 |
 | refiner cache | **passed** (byte-identical) | — |
-| bf16-fused matmul | not built; gate would be **bit-identical** to blocked8 | — |
+| bf16-fused matmul | **passed** (bit-identical to blocked8) | — |
 | im2col implicit GEMM conv | algebra proven on CPU (`tools/im2col_check.py`), no shader | build + verify |
 
 Current evidence for blocked8: conditioning cosine **0.999999940**; 4-of-100-block end-to-end
@@ -131,8 +131,10 @@ done
 
 1. **Run the full-depth gate above** (~40 s GPU total). If cos ≥ 0.999, make `H3_TEXT_FAST`
    default and delete one env var from the workflow.
-2. **Fuse bf16 into the matmul** (§3.8): read bf16 weights directly, halving weight traffic in the
-   blocked loop and removing the 1.7 GB f32 buffer. Gate is bit-identical to blocked8.
+2. ~~Fuse bf16 into the matmul~~ **DONE and verified bit-identical** (`H3_TEXT_BF16=1`): refiner
+   5.47 → **2.26 s**; against naive 22.4 → 2.26 s (**9.9×**). sha256 of the refined conditioning
+   identical to the f32-copy path, 0/408576 elements differ. The 1.7 GB copy is gone, which is
+   what the SIMD-conversion attempt (§3 refutation 5) was actually chasing.
 3. **Then** the 29.8 s of block compute: ffn 12.3 s, attention 7.2 s, adaLN 6.5 s. Attention still
    has ~40 ms/block of interop + qknorm that is not isolated — that needs a timing probe, not a
    kernel.

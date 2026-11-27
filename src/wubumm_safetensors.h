@@ -67,6 +67,9 @@ const st_tensor_info_t *wubumm_st_find(wubumm_st_t *st, const char *name);
 
 /* Convenience: get as float32 (converts from f16/bf16/i8/f32) */
 /* Exact bf16->f32 widening (bit shift). Bit-identical to a scalar loop for all 65536 inputs. */
+/* Zero-copy BF16 tensor view (points into the mapping; do not free). NULL if absent/not BF16. */
+const uint16_t *wubumm_st_get_bf16_raw(wubumm_st_t *st, const char *name, int64_t *out_count);
+
 void wubumm_bf16_to_f32_bulk(const uint16_t *src, float *out, int64_t count);
 
 float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count);

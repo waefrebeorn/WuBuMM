@@ -523,6 +523,17 @@ void wubumm_bf16_to_f32_bulk(const uint16_t *src, float *out, int64_t count) {
     for (; i < count; i++) out[i] = bf16_to_f32_val(src[i]);
 }
 
+/* Zero-copy view of a BF16 tensor inside the mmap. The matmul can then convert 8 lanes at a time
+ * in the inner loop, which both halves the weight traffic (bf16 not f32) and avoids allocating a
+ * 1.7 GB f32 buffer per call. Lifetime is the mapping's - do not free. */
+const uint16_t *wubumm_st_get_bf16_raw(wubumm_st_t *st, const char *name, int64_t *out_count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return NULL;
+    if (ti->dtype != ST_DTYPE_BF16) return NULL;
+    if (out_count) *out_count = ti->size / 2;
+    return (const uint16_t *)(const void *)(st->data + st->data_offset + ti->offset);
+}
+
 int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count) {
     const st_tensor_info_t *ti = wubumm_st_find(st, name);
     if (!ti) return -1;

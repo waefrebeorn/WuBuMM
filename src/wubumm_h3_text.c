@@ -99,6 +99,80 @@ static void linear_blocked8(float *out, const float *x, const float *w, int M, i
     }
 }
 
+/* BF16 weights read directly in the matmul (H3_TEXT_BF16=1).
+ *
+ * Same blocking and the same 8-wide FMA order as linear_blocked8, but the weights are converted
+ * from bf16 in the inner loop instead of being pre-materialised into f32. Two effects:
+ *   - weight traffic in the blocked loop halves (this loop re-reads weights M/MB times);
+ *   - the 1.7 GB f32 staging buffer disappears, along with its page faults.
+ * Because bf16->f32 widening is an exact bit shift, the arithmetic is IDENTICAL to
+ * linear_blocked8 on the same weights - the gate is bit-equality, not a cosine. */
+static inline float bf16_to_f32_bits(uint16_t hv) {
+    const uint32_t v = (uint32_t)hv << 16;
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
+}
+
+static void linear_blocked8_bf16(float *out, const float *x, const uint16_t *w, int M, int N,
+                                 int K) {
+    int m0;
+    #pragma omp parallel for schedule(static)
+    for (m0 = 0; m0 < M; m0 += 8) {
+        const int mb = (M - m0 < 8) ? (M - m0) : 8;
+        __m256 acc[8];
+        for (int n = 0; n < N; n++) {
+            const uint16_t *wn = w + (size_t)n * K;
+            for (int j = 0; j < mb; j++) acc[j] = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(wn + k));
+                const __m256 wv =
+                    _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+                for (int j = 0; j < mb; j++) {
+                    const __m256 xv = _mm256_loadu_ps(x + (size_t)(m0 + j) * K + k);
+                    acc[j] = _mm256_fmadd_ps(xv, wv, acc[j]);
+                }
+            }
+            for (int j = 0; j < mb; j++) {
+                __m128 lo = _mm256_castps256_ps128(acc[j]);
+                __m128 hi = _mm256_extractf128_ps(acc[j], 1);
+                lo = _mm_add_ps(lo, hi);
+                lo = _mm_hadd_ps(lo, lo);
+                lo = _mm_hadd_ps(lo, lo);
+                float sum = _mm_cvtss_f32(lo);
+                for (int kk = k; kk < K; kk++)
+                    sum += x[(size_t)(m0 + j) * K + kk] * bf16_to_f32_bits(wn[kk]);
+                out[(size_t)(m0 + j) * N + n] = sum;
+            }
+        }
+    }
+}
+
+static int use_bf16_weights(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("H3_TEXT_BF16");
+        cached = (e && e[0] && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
+        fprintf(stderr, "TEXT_BF16: %s\n", cached ? "ON (bf16 weights in matmul)" : "off (f32 copy)");
+    }
+    return cached;
+}
+
+/* out[M,N] = x[M,K] @ W[name]^T. Returns 0 on success. */
+static int gemm_bf16_named(wubumm_st_t *st, const char *name, float *out, const float *x,
+                           int M, int N, int K) {
+    int64_t have = 0;
+    const uint16_t *w = wubumm_st_get_bf16_raw(st, name, &have);
+    if (!w || have < (int64_t)N * (int64_t)K) {
+        fprintf(stderr, "text_refiner: bf16 raw %s short (%lld < %lld)\n", name, (long long)have,
+                (long long)((int64_t)N * K));
+        return -1;
+    }
+    linear_blocked8_bf16(out, x, w, M, N, K);
+    return 0;
+}
+
 static void linear_t(float *out, const float *x, const float *w, int M, int N, int K) {
     const double t0 = h3_now();
     g_n_lin++;
@@ -190,7 +264,13 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
         if (!wp || !bp) { free(wp); free(bp); return NULL; }
         x = (float *)malloc((size_t)tokens * hidden * sizeof(float));
         if (!x) { free(wp); free(bp); return NULL; }
-        linear_t(x, raw, wp, tokens, hidden, text_dim);
+        if (use_bf16_weights()) {
+            if (gemm_bf16_named(st, "condition_proj.weight", x, raw, tokens, hidden, text_dim) != 0) {
+                free(wp); free(bp); free(x); return NULL;
+            }
+        } else {
+            linear_t(x, raw, wp, tokens, hidden, text_dim);
+        }
         for (int r = 0; r < tokens; r++)
             for (int i = 0; i < hidden; i++) x[(size_t)r * hidden + i] += bp[i];
         free(wp); free(bp);
@@ -221,10 +301,14 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
 
         /* qkv */
         snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.qkv_proj.weight", blk);
-        w = load_bf16(st, name, (int64_t)3 * ih * hidden);
-        if (!w) goto cleanup;
-        linear_t(qkv, n1, w, tokens, 3 * ih, hidden);
-        free(w); w = NULL;
+        if (use_bf16_weights()) {
+            if (gemm_bf16_named(st, name, qkv, n1, tokens, 3 * ih, hidden) != 0) goto cleanup;
+        } else {
+            w = load_bf16(st, name, (int64_t)3 * ih * hidden);
+                    if (!w) goto cleanup;
+                    linear_t(qkv, n1, w, tokens, 3 * ih, hidden);
+                    free(w); w = NULL;
+        }
         fprintf(stderr, "  refiner b%d: qkv gemm done\n", blk); fflush(stderr);
 
         /* per-head QK RMSNorm (affine), then attention (no rope) */
@@ -254,10 +338,14 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
 
         /* out_proj + residual */
         snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.out_proj.weight", blk);
-        w = load_bf16(st, name, (int64_t)hidden * ih);
-        if (!w) goto cleanup;
-        linear_t(o, att, w, tokens, hidden, ih);
-        free(w); w = NULL;
+        if (use_bf16_weights()) {
+            if (gemm_bf16_named(st, name, o, att, tokens, hidden, ih) != 0) goto cleanup;
+        } else {
+            w = load_bf16(st, name, (int64_t)hidden * ih);
+                    if (!w) goto cleanup;
+                    linear_t(o, att, w, tokens, hidden, ih);
+                    free(w); w = NULL;
+        }
         for (size_t i = 0; i < (size_t)tokens * hidden; i++) x[i] += o[i];
 
         /* norm2 */
@@ -269,10 +357,14 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
 
         /* mlp: fc1 -> silu(gate)*up -> fc2 + residual */
         snprintf(name, sizeof(name), "token_refiner.blocks.%d.mlp.fc1.weight", blk);
-        w = load_bf16(st, name, (int64_t)2 * ffn * hidden);
-        if (!w) goto cleanup;
-        linear_t(ff, n2, w, tokens, 2 * ffn, hidden);
-        free(w); w = NULL;
+        if (use_bf16_weights()) {
+            if (gemm_bf16_named(st, name, ff, n2, tokens, 2 * ffn, hidden) != 0) goto cleanup;
+        } else {
+            w = load_bf16(st, name, (int64_t)2 * ffn * hidden);
+                    if (!w) goto cleanup;
+                    linear_t(ff, n2, w, tokens, 2 * ffn, hidden);
+                    free(w); w = NULL;
+        }
         for (int r = 0; r < tokens; r++) {
             const float *g = ff + (size_t)r * 2 * ffn;
             const float *u = g + ffn;
@@ -280,10 +372,14 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
             for (int j = 0; j < ffn; j++) dst[j] = silu_t(g[j]) * u[j];
         }
         snprintf(name, sizeof(name), "token_refiner.blocks.%d.mlp.fc2.weight", blk);
-        w = load_bf16(st, name, (int64_t)hidden * ffn);
-        if (!w) goto cleanup;
-        linear_t(o, ffo, w, tokens, hidden, ffn);
-        free(w); w = NULL;
+        if (use_bf16_weights()) {
+            if (gemm_bf16_named(st, name, o, ffo, tokens, hidden, ffn) != 0) goto cleanup;
+        } else {
+            w = load_bf16(st, name, (int64_t)hidden * ffn);
+                    if (!w) goto cleanup;
+                    linear_t(o, ffo, w, tokens, hidden, ffn);
+                    free(w); w = NULL;
+        }
         for (size_t i = 0; i < (size_t)tokens * hidden; i++) x[i] += o[i];
 
         /* no rope in the refiner (reference passes rope_cache=None) */
