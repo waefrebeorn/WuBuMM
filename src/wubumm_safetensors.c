@@ -504,6 +504,25 @@ int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int6
     return 0;
 }
 
+/* bf16 -> f32 bulk conversion.
+ *
+ * bf16 is the top 16 bits of an f32, so widening is an exact bit shift - no rounding, no
+ * special-casing of NaN/Inf payloads. That makes an 8-wide SIMD shift bit-identical to the
+ * scalar loop for EVERY possible input, which is why the test can be exhaustive (all 65536
+ * patterns) rather than statistical.
+ *
+ * Measured on the token refiner's 19 weight loads (~850 MB): the scalar version ran at
+ * ~0.36 GB/s and cost 2.4 s of a 5.8 s refiner. */
+void wubumm_bf16_to_f32_bulk(const uint16_t *src, float *out, int64_t count) {
+    int64_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
+        const __m256i w = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+        _mm256_storeu_ps(out + i, _mm256_castsi256_ps(w));
+    }
+    for (; i < count; i++) out[i] = bf16_to_f32_val(src[i]);
+}
+
 int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count) {
     const st_tensor_info_t *ti = wubumm_st_find(st, name);
     if (!ti) return -1;
@@ -512,8 +531,7 @@ int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int
     if (n < count) return -3;
     const uint16_t *src = (const uint16_t *)(st->data + st->data_offset + ti->offset);
     wubu_prefetch_range(src, (size_t)count * 2);
-    for (int64_t i = 0; i < count; i++)
-        out[i] = bf16_to_f32_val(src[i]);
+    wubumm_bf16_to_f32_bulk(src, out, count);
     return 0;
 }
 

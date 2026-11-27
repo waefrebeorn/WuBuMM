@@ -66,6 +66,9 @@ const void *wubumm_st_get_raw(wubumm_st_t *st, const char *name, st_dtype_t expe
 const st_tensor_info_t *wubumm_st_find(wubumm_st_t *st, const char *name);
 
 /* Convenience: get as float32 (converts from f16/bf16/i8/f32) */
+/* Exact bf16->f32 widening (bit shift). Bit-identical to a scalar loop for all 65536 inputs. */
+void wubumm_bf16_to_f32_bulk(const uint16_t *src, float *out, int64_t count);
+
 float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count);
 
 /* Convenience: get raw int8 data + convert to f32 buffer you provide */

@@ -7,13 +7,25 @@
 #include "wubumm_h3_text.h"
 
 #include <math.h>
+#include <time.h>
 #include <immintrin.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static double h3_now(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+/* Split of the refiner's cost, so the next optimisation targets the thing that actually
+ * dominates instead of the thing that looks expensive. Print with H3_TEXT_PROFILE=1. */
+static double g_t_load = 0.0, g_t_lin = 0.0;
+static long g_n_load = 0, g_n_lin = 0;
+
 static float *load_bf16(wubumm_st_t *st, const char *name, int64_t n) {
+    const double t0 = h3_now();
     float *buf = (float *)malloc((size_t)n * sizeof(float));
     if (!buf) { fprintf(stderr, "text_refiner: malloc %lld failed for %s\n", (long long)n, name); return NULL; }
     if (wubumm_st_get_bf16_as_f32(st, name, buf, n) != 0) {
@@ -21,6 +33,8 @@ static float *load_bf16(wubumm_st_t *st, const char *name, int64_t n) {
         free(buf);
         return NULL;
     }
+    g_t_load += h3_now() - t0;
+    g_n_load++;
     return buf;
 }
 
@@ -86,7 +100,9 @@ static void linear_blocked8(float *out, const float *x, const float *w, int M, i
 }
 
 static void linear_t(float *out, const float *x, const float *w, int M, int N, int K) {
-    if (linear_fast_enabled()) { linear_blocked8(out, x, w, M, N, K); return; }
+    const double t0 = h3_now();
+    g_n_lin++;
+    if (linear_fast_enabled()) { linear_blocked8(out, x, w, M, N, K); g_t_lin += h3_now() - t0; return; }
     int m;
     #pragma omp parallel for schedule(static)
     for (m = 0; m < M; m++) {
@@ -99,6 +115,7 @@ static void linear_t(float *out, const float *x, const float *w, int M, int N, i
             om[n] = acc;
         }
     }
+    g_t_lin += h3_now() - t0;
 }
 
 /* out = x * w / rms(x)  (per row, n = hidden) */
@@ -283,5 +300,8 @@ cleanup:
     if (!tmp) { free(w); free(x); return NULL; }
     rmsnorm_t(tmp, x, w, tokens, hidden, eps);
     free(w); free(x);
+    if (getenv("H3_TEXT_PROFILE"))
+        fprintf(stderr, "TEXT PROFILE: load_bf16 %.3f s (%ld calls), linear_t %.3f s (%ld calls)\n",
+                g_t_load, g_n_load, g_t_lin, g_n_lin);
     return tmp;
 }
