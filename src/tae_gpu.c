@@ -60,19 +60,6 @@ static void chain_weight_sizes(const tae_t *t, size_t *wmax, size_t *bmax) {
     }
 }
 
-static int conv_dispatch(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_t *in,
-                         wubumm_vk_buf_t *wb, wubumm_vk_buf_t *bb, wubumm_vk_buf_t *dummy,
-                         int ci, int co, int k, int h, int w, int has_bias) {
-    const uint32_t uci = (uint32_t)ci, uco = (uint32_t)co, uk = (uint32_t)k;
-    const uint32_t uh = (uint32_t)h, uw = (uint32_t)w, ub = has_bias ? 1u : 0u;
-    wubumm_vk_buf_t *bias = has_bias ? bb : dummy;
-
-    if (k == 3 && (ci % 8) == 0 && (co % 8) == 0)
-        return wubumm_vk_conv2d_tae_tiled8(ctx, out, in, wb, bias, uci, uco, uk, uh, uw, ub);
-    if (k == 3 && (co % 4) == 0)
-        return wubumm_vk_conv2d_tae_tiled(ctx, out, in, wb, bias, uci, uco, uk, uh, uw, ub);
-    return wubumm_vk_conv2d_tae(ctx, out, in, wb, bias, uci, uco, uk, uh, uw, ub);
-}
 
 
 /* ---- resident weight arena -------------------------------------------------------------
@@ -217,6 +204,11 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
     const int trace = getenv("TAE_TRACE") != NULL;
     float *tracebuf = trace ? malloc(cap * sizeof(float)) : NULL;
 
+    /* Trace mode downloads after every step, which requires a submit per step, so it runs
+     * unbatched. The normal path records the whole chain into one command buffer. */
+    wubumm_vk_batch_t *batch = trace ? NULL : wubumm_vk_batch_begin(ctx);
+    if (!trace && !batch) { free(tracebuf); free(res); return fail(err, errsz, "could not open a dispatch batch"); }
+
     int cur_ch = tae_in_channels(t);
     int cur_h = h, cur_w = w;
     wubumm_vk_buf_t *cur = A, *nxt = B, *third = C;
@@ -241,19 +233,19 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
 
         switch (s.kind) {
         case TAE_STEP_CLAMP:
-            rc = wubumm_vk_tae_op(ctx, nxt, cur, DM, TAE_OP_CLAMP,
+            rc = wubumm_vk_tae_ops(batch, ctx, nxt, cur, DM, TAE_OP_CLAMP,
                                   (uint32_t)nch, 0, 0, 0);
             if (rc == 0) { wubumm_vk_buf_t *q = cur; cur = nxt; nxt = q; }
             break;
 
         case TAE_STEP_RELU:
-            rc = wubumm_vk_tae_op(ctx, nxt, cur, DM, TAE_OP_RELU,
+            rc = wubumm_vk_tae_ops(batch, ctx, nxt, cur, DM, TAE_OP_RELU,
                                   (uint32_t)nch, 0, 0, 0);
             if (rc == 0) { wubumm_vk_buf_t *q = cur; cur = nxt; nxt = q; }
             break;
 
         case TAE_STEP_UPSAMPLE:
-            rc = wubumm_vk_tae_op(ctx, nxt, cur, DM, TAE_OP_UPSAMPLE, 0,
+            rc = wubumm_vk_tae_ops(batch, ctx, nxt, cur, DM, TAE_OP_UPSAMPLE, 0,
                                   (uint32_t)cur_ch, (uint32_t)cur_h, (uint32_t)cur_w);
             if (rc == 0) {
                 cur_h *= 2; cur_w *= 2;
@@ -264,7 +256,7 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
         case TAE_STEP_CONV: {
             wubumm_vk_buf_t wv = view_of(ARENA, res[i].woff[0], res[i].wbytes[0]);
             wubumm_vk_buf_t bv = view_of(ARENA, res[i].boff[0], res[i].bbytes[0]);
-            rc = conv_dispatch(ctx, nxt, cur, &wv, &bv, DM, s.ci, s.co, s.k, cur_h, cur_w,
+            rc = wubumm_vk_tae_conv(batch, ctx, nxt, cur, &wv, &bv, s.ci, s.co, s.k, cur_h, cur_w,
                                s.b[0] != NULL);
             if (rc == 0) {
                 cur_ch = s.co;
@@ -277,9 +269,9 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
             /* Skip first: the convs below rotate buffers and would destroy the block input. */
             if (s.skip) {
                 wubumm_vk_buf_t sv = view_of(ARENA, res[i].soff, res[i].sbytes);
-                rc = conv_dispatch(ctx, S, cur, &sv, DM, DM, s.ci, s.co, 1, cur_h, cur_w, 0);
+                rc = wubumm_vk_tae_conv(batch, ctx, S, cur, &sv, DM, s.ci, s.co, 1, cur_h, cur_w, 0);
             } else {
-                rc = wubumm_vk_tae_op(ctx, S, cur, DM, TAE_OP_COPY,
+                rc = wubumm_vk_tae_ops(batch, ctx, S, cur, DM, TAE_OP_COPY,
                                       (uint32_t)((size_t)s.co * plane), 0, 0, 0);
             }
             if (rc != 0) break;
@@ -288,20 +280,20 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
                 /* each conv has its own shape: conv 0 is ci->co, convs 1 and 2 are co->co */
                 wubumm_vk_buf_t wv = view_of(ARENA, res[i].woff[j], res[i].wbytes[j]);
                 wubumm_vk_buf_t bv = view_of(ARENA, res[i].boff[j], res[i].bbytes[j]);
-                rc = conv_dispatch(ctx, nxt, cur, &wv, &bv, DM, s.cci[j], s.cco[j], 3,
+                rc = wubumm_vk_tae_conv(batch, ctx, nxt, cur, &wv, &bv, s.cci[j], s.cco[j], 3,
                                    cur_h, cur_w, s.b[j] != NULL);
                 if (rc != 0) break;
                 { wubumm_vk_buf_t *q = cur; cur = nxt; nxt = q; }
 
                 if (j < 2) {   /* ReLU after conv 1 and 2 only; conv 3 feeds the fuse */
-                    rc = wubumm_vk_tae_op(ctx, cur, cur, DM, TAE_OP_RELU,
+                    rc = wubumm_vk_tae_ops(batch, ctx, cur, cur, DM, TAE_OP_RELU,
                                           (uint32_t)((size_t)s.co * plane), 0, 0, 0);
                 }
             }
             if (rc != 0) break;
 
             /* fuse: relu(conv3_out + skip) */
-            rc = wubumm_vk_tae_op(ctx, nxt, cur, S, TAE_OP_ADD_RELU,
+            rc = wubumm_vk_tae_ops(batch, ctx, nxt, cur, S, TAE_OP_ADD_RELU,
                                   (uint32_t)((size_t)s.co * plane), 0, 0, 0);
             if (rc == 0) {
                 cur_ch = s.co;
@@ -337,6 +329,13 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
         (void)third;
     }
 
+    if (batch) {
+        if (wubumm_vk_batch_submit(batch) != 0) {
+            free(tracebuf); free(res);
+            return fail(err, errsz, "batched submit failed");
+        }
+        batch = NULL;
+    }
     wubumm_vk_wait(ctx);
 
     const int out_ch = tae_out_channels(t);

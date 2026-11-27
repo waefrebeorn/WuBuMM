@@ -1075,6 +1075,72 @@ int wubumm_vk_tae_op(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_t
 /* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
  * GEMM: glslang 16.4 has no coopMatFill, so the shader initialises its accumulator
  * by loading C from memory (L21). */
+
+/* TAE conv with batch support. Selection rules are identical to the standalone wrappers:
+ * tiled8 when k==3 and both channel counts are multiples of 8, tiled when k==3 and co%4==0,
+ * plain otherwise (the final 64->3 layer, and every 1x1 skip). */
+int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                       wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                       uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                       uint32_t has_bias) {
+    if (!ctx || !out || !in || !wgt || !bias) return -1;
+    if (ci == 0 || co == 0 || k == 0 || h == 0 || w == 0) return -1;
+
+    uint32_t p[6];
+    p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+
+    wubumm_vk_buf_t *bufs[4];
+    bufs[0] = in; bufs[1] = wgt; bufs[2] = bias; bufs[3] = out;
+
+    int id;
+    uint32_t gx, gy, gz = 1;
+    if (k == 3u && (ci % 8u) == 0u && (co % 8u) == 0u && g_conv2d_tae_tiled8_id >= 0) {
+        id = g_conv2d_tae_tiled8_id;
+        gx = (w + 15u) / 16u; gy = (h + 15u) / 16u; gz = co / 8u;
+    } else if (k == 3u && (co % 4u) == 0u && g_conv2d_tae_tiled_id >= 0) {
+        id = g_conv2d_tae_tiled_id;
+        gx = (w + 15u) / 16u; gy = (h + 15u) / 16u; gz = co / 4u;
+    } else {
+        id = g_conv2d_tae_id;
+        const uint64_t total = (uint64_t)co * (uint64_t)h * (uint64_t)w;
+        gx = (uint32_t)((total + 255ull) / 256ull); gy = 1u;
+    }
+    if (id < 0) {
+        fprintf(stderr, "VK: TAE conv shader was never registered\n");
+        return -1;
+    }
+    if (b) { wubumm_vk_batch_add(b, id, bufs, 4, p, 6, gx, gy, gz); return 0; }
+    return wubumm_vk_dispatch(ctx, id, bufs, 4, p, 6, gx, gy, gz);
+}
+
+int wubumm_vk_tae_ops(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx,
+                      wubumm_vk_buf_t *out, wubumm_vk_buf_t *a, wubumm_vk_buf_t *bb,
+                      uint32_t mode, uint32_t n, uint32_t c, uint32_t h, uint32_t w) {
+    if (!ctx || !out || !a || !bb) return -1;
+    if (g_tae_ops_id < 0) {
+        fprintf(stderr, "VK: tae_ops shader was never registered\n");
+        return -1;
+    }
+    uint64_t total;
+    if (mode == 2u) {
+        if (c == 0 || h == 0 || w == 0) return -1;
+        total = (uint64_t)c * (uint64_t)(h * 2u) * (uint64_t)(w * 2u);
+    } else {
+        if (n == 0) return -1;
+        total = n;
+    }
+
+    uint32_t p[5];
+    p[0] = mode; p[1] = n; p[2] = c; p[3] = h; p[4] = w;
+
+    wubumm_vk_buf_t *bufs[3];
+    bufs[0] = a; bufs[1] = bb; bufs[2] = out;
+
+    const uint32_t gx = (uint32_t)((total + 255ull) / 256ull);
+    if (b) { wubumm_vk_batch_add(b, g_tae_ops_id, bufs, 3, p, 5, gx, 1, 1); return 0; }
+    return wubumm_vk_dispatch(ctx, g_tae_ops_id, bufs, 3, p, 5, gx, 1, 1);
+}
+
 int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes) {
     if (!ctx || !buf || bytes == 0) return -1;
     VkCommandBufferAllocateInfo ai = {0};

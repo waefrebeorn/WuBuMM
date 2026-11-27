@@ -185,6 +185,20 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
 int wubumm_vk_batch_submit(wubumm_vk_batch_t *b);  /* submits + waits + frees */
 void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
 
+/* TAE kernels with batch support. When `b` is non-NULL the dispatch is RECORDED into that
+ * batch (the recorder inserts a barrier after each dispatch, so consecutive passes over the
+ * same buffers stay correct) and nothing is submitted. When `b` is NULL they run immediately.
+ *
+ * Kernel selection lives here rather than in the caller so that the batched and unbatched
+ * paths can never drift apart in which shader they pick. */
+int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                       wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                       uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                       uint32_t has_bias);
+int wubumm_vk_tae_ops(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx,
+                      wubumm_vk_buf_t *out, wubumm_vk_buf_t *a, wubumm_vk_buf_t *bb,
+                      uint32_t mode, uint32_t n, uint32_t c, uint32_t h, uint32_t w);
+
 /* Shader IDs */
 #define VK_SHADER_GEMM 0
 #define VK_SHADER_GEMV 1
