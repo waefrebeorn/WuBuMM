@@ -98,6 +98,63 @@ does not leave room for the VAE. **Target B = 2 first, then 4.**
 
 ---
 
+### Mechanical spec for B > 1 (the part that would silently break)
+
+`total_tokens` appears **136 times** and `pad_rows` **11 times** in the engine, and nearly all
+of those are size computations that scale for free once the token count grows. The audit
+found one place where scaling would produce **wrong results rather than slow ones**:
+
+> **Attention must not be batched.** Q·K over a concatenated 2×944 token axis lets request A's
+> tokens attend to request B's. The GEMMs may concatenate (that is where the win is), but
+> attention has to stay block-diagonal.
+
+So the split is:
+
+| stage | batched? | how |
+|---|---|---|
+| qkv / out / fc1 / fc2 GEMMs | **yes** — one GEMM at M = B×944 | automatic once `total_tokens` scales |
+| attention | **no** — B launches | call the existing kernel B times with `tokens = 944` and a per-request row offset |
+| RMSNorm / SwiGLU / gated residual | **yes** | elementwise over the concatenated axis |
+| adaLN modulation fill | **yes, but per segment** | `h3_fill_bcast` needs per-request tag boundaries (see below) |
+| sampling / timestep | shared | all B requests share the schedule — same step count |
+
+Concrete changes:
+
+1. `int total_tokens = NUM_PATCHES + video_start;` → `total_tokens_per_req` stays as is, and
+   `total_tokens = B * total_tokens_per_req`. Every derivative size (`x_bytes`, `qkv_bytes`,
+   `adaln_bytes`, `pad_rows`) then scales automatically — **but `pad_rows` must be recomputed
+   from the new total**, not multiplied, or M stops being a clean multiple of 64.
+2. Add `size_t req_off[B]` = `{0, tokens_per_req, 2*tokens_per_req, …}` and pass it to the
+   attention call site, which currently passes one contiguous range. That call site is a
+   single statement today (`h3vk2_safetensors_v2.c` L2263):
+
+   ```c
+   cuda_h3_attn_device_tiled(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                             gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                             total_tokens, HEADS, HDIM)
+   ```
+
+   Buffers are `[token][head][dim]`, so request `b` starts at float offset
+   `b * tokens_per_req * HEADS * HDIM` (= `b * tokens_per_req * IH`). The batching change is
+   a loop over `b` with `tokens = tokens_per_req` and that offset added to all four pointers.
+   Nothing in the attention kernel changes; it already takes a token count.
+3. `h3_fill_bcast(dst, params, off, add, total_tokens, text_len, video_start, audio_rows, hdim)`
+   currently walks `[0,text_len) → [text_len,mid_end) → [mid_end,total)` for one request.
+   With B requests the tag pattern repeats per segment, so it becomes a loop over B with
+   `dst += seg_len*hdim` and the same three boundaries relative to the segment.
+4. Latents: one `gpu_x` becomes B buffers (or one buffer with a per-request offset). Each
+   request's output rows are copied back to its own latent at the end.
+5. The per-request gate **is the whole safety net**: run the same prompt at B=2 and at B=1 and
+   assert each request's latent is **byte-identical**. Any cross-request contamination in
+   attention, any wrong tag boundary, and any off-by-one in `req_off` shows up immediately as
+   a hash mismatch. This gate is stronger than a cosine and costs nothing extra.
+
+**Deliberately not in scope for the first cut**: continuous batching (requests arriving and
+leaving mid-flight). Fixed B is a static batch, which is what an agent pipeline needs and
+what keeps the gate simple.
+
+---
+
 ## 4. Tandem scheduling — who works when
 
 Four resources, four different natural speeds. Tandem means each is busy in its own window,
