@@ -61,6 +61,8 @@ static double up_now_ms(void) {
 #include "vulkan/swiglu_shader.h"
 #include "vulkan/f32_to_f16_shader.h"
 #include "vulkan/h3_bcast_shader.h"
+#include "vulkan/h3_rot_x_shader.h"
+#include "vulkan/dequant_i8_f16_shader.h"
 #include "vulkan/gemm_coopmat_f16_shader.h"
 #include "vulkan/gemm_coopmat_smem_shader.h"
 #include "vulkan/gemm_coopmat_warp4_shader.h"
@@ -985,6 +987,8 @@ static int s_f16_to_f32_id = -1;
 static int s_f32_to_f16_id = -1;   /* tensor-core operand cast */
 static int s_gemm_cm_id = -1;      /* cooperative-matrix GEMM */
 static int s_bcast_id = -1;        /* GPU AdaLN row replication (replaces h3_fill_bcast) */
+static int s_rot_x_id = -1;        /* ConvRot Hadamard-256 on an activation -> f16 */
+static int s_deq_f16_id = -1;      /* int8 -> f16 weight dequant, no rotation */
 static int s_gemm_smem_id = -1;    /* cooperative-matrix GEMM, shared-memory tiled */
 static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 tile */
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
@@ -1315,6 +1319,31 @@ int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes)
 /* dst[s] = rows[which*hidden + i] for every token row s, replicated on the GPU.
  * which is 1 (text) for s < text_len, 2 (audio) for s < mid_end, else 0 (video) - identical
  * selection to the CPU h3_fill_bcast it replaces. rows is a 3*hidden buffer. */
+/* Apply the ComfyUI ConvRot Hadamard-256 rotation to an activation and emit f16.
+ * One workgroup per (row, 256-column group); cols must be a multiple of 256. */
+int wubumm_vk_rot_x_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f32, wubumm_vk_buf_t *dst_f16,
+                        uint32_t rows, uint32_t cols) {
+    if (!ctx || !src_f32 || !dst_f16 || s_rot_x_id < 0) return -1;
+    if (rows == 0 || cols == 0 || (cols % 256u) != 0u) {
+        fprintf(stderr, "VK-ROTX: cols %u is not a multiple of 256\n", cols);
+        return -1;
+    }
+    uint32_t p[4] = { rows, cols, 0, 0 };
+    wubumm_vk_buf_t *bufs[2] = { src_f32, dst_f16 };
+    return wubumm_vk_dispatch(ctx, s_rot_x_id, bufs, 2, p, 4, cols / 256u, rows, 1);
+}
+
+/* Row-scaled int8 -> f16 with no rotation, so the stored (still rotated) weights can be used
+ * directly against a rotated activation. */
+int wubumm_vk_dequant_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_i8,
+                             wubumm_vk_buf_t *scales, wubumm_vk_buf_t *dst_f16,
+                             uint32_t count, uint32_t cols) {
+    if (!ctx || !src_i8 || !scales || !dst_f16 || s_deq_f16_id < 0 || count == 0) return -1;
+    uint32_t p[4] = { 0, 0, count, cols };
+    wubumm_vk_buf_t *bufs[3] = { src_i8, scales, dst_f16 };
+    return wubumm_vk_dispatch(ctx, s_deq_f16_id, bufs, 3, p, 4, (count + 255u) / 256u, 1, 1);
+}
+
 int wubumm_vk_bcast_rows(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *rows, wubumm_vk_buf_t *dst,
                          uint32_t hidden, uint32_t total_tokens, uint32_t text_len,
                          uint32_t mid_end) {
@@ -2460,6 +2489,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
             s_gemm_cm_id = register_shader(ctx, gemm_coopmat_f16_shader,
                                            gemm_coopmat_f16_shader_size, 3, 4);
     s_bcast_id = register_shader(ctx, h3_bcast_shader, h3_bcast_shader_size, 2, 5);
+    s_rot_x_id  = register_shader(ctx, h3_rot_x_shader, h3_rot_x_shader_size, 2, 4);
+    s_deq_f16_id = register_shader(ctx, dequant_i8_f16_shader, dequant_i8_f16_shader_size, 3, 4);
             s_gemm_smem_id = register_shader(ctx, gemm_coopmat_smem_shader,
                                              gemm_coopmat_smem_shader_size, 3, 4);
             s_gemm_warp4_id = register_shader(ctx, gemm_coopmat_warp4_shader,

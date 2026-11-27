@@ -84,6 +84,11 @@ int  wubumm_vk_tae_op(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_
                       uint32_t c, uint32_t h, uint32_t w);
 /* GPU AdaLN row replication: replaces the CPU h3_fill_bcast (18.5 MB host fill + upload per
  * call, 6 calls per block). rows is a 3*hidden buffer of {video, text, audio}. */
+int  wubumm_vk_rot_x_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f32, wubumm_vk_buf_t *dst_f16,
+                         uint32_t rows, uint32_t cols);
+int  wubumm_vk_dequant_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_i8,
+                              wubumm_vk_buf_t *scales, wubumm_vk_buf_t *dst_f16,
+                              uint32_t count, uint32_t cols);
 int  wubumm_vk_bcast_rows(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *rows, wubumm_vk_buf_t *dst,
                           uint32_t hidden, uint32_t total_tokens, uint32_t text_len,
                           uint32_t mid_end);

@@ -645,10 +645,15 @@ sla_cleanup:
  * 944*5376 floats six times per block cost ~98 ms of a 342 ms block; three
  * segment copies do the same in ~2 ms. Tag order inside params is
  * [gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp, shift_mlp] per tag. */
+/* Cost accumulator: this is called 6x per block and each call memcpys one row of `hdim` floats
+ * across all `total_tokens` rows, i.e. 860*5376*4 = 18.5 MB per call, ~111 MB per block. Measure
+ * before deciding whether to move the broadcast to the GPU or avoid materialising it at all. */
+static double g_bcast_ms = 0.0;
 static void h3_fill_bcast(float *dst, const float *params, int off, float add,
                           int total_tokens, int text_len, int video_start,
                           int audio_rows, int hdim)
 {
+    double bc_t0 = h3_now_s();
     float *rows = (float *)malloc((size_t)3 * hdim * sizeof(float));
     if (!rows) { fprintf(stderr, "FATAL: bcast rows malloc\n"); exit(1); }
     for (int t = 0; t < 3; t++)
@@ -666,6 +671,34 @@ static void h3_fill_bcast(float *dst, const float *params, int off, float add,
     for (int s = mid_end; s < total_tokens; s++)
         memcpy(dst + (size_t)s * hdim, r_video, (size_t)hdim * sizeof(float));
     free(rows);
+    g_bcast_ms += (h3_now_s() - bc_t0) * 1000.0;
+}
+
+/* GPU replacement for h3_fill_bcast: stage only the 3 modulation rows (3*hdim floats = 64 KB,
+ * not 860*hdim = 18.5 MB) and let h3_bcast replicate them into the destination VRAM buffer.
+ * Same row selection as the CPU path. Saves 18.5 MB of host writes AND 18.5 MB of PCIe upload
+ * per call, 6 calls per block. */
+static float *g_bcast_rows_host = NULL;
+static wubumm_vk_buf_t *g_bcast_rows_gpu = NULL;
+static double g_bcast_gpu_ms = 0.0;
+static void h3_bcast_gpu(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *dst, const float *params,
+                         int off, float add, int total_tokens, int text_len,
+                         int video_start, int audio_rows, int hdim) {
+    if (!g_bcast_rows_host) g_bcast_rows_host = (float *)malloc((size_t)3 * hdim * sizeof(float));
+    if (!g_bcast_rows_gpu)
+        g_bcast_rows_gpu = wubumm_vk_buf_create(vk, (size_t)3 * hdim * sizeof(float), 0);
+    if (!g_bcast_rows_host || !g_bcast_rows_gpu) return;
+    double t0 = h3_now_s();
+    for (int t = 0; t < 3; t++)
+        for (int i = 0; i < hdim; i++)
+            g_bcast_rows_host[(size_t)t * hdim + i] = params[(size_t)t * 6 * hdim + off + i] + add;
+    wubumm_vk_buf_upload(vk, g_bcast_rows_gpu, g_bcast_rows_host, (size_t)3 * hdim * sizeof(float));
+    int mid_end = (audio_rows > 0) ? video_start : text_len;
+    if (mid_end > total_tokens) mid_end = total_tokens;
+    if (text_len > total_tokens) text_len = total_tokens;
+    wubumm_vk_bcast_rows(vk, g_bcast_rows_gpu, dst, (uint32_t)hdim, (uint32_t)total_tokens,
+                         (uint32_t)text_len, (uint32_t)mid_end);
+    g_bcast_gpu_ms += (h3_now_s() - t0) * 1000.0;
 }
 
 /* GPU weight buffers for one block. File-scope so prepare_block_weights() can be called
@@ -1830,6 +1863,50 @@ int main(int argc, char **argv) {
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
     h3_phase("setup done (layer weights, adaln table, buffers, uploads)");
+
+    /* H3_ROT_SELFTEST=1: validate the h3_rot_x shader against the CPU butterfly ON REAL DATA,
+     * before it is wired into the model path. Takes a slice of gpu_x, rotates a copy on the CPU
+     * with the engine's own wubumm_convrot_group256, runs the shader on the same slice, and
+     * compares. Prints only; the model output is untouched. */
+    if (getenv("H3_ROT_SELFTEST")) {
+        const int st_rows = 8, st_cols = 1024;          /* 4 column groups per row */
+        size_t n_f = (size_t)st_rows * st_cols;
+        if ((size_t)st_rows * st_cols * sizeof(float) <= gpu_x->size) {
+            float *h = (float *)malloc(n_f * sizeof(float));
+            float *ref = (float *)malloc(n_f * sizeof(float));
+            uint16_t *got = (uint16_t *)malloc(n_f * sizeof(uint16_t));
+            wubumm_vk_buf_t *s_buf = wubumm_vk_buf_create(vk, n_f * sizeof(float), 0);
+            wubumm_vk_buf_t *d_buf = wubumm_vk_buf_create(vk, n_f * sizeof(uint16_t), 0);
+            wubumm_vk_buf_download(vk, gpu_x, h, n_f * sizeof(float));
+            memcpy(ref, h, n_f * sizeof(float));
+            for (int r = 0; r < st_rows; r++)
+                for (int g = 0; g < st_cols / 256; g++)
+                    wubumm_convrot_group256(ref + (size_t)r * st_cols + g * 256);
+            wubumm_vk_buf_upload(vk, s_buf, h, n_f * sizeof(float));
+            int rr = wubumm_vk_rot_x_f16(vk, s_buf, d_buf, st_rows, st_cols);
+            wubumm_vk_buf_download(vk, d_buf, got, n_f * sizeof(uint16_t));
+            /* decode f16 -> float */
+            double worst = 0.0, worst_rel = 0.0;
+            for (size_t i = 0; i < n_f; i++) {
+                uint16_t u = got[i];
+                int sign = (u >> 15) & 1, exp = (u >> 10) & 0x1F, man = u & 0x3FF;
+                double v;
+                if (exp == 0) v = (man / 1024.0) * pow(2.0, -14);
+                else if (exp == 31) v = man ? NAN : INFINITY;
+                else v = (1.0 + man / 1024.0) * pow(2.0, exp - 15);
+                if (sign) v = -v;
+                double d = fabs(v - ref[i]);
+                double rel = d / (fabs(ref[i]) > 1e-6 ? fabs(ref[i]) : 1e-6);
+                if (d > worst) worst = d;
+                if (rel > worst_rel) worst_rel = rel;
+            }
+            fprintf(stderr, "ROT_SELFTEST: rc=%d rows=%d cols=%d max_abs=%.3e max_rel=%.3e (f16 eps ~5e-4)\n",
+                    rr, st_rows, st_cols, worst, worst_rel);
+            fprintf(stderr, "ROT_SELFTEST: %s\n", worst_rel < 5e-3 ? "PASS" : "FAIL");
+            free(h); free(ref); free(got);
+            wubumm_vk_buf_destroy(vk, s_buf); wubumm_vk_buf_destroy(vk, d_buf);
+        }
+    }
     /* H3_SETUP_ONLY=1 stops here and prints the phase table.
      *
      * Setup is CPU- and disk-bound (weight mapping, the CPU token refiner, buffer allocation) with
@@ -2106,11 +2183,9 @@ int main(int argc, char **argv) {
             /* Upload (1+scale) so elementwise_mul does x *= (1+scale) */
             /* Broadcast shift/scale across all tokens (repeat H values total_tokens times) */
             {
-                float *broadcast = (float*)malloc(total_tokens * H * sizeof(float));
-                if (!broadcast) { fprintf(stderr, "FATAL: malloc failed for broadcast\n"); exit(1); }
-                h3_fill_bcast(broadcast, params, 1 * H, 1.0f, total_tokens, text_len,
-                              video_start, audio_rows, H);  /* 1 + scale_msa */
-                wubumm_vk_buf_upload(vk, gpu_s_msa, broadcast, total_tokens * H * sizeof(float));
+                /* No host buffer: h3_bcast_gpu replicates the modulation rows on the GPU. */
+                h3_bcast_gpu(vk, gpu_s_msa, params, 1 * H, 1.0f, total_tokens, text_len,
+                                   video_start, audio_rows, H); /* 1 + scale_msa */
                 /* Debug */
                 {
                     float bmin=1e30f, bmax=-1e30f;
@@ -2120,9 +2195,8 @@ int main(int argc, char **argv) {
                     }
                     fprintf(stderr, "    scale_msa (1+scale): range=[%.6f, %.6f]\n", bmin, bmax);
                 }
-                h3_fill_bcast(broadcast, params, 0 * H, 0.0f, total_tokens, text_len,
-                              video_start, audio_rows, H);  /* shift_msa */
-                wubumm_vk_buf_upload(vk, gpu_sc_msa, broadcast, total_tokens * H * sizeof(float));
+                h3_bcast_gpu(vk, gpu_sc_msa, params, 0 * H, 0.0f, total_tokens, text_len,
+                                   video_start, audio_rows, H); /* shift_msa */
                 /* Debug */
                 {
                     float bmin=1e30f, bmax=-1e30f;
@@ -2132,33 +2206,17 @@ int main(int argc, char **argv) {
                     }
                     fprintf(stderr, "    shift_msa: range=[%.6f, %.6f]\n", bmin, bmax);
                 }
-                h3_fill_bcast(broadcast, params, 4 * H, 1.0f, total_tokens, text_len,
-                              video_start, audio_rows, H);  /* 1 + scale_mlp */
-                wubumm_vk_buf_upload(vk, gpu_s_mlp, broadcast, total_tokens * H * sizeof(float));
-                h3_fill_bcast(broadcast, params, 3 * H, 0.0f, total_tokens, text_len,
-                              video_start, audio_rows, H);  /* shift_mlp */
-                /* Debug: check broadcast */
-                if (do_debug) {
-                    float bmin=1e30f, bmax=-1e30f;
-                    for (int i = 0; i < total_tokens * H; i++) {
-                        if (broadcast[i] < bmin) bmin = broadcast[i];
-                        if (broadcast[i] > bmax) bmax = broadcast[i];
-                    }
-                    fprintf(stderr, "    Broadcast shift_mlp: range=[%.6f, %.6f]\n", bmin, bmax);
-                }
-                wubumm_vk_buf_upload(vk, gpu_sc_mlp, broadcast, total_tokens * H * sizeof(float));
-                free(broadcast);
+                h3_bcast_gpu(vk, gpu_s_mlp, params, 4 * H, 1.0f, total_tokens, text_len,
+                                   video_start, audio_rows, H); /* 1 + scale_mlp */
+                h3_bcast_gpu(vk, gpu_sc_mlp, params, 3 * H, 0.0f, total_tokens, text_len,
+                                   video_start, audio_rows, H); /* shift_mlp */
             }
             /* Gate values (per-token, but same for all tokens) */
             {
-                float *broadcast_gate = (float*)malloc(total_tokens * H * sizeof(float));
-                h3_fill_bcast(broadcast_gate, params, 2 * H, 0.0f, total_tokens,
-                              text_len, video_start, audio_rows, H);  /* gate_msa */
-                wubumm_vk_buf_upload(vk, gpu_g_msa, broadcast_gate, total_tokens * H * sizeof(float));
-                h3_fill_bcast(broadcast_gate, params, 5 * H, 0.0f, total_tokens,
-                              text_len, video_start, audio_rows, H);  /* gate_mlp */
-                wubumm_vk_buf_upload(vk, gpu_g_mlp, broadcast_gate, total_tokens * H * sizeof(float));
-                free(broadcast_gate);
+                h3_bcast_gpu(vk, gpu_g_msa, params, 2 * H, 0.0f, total_tokens, text_len,
+                                   video_start, audio_rows, H); /* gate_msa */
+                h3_bcast_gpu(vk, gpu_g_mlp, params, 5 * H, 0.0f, total_tokens, text_len,
+                                   video_start, audio_rows, H); /* gate_mlp */
             }
             /* Debug: check gate values */
             {
@@ -2765,6 +2823,8 @@ int main(int argc, char **argv) {
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
                         (t_compute_done - t_compute0) * 1000.0,
                         wubumm_vk_dispatch_count());
+                fprintf(stderr, "      BCAST block %d %.1f ms\n", bl + 1, g_bcast_ms);
+                g_bcast_ms = 0.0;
                 fprintf(stderr, "      DP block %d desc=%.1f rec=%.1f submit=%.1f wait=%.1f clean=%.1f ms\n",
                         bl + 1, wubumm_vk_dp_desc(), wubumm_vk_dp_rec(),
                         wubumm_vk_dp_sub(), wubumm_vk_dp_wait(), wubumm_vk_dp_clean());
