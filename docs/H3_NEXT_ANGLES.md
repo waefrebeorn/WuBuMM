@@ -47,11 +47,44 @@ Compute internals that are actually known:
 
 ## 2. Ranked angles
 
-### A1 — INT8 W8A8 on cooperative matrices (largest single lever)
+### A1 — INT8: W8A16 passes the gate, W8A8 does not (measured)
 
-**Why it wins three ways at once.** It halves weight bytes, so it halves the
-staging memcpy (75 → 37 ms), halves the link (66 → 33 ms) *and* roughly doubles
-compute. Nothing else on the list attacks all three.
+**Verdict first, because it changes the target.** Full W8A8 cannot meet this project's
+cos ≥ 0.999 gate; the *weights-only* half can, and that is where the bytes are.
+
+**Measured on the real checkpoint** (`tools/i8_weight_error.py`, 7 blocks × 4 linears):
+per-channel symmetric INT8 gives per-tensor cos **0.999880–0.999949**, worst
+**0.999674** at `blocks.49.mlp.fc2`. All inside the gate.
+
+**Measured for activations** (`tools/i8_act_sim.py`, `tools/i8_alpha_sweep.py`), on
+heavy-tailed activations at kurtosis ~900:
+
+| scheme | GEMM cos |
+|---|---|
+| per-tensor INT8 | 0.9857 |
+| per-token dynamic INT8 | 0.9961 |
+| + SmoothQuant α=0.5 | 0.9981 |
+| + best α found (0.6) | **0.99821** |
+
+No α reaches 0.999. Per-token dynamic is still worth 0.010 over per-tensor — so the
+design choice in `quant_act_i8.comp` is correct — but correctness, not efficiency, is
+what stops W8A8 here.
+
+**So the target is W8A16**: int8 weights, f16 activations, dequantised on the GPU exactly
+as the engine already does. Per block the four big linears are **735 MB at f16 → 368 MB
+at int8, precisely 50.0%**, worth roughly 31 ms of link plus 40 ms of staging per block
+(~3.5 s/run). The accuracy risk sits entirely on the activation side, and W8A16 does not
+touch it.
+
+**Enabling problem, stated plainly**: the checkpoint we run has 1082 tensors and **zero
+I8 tensors** (only 350 leftover `weight_scale` entries), so `gpu_dequant` has nothing to
+dequantise and we ship f16. `gpu_dequant` is additionally forced off for the pi3 adapter
+(`!pi3_adapter`), which is our checkpoint. `tools/quantize_i8_weights.py` is the
+conversion step; its dry run confirms the 50.0% reduction, and the writer still needs
+validating on one block before it is trusted with a 19 GB file.
+
+The three shaders below remain the right artefacts if the gate is ever relaxed or the
+activations turn out tamer than the simulation's kurtosis-900 stress case.
 
 **Hardware is confirmed, not assumed.** Khronos' cooperative-matrix deck lists
 `A=B=INT8, C=D=INT32` as natively supported on NVIDIA, and gives **RTX 2070
