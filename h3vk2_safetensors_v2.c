@@ -1101,6 +1101,14 @@ int main(int argc, char **argv) {
     gpu_dequant = !getenv("H3_NO_GPU_DEQUANT") && !pi3_adapter;
     gpu_widen = !getenv("H3_NO_GPU_WIDEN") && !pi3_adapter;
     convrot = wubumm_st_find(st, "blocks.0.attn.qkv_proj.comfy_quant") ? 1 : 0;
+    /* The comfy_quant marker travels with the weights, so a checkpoint whose INT8 linears were
+     * quantised from plain (unrotated) F16 tensors still carries it and would be un-rotated into
+     * nonsense - and segfault. H3_NO_CONVROT=1 forces the plain reading. Gate for the
+     * W8A16-ablation checkpoint produced by tools/quantize_i8_stream.py. */
+    if (getenv("H3_NO_CONVROT") && convrot) {
+        convrot = 0;
+        fprintf(stderr, "CONVROT: overridden OFF by H3_NO_CONVROT (weights are plain INT8)\n");
+    }
     if (convrot && gpu_dequant) {
         gpu_dequant = 0;
         fprintf(stderr, "CONVROT: INT8 linears are Hadamard-rotated; host dequant + unrotate forced (GPU INT8 dequant cannot rotate)\n");
