@@ -1,0 +1,71 @@
+#version 450
+// gemm_coopmat_i8.comp — C_int32[M,N] = A_int8[M,K] @ W_int8[N,K]^T on Turing INT8 tensor cores.
+//
+// Same tiling as gemm_coopmat_f16.comp (one subgroup per 16x16 output tile, four N sub-tiles
+// to amortise the A load). The difference is the datatype: A=B=int8, C=D=int32, which is the
+// second native cooperative-matrix configuration NVIDIA exposes (the first is f16/f16/f32).
+//
+// Khronos' cooperative-matrix deck reports 66.0 INT8 TOPS for RTX 2070-class Turing against
+// ~8 TFLOPS f16 measured on this box, so this is the largest compute lever available.
+//
+// Dequantisation is NOT done here: cooperative matrices only support store/load elementwise,
+// not a per-row x per-column rescale, so the int32 tile is written to a scratch buffer and
+// dequant_i8_gemm.comp applies sa[row] * sw[col] in a second pass.
+//
+// REQUIRED: the caller must ZERO the C buffer before dispatch (the accumulator is initialised
+// by loading C from memory, since glslang has no coopMatFill).
+//
+// H3 GEMM shapes are multiples of 16 (M=944, N=28672, K=5376) so there is no edge masking.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { int8_t  a[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf { int8_t  w[]; };
+layout(set = 0, binding = 2) buffer Cbuf { int32_t c[]; };
+
+layout(push_constant) uniform PC {
+    uint M;   // rows of A / C
+    uint N;   // rows of W / cols of C
+    uint K;   // reduction depth
+    uint pad;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.y * 16u;   // row tile (over M)
+    uint j = gl_WorkGroupID.x * 64u;   // col tile (over N), four 16-wide sub-tiles
+
+    coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1, B2, B3;
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C0, C1, C2, C3;
+
+    // Accumulators start from whatever the caller left (zeroed on purpose).
+    coopMatLoad(C0, c, i * pc.N + (j +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C1, c, i * pc.N + (j + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C2, c, i * pc.N + (j + 32u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C3, c, i * pc.N + (j + 48u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        // A is row-major [M, K]: element (m,k) at m*K + k, leading dim K.
+        coopMatLoad(A, a, i * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        // W is row-major [N, K] == column-major [K, N] with leading dim K.
+        coopMatLoad(B0, w, (j +  0u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B1, w, (j + 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B2, w, (j + 32u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B3, w, (j + 48u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        // coopMatMulAdd RETURNS the result; it does not accumulate in place.
+        C0 = coopMatMulAdd(A, B0, C0);
+        C1 = coopMatMulAdd(A, B1, C1);
+        C2 = coopMatMulAdd(A, B2, C2);
+        C3 = coopMatMulAdd(A, B3, C3);
+    }
+
+    coopMatStore(C0, c, i * pc.N + (j +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C1, c, i * pc.N + (j + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C2, c, i * pc.N + (j + 32u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C3, c, i * pc.N + (j + 48u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+}

@@ -70,6 +70,22 @@ TOPS generic (3.7×)**.
 
 **We already have scaffolding**: `gpu_dequant`, `bw.qkv_i8 / out_i8 / fc1_i8 / fc2_i8`.
 
+**STATUS — the kernel set is WRITTEN and COMPILE-VERIFIED (no GPU needed):**
+- `shaders/quant_act_i8.comp` — per-token dynamic quantisation, one workgroup per row,
+  shared-memory max reduction, `scale = max/127`, clamp to [-127,127]
+- `shaders/gemm_coopmat_i8.comp` — int8×int8→int32, same 16×16 tiling as the f16 kernel
+- `shaders/dequant_i8_gemm.comp` — `Ci32 * sa[row] * sw[col]` epilogue
+- `tools/spv2h.py` — SPIR-V → C header, matching the existing generated form
+- headers in `src/vulkan/*_shader.h`, verified **byte-identical round-trip** to the .spv
+
+`spirv-dis` confirms real tensor-core instructions, not emulation:
+`OpTypeCooperativeMatrixKHR %char ... ` twice (A and B), `%int` accumulator, and
+four `CooperativeMatrixMulAddKHR` per loop body.
+
+The checkpoint already carries per-channel weight scales (`*.weight_scale`), so only
+activations need runtime quantisation — which is why `quant_act_i8.comp` is the only
+new quantiser required.
+
 **Gate**: cos ≥ 0.999 against `ecda4cdb`.
 **Falsify first**: quantize ONE block's qkv, run one step, measure cos. If a
 single block at W8A8 falls below 0.999 even with SmoothQuant, the recipe needs
@@ -159,11 +175,23 @@ Any plan that adds VRAM residency must first *subtract* something. Note our
 staging regions are deliberately host-visible (memtype 3/4, no `DEVICE_LOCAL`) —
 that discipline must hold.
 
-### A8 — VAE decode is still untimed
+### A8 — the VAE decoder is a **separate binary** and had no timing at all
 
-We have never measured the decoder as a separate stage. It could be 1 s or 10 s.
-**This is the cheapest open question in the whole plan** and it should be answered
-before any of the above gets prioritised.
+Found by looking for the decode call: there is none in the engine. `vae_decode_main.c`
+is its own executable (`build_vae_decode.bat`), invoked as
+`vae_decode.exe <safetensors> <input_latents> <output_patches>` — and its decoder
+entry point is **`vae_decode_pytorch`**, i.e. it calls out to Python/torch, a different
+pipeline from the native C11/Vulkan decoders (`wubumm_h3_vae.c`, `h3_vae_gpu_v3.c`).
+
+So the 62.4 s figure that this whole plan is built on **excludes VAE decode
+entirely**. An endpoint's real latency is `init + denoise + decode + encode`, and one
+of those four terms has never been measured.
+
+**Done without the GPU**: `VAE-TIMING: decode=<s> cpu=<s>` is now printed by
+`vae_decode_main.c` (built successfully, `BUILD SUCCESS: build\vae_decode.exe`),
+so the number exists on the next run.
+**Still open**: which decoder an endpoint should use — the torch call or the native
+one — and what each costs. Measure both.
 
 ---
 

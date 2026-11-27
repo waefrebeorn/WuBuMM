@@ -1,0 +1,34 @@
+#version 450
+// dequant_i8_gemm.comp — C_f32[m,n] = C_i32[m,n] * sa[m] * sw[n]
+//
+// The epilogue for gemm_coopmat_i8.comp. Cooperative matrices cannot apply a per-row by
+// per-column rescale, so the int32 tile is materialised and rescaled here in one pass.
+//
+// sa is the per-token dynamic activation scale (one per row of A), sw is the per-channel
+// weight scale (one per row of W / column of C). This is the published W8A8 recipe:
+// per-channel weights + per-token dynamic activations, which keeps INT8 at the FP8 quality
+// ceiling for diffusion transformers where per-tensor INT8 collapses on outliers.
+//
+// One invocation per output element; 256 threads per group, row-major flattening.
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Cibuf { int ci[]; };
+layout(set = 0, binding = 1) readonly buffer Sabuf { float   sa[]; };
+layout(set = 0, binding = 2) readonly buffer Swbuf { float   sw[]; };
+layout(set = 0, binding = 3) writeonly buffer Cobuf { float  co[]; };
+
+layout(push_constant) uniform PC {
+    uint M;   // rows
+    uint N;   // cols
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.M * pc.N;
+    if (idx >= total) return;
+    uint m = idx / pc.N;
+    uint n = idx % pc.N;
+    co[idx] = float(ci[idx]) * sa[m] * sw[n];
+}

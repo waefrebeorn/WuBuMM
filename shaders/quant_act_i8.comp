@@ -1,0 +1,62 @@
+#version 450
+// quant_act_i8.comp — per-token DYNAMIC INT8 quantisation of an activation matrix.
+//
+//   A_f32[M,K]  ->  A_int8[M,K] + sa[M]
+//
+// One workgroup per row. Threads cooperatively find the row's max |value|, the row scale is
+// max/127, and each element is rounded and clamped into [-127,127]. This is the "per-token
+// dynamic" half of the published W8A8 recipe (per-channel weights + per-token activations),
+// which is what keeps INT8 at the FP8 quality ceiling on diffusion transformers where
+// per-tensor INT8 collapses under activation outliers.
+//
+// The int8 weights already carry per-channel scales from the checkpoint
+// (blocks.N.*.weight_scale), so only activations need quantising at runtime.
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer Abuf { float  a[]; };
+layout(set = 0, binding = 1) writeonly buffer Qbuf { int8_t q[]; };
+layout(set = 0, binding = 2) writeonly buffer Sbuf { float  s[]; };
+
+layout(push_constant) uniform PC {
+    uint M;   // rows (tokens)
+    uint K;   // row length (reduction depth of the following GEMM)
+} pc;
+
+shared float red[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    const uint base = row * pc.K;
+
+    // Row max-abs.
+    float mx = 0.0;
+    for (uint k = tid; k < pc.K; k += 256u) {
+        float v = a[base + k];
+        mx = max(mx, abs(v));
+    }
+    red[tid] = mx;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (tid < st) red[tid] = max(red[tid], red[tid + st]);
+        barrier();
+    }
+
+    // scale = max/127, guarded so an all-zero row still divides safely.
+    float scale = red[0] / 127.0;
+    if (!(scale > 0.0)) scale = 1.0;
+    float inv = 1.0 / scale;
+
+    for (uint k = tid; k < pc.K; k += 256u) {
+        int qi = int(round(a[base + k] * inv));
+        qi = clamp(qi, -127, 127);
+        q[base + k] = int8_t(qi);
+    }
+    if (tid == 0u) s[row] = scale;
+}
