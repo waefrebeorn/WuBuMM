@@ -5,33 +5,41 @@ not aspirations. Update the Status column only with a ledger row behind it.
 
 Rule: **a goal is met when the gate passes and a LEDGER row records it.** No row, no credit.
 
-## Baseline right now (2026-11-26)
+## Baseline right now (re-baselined 2026-11-26 late, L16/L17)
 
-| metric | value | src |
-|---|---|---|
-| 1-step wall | 77.3 s | L07 |
-| 2-step wall | 126.0 s (F32 path 172.7 s) | L08 |
-| steady-state step | 48.7 s | derived L07/L08 |
-| … of which **unexplained** | **~28 s (57%)** | P0 finding |
-| upload (staging+link) | 5.8 s | L05/L06 |
-| GEMM | ~8.6 s @ ~3.6 TFLOPS | L10/derived |
-| CUDA kernels total | 1.57 s | L13 |
-| text conditioning | **unmeasured** (26.7 GB 32B on CPU) | — |
-| VAE + MP4 | **unmeasured** | — |
-| 1-step latent | `eebe29c5…` | L09 |
-| weight parity (widen) | exact, cos 1.000000000 | L04 |
-| tensor-core GEMM parity | cos 0.999999987 | L10 |
+⚠️ **Every speed number recorded before L16 was measured with the debugger on**
+(`H3_NO_DEBUG` unset), which inflates block 1 by 80x. The clean numbers:
+
+| metric | clean (`H3_NO_DEBUG=1`) | old (debug on) | src |
+|---|---|---|---|
+| 2-step wall | **80.6 s** | 126.0 s | L17 / L08 |
+| steady-state step | **~23 s** | 48.7 s | L17 derived |
+| … compute | **13.7 s** (50 × 273 ms) | 37.3 s | L16 |
+| … upload | 6.6 s warm / 11.7 s cold | 5.8 s | L17/L05 |
+| process/init (one-time) | **~34 s** | same | L17 vs wall |
+| block 1 compute | **296 ms** | 23,663 ms | L16 |
+| 1-step latent | `eebe29c5…` | unchanged | L09 (debug only reads) |
+| 2-step latent | `4d106bd7…` | unchanged | L17 |
+| weight parity (widen) | exact, cos 1.000000000 | — | L04 |
+| tensor-core GEMM parity | cos 0.999999987 | — | L10 |
+| text conditioning | **unmeasured** (26.7 GB 32B on CPU) | — | — |
+| VAE + MP4 | **unmeasured** | — | — |
 
 ## SPEED goals
 
 | id | goal | target | gate | status |
 |---|---|---|---|---|
-| **S1** | Account for the wall | named stages sum within **5%** of total, no gap > 1 s | synced stage table for 2 requests | ❌ open |
-| **S2** | Residency | 1 step ≤ **60 s** (from 77.3) | 2nd request in-process, no re-load, same hash | ❌ open |
-| **S3** | Steady step | ≤ **30 s** (from 48.7) | 3 consecutive steps, median | ❌ open |
+| **S1** | Account for the wall | named stages sum within **5%**, no gap > 1 s | 2 steps: 54.5 + 43.4 s vs 132.1 s wall = **0.2%** unexplained | ✅ **closed** (L16) |
+| **S2** | Residency | 1st request ≤ **45 s**, later requests ≤ **25 s** (no 34 s init per call) | 2nd request in-process, no re-load, same hash | ❌ open |
+| **S3** | Steady step | ≤ **12 s** (from ~23 s clean) | upload ≤ 3 s (sequential pinned read) + compute ≤ 9 s (tensor cores) | ❌ open |
 | **S4** | Text conditioning | ≤ **5 s** per prompt (from unknown, likely 30–120 s) | timed, with a measured cos vs native dump | ❌ open |
-| **S5** | End-to-end request | ≤ **90 s** for a 2-step clip | prompt → mp4, wall clock | ❌ open |
+| **S5** | End-to-end request | ≤ **90 s** for a 2-step clip, then ≤ **45 s** warm | prompt → mp4, wall clock | ❌ open |
 | **S6** | Throughput | ≥ **1 request / 2 min** sustained, 3 deep | queue drain, no OOM | ❌ open |
+
+**Honest note on S2/S3:** the original targets (≤60 s/step, ≤30 s steady) are now met — but
+**by correcting a broken measurement, not by optimising anything.** That does not count as
+engineering progress. The targets above are set against the clean baseline so the next
+wins are real wins. S1 is the one goal genuinely closed today.
 
 Order matters: S1 before S2 (you cannot claim a speedup you cannot attribute), S2 before
 S3 (residency is a precondition for a stable steady-state number), S4 in parallel with S2

@@ -62,6 +62,12 @@ retractions in the same place as wins; a hidden regression costs more than an ho
 
 ## 8. Doc hygiene
 
+- **Turn the instrument off before you time anything.** WuBuMM's debug path is ON unless
+  `H3_NO_DEBUG=1`, and it runs full buffer downloads plus `.bin` writes *inside block 1 of
+  every step*. Measured: block 1 compute **23,663 ms with debug vs 296 ms without — 80x**.
+  Every performance baseline taken without `H3_NO_DEBUG=1` is void (this includes all of
+  L07/L08 as recorded; superseded numbers are in the ledger). Debug only reads, so latent
+  hashes are unaffected and old goldens remain valid.
 - Retire stale claims explicitly (see the retraction list in `docs/STATUS.md`); a
   six-month-old "current state" file is a trap, so `docs/STATUS.md` carries a date.
 - A phase label is a bookmark, not a definition: unsynced stage attribution charges

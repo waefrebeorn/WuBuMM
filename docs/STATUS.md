@@ -50,8 +50,12 @@ sm_75, **PCIe Gen3 x16 in the CPU slot since 2026-11-26**), checkpoints on C: NV
 
 ## Open problems, in order
 
-1. **~43.8 s recurring first-block cost per step** (~57% of a step). Pipeline cache and
-   CUDA interop both falsified. Needs a properly synced stage split before more theory.
+1. ~~**~43.8 s recurring first-block cost per step**~~ **RESOLVED 2026-11-26: it was the
+   debugger.** `do_debug` runs (block 1 only, on unless `H3_NO_DEBUG=1`) full buffer
+   downloads and `.bin` writes: block 1 compute is 23,663 ms with debug vs **296 ms**
+   without (L16). Pipeline cache and CUDA interop were red herrings; the cost was readback.
+   Every speed number before L16 is void. Clean: 2 steps **80.6 s**, steady step **~23 s**,
+   init ~34 s one-time (L17).
 2. **Compute is the bottleneck** (~61 s of 77 s). The biggest lever is the GEMM: the
    Vulkan FP32 path runs ~3.6 TFLOPS vs **34-41 TFLOPS** available on FP16 tensor cores.
    **Gate PASSED on real data (L10):** real ckpt weight x real RMSNorm dump gives
@@ -66,6 +70,9 @@ sm_75, **PCIe Gen3 x16 in the CPU slot since 2026-11-26**), checkpoints on C: NV
 - "Velocity rms looks right" is not a correctness oracle: a run on uninitialised VRAM
   printed `rms 1.09029` (closer to the documented "expects ~1.0") while the correct
   value was `2.24061`.
+- **The debugger is ON by default and costs 80x.** Any timing run without
+  `H3_NO_DEBUG=1` is measuring readbacks and disk writes, not the engine. This invalidated
+  every baseline from L07/L08 (latents remain valid - debug only reads).
 - `wubumm_vk_upload_add` used to write every copy at `buf->offset`, so N uploads into
   one buffer stomped each other. Fixed via `_add_off`; the signature is cos ~0 in the
   first region and exactly 0 for the rest.
