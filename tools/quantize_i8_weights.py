@@ -21,6 +21,7 @@ Usage:
     python tools/quantize_i8_weights.py <in.safetensors> <out.safetensors> [--dry-run] [--blocks 0,25]
 """
 import argparse
+import hashlib
 import json
 import struct
 import sys
@@ -36,12 +37,48 @@ def read_header(path):
         return json.loads(f.read(n)), 8 + n
 
 
-def quant_per_row(w):
-    w32 = w.astype(np.float32)
-    amax = np.abs(w32).max(axis=1, keepdims=True)
-    scale = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float32)
-    q = np.clip(np.rint(w32 / scale), -127, 127).astype(np.int8)
-    return q, scale.reshape(-1)
+
+def _numpy_dtype(d):
+    """Map a safetensors dtype to numpy. BF16 has no numpy type: read it as uint16 and widen."""
+    if d == "BF16":
+        return np.uint16
+    return {"F16": np.float16, "F32": np.float32, "I8": np.int8, "U8": np.uint8}[d]
+
+
+def _to_f32(w):
+    """Widen to float32 so quant_per_row always sees f32.
+
+    BF16 is the top 16 bits of an f32, so the widening is an exact left shift - no rounding.
+    This bug used to abort the whole conversion with KeyError: 'BF16' as soon as a bf16 tensor
+    was streamed, which made the tool unusable on this checkpoint despite its own docstring
+    claiming the program was run and measured.
+    """
+    if w.dtype == np.uint16:
+        return (w.astype(np.uint32) << 16).view(np.float32)
+    return w.astype(np.float32)
+
+
+def quant_per_row(w, chunk_rows=512):
+    """Per-row symmetric INT8 quantisation, processed in row chunks.
+
+    The original built w32, |w32| and w32/scale as three full float32 temporaries. For the
+    21504 x 5376 qkv matrices that is ~460 MB each and three of them at once, which raised
+    numpy._core._exceptions._ArrayMemoryError on this machine. Chunking bounds the transient
+    to chunk_rows * cols * 4 bytes (~11 MB) and leaves only the int8 result allocated.
+    """
+    w32 = np.asarray(w, dtype=np.float32)
+    rows, cols = w32.shape
+    q = np.empty((rows, cols), dtype=np.int8)
+    scale = np.empty(rows, dtype=np.float32)
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows)
+        c = w32[r0:r1]
+        amax = np.abs(c).max(axis=1)
+        s = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float32)
+        scale[r0:r1] = s
+        np.clip(np.rint(c / s[:, None]), -127, 127, out=c)
+        q[r0:r1] = c.astype(np.int8)
+    return q, scale
 
 
 
@@ -71,28 +108,29 @@ def write_safetensors(path, entries):
 
 
 def verify_file(path, expect):
-    """Re-read the written file and check it dequantises back to `expect` exactly."""
+    """Re-read the written file and check int8 values, scales and dequant all match the digests."""
     hdr, base = read_header(path)
     ok = True
-    for name, (q, s, dq) in expect.items():
+    for name, (shape, dq_h, ds_h, drt_h) in expect.items():
         m = hdr[name]
         with open(path, "rb") as f:
             f.seek(base + m["data_offsets"][0])
             q2 = np.frombuffer(f.read(m["data_offsets"][1] - m["data_offsets"][0]),
-                               dtype=np.int8).reshape(m["shape"])
+                               dtype=np.int8).reshape(shape)
         sn = name.replace(".weight", ".weight_scale")
         m2 = hdr[sn]
         with open(path, "rb") as f:
             f.seek(base + m2["data_offsets"][0])
             s2 = np.frombuffer(f.read(m2["data_offsets"][1] - m2["data_offsets"][0]),
                                dtype=np.float32)
-        same_q = np.array_equal(q, q2)
-        same_s = np.array_equal(s, s2)
-        rt = (q2.astype(np.float32) * s2[:, None])
-        err = float(np.abs(rt - dq).max())
+        rt = q2.astype(np.float32) * s2[:, None]
+        same_q = hashlib.sha256(q2.tobytes()).hexdigest() == dq_h
+        same_s = hashlib.sha256(s2.tobytes()).hexdigest() == ds_h
+        same_rt = hashlib.sha256(rt.tobytes()).hexdigest() == drt_h
         print(f"  verify {name:44s} q={'same' if same_q else 'DIFF'} "
-              f"scale={'same' if same_s else 'DIFF'} dequant_maxerr={err:.2e}")
-        ok &= same_q and same_s and err == 0.0
+              f"scale={'same' if same_s else 'DIFF'} dequant={'same' if same_rt else 'DIFF'}")
+        ok &= same_q and same_s and same_rt
+        del q2, s2, rt
     return ok
 
 
@@ -154,11 +192,19 @@ def main():
             m = hdr[n]
             f.seek(base + m["data_offsets"][0])
             raw = f.read(m["data_offsets"][1] - m["data_offsets"][0])
-            dt = {"F16": np.float16, "F32": np.float32}[m["dtype"]]
+            dt = _numpy_dtype(m["dtype"])
             w = np.frombuffer(raw, dtype=dt).reshape(m["shape"])
+            w = _to_f32(w)
             q, s = quant_per_row(w)
-            dq = q.astype(np.float32) * s[:, None]
-            expect[n] = (q, s, dq)
+            del w
+            # Do NOT retain (q, s, dq) per tensor: across 208 matrices the dequantised f32 copies
+            # alone are ~77 GB and the int8 copies another ~19 GB, which is what exhausted memory.
+            # Keep a digest instead and re-derive everything from the written file.
+            rt = q.astype(np.float32) * s[:, None]
+            expect[n] = (q.shape, hashlib.sha256(q.tobytes()).hexdigest(),
+                         hashlib.sha256(s.tobytes()).hexdigest(),
+                         hashlib.sha256(rt.tobytes()).hexdigest())
+            del rt
             entries.append((n, "I8", m["shape"], q.tobytes()))
             entries.append((n.replace(".weight", ".weight_scale"), "F32", list(s.shape), s.tobytes()))
             written += 1

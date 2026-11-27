@@ -322,6 +322,64 @@ typedef struct {
 
 /* ConvRot-aware INT8 -> F32 dequant: w = q * scale[row], then Hadamard
  * un-rotate per 256-feature group (Comfy-Org INT8 ConvRot checkpoints). */
+/* Minimal f32 -> f16 with round-to-nearest-even, for the H3_SIM_I8 oracle only. */
+static uint16_t f2h(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = x & 0x7FFFFFu;
+    if (((x >> 23) & 0xFFu) == 0xFFu) return (uint16_t)(sign | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        man |= 0x800000u;
+        return (uint16_t)(sign | (man >> (14 - exp)));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    man += 0x1000u;
+    if (man & 0x800000u) { man = 0u; exp++; if (exp >= 31) return (uint16_t)(sign | 0x7C00u); }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (man >> 13));
+}
+
+/* H3_SIM_I8 simulation: round-trip a F16 weight matrix through per-row symmetric INT8 and return
+ * a NEW f16 buffer holding the result. Precision-identical to what the int8-on-the-wire path would
+ * feed the GEMM (quantise per row, dequantise, store f16), so the end-to-end cosine can be measured
+ * before any shader or upload change exists. Test oracle only; the buffer is intentionally leaked
+ * because it is a debug path. */
+static uint16_t *sim_i8_roundtrip_f16(const uint16_t *w, int rows, int cols) {
+    uint16_t *out = (uint16_t *)malloc((size_t)rows * cols * sizeof(uint16_t));
+    if (!out) return NULL;
+    for (int r = 0; r < rows; r++) {
+        const uint16_t *wr = w + (size_t)r * cols;
+        uint16_t *orow = out + (size_t)r * cols;
+        float mx = 0.0f;
+        for (int c = 0; c < cols; c++) {
+            uint32_t u = wr[c];
+            int sg = (u >> 15) & 1, ex = (u >> 10) & 0x1F, mn = u & 0x3FF;
+            float v;
+            if (ex == 0) v = (mn / 1024.0f) * ldexpf(1.0f, -14);
+            else if (ex == 31) v = 0.0f;
+            else v = (1.0f + mn / 1024.0f) * ldexpf(1.0f, (int)ex - 15);
+            if (sg) v = -v;
+            if (fabsf(v) > mx) mx = fabsf(v);
+        }
+        const float scale = (mx > 0.0f) ? mx / 127.0f : 1.0f;
+        for (int c = 0; c < cols; c++) {
+            uint32_t u = wr[c];
+            int sg = (u >> 15) & 1, ex = (u >> 10) & 0x1F, mn = u & 0x3FF;
+            float v;
+            if (ex == 0) v = (mn / 1024.0f) * ldexpf(1.0f, -14);
+            else if (ex == 31) v = 0.0f;
+            else v = (1.0f + mn / 1024.0f) * ldexpf(1.0f, (int)ex - 15);
+            if (sg) v = -v;
+            float q = rintf(v / scale);
+            if (q > 127.0f) q = 127.0f;
+            if (q < -127.0f) q = -127.0f;
+            orow[c] = f2h(q * scale);   /* same rounding the GPU dequant_i8_f16 performs */
+        }
+    }
+    return out;
+}
+
 static void dequant_i8_rows(float *dst, const int8_t *src, const float *scale,
                             int rows, int cols) {
     int row, col;
@@ -379,6 +437,10 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (!st_is_i8(st_qkv, name)) {
         if (gpu_widen) bw->qkv_f16 = (const uint16_t *)wubumm_st_get_raw(st, name, ST_DTYPE_F16);
         if (!bw->qkv_f16 && load_float_matrix(st, name, bw->qkv, 3 * IH, H) < 0) return -1;
+        if (getenv("H3_SIM_I8") && bw->qkv_f16) {
+            uint16_t *sq = sim_i8_roundtrip_f16(bw->qkv_f16, 3 * IH, H);
+            if (sq) bw->qkv_f16 = sq;
+        }
         free(tmp); tmp = NULL; free(sc); sc = NULL;
     } else {
     if (load_st_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
@@ -400,6 +462,10 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (!st_is_i8(st_out, name)) {
         if (gpu_widen) bw->out_f16 = (const uint16_t *)wubumm_st_get_raw(st_out, name, ST_DTYPE_F16);
         if (!bw->out_f16 && load_float_matrix(st_out, name, bw->out, H, IH) < 0) return -1;
+        if (getenv("H3_SIM_I8") && bw->out_f16) {
+            uint16_t *so = sim_i8_roundtrip_f16(bw->out_f16, H, IH);
+            if (so) bw->out_f16 = so;
+        }
         free(tmp_out); tmp_out = NULL;
     } else {
     load_st_i8(st_out, name, tmp_out, wq_bytes);
@@ -416,6 +482,10 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (!st_is_i8(st_fc1, name)) {
         if (gpu_widen) bw->fc1_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc1, name, ST_DTYPE_F16);
         if (!bw->fc1_f16 && load_float_matrix(st_fc1, name, bw->fc1, 2 * FD, H) < 0) return -1;
+        if (getenv("H3_SIM_I8") && bw->fc1_f16) {
+            uint16_t *s1 = sim_i8_roundtrip_f16(bw->fc1_f16, 2 * FD, H);
+            if (s1) bw->fc1_f16 = s1;
+        }
         free(tmp_fc1); tmp_fc1 = NULL;
     } else {
     load_st_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
@@ -432,6 +502,10 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (!st_is_i8(st_fc2, name)) {
         if (gpu_widen) bw->fc2_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc2, name, ST_DTYPE_F16);
         if (!bw->fc2_f16 && load_float_matrix(st_fc2, name, bw->fc2, H, FD) < 0) return -1;
+        if (getenv("H3_SIM_I8") && bw->fc2_f16) {
+            uint16_t *s2 = sim_i8_roundtrip_f16(bw->fc2_f16, H, FD);
+            if (s2) bw->fc2_f16 = s2;
+        }
         free(tmp_fc2); tmp_fc2 = NULL;
     } else {
     load_st_i8(st_fc2, name, tmp_fc2, wf_bytes);
