@@ -1090,8 +1090,9 @@ int wubumm_vk_conv2d_tae_tiled8w(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
     if (ci == 0 || co == 0 || k != 3 || h == 0 || w == 0) return -1;
     if ((ci % 8u) != 0u || (co % 8u) != 0u) return -2;
 
-    uint32_t p[6];
+    uint32_t p[7];
     p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+    p[6] = 0u;   /* no activation: this is the A/B baseline */
 
     wubumm_vk_buf_t *bufs[4];
     bufs[0] = in; bufs[1] = wgt; bufs[2] = bias; bufs[3] = out;
@@ -1099,7 +1100,7 @@ int wubumm_vk_conv2d_tae_tiled8w(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
     const uint32_t gx = (w + 15u) / 16u;
     const uint32_t gy = (h + 15u) / 16u;
     const uint32_t gz = co / 8u;
-    return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8w_id, bufs, 4, p, 6, gx, gy, gz);
+    return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8w_id, bufs, 4, p, 7, gx, gy, gz);
 }
 
 /* tiled8w with x-coarsening by 4: each thread computes four adjacent output pixels, so one
@@ -1138,12 +1139,16 @@ int wubumm_vk_conv2d_tae_tiled8x4(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
 int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
                        wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
                        uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
-                       uint32_t has_bias) {
+                       uint32_t has_bias, uint32_t act, int *act_done) {
     if (!ctx || !out || !in || !wgt || !bias) return -1;
     if (ci == 0 || co == 0 || k == 0 || h == 0 || w == 0) return -1;
+    if (act_done) *act_done = 0;   /* the caller must know whether the ReLU actually happened */
 
-    uint32_t p[6];
+    uint32_t p[7];
     p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+    /* act only exists in the tiled8w shader; the other kernels always get 0 and the caller
+     * keeps its separate ReLU dispatch for them. */
+    p[6] = (g_conv2d_tae_tiled8w_id >= 0) ? act : 0u;
 
     wubumm_vk_buf_t *bufs[4];
     bufs[0] = in; bufs[1] = wgt; bufs[2] = bias; bufs[3] = out;
@@ -1171,7 +1176,7 @@ int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf
         }
     }
     const int oktile = (k == 3u) && (ci % 8u) == 0u && (co % 8u) == 0u;
-    if (forced == 4 && oktile && g_conv2d_tae_tiled8x4_id >= 0) {
+    if (forced == 4 && oktile && g_conv2d_tae_tiled8x4_id >= 0 && act == 0u) {
         wubumm_vk_buf_t *bufs4[4];
         bufs4[0] = in; bufs4[1] = wgt; bufs4[2] = bias; bufs4[3] = out;
         uint32_t pp[6];
@@ -1201,8 +1206,11 @@ int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf
         fprintf(stderr, "VK: TAE conv shader was never registered\n");
         return -1;
     }
-    if (b) { wubumm_vk_batch_add(b, id, bufs, 4, p, 6, gx, gy, gz); return 0; }
-    return wubumm_vk_dispatch(ctx, id, bufs, 4, p, 6, gx, gy, gz);
+    /* tiled8w takes 7 push words (it has the activation flag); tiled8/tiled4/plain take 6. */
+    const uint32_t npush = (id == g_conv2d_tae_tiled8w_id) ? 7u : 6u;
+    if (act_done && id == g_conv2d_tae_tiled8w_id && act != 0u) *act_done = 1;
+    if (b) { wubumm_vk_batch_add(b, id, bufs, 4, p, npush, gx, gy, gz); return 0; }
+    return wubumm_vk_dispatch(ctx, id, bufs, 4, p, npush, gx, gy, gz);
 }
 
 int wubumm_vk_tae_ops(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx,
@@ -2385,7 +2393,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     g_conv2d_tae_tiled8_id = register_shader(ctx, conv2d_tae_tiled8_shader,
                                              (size_t)sizeof(conv2d_tae_tiled8_shader), 4, 6);
     g_conv2d_tae_tiled8w_id = register_shader(ctx, conv2d_tae_tiled8w_shader,
-                                              (size_t)sizeof(conv2d_tae_tiled8w_shader), 4, 6);
+                                              (size_t)sizeof(conv2d_tae_tiled8w_shader), 4, 7);
     g_conv2d_tae_tiled8x4_id = register_shader(ctx, conv2d_tae_tiled8x4_shader,
                                                (size_t)sizeof(conv2d_tae_tiled8x4_shader), 4, 6);
     g_tae_ops_id = register_shader(ctx, tae_ops_shader,

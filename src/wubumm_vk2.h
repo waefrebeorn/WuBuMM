@@ -185,7 +185,11 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
 int wubumm_vk_batch_submit(wubumm_vk_batch_t *b);  /* submits + waits + frees */
 void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
 
-/* TAE kernels with batch support. When `b` is non-NULL the dispatch is RECORDED into that
+/* `act` = 1 asks for a fused ReLU. `act_done` is set to 1 only if the kernel actually applied
+ * it (tiled8w is the only one that can); when 0, the caller must run its own ReLU. Guessing
+ * here would silently drop the activation on any shape that falls back to another kernel.
+ *
+ * TAE kernels with batch support. When `b` is non-NULL the dispatch is RECORDED into that
  * batch (the recorder inserts a barrier after each dispatch, so consecutive passes over the
  * same buffers stay correct) and nothing is submitted. When `b` is NULL they run immediately.
  *
@@ -194,7 +198,7 @@ void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
 int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
                        wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
                        uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
-                       uint32_t has_bias);
+                       uint32_t has_bias, uint32_t act, int *act_done);
 int wubumm_vk_tae_ops(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx,
                       wubumm_vk_buf_t *out, wubumm_vk_buf_t *a, wubumm_vk_buf_t *bb,
                       uint32_t mode, uint32_t n, uint32_t c, uint32_t h, uint32_t w);

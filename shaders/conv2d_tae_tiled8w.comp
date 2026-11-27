@@ -1,5 +1,5 @@
 #version 450
-// conv2d_tae_tiled8w.comp — tiled8 plus WEIGHTS IN SHARED MEMORY.
+// conv2d_tae_tiled8w.comp — tiled8 plus WEIGHTS IN SHARED MEMORY, optional fused ReLU.
 //
 // Why: Nsight Compute cannot profile Vulkan compute shaders ("No kernels were profiled"), so
 // the limiter had to come from arithmetic instead. Counting the inner loop of tiled8 gives
@@ -31,6 +31,7 @@ layout(push_constant) uniform PC {
     uint h;
     uint w;
     uint has_bias;
+    uint act;      // 0 = none, 1 = ReLU on the result
 } pc;
 
 shared float stile[8][18][18];   // 8 input channels x 16+2 halo
@@ -98,6 +99,12 @@ void main() {
     }
 
     if (inside) {
+        if (pc.act != 0u) {
+            /* Fused ReLU: the eight results are still in registers here, so this removes a
+             * whole dispatch per block conv instead of a second pass over the plane. */
+            a0 = max(a0, vec4(0.0));
+            a1 = max(a1, vec4(0.0));
+        }
         const uint o = uint(oy) * pc.w + uint(ox);
         outx[(ob + 0u) * plane + o] = a0.x;
         outx[(ob + 1u) * plane + o] = a0.y;

@@ -202,6 +202,12 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
     /* TAE_TRACE mirrors the CPU's per-module checksums so the two sequences can be diffed to
      * find the first divergent step instead of guessing at the whole frame. */
     const int trace = getenv("TAE_TRACE") != NULL;
+    /* Fused ReLU is OPT-IN. Five interleaved A/B rounds put it at 50.6 ms median against 49.6
+     * for the separate dispatch - indistinguishable, i.e. saving 12 of 96 dispatches is below
+     * this machine's noise floor for a 128x128 frame. It stays available because it is not
+     * slower and may matter where dispatch cost is a larger share, but it is not a default
+     * until something measures it as a win. (L88) */
+    const int fuse = getenv("H3_TAE_FUSE") != NULL;
     float *tracebuf = trace ? malloc(cap * sizeof(float)) : NULL;
 
     /* Trace mode downloads after every step, which requires a submit per step, so it runs
@@ -257,7 +263,7 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
             wubumm_vk_buf_t wv = view_of(ARENA, res[i].woff[0], res[i].wbytes[0]);
             wubumm_vk_buf_t bv = view_of(ARENA, res[i].boff[0], res[i].bbytes[0]);
             rc = wubumm_vk_tae_conv(batch, ctx, nxt, cur, &wv, &bv, s.ci, s.co, s.k, cur_h, cur_w,
-                               s.b[0] != NULL);
+                               s.b[0] != NULL, 0u, NULL);
             if (rc == 0) {
                 cur_ch = s.co;
                 wubumm_vk_buf_t *q = cur; cur = nxt; nxt = q;
@@ -269,7 +275,7 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
             /* Skip first: the convs below rotate buffers and would destroy the block input. */
             if (s.skip) {
                 wubumm_vk_buf_t sv = view_of(ARENA, res[i].soff, res[i].sbytes);
-                rc = wubumm_vk_tae_conv(batch, ctx, S, cur, &sv, DM, s.ci, s.co, 1, cur_h, cur_w, 0);
+                rc = wubumm_vk_tae_conv(batch, ctx, S, cur, &sv, DM, s.ci, s.co, 1, cur_h, cur_w, 0, 0u, NULL);
             } else {
                 rc = wubumm_vk_tae_ops(batch, ctx, S, cur, DM, TAE_OP_COPY,
                                       (uint32_t)((size_t)s.co * plane), 0, 0, 0);
@@ -280,12 +286,17 @@ int tae_gpu_decode(wubumm_vk_ctx_t *ctx, const tae_t *t,
                 /* each conv has its own shape: conv 0 is ci->co, convs 1 and 2 are co->co */
                 wubumm_vk_buf_t wv = view_of(ARENA, res[i].woff[j], res[i].wbytes[j]);
                 wubumm_vk_buf_t bv = view_of(ARENA, res[i].boff[j], res[i].bbytes[j]);
+                int fused = 0;
+                /* convs 1 and 2 are followed by a ReLU; ask for it in-kernel so the chain does
+                 * not pay a second dispatch over the whole plane for it */
+                const uint32_t want = (j < 2 && fuse) ? 1u : 0u;
                 rc = wubumm_vk_tae_conv(batch, ctx, nxt, cur, &wv, &bv, s.cci[j], s.cco[j], 3,
-                                   cur_h, cur_w, s.b[j] != NULL);
+                                   cur_h, cur_w, s.b[j] != NULL, want, &fused);
                 if (rc != 0) break;
                 { wubumm_vk_buf_t *q = cur; cur = nxt; nxt = q; }
 
-                if (j < 2) {   /* ReLU after conv 1 and 2 only; conv 3 feeds the fuse */
+                if (j < 2 && !fused) {
+                    /* only when the selected kernel could not fold it in (a fallback shape) */
                     rc = wubumm_vk_tae_ops(batch, ctx, cur, cur, DM, TAE_OP_RELU,
                                           (uint32_t)((size_t)s.co * plane), 0, 0, 0);
                 }
