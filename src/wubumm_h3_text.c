@@ -5,6 +5,7 @@
  * loaded to F32, used, and freed so peak host memory stays ~1.6 GB.
  */
 #include "wubumm_h3_text.h"
+#include "h3_linear.h"
 
 #include <math.h>
 #include <time.h>
@@ -68,37 +69,6 @@ static int linear_fast_enabled(void) {
     return cached;
 }
 
-static void linear_blocked8(float *out, const float *x, const float *w, int M, int N, int K) {
-    int m0;
-    #pragma omp parallel for schedule(static)
-    for (m0 = 0; m0 < M; m0 += 8) {
-        const int mb = (M - m0 < 8) ? (M - m0) : 8;
-        __m256 acc[8];
-        for (int n = 0; n < N; n++) {
-            const float *wn = w + (size_t)n * K;
-            for (int j = 0; j < mb; j++) acc[j] = _mm256_setzero_ps();
-            int k = 0;
-            for (; k + 8 <= K; k += 8) {
-                const __m256 wv = _mm256_loadu_ps(wn + k);
-                for (int j = 0; j < mb; j++) {
-                    const __m256 xv = _mm256_loadu_ps(x + (size_t)(m0 + j) * K + k);
-                    acc[j] = _mm256_fmadd_ps(xv, wv, acc[j]);
-                }
-            }
-            for (int j = 0; j < mb; j++) {
-                __m128 lo = _mm256_castps256_ps128(acc[j]);
-                __m128 hi = _mm256_extractf128_ps(acc[j], 1);
-                lo = _mm_add_ps(lo, hi);
-                lo = _mm_hadd_ps(lo, lo);
-                lo = _mm_hadd_ps(lo, lo);
-                float sum = _mm_cvtss_f32(lo);
-                for (int kk = k; kk < K; kk++) sum += x[(size_t)(m0 + j) * K + kk] * wn[kk];
-                out[(size_t)(m0 + j) * N + n] = sum;
-            }
-        }
-    }
-}
-
 /* BF16 weights read directly in the matmul (H3_TEXT_BF16=1).
  *
  * Same blocking and the same 8-wide FMA order as linear_blocked8, but the weights are converted
@@ -107,48 +77,6 @@ static void linear_blocked8(float *out, const float *x, const float *w, int M, i
  *   - the 1.7 GB f32 staging buffer disappears, along with its page faults.
  * Because bf16->f32 widening is an exact bit shift, the arithmetic is IDENTICAL to
  * linear_blocked8 on the same weights - the gate is bit-equality, not a cosine. */
-static inline float bf16_to_f32_bits(uint16_t hv) {
-    const uint32_t v = (uint32_t)hv << 16;
-    float f;
-    memcpy(&f, &v, 4);
-    return f;
-}
-
-static void linear_blocked8_bf16(float *out, const float *x, const uint16_t *w, int M, int N,
-                                 int K) {
-    int m0;
-    #pragma omp parallel for schedule(static)
-    for (m0 = 0; m0 < M; m0 += 8) {
-        const int mb = (M - m0 < 8) ? (M - m0) : 8;
-        __m256 acc[8];
-        for (int n = 0; n < N; n++) {
-            const uint16_t *wn = w + (size_t)n * K;
-            for (int j = 0; j < mb; j++) acc[j] = _mm256_setzero_ps();
-            int k = 0;
-            for (; k + 8 <= K; k += 8) {
-                const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(wn + k));
-                const __m256 wv =
-                    _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
-                for (int j = 0; j < mb; j++) {
-                    const __m256 xv = _mm256_loadu_ps(x + (size_t)(m0 + j) * K + k);
-                    acc[j] = _mm256_fmadd_ps(xv, wv, acc[j]);
-                }
-            }
-            for (int j = 0; j < mb; j++) {
-                __m128 lo = _mm256_castps256_ps128(acc[j]);
-                __m128 hi = _mm256_extractf128_ps(acc[j], 1);
-                lo = _mm_add_ps(lo, hi);
-                lo = _mm_hadd_ps(lo, lo);
-                lo = _mm_hadd_ps(lo, lo);
-                float sum = _mm_cvtss_f32(lo);
-                for (int kk = k; kk < K; kk++)
-                    sum += x[(size_t)(m0 + j) * K + kk] * bf16_to_f32_bits(wn[kk]);
-                out[(size_t)(m0 + j) * N + n] = sum;
-            }
-        }
-    }
-}
-
 static int use_bf16_weights(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -169,26 +97,15 @@ static int gemm_bf16_named(wubumm_st_t *st, const char *name, float *out, const 
                 (long long)((int64_t)N * K));
         return -1;
     }
-    linear_blocked8_bf16(out, x, w, M, N, K);
+    h3_linear_bf16(out, x, w, M, N, K);
     return 0;
 }
 
 static void linear_t(float *out, const float *x, const float *w, int M, int N, int K) {
     const double t0 = h3_now();
     g_n_lin++;
-    if (linear_fast_enabled()) { linear_blocked8(out, x, w, M, N, K); g_t_lin += h3_now() - t0; return; }
-    int m;
-    #pragma omp parallel for schedule(static)
-    for (m = 0; m < M; m++) {
-        const float *xm = x + (size_t)m * K;
-        float *om = out + (size_t)m * N;
-        for (int n = 0; n < N; n++) {
-            const float *wn = w + (size_t)n * K;
-            float acc = 0.0f;
-            for (int k = 0; k < K; k++) acc += xm[k] * wn[k];
-            om[n] = acc;
-        }
-    }
+    if (linear_fast_enabled()) { h3_linear_blocked8(out, x, w, M, N, K); g_t_lin += h3_now() - t0; return; }
+    h3_linear_naive(out, x, w, M, N, K);
     g_t_lin += h3_now() - t0;
 }
 
