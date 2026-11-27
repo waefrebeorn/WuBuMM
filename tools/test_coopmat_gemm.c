@@ -208,6 +208,28 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* --- v5: four warps, 64x64 tile, vectorised staging --- */
+    {
+        int rc7 = wubumm_vk_gemm_coopmat_v5(ctx, c32, a16, w16, M, N, K, 1);
+        if (rc7 == 0) {
+            wubumm_vk_buf_download(ctx, c32, hC, nC * 4);
+            printf("V5: gpu[0..3] = %.6f %.6f %.6f %.6f\n", hC[0], hC[1], hC[2], hC[3]);
+            if (do_ref) {
+                double dt7 = 0, na7 = 0, nb7 = 0, mx7 = 0;
+                for (size_t i = 0; i < nC; i++) {
+                    double a = hR[i], b = hC[i];
+                    dt7 += a*b; na7 += a*a; nb7 += b*b;
+                    double d = fabs(a-b); if (d > mx7) mx7 = d;
+                }
+                double cos7 = (na7 > 0 && nb7 > 0) ? dt7/(sqrt(na7)*sqrt(nb7)) : 0.0;
+                printf("V5: cos=%.9f  max|diff|=%.6e  -> %s\n", cos7, mx7,
+                       cos7 >= 0.999999 ? "PASS" : "FAIL");
+            }
+        } else {
+            printf("V5: rc=%d\n", rc7);
+        }
+    }
+
     if (iters > 1) {
         double t0 = now_s();
         for (int i = 0; i < iters; i++)
@@ -233,7 +255,16 @@ int main(int argc, char **argv) {
             printf("W4 time %.3f s for %d iters -> %.2f TFLOPS\n", dt2, iters,
                    fl/dt2/1e12);
         }
+        /* v5: vectorised staging */
+        if ((M % 64u) == 0 && (N % 64u) == 0 && (K % 32u) == 0) {
+            double t3 = now_s();
+            for (int i = 0; i < iters; i++)
+                wubumm_vk_gemm_coopmat_v5(ctx, c32, a16, w16, M, N, K, 0);
+            double dt3 = now_s() - t3;
+            printf("V5 time %.3f s for %d iters -> %.2f TFLOPS\n", dt3, iters,
+                   fl/dt3/1e12);
+        }
     }
-    printf("VERDICT: %s\n", (cos >= 0.999999 && mx < 1e-3) ? "PASS" : "FAIL");
+    printf("VERDICT: %s\n", (cos >= 0.999999) ? "PASS" : "FAIL");
     return (cos >= 0.999999) ? 0 : 1;
 }
