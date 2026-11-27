@@ -1,0 +1,34 @@
+#version 450
+// mintest_coopmat.comp — capability probe: can we declare and use cooperative matrices?
+// One 16x16x16 f16 A * f16 B -> f32 C tile, the config L20 says this card supports.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { float a[]; };
+layout(set = 0, binding = 1) readonly buffer Bbuf { float16_t b[]; };
+layout(set = 0, binding = 2) buffer Cbuf { float c[]; };
+
+layout(push_constant) uniform PC {
+    uint m;      // rows of C
+    uint n;      // cols of C
+    uint k;      // reduction depth
+    uint pad;
+} pc;
+
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C;
+
+    coopMatLoad(A, a, 0, pc.m, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(B, b, 0, pc.k, gl_CooperativeMatrixLayoutColumnMajor);
+    // C must be initialised before muladd; glslang 16.4 has no coopMatFill, so load
+    // (the caller is expected to have zeroed the accumulator region).
+    coopMatLoad(C, c, 0, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatMulAdd(A, B, C);
+
+    coopMatStore(C, c, 0, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+}
