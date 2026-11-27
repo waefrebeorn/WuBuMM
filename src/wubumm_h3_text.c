@@ -60,8 +60,18 @@ static int linear_fast_enabled(void) {
         /* Parse the VALUE, not just presence: this engine's convention is H3_X=0 disables
          * (e.g. H3_VK_F16=0 selects the golden path), so treating a set-but-zero variable as
          * "on" would make every A/B silently compare the fast path against itself. */
+        /* DEFAULT ON, gated at full depth (50 blocks x 2 steps) against the naive path:
+         * cosine 0.999986231327, max|diff| 2.20e-01 over 75264 latent elements. PASSES the
+         * cos >= 0.999 bar but is NOT bit-identical.
+         *
+         * Correction: an earlier full-depth run showed a perfect 0.000e+00 match, but that run had
+         * H3_TEXT_CACHE=1 and was replaying a c_text_refined.bin written by a NAIVE-path run, so it
+         * was comparing the naive path against itself. Always gate text-precision changes with the
+         * cache OFF - otherwise the cache hides the very difference being measured.
+         *
+         * H3_TEXT_FAST=0 restores the naive path. */
         const char *env = getenv("H3_TEXT_FAST");
-        cached = (env && env[0] && !(env[0] == '0' && env[1] == '\0')) ? 1 : 0;
+        cached = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
         /* one line so an A/B cannot be silently ambiguous: bit-identical output would otherwise
          * mean either "no gain" or "flag never seen", which are different conclusions. */
         fprintf(stderr, "LINEAR_FAST: %s\n", cached ? "ON (blocked8)" : "off (naive)");
@@ -80,8 +90,11 @@ static int linear_fast_enabled(void) {
 static int use_bf16_weights(void) {
     static int cached = -1;
     if (cached < 0) {
+        /* DEFAULT ON. bf16->f32 widening is an exact bit shift so this is bit-equal to the f32
+         * copy BY CONSTRUCTION; what is not bit-equal is H3_TEXT_FAST beside it (cos 0.999986 at
+         * full depth, measured with the text cache OFF). H3_TEXT_BF16=0 restores the f32 staging. */
         const char *e = getenv("H3_TEXT_BF16");
-        cached = (e && e[0] && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
+        cached = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
         fprintf(stderr, "TEXT_BF16: %s\n", cached ? "ON (bf16 weights in matmul)" : "off (f32 copy)");
     }
     return cached;
