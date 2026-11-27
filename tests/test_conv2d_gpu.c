@@ -62,7 +62,7 @@ static void cpu_ref(const layer_t *L, const float *in, float *out, int h, int w)
 }
 
 static int run_case(wubumm_vk_ctx_t *ctx, int ci, int co, int k, int h, int w,
-                    int has_bias, const char *label, int time_iters) {
+                    int has_bias, const char *label, int time_iters, int tiled) {
     layer_t L = {0};
     L.ci = ci; L.co = co; L.k = k;
     L.w = malloc((size_t)ci * co * k * k * sizeof(float));
@@ -91,9 +91,10 @@ static int run_case(wubumm_vk_ctx_t *ctx, int ci, int co, int k, int h, int w,
                          has_bias ? (size_t)co * sizeof(float) : sizeof(float));
     wubumm_vk_wait(ctx);
 
-    int rc = wubumm_vk_conv2d_tae(ctx, bout, bin, bw, bb,
-                                  (uint32_t)ci, (uint32_t)co, (uint32_t)k,
-                                  (uint32_t)h, (uint32_t)w, has_bias ? 1u : 0u);
+    const uint32_t uci = (uint32_t)ci, uco = (uint32_t)co, uk = (uint32_t)k;
+    const uint32_t uh = (uint32_t)h, uw = (uint32_t)w, ub = has_bias ? 1u : 0u;
+    int rc = tiled ? wubumm_vk_conv2d_tae_tiled(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub)
+                   : wubumm_vk_conv2d_tae(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
     if (rc != 0) { printf("  FAIL %s: dispatch returned %d\n", label, rc); return 1; }
     wubumm_vk_wait(ctx);
     wubumm_vk_buf_download(ctx, bout, got, n_out * sizeof(float));
@@ -108,9 +109,10 @@ static int run_case(wubumm_vk_ctx_t *ctx, int ci, int co, int k, int h, int w,
         LARGE_INTEGER f, a, b2;
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&a);
-        for (int it = 0; it < time_iters; it++)
-            wubumm_vk_conv2d_tae(ctx, bout, bin, bw, bb, (uint32_t)ci, (uint32_t)co,
-                                 (uint32_t)k, (uint32_t)h, (uint32_t)w, has_bias ? 1u : 0u);
+        for (int it = 0; it < time_iters; it++) {
+            if (tiled) wubumm_vk_conv2d_tae_tiled(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
+            else       wubumm_vk_conv2d_tae(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
+        }
         wubumm_vk_wait(ctx);
         QueryPerformanceCounter(&b2);
         ms = (double)(b2.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart / (double)time_iters;
@@ -137,15 +139,22 @@ int main(void) {
 
     int fails = 0;
     printf("== shader correctness vs independent CPU reference ==\n");
-    fails += run_case(ctx, 5, 7, 3, 6, 5, 1, "tiny, bias", 0);
-    fails += run_case(ctx, 5, 7, 3, 6, 5, 0, "tiny, no bias", 0);
-    fails += run_case(ctx, 1, 1, 3, 4, 4, 1, "single channel", 0);
-    fails += run_case(ctx, 24, 96, 3, 8, 8, 1, "module 1 shape", 0);
-    fails += run_case(ctx, 64, 64, 3, 16, 16, 1, "block conv at 16x16", 0);
-    fails += run_case(ctx, 96, 64, 3, 16, 16, 1, "96->64 transition", 0);
+    fails += run_case(ctx, 5, 7, 3, 6, 5, 1, "tiny, bias", 0, 0);
+    fails += run_case(ctx, 5, 7, 3, 6, 5, 0, "tiny, no bias", 0, 0);
+    fails += run_case(ctx, 1, 1, 3, 4, 4, 1, "single channel", 0, 0);
+    fails += run_case(ctx, 24, 96, 3, 8, 8, 1, "module 1 shape", 0, 0);
+    fails += run_case(ctx, 64, 64, 3, 16, 16, 1, "block conv at 16x16", 0, 0);
+    fails += run_case(ctx, 96, 64, 3, 16, 16, 1, "96->64 transition", 0, 0);
 
-    printf("\n== timing at a realistic stage size ==\n");
-    fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "64->64 at 128x128", 20);
+    printf("\n== tiled kernel correctness (co % 4 == 0 shapes) ==\n");
+    fails += run_case(ctx, 24, 96, 3, 8, 8, 1, "tiled 24->96 8x8", 0, 1);
+    fails += run_case(ctx, 64, 64, 3, 16, 16, 1, "tiled 64->64 16x16", 0, 1);
+    fails += run_case(ctx, 96, 64, 3, 16, 16, 1, "tiled 96->64 16x16", 0, 1);
+    fails += run_case(ctx, 64, 64, 3, 37, 41, 1, "tiled odd size 37x41", 0, 1);
+
+    printf("\n== timing: untiled vs tiled at a realistic stage size ==\n");
+    fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "untiled 64->64 128x128", 20, 0);
+    fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "tiled   64->64 128x128", 20, 1);
 
     /* the whole point: how the last-scale block compares to the 14 GFLOPS CPU */
     printf("\n== reference points ==\n");

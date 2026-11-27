@@ -1,0 +1,94 @@
+#version 450
+// conv2d_tae_tiled.comp — shared-memory tiled 3x3 conv for the TAE decoder.
+//
+// The untiled kernel (conv2d_tae.comp) measured 295 GFLOPS = 2% of this card's f32 peak,
+// because one thread per output element re-reads every input tap from global: at 128x128 with
+// 64 channels that is 2.4 GB of input reads for 604M MACs. This version stages an 18x18 input
+// tile in shared memory once per (channel, workgroup) and reuses it, cutting input traffic by
+// roughly 28x.
+//
+// Mapping: a workgroup is a 16x16 spatial tile (256 threads) covering FOUR output channels
+// held in a vec4 accumulator, so z indexes the output-channel group. Requires co % 4 == 0;
+// the caller falls back to the untiled kernel for the final 64->3 conv.
+//
+// Accumulation order is unchanged - bias, then i, then ky, then kx - so this stays comparable
+// with the reference. Accuracy is float throughout, as before.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Inbuf  { float inx[];  };
+layout(set = 0, binding = 1) readonly buffer Wbuf   { float wgt[];  };
+layout(set = 0, binding = 2) readonly buffer Bbuf   { float bia[];  };
+layout(set = 0, binding = 3) writeonly buffer Outbuf{ float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint ci;
+    uint co;
+    uint k;        // must be 3
+    uint h;
+    uint w;
+    uint has_bias;
+} pc;
+
+shared float stile[18][18];   // 16 + 2 halo, one input channel at a time
+
+void main() {
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 gid = ivec2(gl_WorkGroupID.xy);
+    const uint plane = pc.h * pc.w;
+
+    const int base_x = gid.x * 16;
+    const int base_y = gid.y * 16;
+    const uint ob = gl_WorkGroupID.z * 4u;   // first of 4 output channels
+
+    const int ox = base_x + lid.x;
+    const int oy = base_y + lid.y;
+    const bool inside = (ox < int(pc.w)) && (oy < int(pc.h));
+
+    vec4 acc = vec4(0.0);
+    if (pc.has_bias != 0u) {
+        acc.x = bia[ob + 0u];
+        acc.y = bia[ob + 1u];
+        acc.z = bia[ob + 2u];
+        acc.w = bia[ob + 3u];
+    }
+
+    const uint tid = uint(lid.y) * 16u + uint(lid.x);
+
+    for (uint i = 0u; i < pc.ci; ++i) {
+        // Stage the 18x18 halo tile for this input channel. 324 elements over 256 threads.
+        for (uint t = tid; t < 324u; t += 256u) {
+            const int sy = int(t / 18u);
+            const int sx = int(t % 18u);
+            const int gy = base_y + sy - 1;
+            const int gx = base_x + sx - 1;
+            stile[sy][sx] = (gy >= 0 && gy < int(pc.h) && gx >= 0 && gx < int(pc.w))
+                          ? inx[i * plane + uint(gy) * pc.w + uint(gx)]
+                          : 0.0;
+        }
+        barrier();
+
+        if (inside) {
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                for (uint kx = 0u; kx < 3u; ++kx) {
+                    const float v = stile[lid.y + int(ky)][lid.x + int(kx)];
+                    const uint tap = (i * 3u + ky) * 3u + kx;
+                    const uint wo = tap * pc.co + ob;
+                    acc.x += wgt[wo + 0u] * v;
+                    acc.y += wgt[wo + 1u] * v;
+                    acc.z += wgt[wo + 2u] * v;
+                    acc.w += wgt[wo + 3u] * v;
+                }
+            }
+        }
+        barrier();   // stile is overwritten by the next channel
+    }
+
+    if (inside) {
+        const uint o = uint(oy) * pc.w + uint(ox);
+        outx[(ob + 0u) * plane + o] = acc.x;
+        outx[(ob + 1u) * plane + o] = acc.y;
+        outx[(ob + 2u) * plane + o] = acc.z;
+        outx[(ob + 3u) * plane + o] = acc.w;
+    }
+}

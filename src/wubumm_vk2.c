@@ -21,6 +21,7 @@ static int s_has_coopmat_nv = 0;
  * registrations sit inside #ifdefs, so a positional index would silently dispatch the wrong
  * shader (wrong output, no error) if the registry ever shifted. */
 static int g_conv2d_tae_id = -1;
+static int g_conv2d_tae_tiled_id = -1;
 static double up_now_ms(void) {
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
@@ -30,6 +31,7 @@ static double up_now_ms(void) {
 #include "vulkan/conv1d_shader.h"
 #include "vulkan/conv_transpose1d_shader.h"
 #include "vulkan/conv2d_tae_shader.h"
+#include "vulkan/conv2d_tae_tiled_shader.h"
 #include "vulkan/rmsnorm_shader.h"
 #include "vulkan/softmax_shader.h"
 #include "vulkan/snake_shader.h"
@@ -980,6 +982,33 @@ int wubumm_vk_conv2d_tae(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
     const uint64_t total = (uint64_t)co * (uint64_t)h * (uint64_t)w;
     const uint32_t gx = (uint32_t)((total + 255ull) / 256ull);
     return wubumm_vk_dispatch(ctx, g_conv2d_tae_id, bufs, 4, p, 6, gx, 1, 1);
+}
+
+/* Shared-memory tiled variant: stages an 18x18 halo tile per input channel and computes FOUR
+ * output channels per workgroup (vec4 accumulator), so input traffic falls ~28x. Requires
+ * co % 4 == 0 - use the plain conv for the decoder's final 64->3 layer. */
+int wubumm_vk_conv2d_tae_tiled(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                               wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                               uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                               uint32_t has_bias) {
+    if (!ctx || !out || !in || !wgt || !bias) return -1;
+    if (g_conv2d_tae_tiled_id < 0) {
+        fprintf(stderr, "VK: conv2d_tae_tiled shader was never registered\n");
+        return -1;
+    }
+    if (ci == 0 || co == 0 || k != 3 || h == 0 || w == 0) return -1;
+    if ((co % 4u) != 0u) return -2;   /* caller must fall back to the untiled kernel */
+
+    uint32_t p[6];
+    p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+
+    wubumm_vk_buf_t *bufs[4];
+    bufs[0] = in; bufs[1] = wgt; bufs[2] = bias; bufs[3] = out;
+
+    const uint32_t gx = (w + 15u) / 16u;
+    const uint32_t gy = (h + 15u) / 16u;
+    const uint32_t gz = co / 4u;
+    return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled_id, bufs, 4, p, 6, gx, gy, gz);
 }
 
 /* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
@@ -2126,6 +2155,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
 
     g_conv2d_tae_id = register_shader(ctx, conv2d_tae_shader,
                                       (size_t)sizeof(conv2d_tae_shader), 4, 6);
+    g_conv2d_tae_tiled_id = register_shader(ctx, conv2d_tae_tiled_shader,
+                                            (size_t)sizeof(conv2d_tae_tiled_shader), 4, 6);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
