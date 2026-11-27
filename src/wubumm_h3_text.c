@@ -41,7 +41,16 @@ static float *load_bf16(wubumm_st_t *st, const char *name, int64_t n) {
  * (H3_TEXT_FAST=1) until the conditioning cosine gate is run against the naive path. */
 static int linear_fast_enabled(void) {
     static int cached = -1;
-    if (cached < 0) cached = (getenv("H3_TEXT_FAST") != NULL) ? 1 : 0;
+    if (cached < 0) {
+        /* Parse the VALUE, not just presence: this engine's convention is H3_X=0 disables
+         * (e.g. H3_VK_F16=0 selects the golden path), so treating a set-but-zero variable as
+         * "on" would make every A/B silently compare the fast path against itself. */
+        const char *env = getenv("H3_TEXT_FAST");
+        cached = (env && env[0] && !(env[0] == '0' && env[1] == '\0')) ? 1 : 0;
+        /* one line so an A/B cannot be silently ambiguous: bit-identical output would otherwise
+         * mean either "no gain" or "flag never seen", which are different conclusions. */
+        fprintf(stderr, "LINEAR_FAST: %s\n", cached ? "ON (blocked8)" : "off (naive)");
+    }
     return cached;
 }
 

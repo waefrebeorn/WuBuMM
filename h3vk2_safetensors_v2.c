@@ -1726,6 +1726,17 @@ int main(int argc, char **argv) {
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
     h3_phase("setup done (layer weights, adaln table, buffers, uploads)");
+    /* H3_SETUP_ONLY=1 stops here and prints the phase table.
+     *
+     * Setup is CPU- and disk-bound (weight mapping, the CPU token refiner, buffer allocation) with
+     * only brief device work, so this measures the ~32 s that block timing never accounted for
+     * WITHOUT putting a sustained load on the card. Everything after this point - the diffusion
+     * loop - is the part that actually keeps the GPU busy. */
+    if (getenv("H3_SETUP_ONLY")) {
+        h3_phase_dump();
+        return 0;
+    }
+
     for (int step = 0; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
