@@ -291,6 +291,43 @@ essentially the whole cost, as 336:1 implies. **Unverified — no v7 shader writ
 This is the gate the split-f16 scheme (3.12) is waiting behind: past 8.88 TFLOPS, the 3-term split
 beats f32 *and* carries f32 accuracy. One kernel rewrite lights up both.
 
+
+### 3.14 Next task, fully specified: qkv on the coopmat path (~4.0 s/run)
+
+**Why it is the target:** qkv is 78.0 ms/block = 44% of the block and 7.8 s of a run, running at
+2.96 TFLOPS on the f32 tiled shader. The same cooperative-matrix kernel (v6) already measures
+5.57 TFLOPS at the FFN-up shape and 6.11 TFLOPS at FFN-down — both bracketing qkv's N=7168.
+
+**Projection:** 34.5 GMAC per qkv GEMM → 12.3–12.8 ms vs 25.99 ms today. Three GEMMs: 37–38 ms vs
+78 ms ⇒ **save ~40 ms/block ≈ 4.0 s per run.** Precision: f16 *inputs* only (the coopmat
+accumulator and the C buffer are f32), measured at 2.4e-4 relative / cos 0.99999988 in
+`tools/split_f16_check.py`; two-f16 registers (3.12) would take that to 4.0e-7 once throughput
+allows, but 5.6 TFLOPS is still below the 8.88 break-even.
+
+**Steps:**
+1. `pad_rows = ceil(total_tokens/64)*64` (860 → 896) must be computed before the qkv buffers are
+   created; today it is computed 200 lines later.
+2. Size `gpu_q/k/v` at `pad_rows * IH * sizeof(float)`.
+3. Allocate f16 device views of the Q/K/V weight slices (raw `bw->qkv_f16` already exists for the
+   widen path — no re-conversion needed).
+4. Convert `gpu_x` → f16 (`x16` already exists, sized `pad_rows*H`) before the qkv stage.
+5. Three `wubumm_vk_gemm_coopmat_v6` calls, M=pad_rows, N=IH, K=H, writing f32 into `gpu_q/k/v`.
+6. Gate: latent cosine vs the shader-33 path ≥ 0.999 on a 1-block run, then the full-depth gate.
+
+**Hazards, in order of how badly they bite:**
+- **`qkv_bytes` is shared** by the CUDA-interop exports, `sla_precompute`, and several readback
+  sizes. Enlarging it changes all of them at once; a padded allocation with an unpadded download is
+  fine, but the reverse is a silent overrun. Change it in one place and re-check every use.
+- **Coopmat stores full 16×16 tiles**, so it writes rows 860–895 unconditionally. Without step 2
+  that is a 1.03 MB write past the end of each of `gpu_q/k/v`.
+- The attention kernels are called with `total_tokens` and only touch 860 rows, so padding is inert
+  downstream — but that must be verified, not assumed.
+- This is the path that produced two sessions of zeros before; the gate is not optional.
+
+**Not started.** Steps 1–2 change a size variable shared by the attention path, and every remaining
+step needs GPU measurement to converge. This is the point where the work needs a quiet window rather
+than another blind edit.
+
 ## 4. Open gates — what is NOT yet proven
 
 | item | gate needed | cost |
