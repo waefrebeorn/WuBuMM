@@ -278,6 +278,63 @@ The largest algorithmic win available and the least in our control: pi-H3 report
 holds quality, that is a straight −50%. **Research only** — no code angle until a
 1-step checkpoint exists for our prompt shape.
 
+### A9 — GEMMs on CUDA, and the GeForce FP32-accumulate half-rate (NEW, from research)
+
+**Our GEMMs are the compute floor and we have never questioned the engine under them.**
+Measured: the qkv GEMM does 944×28672×5376 = **291 GFLOP in 18 ms = 16.2 TFLOPS**.
+(An earlier note in this project said 136 GFLOP — that was MACs, not FLOPs. Correction.)
+
+**The ceiling is not what it looks like.** Consumer GeForce Turing issues FP16 tensor-core
+MMA with **FP32 accumulation at half the rate** of FP16 accumulation — this is a documented
+SKU restriction, not a bug: the whitepaper rates the 2080 Ti at 53.8 TFLOPS FP32-accumulate
+against 107.6 with FP16 accumulate, and independent measurement on stock cards puts GeForce
+at 0.51–0.59 of its 16-bit rate while professional parts on the same silicon run 0.85–1.06.
+Our coopmat config is f16/f16/**f32**/f32 — the half-rate path — so ~40 TFLOPS is the real
+class ceiling and we are at ~40% of it.
+
+**Two software levers, no firmware modification:**
+
+1. **fp16-accumulate with per-K-tile FP32 promotion.** Accumulate a short K chunk
+   (16–64 products) in FP16, add that partial into FP32 accumulators, repeat. This roughly
+   doubles the math ceiling while keeping an FP32 total. Measured on an RTX 3080 (the same
+   GeForce half-rate rule): 1.26× median over cuBLAS across shapes, up to 1.54–1.63× on
+   small-M shapes, with a 1.8–1.9 ms kernel instead of 2.35–2.5 ms. Error budget is FP16
+   rounding of each tile's partial sum (2⁻¹¹ relative per tile) on top of normal FP16
+   operand rounding — which must be gated, not assumed.
+
+2. **Run the big GEMMs in CUDA instead of our Vulkan shader.** The precedent is already in
+   this repo: attention was moved to CUDA and the comment records it as **7.7× faster than
+   our Vulkan shader at cos 1.0000000**. We export four buffers to CUDA today for exactly
+   this. The same interop could carry qkv/out/fc1/fc2 through cuBLAS or a hand-written
+   `mma.sync` kernel, and cuBLAS already uses the fastest mode it can on the installed card.
+
+**What this is NOT:** the `turing-unlock` / `nv-uefi-unlocker` projects that lift the
+restriction by writing speed-selector registers from a pre-driver kernel module or a UEFI
+payload. Their reported gains are real (+12% to +94% depending on shape, 41.5 → 74.7 TFLOPS
+on one card), but they require unsigned code before the driver binds, carry explicit
+"may damage your hardware" warnings from their own authors, and **RTX 20-series support is
+limited to the 2080 Ti — the tomshardware compatibility table lists 2080, 2080 Ti and
+**2080 Super** as failing at boot or handoff.** We have a 2080 Super. This route is closed
+for us on compatibility grounds alone, before the risk argument even starts.
+
+**Falsify first**: measure the four GEMMs' actual TFLOPS from the existing per-stage timings
+(qkv 18.0 ms is the anchor), then try `H3_ATTN_VK`-style A/B — a CUDA GEMM behind an env var
+for one tensor, compared against the Vulkan path at cos 1.0 and in milliseconds.
+**Gate**: cos ≥ 0.999 for fp16-accumulate; byte-identical is impossible for a different
+kernel but a pure CUDA port of the same arithmetic should hit cos 1.0000000 like attention did.
+**Expected**: 1.3–2× on the compute term, which is 206 ms/block — the largest remaining
+term after the VAE.
+
+### A10 — two angles checked and closed (no work needed)
+
+- **CFG**: `grep -iE "cfg|guidance|uncond"` finds **nothing** in the engine. We are already
+  CFG-free, which the distillation literature confirms is correct for few-step students
+  ("our distilled models do not need CFG during inference, further improving the sampling
+  efficiency"). So there is no wasted unconditional forward to remove. 2 steps = 2 forwards.
+- **Stream-K / split-K**: these exist for tile-starved shapes. Ours is not starved —
+  944/16 × 28672/64 = **26,432 workgroups** over 48 SMs, roughly 550 waves of work. Stream-K
+  would add a reduction for no occupancy gain. Closed.
+
 ### A7 — VRAM budget is now the binding constraint
 
 Task Manager: **7.5 GB of 8 GB in use (4.9 physical + 2.7 shared)** during a run.
