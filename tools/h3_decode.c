@@ -40,6 +40,8 @@ int main(int argc, char **argv) {
     int T = 7, H = 16, W = 28;   /* the engine's LATENT_T / LATENT_H / LATENT_W */
     int use_cpu = 0;
     int max_frames = 1 << 30;
+    int ramp_input = 0;     /* smooth ramp: a correct decode is a smooth gradient */
+    float fill_value = 0.0f;
     int random_input = 0;   /* feed a synthetic latent: a decoder bug would show up as structure
                              * that cannot possibly appear in noise */   /* --max N limits work, handy for a slow CPU cross-check */
     for (int i = 2; i < argc; i++) {
@@ -49,6 +51,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--w") && i + 1 < argc) W = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max") && i + 1 < argc) max_frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--random")) random_input = 1;
+        else if (!strcmp(argv[i], "--fill") && i + 1 < argc) fill_value = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--ramp")) ramp_input = 1;
         else outdir = argv[i];
     }
 
@@ -118,7 +122,18 @@ int main(int argc, char **argv) {
                     nchw[((size_t)c * H + h) * W + w] = data[tok * C + c];
                 }
 
-        if (random_input) {
+        if (ramp_input) {
+            /* known answer: convs and upsampling are linear/pointwise, so a ramp decodes to a
+             * smooth gradient. Any repetition here is a decode bug, full stop. */
+            for (int c = 0; c < C; c++)
+                for (int h = 0; h < H; h++)
+                    for (int w = 0; w < W; w++)
+                        nchw[((size_t)c * H + h) * W + w] =
+                            (float)w / (float)(W - 1) * 2.0f - 1.0f;
+        } else if (fill_value != 0.0f) {
+            /* known answer: a constant latent must give a constant image */
+            for (size_t i = 0; i < frame_in; i++) nchw[i] = fill_value;
+        } else if (random_input) {
             unsigned r = 12345u + (unsigned)t;
             for (size_t i = 0; i < frame_in; i++) {
                 r = r * 1664525u + 1013904223u;
@@ -139,12 +154,19 @@ int main(int argc, char **argv) {
         t_total += dt;
         if (rc != 0) return 1;
 
-        /* clamp to [0,1] then to bytes; the model's output is not clipped upstream */
-        for (size_t i = 0; i < frame_out; i++) {
-            double v = rgb[i];
-            if (!(v > 0.0)) v = 0.0;      /* NaN-safe: NaN fails the test and becomes 0 */
-            if (v > 1.0) v = 1.0;
-            px[i] = (unsigned char)(v * 255.0 + 0.5);
+        /* Interleave. The decoder emits PLANAR [3][H][W]; PPM wants RGBRGB... Writing planar
+         * bytes straight into a P6 file produced an image that looked like three repeated
+         * columns - which is exactly what three planes side by side look like - and cost a
+         * detour chasing a decoder bug that did not exist. A horizontal ramp latent is the
+         * test that exposes it: the decode is monotonic, the rendering was not. */
+        const size_t plane = (size_t)OH * (size_t)OW;
+        for (size_t i = 0; i < plane; i++) {
+            for (int c = 0; c < 3; c++) {
+                double v = rgb[(size_t)c * plane + i];
+                if (!(v > 0.0)) v = 0.0;  /* NaN-safe: NaN fails the test and becomes 0 */
+                if (v > 1.0) v = 1.0;
+                px[i * 3 + (size_t)c] = (unsigned char)(v * 255.0 + 0.5);
+            }
         }
 
         snprintf(path, sizeof(path), "%s/frame_%03d.ppm", outdir, t);
