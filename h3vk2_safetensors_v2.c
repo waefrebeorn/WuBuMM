@@ -860,11 +860,41 @@ if (getenv("H3_WIDEN_PARITY") && bl == 0 && bw->qkv_f16) {
 }
 }
 
+/* ---- phase timing ----------------------------------------------------------------
+ * Per-block load/compute was already instrumented, but nothing separated the three things a
+ * 62 s run is actually made of: everything before the diffusion loop (model open, weight
+ * uploads, text encode), the diffusion loop itself, and the output path. Without that split
+ * every optimisation is aimed at a guess. These stamps are cheap and print only under
+ * H3_TIMING, so one run answers the question instead of three.
+ */
+static struct { const char *name; double t; } g_phase[16];
+static int g_nphase = 0;
+
+static void h3_phase(const char *name) {
+    if (g_nphase >= 16) return;
+    g_phase[g_nphase].name = name;
+    g_phase[g_nphase].t = h3_now_s();
+    g_nphase++;
+}
+
+static void h3_phase_dump(void) {
+    if (!getenv("H3_TIMING") || g_nphase < 2) return;
+    const double total = g_phase[g_nphase - 1].t - g_phase[0].t;
+    fprintf(stderr, "\n=== PHASE TIMING ===\n");
+    for (int i = 1; i < g_nphase; i++) {
+        const double d = g_phase[i].t - g_phase[i - 1].t;
+        fprintf(stderr, "  %-34s %8.2f s  %5.1f%%\n", g_phase[i].name, d,
+                total > 0.0 ? 100.0 * d / total : 0.0);
+    }
+    fprintf(stderr, "  %-34s %8.2f s\n", "TOTAL", total);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <safetensors_path> <num_steps>\n", argv[0]);
         return 1;
     }
+    h3_phase("start");
     const char *st_path = argv[1];
     int num_steps = atoi(argv[2]);
     if (num_steps < 1) num_steps = 1;
@@ -1689,6 +1719,7 @@ int main(int argc, char **argv) {
     float *old_denoised = use_res ? calloc((size_t)NUM_PATCHES * VIDEO_CH, sizeof(float)) : NULL;
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
+    h3_phase("setup done (open + upload + text encode)");
     for (int step = 0; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
@@ -2825,6 +2856,7 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "  Step %d done (step_size=%.4f)\n", step+1, step_size);
     } /* end outer step loop */
+    h3_phase("diffusion loop");
     free(denoised); free(old_denoised);
     free(patch_b);
 
@@ -2877,5 +2909,7 @@ int main(int argc, char **argv) {
     wubumm_st_close(st);
     wubumm_vk_wait(vk);
     wubumm_vk2_destroy(vk);
+    h3_phase("teardown done");
+    h3_phase_dump();
     return 0;
 }
