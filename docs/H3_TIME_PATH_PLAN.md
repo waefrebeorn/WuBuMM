@@ -95,7 +95,7 @@ latency the top of the list.
 
 - **S1 — second queue.** DONE: family 0 reports 16 queues, 2 requested, `copy_queue` obtained,
   latent unchanged (`ecda4cdb…`).
-- **S1.5 — prove the boats can sail at all.** A standalone probe: submit ~1 s of compute on
+- **S1.5 — prove the boats can sail at all (DONE, 75% efficiency).** A standalone probe: submit ~1 s of compute on
   queue 0, then immediately time a 770 MB copy on queue 1. ~64 ms means the copy engine runs
   beside the SMs; ~1 s means this driver serialises them and the whole plan collapses back to
   the sum. **Cheapest decisive test in the plan; do it before writing the pipeline.**
@@ -144,3 +144,17 @@ composes with the queue overlap (§5), which then hides most of the remaining 66
 
 Sequence that follows: **R2X first** (measured, contained, no new VRAM), then the prefetch
 pipeline, then R5 only if the DMA still shows up in the block.
+
+## 9. Correction — HAGS is ON, and always has been
+
+I reported that `HwSchMode` was "not set, therefore HAGS is off". That inference was wrong.
+The user pointed at the Settings page showing **Hardware-accelerated GPU scheduling: On**, and
+the registry agrees with the UI rather than with me: the `GraphicsDrivers` key carries no
+`HwSchMode` value at all on this build (DxgKrnlVersion 0x11007), because HAGS is the platform
+default and the value is only written when someone changes it. Absence of the value is not
+evidence of the feature being disabled.
+
+Consequence for the plan: **the measured 75% overlap efficiency is the real property of this
+platform**, not an artefact of a disabled scheduler, and there is no free system-level lever to
+pull. The remaining 25% is genuine bandwidth contention between the copy engine and the SMs, and
+the ways to attack it are fewer bytes (R2X, R6) and better chunking (S3) — not an OS toggle.
