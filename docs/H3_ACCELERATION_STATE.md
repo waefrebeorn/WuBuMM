@@ -199,6 +199,38 @@ Its per-element rate (~98M elem/s) matches the tiny 75k-element shaders, so the 
 **latency/occupancy-bound**, not bandwidth-bound: only 860 workgroups ≈ 2 waves on 48 SMs with a
 21-deep dependent accumulation chain per thread.
 
+
+### 3.12 Split-f16 (two registers per number): verified precision, and why it waits
+
+`tools/split_f16_check.py` (CPU, K=5376 — the engine's real inner dimension):
+
+| scheme | input rel err | GEMM max rel err |
+|---|---|---|
+| plain f16 | 3.4e-4 | 2.4e-4 |
+| **hi + lo/2^11, 3-term** | **8.2e-8** | **4.0e-7** |
+| 4-term (adds lo·lo) | — | 4.0e-7 (no gain) |
+
+So two f16 registers recover ~f32 accuracy (f32 eps ≈ 1.2e-7) — **~600× better than plain f16**, and
+cos ≥ 0.999 in every regime tested. Prior art: SGEMM-cube (arXiv 2507.23387) reports ~22 mantissa
+bits for this same decomposition; the Ozaki-scheme tensor-core GEMM work covers the analysis. Both
+note tensor cores accumulate with **round-toward-zero**, an error source a CPU emulation does not
+model.
+
+**The catch is cost, and it is decisive:**
+
+```
+3 f16 GEMMs vs 1 f32 GEMM  ->  break-even at f16 >= 8.88 TFLOPS
+today:   f32 2.96 | f16 5.6   = 1.9x   ->  3-term split is 1.6x SLOWER
+rated:   f16 34-41 TFLOPS     ->  effective 11.3-13.7 = 3.8-4.6x faster WITH f32 accuracy
+```
+
+So the split is **not** a drop-in win: at today's measured coopmat throughput it loses to the plain
+f32 path. It is the payoff at the end of getting the f16 kernel from 5.6 toward its rating. Order
+matters: fix throughput first, then the split converts accuracy from a liability into a free bonus.
+
+Endianness only enters if the hi/lo pair is packed into one `uint32`; this design keeps them in
+separate f16 buffers so the packing hazard never arises.
+
 ## 4. Open gates — what is NOT yet proven
 
 | item | gate needed | cost |
