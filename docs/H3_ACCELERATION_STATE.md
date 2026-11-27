@@ -147,6 +147,33 @@ Two instrumentation traps this exposed:
 - `grep -iE "A2 "` matches hex dumps; the `ATTN-SYNC` lines sat unread because of a loose pattern.
   Grep for the exact marker.
 
+
+### 3.10 Vulkan device timing exists now, and the patch projection is 400x off
+
+`H3_VK_TIME=1` wraps every `wubumm_vk_dispatch` in a `VkQueryPool` timestamp pair. This is the
+first device-side attribution available for these shaders — `ncu` reports "No kernels were
+profiled" for Vulkan compute, so every earlier claim was inferred from CPU fences (the exact trap
+that made a 31 ms host wait look like a 31 ms kernel).
+
+2 blocks / 1 step, 54 timed dispatches:
+
+| shader | dispatches | total ms | mean ms | max ms |
+|---|---|---|---|---|
+| 33 (tiled GEMM) | 9 | 201.77 | 22.42 | 27.30 |
+| 55 (coopmat FFN) | 6 | 142.46 | 23.74 | 25.72 |
+| **20 (patch proj)** | **1** | **39.55** | 39.55 | 39.55 |
+| 43 | 4 | 35.27 | 8.82 | 9.88 |
+| 49 | 8 | 6.15 | 0.77 | 1.68 |
+| 8 / 9 (elementwise) | 8 each | 0.99 / 1.00 | 0.124 | 0.125 |
+
+**428.65 ms of device time inside a 3820 ms diffusion loop = 11%.** The other 89% is host-side
+upload/fence/record. (Caveat: 2 blocks does not overlap weight streaming the way a 50-block run
+does, so 11% is not the full-run ratio.)
+
+**Anomaly worth acting on:** patch projection is M=784, N=5376, K=96 → 0.81 GFLOP in **39.55 ms =
+20 GFLOPS**, while the engine's own coopmat path measures 7.72 TFLOPS. That single dispatch should
+be ~0.10 ms — it is ~400× off, and it was invisible to every previous measurement.
+
 ## 4. Open gates — what is NOT yet proven
 
 | item | gate needed | cost |

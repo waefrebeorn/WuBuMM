@@ -98,6 +98,12 @@ struct wubumm_vk_ctx {
         uint32_t push_size;
     } shaders[MAX_SHADERS];
     int num_shaders;
+    /* Vulkan timestamp queries (H3_VK_TIME=1). ncu cannot profile Vulkan compute here, so this is
+     * the only device-side attribution available for the coopmat GEMMs. Dispatches are serialised
+     * by a fence each, so one 2-query pool can be reset and reused safely. */
+    VkQueryPool ts_pool;
+    float ts_period_ns;      /* device timestampPeriod, ns per tick */
+
     /* Persistent pipeline cache: Turing recompiles every compute pipeline
      * from SPIR-V on each process start, and the first dispatch of each shader
      * absorbs that compile (~43 s in block 1 of the H3 DiT). */
@@ -2527,6 +2533,39 @@ void wubumm_vk_probe_copy_async(wubumm_vk_ctx_t *ctx, size_t bytes) {
     if (h) { CloseHandle(h); fprintf(stderr, "VK-PROBE-OVERLAP: thread launched\n"); }
 }
 
+/* ── Vulkan device-side dispatch timing (H3_VK_TIME=1) ─────────────────────────────────
+ * "No kernels were profiled" is what ncu says about these Vulkan compute shaders, so every
+ * GPU-side number for the engine's GEMMs has had to be inferred from CPU-side fences - which is
+ * exactly the trap that made a 31 ms host wait look like a 31 ms kernel earlier. These are real
+ * device timestamps around a single vkCmdDispatch. */
+static int vk_time_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("H3_VK_TIME") ? 1 : 0;
+    return v;
+}
+
+static int vk_time_pool(wubumm_vk_ctx_t *ctx) {
+    if (ctx->ts_pool != VK_NULL_HANDLE) return 0;
+    VkQueryPoolCreateInfo qi = {0};
+    qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = 2;
+    if (vkCreateQueryPool(ctx->device, &qi, NULL, &ctx->ts_pool) != VK_SUCCESS) {
+        ctx->ts_pool = VK_NULL_HANDLE;
+        return -1;
+    }
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(ctx->physical, &props);
+    ctx->ts_period_ns = props.limits.timestampPeriod > 0.0f ? props.limits.timestampPeriod : 1.0f;
+    if (props.limits.timestampComputeAndGraphics != VK_TRUE) {
+        fprintf(stderr, "VK_TIME: queue does not support timestamps\n");
+        vkDestroyQueryPool(ctx->device, ctx->ts_pool, NULL);
+        ctx->ts_pool = VK_NULL_HANDLE;
+        return -1;
+    }
+    return 0;
+}
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
@@ -2593,6 +2632,11 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &cbi);
+    const int vk_timed = vk_time_on() && vk_time_pool(ctx) == 0;
+    if (vk_timed) {
+        vkCmdResetQueryPool(cmd, ctx->ts_pool, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 0);
+    }
     /* Memory barrier: ensure transfer writes (upload copy) are visible to shader reads */
     VkMemoryBarrier barrier = {0};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2605,6 +2649,8 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_count * sizeof(uint32_t), push_constants);
     }
     vkCmdDispatch(cmd, gx, gy, gz);
+    if (vk_timed)
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 1);
     vkEndCommandBuffer(cmd);
     double dp_t2 = up_now_ms(); dp_rec_ms += dp_t2 - dp_t1;
 
@@ -2649,6 +2695,15 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         return -3;
     } else if (waitResult != VK_SUCCESS) {
         fprintf(stderr, "VK: wait failed %d\n", (int)waitResult);
+    }
+    if (vk_timed) {
+        uint64_t ts[2] = {0, 0};
+        if (vkGetQueryPoolResults(ctx->device, ctx->ts_pool, 0, 2, sizeof(ts), ts,
+                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            const double dev_ms = (double)(ts[1] - ts[0]) * (double)ctx->ts_period_ns / 1e6;
+            fprintf(stderr, "VK_TIME shader=%d grid=%ux%ux%u %.3f ms\n", shader_id, gx, gy, gz,
+                    dev_ms);
+        }
     }
     vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
