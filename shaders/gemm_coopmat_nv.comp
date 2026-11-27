@@ -1,0 +1,41 @@
+#version 450
+// gemm_coopmat_nv.comp — same GEMM as gemm_coopmat_f16.comp but via GL_NV_cooperative_matrix,
+// NVIDIA's original/native cooperative-matrix API. The KHR path produced zeros on Turing
+// (L22) even though its SPIR-V was correct; VK_NV_cooperative_matrix is the other exposed
+// extension, so this is the control experiment.
+//
+// NV has no A/B/Accumulator distinction: one type per (component width, scope, rows, cols).
+#extension GL_NV_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf { float16_t w[]; };
+layout(set = 0, binding = 2) buffer Cbuf { float c[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.y * 16u;
+    uint j = gl_WorkGroupID.x * 16u;
+
+    fcoopmatNV<16, gl_ScopeSubgroup, 16, 16> A;   // float16 operands
+    fcoopmatNV<16, gl_ScopeSubgroup, 16, 16> B;
+    fcoopmatNV<32, gl_ScopeSubgroup, 16, 16> C;   // float32 accumulator
+
+    coopMatLoadNV(C, c, i * pc.N + j, pc.N, false);
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        coopMatLoadNV(A, a, i * pc.K + k0, pc.K, false);   // row-major A [M,K]
+        coopMatLoadNV(B, w, j * pc.K + k0, pc.K, true);    // column-major view of W [N,K]
+        C = coopMatMulAddNV(A, B, C);
+    }
+    coopMatStoreNV(C, c, i * pc.N + j, pc.N, false);
+}

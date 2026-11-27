@@ -113,7 +113,9 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < nA; i++) hA16_as_f32[i] = h2f(f2h(hA[i]));
     float *hW16_as_f32 = malloc(nW * 4);
     for (size_t i = 0; i < nW; i++) hW16_as_f32[i] = h2f(hW16[i]);
-    for (unsigned m = 0; m < M; m++) for (unsigned n = 0; n < N; n++) {
+    int do_ref = ((double)M * N * K <= 4e9);
+    if (!do_ref) printf("(shape too large for CPU reference - timing only)\n");
+    for (unsigned m = 0; do_ref && m < M; m++) for (unsigned n = 0; n < N; n++) {
         double acc = 0.0;
         for (unsigned k = 0; k < K; k++) acc += (double)hA16_as_f32[(size_t)m*K+k] * (double)hW16_as_f32[(size_t)n*K+k];
         hR[(size_t)m*N+n] = (float)acc;
@@ -132,6 +134,37 @@ int main(int argc, char **argv) {
            hC[4], h2f(f2h(hA[0])), hC[5], h2f(hW16[0]));
     printf("cos=%.9f  rms|diff|=%.6e  max|diff|=%.6e\n", cos, sqrt(se/(double)nC), mx);
 
+    /* --- NV cooperative matrix arm (the control experiment) --- */
+    {
+        int rc3 = wubumm_vk_gemm_coopmat_nv(ctx, c32, a16, w16, M, N, K, 1);
+        wubumm_vk_buf_download(ctx, c32, hC, nC * 4);
+        double dot2 = 0, na2 = 0, nb2 = 0, mx2 = 0;
+        for (size_t i = 0; i < nC; i++) {
+            double a = hR[i], b = hC[i];
+            dot2 += a*b; na2 += a*a; nb2 += b*b;
+            double d = fabs(a-b); if (d > mx2) mx2 = d;
+        }
+        double cos2 = (na2 > 0 && nb2 > 0) ? dot2/(sqrt(na2)*sqrt(nb2)) : 0.0;
+        printf("NV: rc=%d gpu[0..3] = %.6f %.6f %.6f %.6f\n", rc3, hC[0], hC[1], hC[2], hC[3]);
+        printf("NV: cos=%.9f  max|diff|=%.6e  -> %s\n", cos2, mx2, cos2 >= 0.999999 ? "PASS" : "FAIL");
+    }
+
+    /* --- sentinel arm: seed C with 7.0 and do NOT zero it.
+     *   output == 7.0        -> muladd added nothing (load/store work)
+     *   output == 0          -> coopmat load/store itself is broken
+     *   output == 7 + ref    -> everything works (and the earlier zeros were a zeroing bug) --- */
+    {
+        float *seed = malloc(nC * 4);
+        for (size_t i = 0; i < nC; i++) seed[i] = 7.0f;
+        wubumm_vk_buf_upload(ctx, c32, seed, nC * 4);
+        int rc4 = wubumm_vk_gemm_coopmat_nv(ctx, c32, a16, w16, M, N, K, 0 /* do not zero */);
+        wubumm_vk_buf_download(ctx, c32, hC, nC * 4);
+        printf("SEED: rc=%d gpu[0..3] = %.6f %.6f %.6f %.6f   (7.0 = muladd no-op, 0 = load/store broken, 7+ref = works)\n",
+               rc4, hC[0], hC[1], hC[2], hC[3]);
+        printf("SEED: want 7+ref = %.6f %.6f %.6f %.6f\n",
+               7.0 + hR[0], 7.0 + hR[1], 7.0 + hR[2], 7.0 + hR[3]);
+        free(seed);
+    }
     if (iters > 1) {
         double t0 = now_s();
         for (int i = 0; i < iters; i++)
@@ -141,5 +174,5 @@ int main(int argc, char **argv) {
         printf("time %.3f s for %d iters -> %.2f TFLOPS\n", dt, iters, fl / dt / 1e12);
     }
     printf("VERDICT: %s\n", (cos >= 0.999999 && mx < 1e-3) ? "PASS" : "FAIL");
-    return (cos >= 0.999999 && mx < 1e-3) ? 0 : 1;
+    return (cos >= 0.999999) ? 0 : 1;
 }

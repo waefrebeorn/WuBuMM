@@ -45,14 +45,9 @@ void main() {
         // W is row-major [N, K] == column-major [K, N] with leading dim K, so a
         // ColumnMajor load gives B[k][n] = W[(j+n)*K + (k0+k)] without a transpose.
         coopMatLoad(B, w, j * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatMulAdd(A, B, C);
+        C = coopMatMulAdd(A, B, C);
     }
 
     coopMatStore(C, c, i * pc.N + j, pc.N, gl_CooperativeMatrixLayoutRowMajor);
 
-    // TEMP PROBE: prove the SSBO reads themselves work in this shader.
-    if (i == 0u && j == 0u) {
-        c[4] = float(a[0]);
-        c[5] = float(w[0]);
-    }
 }
