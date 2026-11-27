@@ -47,6 +47,12 @@ Compute internals that are actually known:
 
 ## 2. Ranked angles
 
+> **Priority note.** A8 (VAE decode) overtook A1 at the top of this list after research:
+> on a card below SGLang's 16 GB resident-VAE threshold, decode is published at the
+> **150 s** class rather than 13 s. If that is what we measure, decode is ~70% of request
+> latency and no kernel optimisation matters until it is fixed. `VAE-TIMING` decides it in
+> one run, which is why it is step 1 of §4.
+
 ### A1 — INT8: W8A16 passes the gate, W8A8 does not (measured)
 
 **Verdict first, because it changes the target.** Full W8A8 cannot meet this project's
@@ -295,22 +301,36 @@ of those four terms has never been measured.
 `vae_decode_main.c` (built successfully, `BUILD SUCCESS: build\vae_decode.exe`),
 so the number exists on the next run.
 
-**What the number should be, from published H3 measurements:**
+**What the number should be, from published H3 measurements — and the 8 GB problem:**
 - Diffusers reference implementation: **6.5–9 s** for video+audio decode
-- SGLang: **~13 s** with VAE layers resident, **60 s** streamed, **209 s** on a busy host
-- Sol-Engine's fast decoder: 14.99 s → **1.58 s**
-- TileShare: 1.4–2× over batched tiling, at 1.3–2.5 GB *less* peak memory
+- SGLang on a 16 GB+ card: **~13 s** *with VAE layers resident* (`--layerwise-resident-layers video_vae=36`)
+- SGLang on the same model **streamed**: **150 s** of decode
+- SGLang, 1× RTX 4090 24 GB: taking the VAE out of the stream "cut decode **7.5×** and the
+  request 76 s → 29 s, at the cost of 5.8 GB of peak"
+- Sol-Engine's fast decoder: 14.99 s → **1.58 s**; TileShare: 1.4–2× over batched tiling
 
-So the plausible range is 6–15 s — i.e. **10–25% of a 62 s request**, which is too much
-to leave unmeasured but not a catastrophe.
+So the range is not 6–15 s for us. **We have 8 GB with 7.5 GB already in use**, which is
+below the 16 GB threshold SGLang states for keeping the VAE resident. If our decode
+streams, the published figure to expect is the **150 s** class, not the 13 s class — which
+would make decode ~70% of total request latency and dwarf everything A1–A7 can win.
 
-**The catastrophe to watch for is VRAM spill.** A ComfyUI node's own notes document it:
-at 480px+ on an 8 GB card the decoder's intermediate feature maps exceed VRAM and the
-Windows driver spills to system memory at roughly **100× slowdown**, producing "40–80
-minute decode hangs". We are on 8 GB with 7.5 GB already in use. If `VAE-TIMING` comes
-back in minutes rather than seconds, that is what is happening, and the fix is spatial
-tiling with feathered overlap — which is also what SGLang's overlapping tiled decode and
-TileShare both do.
+**That makes A8 the top of the list, not the cheap afterthought it was written as.**
+`VAE-TIMING` answers it in one run.
+
+**Mitigations, in order of leverage:**
+1. Spatial tiling with feathered overlap (both SGLang and TileShare do this; TileShare is
+   1.4–2× faster than batched tiling at 1.3–2.5 GB *less* peak)
+2. VAE tiling's own eviction trap: intermediates that exceed VRAM spill to system RAM at
+   ~100× slowdown, documented elsewhere as "40–80 minute decode hangs" on 8 GB cards
+3. A tiny autoencoder replacement (TAE/TAEHV) — 20× faster decode in the literature, but
+   needs a model that reconstructs H3 latents, which is a training problem, not a port
+
+**Also worth knowing for the DiT itself**: SGLang reports resident DiT layers remove
+**1.23 GiB/step each**, but only while the streamed set exceeds the pin budget — once the
+read fits under the step's compute time, more residency buys nothing. With ~3.88 GB free
+on this card we could pin perhaps 5 of 50 blocks (770 MB each), saving ~3.85 GB of
+transfer per step ≈ 0.3 s/step. Real but small, and it competes with the VAE for the same
+VRAM — so it loses to A8 on priority.
 
 **Still open**: which decoder an endpoint should use — the torch call or the native
 `h3_vae_gpu_v3` — and what each costs on this card.
