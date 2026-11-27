@@ -208,6 +208,33 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* --- v6: constructor-initialised accumulator. POISON C with 7.0 first and do NOT
+     * zero it: if the result equals the reference (not 7+ref) the in-register init works
+     * and the caller-side buf_zero can be dropped. --- */
+    {
+        float *seed2 = malloc(nC * 4);
+        for (size_t i = 0; i < nC; i++) seed2[i] = 7.0f;
+        wubumm_vk_buf_upload(ctx, c32, seed2, nC * 4);
+        free(seed2);
+        int rc8 = wubumm_vk_gemm_coopmat_v6(ctx, c32, a16, w16, M, N, K);
+        if (rc8 == 0) {
+            wubumm_vk_buf_download(ctx, c32, hC, nC * 4);
+            printf("V6: gpu[0..3] = %.6f %.6f %.6f %.6f  (need ref, NOT 7+ref)\n",
+                   hC[0], hC[1], hC[2], hC[3]);
+            if (do_ref) {
+                double d8 = 0, n8a = 0, n8b = 0, m8 = 0;
+                for (size_t i = 0; i < nC; i++) {
+                    double a = hR[i], b = hC[i];
+                    d8 += a*b; n8a += a*a; n8b += b*b;
+                    double t = fabs(a-b); if (t > m8) m8 = t;
+                }
+                double c8 = (n8a > 0 && n8b > 0) ? d8/(sqrt(n8a)*sqrt(n8b)) : 0.0;
+                printf("V6: cos=%.9f  max|diff|=%.6e  -> %s (poison ignored = OK)\n",
+                       c8, m8, c8 >= 0.999999 ? "PASS" : "FAIL");
+            }
+        } else printf("V6: rc=%d\n", rc8);
+    }
+
     /* --- v5: four warps, 64x64 tile, vectorised staging --- */
     {
         int rc7 = wubumm_vk_gemm_coopmat_v5(ctx, c32, a16, w16, M, N, K, 1);
@@ -263,6 +290,15 @@ int main(int argc, char **argv) {
             double dt3 = now_s() - t3;
             printf("V5 time %.3f s for %d iters -> %.2f TFLOPS\n", dt3, iters,
                    fl/dt3/1e12);
+        }
+        /* v6: no C zeroing */
+        if ((M % 64u) == 0 && (N % 64u) == 0 && (K % 32u) == 0) {
+            double t4 = now_s();
+            for (int i = 0; i < iters; i++)
+                wubumm_vk_gemm_coopmat_v6(ctx, c32, a16, w16, M, N, K);
+            double dt4 = now_s() - t4;
+            printf("V6 time %.3f s for %d iters -> %.2f TFLOPS\n", dt4, iters,
+                   fl/dt4/1e12);
         }
     }
     printf("VERDICT: %s\n", (cos >= 0.999999) ? "PASS" : "FAIL");

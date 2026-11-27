@@ -70,6 +70,9 @@ int  wubumm_vk_gemm_coopmat_warp4(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
 int  wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                                uint32_t M, uint32_t N, uint32_t K, int zero_c);
+int  wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                               uint32_t M, uint32_t N, uint32_t K);
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx);

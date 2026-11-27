@@ -2296,12 +2296,13 @@ ub_begin(vk);
             double ff0 = h3_now_s();
             /* 7. FFN gate + up */
             if (bw.fc1_f16 && h3_f16) {
-                /* tensor-core f16: one activation cast serves both gate and up */
+                /* tensor-core f16: one activation cast serves both gate and up.
+                 * v6 zero-initialises the accumulator in-register, so no C clear is needed. */
                 wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                 gpu_gate = gpu_gate_p;
                 gpu_up   = gpu_up_p;
-                wubumm_vk_gemm_coopmat_v5(vk, gpu_gate, x16, fg16, (uint32_t)pad_rows, FD, H, 1);
-                wubumm_vk_gemm_coopmat_v5(vk, gpu_up,   x16, f1_16, (uint32_t)pad_rows, FD, H, 1);
+                wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, fg16, (uint32_t)pad_rows, FD, H);
+                wubumm_vk_gemm_coopmat_v6(vk, gpu_up,   x16, f1_16, (uint32_t)pad_rows, FD, H);
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
@@ -2354,7 +2355,7 @@ ub_begin(vk);
             if (bw.fc2_f16 && h3_f16) {
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
                 gpu_o = gpu_o_p;
-                wubumm_vk_gemm_coopmat_v5(vk, gpu_o, ff16, f2_16, (uint32_t)pad_rows, H, FD, 1);
+                wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, f2_16, (uint32_t)pad_rows, H, FD);
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};

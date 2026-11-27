@@ -48,6 +48,7 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_smem_shader.h"
 #include "vulkan/gemm_coopmat_warp4_shader.h"
 #include "vulkan/gemm_coopmat_v5_shader.h"
+#include "vulkan/gemm_coopmat_v6_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
 
 #include <stdlib.h>
@@ -412,6 +413,7 @@ static int s_gemm_cm_id = -1;      /* cooperative-matrix GEMM */
 static int s_gemm_smem_id = -1;    /* cooperative-matrix GEMM, shared-memory tiled */
 static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 tile */
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
+static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register */
 static int s_gemm_cm_nv_id = -1;   /* cooperative-matrix GEMM, NV flavour */
 
 int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
@@ -533,6 +535,21 @@ int wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     /* bindings 3 and 4 are the same A/W buffers again, viewed as uvec4 in the shader */
     wubumm_vk_buf_t *bufs[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
     return wubumm_vk_dispatch(ctx, s_gemm_v5_id, bufs, 5, p, 4, N / 64u, M / 64u, 1);
+}
+
+/* v6: as v5 but the accumulator is zero-initialised by the cooperative-matrix constructor,
+ * so the caller does NOT need to clear C. Drop-in for v5 with zero_c ignored. */
+int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                              wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                              uint32_t M, uint32_t N, uint32_t K) {
+    if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_v6_id < 0) return -1;
+    if ((M % 64u) || (N % 64u) || (K % 32u)) {
+        fprintf(stderr, "VK-COOPMAT-V6: shape %ux%ux%u needs M%64 N%64 K%32\n", M, N, K);
+        return -1;
+    }
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+    return wubumm_vk_dispatch(ctx, s_gemm_v6_id, bufs, 5, p, 4, N / 64u, M / 64u, 1);
 }
 
 /* Same GEMM through GL_NV_cooperative_matrix (NVIDIA's native path). The KHR flavour
@@ -1486,6 +1503,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                               gemm_coopmat_warp4_shader_size, 3, 4);
             s_gemm_v5_id = register_shader(ctx, gemm_coopmat_v5_shader,
                                            gemm_coopmat_v5_shader_size, 5, 4);
+            s_gemm_v6_id = register_shader(ctx, gemm_coopmat_v6_shader,
+                                           gemm_coopmat_v6_shader_size, 5, 4);
         }
         if (s_has_coopmat_nv)
             s_gemm_cm_nv_id = register_shader(ctx, gemm_coopmat_nv_shader,
