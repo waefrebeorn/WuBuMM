@@ -99,26 +99,45 @@ expensive. Do not build on it here; note it and move on.
 
 ## 3. The design
 
-### P0 — Make the checkpoint resident in RAM (do this first — it is the biggest and the easiest)
+### P0 — RAM residency — MEASURED, DOES NOT PAY (kept opt-in, default OFF)
 
-Measured: 37.5 GB re-read from NVMe every step at 2.72 GB/s; 49 GB RAM free. The whole
-checkpoint fits.
+Implemented as `H3_ST_ARENA=1`: `PrefetchVirtualMemory` over the 37.5 GB mapping. It works
+(9.0 s cold / 3.8 s warm, 4.47–10.56 GB/s) and the latent stays byte-identical — and it buys
+**nothing**:
 
-- Read the checkpoint **once** into a single large committed buffer at startup (37.5 GB), and
-  serve every block from that arena instead of re-faulting the file. One-time cost ≈ 14 s at
-  NVMe speed; thereafter reads run at DRAM speed.
-- Keep it alive for the process lifetime — this is exactly the "model residency" the API plan
-  already assumes, so it is not throwaway work for a benchmark.
-- If Windows still trims it, pin with `VirtualLock` + `SetProcessWorkingSetSize` (the
-  mechanism already proven in this repo's Strata/tandem work). Do not assume pinning is
-  needed before measuring: 49 GB free may be enough on its own.
-- Verify by re-running the same 3-pass read against the arena and expecting >10 GB/s, and by
-  watching `cpu memcpy` in `VK-UPLOAD-SPLIT` fall from ~17 s to ~3 s per step.
+| run | cpu memcpy (2 steps) | wall |
+|---|---|---|
+| baseline | 16929.6 ms | 80.2 s |
+| + prefetch | 16398.9 ms | 88.2 s |
+| + prefetch + HOST_CACHED staging | 16666.2 ms | 82.6 s |
 
-Expected: 25.35 → **~19.8 s/step** alone; and it makes P1 possible, because you cannot overlap
-a transfer that is waiting on a 2.72 GB/s disk.
+**Why the disk theory was wrong:** the ~4.6 GB/s staging copy is bound by the *destination* —
+writes into Vulkan `HOST_VISIBLE` memory — not by the source. Ordinary host memory copies at
+13.22 GB/s but the Vulkan host-visible mapping costs ~3x, and that ceiling is the same whether
+the file is resident or not, and whether the staging type is cached or not. A partially-cached
+2.72 GB/s read and a 4.6 GB/s destination write are simply the same order of magnitude, which
+is what made the disk reading look causal. It was coincidence.
 
-### P1 — Overlap the upload (biggest single win, no arithmetic change)
+**Consequence for the plan:** making the copy faster is not necessary, because
+λ = 274 / (167 + 64) = **1.18** already permits the transfer to be hidden. The lever is
+overlap, as originally designed. P0 stays available for a long-lived service where a one-time
+cost amortises, but it is not part of the critical path.
+
+### P1 — Overlap the upload, in two instalments
+
+**P1a (cheap, do first): hide the 167 ms CPU staging copy behind compute.** The prefetch
+thread already loads block N+1; have it also perform the staging memcpy into a *second*
+staging buffer while the main thread computes block N. Then block N+1 only needs the GPU copy
+submitted (64 ms), not the host copy. Requires double-buffered **host** staging (2 × 768 MB of
+cheap RAM) and a `upload_add_prestaged()` that records a copy from an already-filled staging
+offset instead of memcpy'ing. No VRAM change, no new synchronisation primitives.
+
+Expected: 233 ms → 64 ms of serialized transfer per block → **25.35 → ~16.9 s/step (−33%)**.
+
+**P1b (full): also hide the 64 ms GPU copy.** Two VRAM weight slots (1.54 GB) with the copy
+submitted one block ahead on the timeline semaphore already enabled, per Alpamayo's
+release/ready pattern. Takes the serialized transfer to zero and the step to ~13.7 s.
+
 
 Double-buffered VRAM weight slots + async transfer + timeline semaphore.
 
@@ -196,13 +215,14 @@ this only matters if we increase resolution or frame count.
 
 | phase | step time | change |
 |---|---|---|
-| today | 25.35 s | 8.46 s of it is NVMe re-read; transfer serialized; GPU drained between dispatches |
-| + P0 RAM residency | ~19.8 s | −22%, one-time 14 s load pays back in ~2.5 steps |
-| + P1 overlap upload | ~13.7 s | −31% more; transfer fully hidden under compute |
+| today | 25.35 s | 167 ms host staging copy + 64 ms link + 274 ms compute, fully serialized |
+| + P0 residency | 25.35 s | **measured: no change** (L33). Opt-in only |
+| + P1a hide the host copy | ~16.9 s | −33%; cheap, host-side only |
+| + P1b hide the GPU copy | ~13.7 s | −19% more; 1.54 GB VRAM for two slots |
 | + P2 single fence/block | ~9 s | −34% more; GPU utilisation 47% → 80%+ |
 
-The tensor-core work bought 5.5%. **P0 alone is worth 4x that, for a fraction of the effort.**
-The order matters: residency makes overlap meaningful (you cannot hide a 2.72 GB/s disk read
-behind 274 ms of compute — 37.5 GB at that rate is 13.8 s, longer than the whole step), and
-overlap makes de-fencing pay off. Gate every phase on the byte-identical latent, because none
-of them changes arithmetic.
+The tensor-core work bought 5.5%. **P1a alone is worth more than 6x that** and touches only
+host-side buffers. The order is now evidence-based rather than assumed: residency was measured
+and dropped from the critical path, because the copy it was supposed to speed up is bound by
+Vulkan host-visible writes (4.6 GB/s) and not by the disk. Gate every phase on the
+byte-identical latent — none of them changes arithmetic.
