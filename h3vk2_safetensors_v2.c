@@ -2897,13 +2897,22 @@ int main(int argc, char **argv) {
             }
         } /* end pass loop */
 
+        /* The loop-to-block-loop arithmetic says the block loop alone cannot explain the loop
+         * total: 30.3 s = 2 x (50 blocks x 217 ms + X) => X ~= 4.3 s PER STEP outside it. This
+         * region is the only candidate, so time it. */
+        double t_eu0 = h3_now_s();
         /* ===== Euler step: update latent (GPU-based final layer) ===== */
         /* Compute velocity on GPU: RMSNorm(hidden) @ weight^T + bias */
         /* Then read back only velocity (NUM_PATCHES*VIDEO_CH = 75,264 elements) */
         float *velocity = malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
         {
-            /* Debug: check gpu_x before final layer shader */
-            {
+            /* Debug: check gpu_x before final layer shader.
+             *
+             * This ran UNCONDITIONALLY, every step, regardless of H3_NO_DEBUG: two 18.5 MB VRAM
+             * buffers created and destroyed, two copy dispatches, a full vk_wait and an 18.5 MB
+             * download, just to fprintf a min/max. Same class of defect as the pass checkpoint -
+             * debug work left in the hot path. Gated behind H3_DEBUG_RANGE=1. */
+            if (getenv("H3_DEBUG_RANGE")) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_t *gpu_copy_dbg = wubumm_vk_buf_create(vk, x_bytes, 0);
                 wubumm_vk_buf_t *gpu_rb_dbg = wubumm_vk_buf_create(vk, x_bytes, 1);
@@ -3069,6 +3078,9 @@ int main(int argc, char **argv) {
         }
 
         fprintf(stderr, "  Step %d done (step_size=%.4f)\n", step+1, step_size);
+        if (getenv("H3_TIMING"))
+            fprintf(stderr, "    EULER step %d total=%.1f ms\n",
+                    step+1, (h3_now_s() - t_eu0) * 1000.0);
     } /* end outer step loop */
     h3_phase("diffusion loop");
     free(denoised); free(old_denoised);
