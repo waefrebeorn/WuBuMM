@@ -781,6 +781,7 @@ uint32_t sc_elem = 0;
         ub_add_off(vk, scratch_f16, (size_t)out_src * sizeof(uint16_t),
                    bw->out_f16, (size_t)H * IH * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)H * IH);
+        g_out_src = out_src;          /* publish for the cooperative-matrix view */
     } else {
         ub_add(vk, bo, bw->out, out_bytes);
     }
@@ -1341,7 +1342,11 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_sla_h = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * HDIM * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_sla_z = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * sizeof(float), 0);
     int use_sla = getenv("H3_SLA") ? atoi(getenv("H3_SLA")) : 0;
-    wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
+    /* Sized at pad_rows, not total_tokens: the cooperative-matrix out_proj stores full 16x16 tiles,
+     * so it writes rows total_tokens..pad_rows-1 unconditionally. Allocating at x_bytes (860 rows)
+     * made that a 1 MB write past the end, which took the device down with VK_ERROR_DEVICE_LOST
+     * rather than producing a wrong number. */
+    wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, (size_t)pad_rows_qkv * H * sizeof(float), 0);
     /* H3_VK_F16=1: run the three big FFN GEMMs on the tensor-core f16 kernel (v5,
      * 7.72 TFLOPS measured vs ~4.05 for shader 33). v5 needs M % 64 == 0, so the
      * activations and the outputs get padded rows; every downstream stage addresses by
@@ -2511,10 +2516,31 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
-            /* 4. Output projection */
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
+            /* 4. Output projection.
+             * Same treatment as QKV: out_proj is the identical GEMM class (f32 tiled, ~23 ms/block)
+             * and the coopmat path already runs this exact shape family at 6.11 TFLOPS as FFN-down
+             * (M=896 N=5376 K=14336). ff16 is free at this point in the block and is large enough
+             * (pad_rows*FD) to hold the pad_rows*IH f16 activation, so no new buffer is needed. */
+            if (qkv_cmat_done && scratch_f16 && ff16 && g_f16_weights_ready) {
+                const size_t o_slice = (size_t)H * IH;
+                wubumm_vk_buf_t wo = *scratch_f16;
+                wo.offset += (uint32_t)((size_t)g_out_src * sizeof(uint16_t));
+                wubumm_vk_f32_to_f16(vk, ff16, gpu_attn_buf, (uint32_t)((size_t)total_tokens * IH));
+                const int ro = wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &wo,
+                                                         (uint32_t)pad_rows, (uint32_t)H, (uint32_t)IH);
+                if (ro != 0) {
+                    fprintf(stderr, "OUT-CMAT: coopmat failed (%d) - falling back\n", ro);
+                    uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
+                    wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
+                    wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64,
+                                       (total_tokens + 63) / 64, 1);
+                }
+                (void)o_slice;
+            } else {
+              uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
+            }
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_ffn0 = h3_now_s();
 
