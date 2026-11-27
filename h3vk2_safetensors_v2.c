@@ -2215,6 +2215,7 @@ int main(int argc, char **argv) {
             if (use_cuda_interop && use_cuda_attn) {
                 double tc0 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
+                double t_wait1 = h3_now_s();
                 int nr = cuda_h3_qknorm_rope(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                              bw.norm_q, bw.norm_k, dit_rope_cos_sin,
                                              total_tokens, HEADS, HDIM, 48);
@@ -2246,7 +2247,16 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "CUDA_INTEROP: attn call %.2f ms (mode=%d)\n",
                         (h3_now_s()-tk0)*1000.0, use_cuda_attn);
                 if (rc) fprintf(stderr, "CUDA_INTEROP: attention failed rc=%d\n", rc);
+                double t_pre2 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
+                double t_end = h3_now_s();
+                /* A2 falsification: split the non-kernel time into the two drains and the CUDA
+                 * span between them. If the drains are cheap, the 53 ms is not synchronisation
+                 * and the timeline-semaphore design is unnecessary. */
+                if (getenv("H3_TIMING"))
+                    fprintf(stderr, "ATTN-SYNC: drain1=%.2fms cuda_span=%.2fms drain2=%.2fms total=%.2fms\n",
+                            (t_wait1 - tc0) * 1000.0, (t_pre2 - t_wait1) * 1000.0,
+                            (t_end - t_pre2) * 1000.0, (t_end - tc0) * 1000.0);
                 fprintf(stderr, "CUDA_INTEROP: host-side call %.1f ms\n", (h3_now_s()-tc0)*1000.0);
             } else if (use_cuda_attn) {
                 size_t ab = qkv_bytes;
