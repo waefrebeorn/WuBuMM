@@ -46,6 +46,7 @@ echo
 
 # Always: pure CPU units and the decoder self-test against the CPU reference.
 run "render + layout known-answer (10 cases)" build_tae_render_test.bat ./build/test_tae_render.exe
+run "token-refiner cache strict keys (13 cases)" build_h3_text_cache_test.bat ./build/test_h3_text_cache.exe
 
 if [ -f "$CKPT" ]; then
     run "TAE C11 decoder self-test" build_tae_test.bat \
