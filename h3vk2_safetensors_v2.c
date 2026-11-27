@@ -1907,6 +1907,45 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_destroy(vk, s_buf); wubumm_vk_buf_destroy(vk, d_buf);
         }
     }
+
+    /* H3_DEQ_SELFTEST=1: validate dequant_i8_f16 against the CPU formula val*scale, exercising
+     * the byte unpacking and sign extension that are the risky parts of that shader. */
+    if (getenv("H3_DEQ_SELFTEST")) {
+        const uint32_t dq_count = 4096, dq_cols = 512;      /* 8 rows */
+        int8_t  *qi = (int8_t *)malloc(dq_count);
+        float   *qs = (float *)malloc((dq_count / dq_cols) * sizeof(float));
+        float   *qref = (float *)malloc(dq_count * sizeof(float));
+        uint16_t *qgot = (uint16_t *)malloc(dq_count * sizeof(uint16_t));
+        for (uint32_t i = 0; i < dq_count; i++) qi[i] = (int8_t)((int)((i * 37u) % 256u) - 128);  /* full -128..127 range */
+        for (uint32_t r = 0; r < dq_count / dq_cols; r++) qs[r] = 0.01f * (float)(r + 1);
+        for (uint32_t i = 0; i < dq_count; i++) qref[i] = (float)qi[i] * qs[i / dq_cols];
+        wubumm_vk_buf_t *bi = wubumm_vk_buf_create(vk, dq_count, 0);
+        wubumm_vk_buf_t *bs = wubumm_vk_buf_create(vk, (dq_count / dq_cols) * sizeof(float), 0);
+        wubumm_vk_buf_t *bo = wubumm_vk_buf_create(vk, dq_count * sizeof(uint16_t), 0);
+        wubumm_vk_buf_upload(vk, bi, qi, dq_count);
+        wubumm_vk_buf_upload(vk, bs, qs, (dq_count / dq_cols) * sizeof(float));
+        int dr = wubumm_vk_dequant_i8_f16(vk, bi, bs, bo, dq_count, dq_cols);
+        wubumm_vk_buf_download(vk, bo, qgot, dq_count * sizeof(uint16_t));
+        double dw = 0.0, dwr = 0.0; int exact = 0;
+        for (uint32_t i = 0; i < dq_count; i++) {
+            uint16_t u = qgot[i];
+            int sg = (u >> 15) & 1, ex = (u >> 10) & 0x1F, mn = u & 0x3FF;
+            double v;
+            if (ex == 0) v = (mn / 1024.0) * pow(2.0, -14);
+            else v = (1.0 + mn / 1024.0) * pow(2.0, ex - 15);
+            if (sg) v = -v;
+            double d = fabs(v - qref[i]);
+            double rel = d / (fabs(qref[i]) > 1e-9 ? fabs(qref[i]) : 1e-9);
+            if (d == 0.0) exact++;
+            if (d > dw) dw = d;
+            if (rel > dwr) dwr = rel;
+        }
+        fprintf(stderr, "DEQ_SELFTEST: rc=%d count=%u cols=%u max_abs=%.3e max_rel=%.3e exact=%d/%u\n",
+                dr, dq_count, dq_cols, dw, dwr, exact, dq_count);
+        fprintf(stderr, "DEQ_SELFTEST: %s\n", dwr < 5e-3 ? "PASS" : "FAIL");
+        free(qi); free(qs); free(qref); free(qgot);
+        wubumm_vk_buf_destroy(vk, bi); wubumm_vk_buf_destroy(vk, bs); wubumm_vk_buf_destroy(vk, bo);
+    }
     /* H3_SETUP_ONLY=1 stops here and prints the phase table.
      *
      * Setup is CPU- and disk-bound (weight mapping, the CPU token refiner, buffer allocation) with
