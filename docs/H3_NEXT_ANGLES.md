@@ -335,7 +335,55 @@ term after the VAE.
   944/16 × 28672/64 = **26,432 workgroups** over 48 SMs, roughly 550 waves of work. Stream-K
   would add a reduction for no occupancy gain. Closed.
 
-### A11 — f16 adaptation: where the pipeline is still f32 (NEW, from the dtype map)
+### A11a-priority — attention is the worst-utilised kernel in the engine (measured)
+
+Run the arithmetic on the measured 52–57 ms attention call:
+
+```
+per block attention = (QK^T + PV) × heads
+                    = 2 × (944×128×944 + 944×944×128) × 56
+                    = 25.6 GFLOP
+```
+
+| measurement | throughput | vs f32 CUDA-core peak (~11 TFLOPS) | vs f16 tensor peak (~40 TFLOPS) |
+|---|---|---|---|
+| 57.27 ms (measured call) | **0.446 TFLOPS** | **4.1%** | **1.12%** |
+| 14.4 ms (older note) | 1.774 TFLOPS | 16% | 4.4% |
+| a modest 25% of f16 tensor peak | 10 TFLOPS | — | — |
+
+If attention ran at even 10 TFLOPS it would take **2.56 ms instead of 57.3 ms** — a
+**54.7 ms/block saving, 5.5 s over two steps**. That is larger than every GEMM optimisation
+in this plan, and 683× the cost of the drains I spent the evening diagnosing (L57).
+
+**Why it is slow, from the source.** `h3_attn_tiled_kernel` gives each warp one query row and
+each lane a serial dot product over 128 dimensions, unrolled into only **four accumulators**:
+
+```cuda
+s0 = fmaf(qr[i+0], kr[i+0], s0);
+s1 = fmaf(qr[i+1], kr[i+1], s1);
+s2 = fmaf(qr[i+2], kr[i+2], s2);
+s3 = fmaf(qr[i+3], kr[i+3], s3);
+```
+
+Four independent chains of dependent FMAs is roughly **1 FMA/cycle/thread**. The hardware
+sanity check agrees: 256 threads × ~1.6 GHz ≈ 410 GFLOPS, and we measure 446. The kernel is
+**instruction-issue bound, not bandwidth bound and not tensor-core bound** — it simply never
+asks the tensor cores to do anything.
+
+**Three fixes in ascending order of payoff:**
+1. more accumulators per lane (ILP) — cheap, likely 2–4×
+2. `half2` SIMD — 2× more per instruction on Turing's CUDA cores
+3. **tensor cores** — the 10×+ route, and the reason A11a exists
+
+So A11a (f16 attention) is not a bandwidth play as first written — it is the single biggest
+compute lever in the project, worth up to ~5.5 s/run, and the f16 storage win (~3 ms) is a
+rounding error beside it.
+
+**Falsify first**: switch one of the three fixes on at a time and split the 57 ms into
+qknorm+rope vs attention vs `cudaDeviceSynchronize` — the call spans all three and the
+device-wide sync may be carrying a large share. Instrument before rewriting.
+
+### A11 — f16 adaptation: where the pipeline is still f32
 
 The user's direction is f16, and the code audit says we have only done half of it. We
 converted the **weights** to f16 (`H3_VK_F16`) but the **activations and attention are still
