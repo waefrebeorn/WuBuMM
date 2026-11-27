@@ -19,8 +19,17 @@
 #include <stdlib.h>
 
 #define H3T_DIM 128
-#define H3T_KV 32
+#ifndef H3T_KV
+#define H3T_KV 32          /* keys staged per tile; overridable for the occupancy experiment */
+#endif
+#ifndef H3T_PAD
+/* Row padding for the K/V shared tiles. The bank pattern is (lane*stride + k) % 32, so a
+ * stride of 132 (pad 4) leaves only 8 distinct banks -> a 4-way conflict on every access.
+ * A stride of 129 (pad 1) gives (lane + k) % 32 -> 32 distinct banks, conflict-free. Pad 4
+ * is the default only because it keeps rows 16-byte aligned for float4 loads; pad 1 is the
+ * conflict-free configuration to measure against. */
 #define H3T_PAD 4
+#endif
 #define H3T_WARPS 8               /* one query row per warp */
 #define H3T_BLOCK (H3T_WARPS * 32)
 
@@ -67,6 +76,9 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
     __shared__ __align__(16) float Vs[H3T_KV][H3T_DIM + H3T_PAD];
     __shared__ float Ps[H3T_WARPS][H3T_KV];
 
+    /* float4 shared access requires a 16-byte-aligned row stride; with pad 1 (129 floats)
+     * it is not, so the vector paths compile out. */
+    constexpr bool VECOK = VEC && (((H3T_DIM + H3T_PAD) % 4) == 0);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -120,7 +132,7 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
             const float *kr = Ks[lane];
             float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
             float s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
-            if (VEC && ILP == 8) {
+            if (VECOK && ILP == 8) {
                 /* 8 independent accumulator chains instead of 4: the dot product is a
                  * 4-cycle-latency FMA sequence, and 4 chains cannot hide that. Same loads,
                  * same total FMAs, twice the instruction-level parallelism. */
@@ -136,7 +148,7 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
                     s6 = fmaf(c.z, e.z, s6); s7 = fmaf(c.w, e.w, s7);
                 }
                 sc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
-            } else if (VEC) {
+            } else if (VECOK) {
                 /* The scalar loop issues TWO shared loads per FMA, which caps this kernel at
                  * ~1.2 TFLOPS on Turing's 128 B/cycle shared bandwidth (measured 0.446).
                  * A float4 load feeds four FMAs from one 16-byte transaction, so the same
@@ -161,7 +173,7 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
                     s3 = fmaf(qr[i + 3], kr[i + 3], s3);
                 }
             }
-            if (!(VEC && ILP == 8)) sc = (s0 + s1) + (s2 + s3);
+            if (!(VECOK && ILP == 8)) sc = (s0 + s1) + (s2 + s3);
         } else {
             sc = -CUDART_INF_F;
         }
@@ -188,7 +200,7 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
                 const int kk = k0 + j;
                 if (kk >= T) break;
                 const float pj = Ps[warp][j];
-                if (VEC) {
+                if (VECOK) {
                     /* Four scalar shared reads at lane*4 stride hit only 8 distinct banks
                      * across 32 lanes - a 4-way conflict, on every V row, for every key.
                      * One float4 read moves 16 B per lane: 32 lanes cover 512 contiguous
