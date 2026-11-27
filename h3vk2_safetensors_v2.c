@@ -925,6 +925,7 @@ int main(int argc, char **argv) {
     wubumm_st_t *st = wubumm_st_open(st_path);
     if (!st) { fprintf(stderr, "FAIL: cannot open %s\n", st_path); return 1; }
     fprintf(stderr, "Opened %s: %d tensors\n", st_path, st->num_tensors);
+    h3_phase("weights mapped (st_open)");
     { const char *ap = getenv("H3_PI3_ADAPTER");
       if (ap && *ap) {
           pi3_adapter = wubumm_st_open(ap);
@@ -964,6 +965,7 @@ int main(int argc, char **argv) {
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
     if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); return 1; }
     fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
+    h3_phase("vulkan device ready");
     fflush(stderr);
     fprintf(stderr, "DEBUG: Starting text embedding load...\n");
     fflush(stderr);
@@ -1120,6 +1122,10 @@ int main(int argc, char **argv) {
     if (text_emb && text_len > 0) {
         memcpy(text_emb_backup, text_emb, (size_t)text_len * H * sizeof(float));
     }
+
+    /* Text conditioning done: if this stamp dominates setup, the culprit is the CPU token
+     * refiner (wubumm_h3_text_refine), not weight mapping or uploads. */
+    h3_phase("text conditioning done");
 
     /* Final layer weights (used per-step for Euler update) */
     /* pi-H3 replaces the whole final layer (distilled heads + AdaLN table). */
@@ -1719,7 +1725,7 @@ int main(int argc, char **argv) {
     float *old_denoised = use_res ? calloc((size_t)NUM_PATCHES * VIDEO_CH, sizeof(float)) : NULL;
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
-    h3_phase("setup done (open + upload + text encode)");
+    h3_phase("setup done (layer weights, adaln table, buffers, uploads)");
     for (int step = 0; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
