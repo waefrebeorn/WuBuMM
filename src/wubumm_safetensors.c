@@ -163,14 +163,32 @@ static int mmap_file_win32(wubumm_st_t *st, const char *path) {
         return -1;
     }
     st->file_size = fs.QuadPart;
-    
+
     st->h_map = CreateFileMappingW(st->h_file, NULL, PAGE_READONLY, 0, 0, NULL);
     if (!st->h_map) {
         CloseHandle(st->h_file);
         return -1;
     }
-    
+
     st->data = (uint8_t *)MapViewOfFile(st->h_map, FILE_MAP_READ, 0, 0, 0);
+    /* H3_ST_ARENA=1: force the mapping resident so denoise steps never re-read the file.
+     * A plain mapping is served from the standby list, and measured here the 37.5 GB
+     * checkpoint came back at 2.72 GB/s on three consecutive passes - i.e. it was being
+     * trimmed between steps, costing ~8.5 s of every step. PrefetchVirtualMemory brings the
+     * range into the working set WITHOUT committing anonymous memory, so it cannot blow the
+     * commit limit (a 37.5 GB malloc arena did exactly that: 'malloc block 1 weights failed'
+     * followed by a segfault). Failure here is non-fatal: we simply keep the normal mapping. */
+    if (st->data && getenv("H3_ST_ARENA")) {
+        WIN32_MEMORY_RANGE_ENTRY range;
+        range.VirtualAddress = st->data;
+        range.NumberOfBytes = (SIZE_T)st->file_size;
+        double t0 = (double)GetTickCount64() / 1000.0;
+        BOOL ok = PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+        double dt = (double)GetTickCount64() / 1000.0 - t0;
+        fprintf(stderr, "ST-ARENA: prefetch %s (%.1f GB in %.1f s, %.2f GB/s)\r\n",
+                ok ? "OK" : "FAILED", (double)st->file_size / 1073741824.0, dt,
+                dt > 0 ? (double)st->file_size / dt / 1e9 : 0.0);
+    }
     if (!st->data) {
         CloseHandle(st->h_map);
         CloseHandle(st->h_file);
@@ -373,6 +391,38 @@ const void *wubumm_st_get_raw(wubumm_st_t *st, const char *name, st_dtype_t expe
     return st->data + st->data_offset + ti->offset;
 }
 
+/* ── page prefetch ──
+ * The checkpoint is a 40 GB MapViewOfFile. Touching it 4 KB at a time costs a
+ * fault per page (~200k faults and ~970 ms per H3 block). PrefetchVirtualMemory
+ * asks the kernel to fault the whole range in one go; the fallback touches one
+ * byte per 64 KB so the behaviour is still better than nothing. */
+#if defined(_WIN32)
+static int wubu_prefetch_enabled(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("H3_PREFETCH_MMAP"); on = (v && *v && *v != '0'); }
+    return on;
+}
+
+static void wubu_prefetch_range(const void *p, size_t n) {
+    if (!p || !n || !wubu_prefetch_enabled()) return;
+    WIN32_MEMORY_RANGE_ENTRY e;
+    e.VirtualAddress = (PVOID)p;
+    e.NumberOfBytes = n;
+    if (!PrefetchVirtualMemory(GetCurrentProcess(), 1, &e, 0)) {
+        volatile const unsigned char *q = (const unsigned char *)p;
+        for (size_t i = 0; i < n; i += 65536) (void)q[i];
+    }
+}
+#else
+static void wubu_prefetch_range(const void *p, size_t n) {
+    if (!p || !n || !wubu_prefetch_enabled()) return;
+    const long ps = sysconf(_SC_PAGESIZE);
+    (void)madvise((void *)p, n, MADV_WILLNEED);
+    volatile const unsigned char *q = (const unsigned char *)p;
+    for (size_t i = 0; i < n; i += (size_t)(ps > 0 ? ps : 4096)) (void)q[i];
+}
+#endif
+
 /* ── conversion helpers ── */
 
 static float bf16_to_f32_val(uint16_t h) {
@@ -439,6 +489,7 @@ int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int6
     int64_t n = ti->size / 2;
     if (n < count) return -3;
     const uint16_t *src = (const uint16_t *)(st->data + st->data_offset + ti->offset);
+    wubu_prefetch_range(src, (size_t)count * 2);
     int64_t i = 0;
 #if defined(WUBU_HAVE_F16C)
     /* F16C: 8 lanes per instruction, bit-exact vs the scalar helper. */
@@ -460,6 +511,7 @@ int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int
     int64_t n = ti->size / 2;
     if (n < count) return -3;
     const uint16_t *src = (const uint16_t *)(st->data + st->data_offset + ti->offset);
+    wubu_prefetch_range(src, (size_t)count * 2);
     for (int64_t i = 0; i < count; i++)
         out[i] = bf16_to_f32_val(src[i]);
     return 0;
