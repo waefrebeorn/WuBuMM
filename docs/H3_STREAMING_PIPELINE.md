@@ -23,6 +23,33 @@ Two independent serialization losses:
   L18). Every `wubumm_vk_dispatch` ends in `vkWaitForFences`, so the engine drains the GPU
   between ~30 small dispatches per block. Roughly half of "compute" is also waiting.
 
+## 1a. Measured since writing this: the 169 ms is DISK, not memcpy
+
+Three findings that redirect the whole plan. Each was measured, not reasoned:
+
+1. **The machine memcpys 735 MB at 13.22 GB/s single-threaded** (numpy `copyto` between two
+   anonymous buffers; 2/4/8 threads give 13.9/13.2/13.0, i.e. already DRAM-bound). The
+   engine achieves 4.3 GB/s for the same 735 MB. So the copy loop is not the problem and
+   threading it would buy nothing.
+2. **The staging memory type is not the problem either.** Forcing
+   `H3_STAG_CACHED=1` to select memtype 4 (`HOST_VISIBLE|COHERENT|CACHED`) instead of
+   memtype 3 gave cpu memcpy **17406 ms vs 16929 ms — no better**. Device memory types on
+   this GPU: 3 (host, uncached), 4 (host, cached), 5 (BAR, the 193x trap).
+3. **Reading the 37.5 GB checkpoint runs at 2.72 GB/s, identically on three consecutive
+   passes** (15.15 / 14.81 / 15.12 s). A cache-warm read would be >10 GB/s and would
+   accelerate on pass 2. It does not. **The file is not staying resident: every step re-reads
+   37.5 GB from NVMe.**
+
+So the 8.46 s/step of "cpu memcpy" is ~37.5 GB of NVMe traffic at ~4.4 GB/s (partially
+cached, hence above the 2.72 GB/s cold rate). It is not CPU work at all.
+
+**RAM can hold it**: 63.9 GB total, **49.0 GB available**, memory load 23%. The checkpoint is
+37.5 GB — it fits with 11 GB of headroom.
+
+This reorders the plan: **residency first, overlap second, de-fencing third.** The disk
+re-read is the largest single removable cost and the cheapest to implement.
+
+
 So the step is 25.35 s where the hardware floor is the larger of {compute, transfer} — and
 even compute is inflated ~2x by fence draining.
 
@@ -71,6 +98,25 @@ VK_DRIVER_ID_NVIDIA_PROPRIETARY`), and CUDA interop with imported memory is docu
 expensive. Do not build on it here; note it and move on.
 
 ## 3. The design
+
+### P0 — Make the checkpoint resident in RAM (do this first — it is the biggest and the easiest)
+
+Measured: 37.5 GB re-read from NVMe every step at 2.72 GB/s; 49 GB RAM free. The whole
+checkpoint fits.
+
+- Read the checkpoint **once** into a single large committed buffer at startup (37.5 GB), and
+  serve every block from that arena instead of re-faulting the file. One-time cost ≈ 14 s at
+  NVMe speed; thereafter reads run at DRAM speed.
+- Keep it alive for the process lifetime — this is exactly the "model residency" the API plan
+  already assumes, so it is not throwaway work for a benchmark.
+- If Windows still trims it, pin with `VirtualLock` + `SetProcessWorkingSetSize` (the
+  mechanism already proven in this repo's Strata/tandem work). Do not assume pinning is
+  needed before measuring: 49 GB free may be enough on its own.
+- Verify by re-running the same 3-pass read against the arena and expecting >10 GB/s, and by
+  watching `cpu memcpy` in `VK-UPLOAD-SPLIT` fall from ~17 s to ~3 s per step.
+
+Expected: 25.35 → **~19.8 s/step** alone; and it makes P1 possible, because you cannot overlap
+a transfer that is waiting on a 2.72 GB/s disk.
 
 ### P1 — Overlap the upload (biggest single win, no arithmetic change)
 
@@ -150,10 +196,13 @@ this only matters if we increase resolution or frame count.
 
 | phase | step time | change |
 |---|---|---|
-| today | 25.35 s | transfer serialized, GPU drained between dispatches |
-| + P1 overlap upload | ~15 s | −40% |
-| + P2 single fence/block | ~9–10 s | −33% more |
-| + P3 threaded staging | holds | protects the margin |
+| today | 25.35 s | 8.46 s of it is NVMe re-read; transfer serialized; GPU drained between dispatches |
+| + P0 RAM residency | ~19.8 s | −22%, one-time 14 s load pays back in ~2.5 steps |
+| + P1 overlap upload | ~13.7 s | −31% more; transfer fully hidden under compute |
+| + P2 single fence/block | ~9 s | −34% more; GPU utilisation 47% → 80%+ |
 
-The tensor-core work bought 5.5%. This is a 2.5x on the same hardware, on the same
-arithmetic, with byte-identical output as the gate. That is the correct next investment.
+The tensor-core work bought 5.5%. **P0 alone is worth 4x that, for a fraction of the effort.**
+The order matters: residency makes overlap meaningful (you cannot hide a 2.72 GB/s disk read
+behind 274 ms of compute — 37.5 GB at that rate is 13.8 s, longer than the whole step), and
+overlap makes de-fencing pay off. Gate every phase on the byte-identical latent, because none
+of them changes arithmetic.

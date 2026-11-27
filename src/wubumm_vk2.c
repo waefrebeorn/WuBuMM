@@ -298,6 +298,17 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
     ai.memoryTypeIndex = (uint32_t)-1;
+    if (getenv("H3_STG_LIST")) {
+        for (uint32_t mi = 0; mi < mp.memoryTypeCount; mi++) {
+            VkFlags mf = mp.memoryTypes[mi].propertyFlags;
+            fprintf(stderr, "VK-MEMTYPE %u flags=0x%x heap=%u%s%s%s%s\r\n", mi, mf,
+                    mp.memoryTypes[mi].heapIndex,
+                    (mf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " DEVICE_LOCAL" : "",
+                    (mf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? " HOST_VISIBLE" : "",
+                    (mf & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " COHERENT" : "",
+                    (mf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " CACHED" : "");
+        }
+    }
     /* CPU staging memory-type selection. MEASURED 2026-11-26 on this rig:
      *   type 3 (flags 0x6 = HOST_VISIBLE|HOST_COHERENT, not cached, system RAM)
      *      -> 3.03 GB/s CPU staging
@@ -309,12 +320,26 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
      * So: prefer non-device-local host memory (avoids the BAR/write-combined-to-VRAM
      * trap wubuwizard measured at 193x), and do NOT demand HOST_CACHED.
      * Pass 1: HOST_VISIBLE|HOST_COHERENT, not DEVICE_LOCAL. Pass 2: any host-visible. */
-    static const VkFlags want[2][2] = {
-        { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT },
-        { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0 },
-    };
-    for (int pass = 0; pass < 2 && ai.memoryTypeIndex == (uint32_t)-1; pass++) {
+/* H3_STG_CACHED=1 adds a pass demanding HOST_CACHED. The default prefers non-cached host
+     * memory (write-combined), but ordinary cached RAM memcpys 735 MB at 13.2 GB/s on this box
+     * while the staging copy measures 4.3 GB/s - a 3x destination penalty worth testing. */
+    int want_cached = getenv("H3_STG_CACHED") != NULL;
+    static VkFlags want[3][2];
+    int nwant = 0;
+    if (want_cached) {
+        want[nwant][0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        want[nwant][1] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        nwant++;
+    }
+    want[nwant][0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    want[nwant][1] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    nwant++;
+    want[nwant][0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    want[nwant][1] = 0;
+    nwant++;
+    for (int pass = 0; pass < nwant && ai.memoryTypeIndex == (uint32_t)-1; pass++) {
         for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
             VkFlags f = mp.memoryTypes[i].propertyFlags;
             if (!(mr.memoryTypeBits & (1u << i))) continue;
