@@ -428,6 +428,7 @@ void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
  * modes: 0 immediate (today's path), 1 stage (prefetch thread, no Vulkan),
  *        2 replay (main thread: record the copies, submit on the copy queue).
  * =========================================================================== */
+static void stg_copy_run(void *dst, const void *src, size_t bytes);  /* defined below */
 #define R2X_MAX_ITEMS 96
 typedef struct { wubumm_vk_buf_t *dst; size_t dst_off, size, src_off; } r2x_item_t;
 static r2x_item_t r2x_plan[2][R2X_MAX_ITEMS];
@@ -459,7 +460,11 @@ int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits,
-                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                       | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX)
+        ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits,
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (ai.memoryTypeIndex == UINT32_MAX) return -1;
     if (vkAllocateMemory(ctx->device, &ai, NULL, &r2x_mem) != VK_SUCCESS) return -1;
     if (vkBindBufferMemory(ctx->device, r2x_buf, r2x_mem, 0) != VK_SUCCESS) return -1;
@@ -487,7 +492,9 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
     int p = r2x_parity;
     if (r2x_n[p] >= R2X_MAX_ITEMS) { fprintf(stderr, "R2X: plan overflow\n"); return -1; }
     if (r2x_used + size > r2x_cap) { fprintf(stderr, "R2X: staging overflow (+%.0f MB)\n", (r2x_used + size) / 1048576.0); return -1; }
-    memcpy((char *)r2x_map + r2x_used, data, size);
+    /* 8-worker copy: single-threaded memcpy into host-visible memory measured 288-314 ms
+     * per block (R2X-SPLIT) against 75 ms for the threaded path. */
+    stg_copy_run((char *)r2x_map + r2x_used, data, size);
     r2x_plan[p][r2x_n[p]].dst = dst;
     r2x_plan[p][r2x_n[p]].dst_off = dst_off;
     r2x_plan[p][r2x_n[p]].size = size;
