@@ -314,3 +314,117 @@ nearest the CPU (it sits directly under the top x1 slot). Verify after boot with
 upload 482 ms -> ~120 ms per block, i.e. roughly -18 s/step, plus no more contention
 with the chipset devices. In BIOS also check `PCIEX16_1 Bandwidth` is not set to
 [X8 Mode]/[PCIe RAID Mode].
+
+## 2026-11-26 — FIX LANDED: card is now in PCIEX16_1, and the F16 widen path was broken
+
+### 1. Hardware fix VERIFIED (the previous entry predicted this)
+
+The card was physically moved to the CPU slot. `nvidia-smi` now reports
+`pci.bus_id = 00000000:08:00.0`, `pcie.link.gen.current = 3`,
+`pcie.link.width.current = 16` against `max = 16`.
+
+**Correction to the prediction above:** the slot is bus **08**, not 01. Location path
+is `PCIROOT(0)#PCI(0301)#PCI(0000)`, ACPI `_SB.PCI0.GPP8.X161` — the CPU root port at
+`03.1` (GPP8), not `01.1` (GPP0). The width is what matters and it is x16; do not use
+"expect 01:00.0" as the acceptance test, use `link.width.current = 16`.
+
+Evidence, same binary `pcie_bw.exe` (1 GiB pinned, built before the move) before/after:
+
+| | before (slot 2, chipset) | after (slot 1, CPU) | ratio |
+|---|---|---|---|
+| link | Gen3 **x4** | Gen3 **x16** | 4x |
+| H2D pinned 1 GiB | 3.19 GB/s | **13.155 GB/s** | 4.12x |
+| D2H pinned 1 GiB | not separately measured pre-move | **13.198 GB/s** | — |
+| 737 MB upload projection | 482 ms | **59 ms** | — |
+
+(482 ms is the measured pre-move per-block GPU submit+wait; 59 ms is `pcie_bw`'s own
+projection of the same 737 MB at the new rate.)
+
+`Replays Since Reset = 0`. Sampled 34x under sustained load (util 44-76 %): every
+sample `gen 3, width 16` — no idle downshift, no intermittent retrain.
+
+Measured through the real H3 upload path (`H3_UPLOAD_SPLIT=1`), bytes/sec on the link
+only (independent of batch count / binary):
+
+- x4 slot: 77.07 GB / 24.11 s = **3.197 GB/s**
+- x16 slot: 38.54 GB / 3.06 s = **12.60 GB/s** (3.94x, 96 % of the synthetic peak)
+
+### 2. BUG FOUND AND FIXED: the F16-widen path was feeding random weights to the GEMM
+
+Adding `H3_WIDEN_PARITY=1` (dump the widened device buffer, compare element-for-element
+against `wubumm_st_get_f32` on the host) proved the widened weights were **garbage**:
+
+```
+qkv Q   n=38535168 exact=3356    bad=38531806 cos=0.000071004  MISMATCH
+qkv K   n=38535168 exact=3343    bad=38531822 cos=0.000293430  MISMATCH
+qkv V   n=38535168 exact=2936    bad=38532223 cos=-0.000258088 MISMATCH
+out     n=38535168 exact=3208    bad=38531954 cos=-0.000015688 MISMATCH
+fc1     n=77070336 exact=62265   bad=77007921 cos=0.000000000  MISMATCH
+fc2     n=77070336 exact=79116   bad=76990948 cos=0.000000000  MISMATCH
+```
+
+Root cause: `wubumm_vk_upload_add` recorded `copy.dstOffset = buf->offset`, i.e. always
+the **buffer base**. The F16 path uploads four tensors into *one* `scratch_f16` buffer
+at four different regions, so each upload overwrote the previous one at offset 0 and
+the widen read regions that were never written. The cos values confirm the layout
+exactly: region 0 held the *last* upload (fc2, uncorrelated with Q), everything past
+154 MB was untouched VRAM, i.e. **all zeros** — hence the exact `cos = 0.000000000`
+for fc1/fc2 and near-zero for the qkv slices.
+
+Note this was NOT a small numerical drift: the model was being run on noise, and it
+still produced a plausible-looking latent (`Velocity rms = 1.09029`, closer to the
+"expects ~1.0" line than the correct 2.24061). **Velocity rms is not a correctness
+oracle.** Only the weight-level one-to-one check is.
+
+Fix: `wubumm_vk_upload_add_off(ctx, buf, dst_off, data, size)` (+ `ub_add_off` wrapper);
+`wubumm_vk_upload_add` is now a thin wrapper passing `buf->offset`, so every other
+call site keeps its old semantics. The four F16 uploads pass `region_elem *
+sizeof(uint16_t)`.
+
+After the fix, same probe:
+
+```
+all six buffers: exact = n, bad>1e-6 = 0, max_abs = 0.000000e+00, cos = 1.000000000  OK
+latent SHA-256 = eebe29c574f980750456e3a07ecf486de1a3e39dd0e40a45b593ce21cf66f4a5
+```
+
+Byte-identical to the CPU F32 reference path, and the end-to-end latent is back to the
+reference hash. Never accept `cos >= 0.999` here — the widen is an exact dtype
+conversion, so anything below 1.0 is a bug, not "F32 noise".
+
+### 3. Where the time goes now (x16, correct path, 1 step)
+
+| stage | before (x4, F32 path, pre-move exe) | after (x16, F16 widen, fixed, tiled exe) |
+|---|---|---|
+| wall | 1m40.2 s | **1m17.3 s** |
+| CPU staging memcpy | 5.44 s | 12.69 s |
+| GPU submit+wait | 24.11 s | **3.06 s** |
+| bytes across link | 77.07 GB | 38.54 GB |
+| link rate | 3.20 GB/s | **12.60 GB/s** |
+
+**Caveat on the wall delta:** the pre-move 1m40.2 s is the *old* binary on the F32
+path, and the 1m17.3 s is the tiled-attention binary on the fixed F16 path, so that
+−22.9 s mixes two changes and is not a clean link A/B. The clean link A/B is the
+`pcie_bw.exe` row above (same binary before and after: 3.19 -> 13.155 GB/s). The clean
+*same-binary* comparison at x16 is F32 path 1m43.0 s vs fixed F16 path 1m17.3 s.
+
+Same binary, same checkpoint, so the F32 path at x16 (1m43.0 s, 12.35 GB/s on the
+link) and the fixed F16-widen path at x16 (1m17.3 s compare directly: the F16 path
+wins by **25.7 s** because it skips the host-side dequant/unrotate/widen work, even
+though it moves fewer bytes at a lower host-read rate.
+
+Bottleneck is no longer the link — it is **compute (~61 s of the 77 s wall)**, of which
+the ~43.8 s recurring first-block cost is ~57 % of the whole step.
+
+### 4. Next levers, re-ranked at x16
+
+1. **The ~43.8 s per-step first block** — now the single biggest item. Unchanged by the
+   link work; still unexplained (pipeline cache and CUDA interop both falsified).
+2. **CPU staging is now disk-bound, not RAM-bound:** 38.54 GB at 3.03 GB/s while raw
+   sequential read of the same file is **5.97 GB/s** (measured twice, so not page
+   cache). It fault-reads scattered per-tensor regions from the mmap. Fix: read the
+   F16 block sequentially into a pinned host buffer (or keep a host-resident F16 cache
+   — the checkpoint is 38.4 GB and there is 51.5 GB free RAM), then upload from RAM at
+   ~13 GB/s. Ceiling: 12.69 s -> ~6.4 s sequential, ~2.9 s if host-resident.
+3. Re-test the INT8 GPU-dequant path now that the link is fast: fewer bytes matter much
+   less at 12.6 GB/s, so it should be ranked by *CPU work removed*, not bytes saved.

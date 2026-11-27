@@ -63,6 +63,16 @@ static void ub_add(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
     wubumm_vk_upload_add(vk, b, d, sz);
     ub_used += sz; ub_count++;
 }
+static void ub_add_off(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b, size_t off,
+                       const void *d, size_t sz) {
+    if (!ub_open) ub_begin(vk);
+    if (ub_count && ub_used + sz > UB_CAP) {
+        wubumm_vk_upload_end(vk);
+        ub_begin(vk);
+    }
+    wubumm_vk_upload_add_off(vk, b, off, d, sz);
+    ub_used += sz; ub_count++;
+}
 static void ub_end(wubumm_vk_ctx_t *vk) {
     if (ub_open && ub_count) wubumm_vk_upload_end(vk);
     ub_open = 0; ub_count = 0; ub_used = 0;
@@ -114,6 +124,10 @@ static void ub_end(wubumm_vk_ctx_t *vk) {
  * Set H3_PI3_ADAPTER to the pi_h3_*_dwd_adapter_int8_convrot.safetensors path. */
 static wubumm_st_t *pi3_adapter = NULL;
 static int gpu_dequant = 0;
+/* Widen F16 -> F32 on the GPU instead of the CPU: the checkpoint is F16 on disk
+ * (737 MB/block) but the GEMM wants F32 (1474 MB/block), so widening on the host
+ * doubles the bytes that cross the PCIe link. */
+static int gpu_widen = 1;
 /* Comfy-Org INT8 repacks store ConvRot (Hadamard-rotated) linear weights.
  * They must be un-rotated after dequant or every quantized linear computes a
  * different map; the GPU raw-INT8 dequant shader cannot do that, so convrot
@@ -288,6 +302,7 @@ static float *load_st_f32(wubumm_st_t *st, const char *name, int64_t expected_co
 typedef struct {
     float *qkv, *out, *fc1, *fc2;  /* Dequantized FP32 weights */
     int8_t *qkv_i8, *out_i8, *fc1_i8, *fc2_i8;  /* raw INT8 when GPU dequant */
+    const uint16_t *qkv_f16, *out_f16, *fc1_f16, *fc2_f16;  /* raw F16 when GPU widen */
     float *qkv_scale, *out_scale, *fc1_scale, *fc2_scale;
     float *adaln_w, *adaln_b;
     float *norm1, *norm2;  /* RMSNorm weights */
@@ -316,6 +331,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
 
     /* Load weights as INT8, then dequantize to FP32 */
     bw->qkv_i8 = bw->out_i8 = bw->fc1_i8 = bw->fc2_i8 = NULL;
+    bw->qkv_f16 = bw->out_f16 = bw->fc1_f16 = bw->fc2_f16 = NULL;
     bw->qkv = malloc(3 * wq_bytes * sizeof(float));
     if (!bw->qkv) { fprintf(stderr, "FAIL: malloc qkv failed (need %zu MB)\n", 3 * wq_bytes * sizeof(float) / 1024 / 1024); return -1; }
     bw->out = malloc(wq_bytes * sizeof(float));
@@ -342,7 +358,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
 
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight", bi);
     if (!st_is_i8(st, name)) {
-        if (load_float_matrix(st, name, bw->qkv, 3 * IH, H) < 0) return -1;
+        if (gpu_widen) bw->qkv_f16 = (const uint16_t *)wubumm_st_get_raw(st, name, ST_DTYPE_F16);
+        if (!bw->qkv_f16 && load_float_matrix(st, name, bw->qkv, 3 * IH, H) < 0) return -1;
         free(tmp); tmp = NULL; free(sc); sc = NULL;
     } else {
     if (load_st_i8(st, name, tmp, 3 * wq_bytes) < 0) return -1;
@@ -362,7 +379,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
     wubumm_st_t *st_out = pi3_has(name) ? pi3_adapter : st;
     if (!st_is_i8(st_out, name)) {
-        if (load_float_matrix(st_out, name, bw->out, H, IH) < 0) return -1;
+        if (gpu_widen) bw->out_f16 = (const uint16_t *)wubumm_st_get_raw(st_out, name, ST_DTYPE_F16);
+        if (!bw->out_f16 && load_float_matrix(st_out, name, bw->out, H, IH) < 0) return -1;
         free(tmp_out); tmp_out = NULL;
     } else {
     load_st_i8(st_out, name, tmp_out, wq_bytes);
@@ -377,7 +395,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
     wubumm_st_t *st_fc1 = pi3_has(name) ? pi3_adapter : st;
     if (!st_is_i8(st_fc1, name)) {
-        if (load_float_matrix(st_fc1, name, bw->fc1, 2 * FD, H) < 0) return -1;
+        if (gpu_widen) bw->fc1_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc1, name, ST_DTYPE_F16);
+        if (!bw->fc1_f16 && load_float_matrix(st_fc1, name, bw->fc1, 2 * FD, H) < 0) return -1;
         free(tmp_fc1); tmp_fc1 = NULL;
     } else {
     load_st_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
@@ -392,7 +411,8 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
     wubumm_st_t *st_fc2 = pi3_has(name) ? pi3_adapter : st;
     if (!st_is_i8(st_fc2, name)) {
-        if (load_float_matrix(st_fc2, name, bw->fc2, H, FD) < 0) return -1;
+        if (gpu_widen) bw->fc2_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc2, name, ST_DTYPE_F16);
+        if (!bw->fc2_f16 && load_float_matrix(st_fc2, name, bw->fc2, H, FD) < 0) return -1;
         free(tmp_fc2); tmp_fc2 = NULL;
     } else {
     load_st_i8(st_fc2, name, tmp_fc2, wf_bytes);
@@ -649,6 +669,7 @@ int main(int argc, char **argv) {
       }
     }
     gpu_dequant = !getenv("H3_NO_GPU_DEQUANT") && !pi3_adapter;
+    gpu_widen = !getenv("H3_NO_GPU_WIDEN") && !pi3_adapter;
     convrot = wubumm_st_find(st, "blocks.0.attn.qkv_proj.comfy_quant") ? 1 : 0;
     if (convrot && gpu_dequant) {
         gpu_dequant = 0;
@@ -1272,6 +1293,22 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *bfg = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
     wubumm_vk_buf_t *bf1 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
     wubumm_vk_buf_t *bf2 = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(float), 0);
+
+    /* F16 scratch for the GPU widen path: holds one block's F16 weights (QKV + out
+     * + fc1 + fc2 = ~514 MB) so they cross the link at half size and get widened
+     * in VRAM instead of on the CPU. */
+    size_t f16_scratch_elems = (size_t)3 * IH * H + (size_t)H * IH
+                             + (size_t)2 * FD * H + (size_t)H * FD;
+    wubumm_vk_buf_t *scratch_f16 = gpu_widen
+        ? wubumm_vk_buf_create(vk, f16_scratch_elems * sizeof(uint16_t), 0)
+        : NULL;
+    if (gpu_widen && !scratch_f16) {
+        fprintf(stderr, "H3: F16 scratch alloc failed - falling back to CPU widen\n");
+        gpu_widen = 0;
+    } else if (gpu_widen) {
+        fprintf(stderr, "H3: GPU widen ON (F16 scratch %.0f MB)\n",
+                (double)f16_scratch_elems * 2.0 / 1048576.0);
+    }
     wubumm_vk_buf_t *norm1_w = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
     wubumm_vk_buf_t *norm2_w = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
     /* Raw INT8 weight + scale buffers for GPU dequant */
@@ -1547,15 +1584,25 @@ int main(int argc, char **argv) {
                   wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
                             } else {
 ub_begin(vk);
+            /* F16 widen bookkeeping: sc_elem is the element cursor into scratch_f16. */
+            uint32_t qkv_src = 0, out_src = 0, fc1_src = 0, fc2_src = 0;
+            uint32_t sc_elem = 0;
 /* QKV: upload raw FP32 — bw.qkv is [3*IH, H] float */
             {   size_t qkv_bytes = (size_t)IH * H * sizeof(float);
                 fprintf(stderr, "    Uploading QKV: %zu bytes...\n", qkv_bytes);
                 fprintf(stderr, "    About to call wubumm_vk_buf_upload...\n");
-                ub_add(vk, bq, bw.qkv, qkv_bytes);
+                if (bw.qkv_f16) {
+                    qkv_src = sc_elem;
+                    ub_add_off(vk, scratch_f16, (size_t)qkv_src * sizeof(uint16_t),
+                               bw.qkv_f16, (size_t)3 * IH * H * sizeof(uint16_t));
+                    sc_elem += (uint32_t)((size_t)3 * IH * H);
+                } else {
+                    ub_add(vk, bq, bw.qkv, qkv_bytes);
+                }
                 fprintf(stderr, "    QKV upload done\n");
-                ub_add(vk, bk, bw.qkv + (size_t)IH * H, qkv_bytes);
+                if (!bw.qkv_f16) ub_add(vk, bk, bw.qkv + (size_t)IH * H, qkv_bytes);
                 fprintf(stderr, "    K upload done\n");
-                ub_add(vk, bv, bw.qkv + 2 * (size_t)IH * H, qkv_bytes);
+                if (!bw.qkv_f16) ub_add(vk, bv, bw.qkv + 2 * (size_t)IH * H, qkv_bytes);
                 fprintf(stderr, "    V upload done\n");
                 /* Upload norm1/norm2 weights */
                 {
@@ -1578,17 +1625,90 @@ ub_begin(vk);
             }
             /* Output projection: [H, IH] FP32 */
             {   size_t out_bytes = (size_t)H * IH * sizeof(float);
-                ub_add(vk, bo, bw.out, out_bytes);
+                if (bw.out_f16) {
+                    out_src = sc_elem;
+                    ub_add_off(vk, scratch_f16, (size_t)out_src * sizeof(uint16_t),
+                               bw.out_f16, (size_t)H * IH * sizeof(uint16_t));
+                    sc_elem += (uint32_t)((size_t)H * IH);
+                } else {
+                    ub_add(vk, bo, bw.out, out_bytes);
+                }
             }
             /* FFN fc1: [2*FD, H] FP32 */
             {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
-                ub_add(vk, bfg, bw.fc1, fc1_bytes);
-                ub_add(vk, bf1, bw.fc1 + (size_t)FD * H, fc1_bytes);
+                if (bw.fc1_f16) {
+                    fc1_src = sc_elem;
+                    ub_add_off(vk, scratch_f16, (size_t)fc1_src * sizeof(uint16_t),
+                               bw.fc1_f16, (size_t)2 * FD * H * sizeof(uint16_t));
+                    sc_elem += (uint32_t)((size_t)2 * FD * H);
+                } else {
+                    ub_add(vk, bfg, bw.fc1, fc1_bytes);
+                }
+                if (!bw.fc1_f16) ub_add(vk, bf1, bw.fc1 + (size_t)FD * H, fc1_bytes);
             }
             /* FFN fc2: [H, FD] FP32 */
             {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
-                ub_add(vk, bf2, bw.fc2, fc2_bytes);
+                if (bw.fc2_f16) {
+                    fc2_src = sc_elem;
+                    ub_add_off(vk, scratch_f16, (size_t)fc2_src * sizeof(uint16_t),
+                               bw.fc2_f16, (size_t)H * FD * sizeof(uint16_t));
+                    sc_elem += (uint32_t)((size_t)H * FD);
+                } else {
+                    ub_add(vk, bf2, bw.fc2, fc2_bytes);
+                }
             ub_end(vk);
+
+            /* Widening runs after the copies land (ub_end waited on the fence). */
+            if (bw.qkv_f16) {
+                wubumm_vk_widen_f16(vk, scratch_f16, bq, (uint32_t)((size_t)IH * H), qkv_src, 0);
+                wubumm_vk_widen_f16(vk, scratch_f16, bk, (uint32_t)((size_t)IH * H), qkv_src + (uint32_t)((size_t)IH * H), 0);
+                wubumm_vk_widen_f16(vk, scratch_f16, bv, (uint32_t)((size_t)IH * H), qkv_src + (uint32_t)(2 * (size_t)IH * H), 0);
+            }
+            if (bw.out_f16)
+                wubumm_vk_widen_f16(vk, scratch_f16, bo, (uint32_t)((size_t)H * IH), out_src, 0);
+            if (bw.fc1_f16) {
+                wubumm_vk_widen_f16(vk, scratch_f16, bfg, (uint32_t)((size_t)FD * H), fc1_src, 0);
+                wubumm_vk_widen_f16(vk, scratch_f16, bf1, (uint32_t)((size_t)FD * H), fc1_src + (uint32_t)((size_t)FD * H), 0);
+            }
+            if (bw.fc2_f16)
+                wubumm_vk_widen_f16(vk, scratch_f16, bf2, (uint32_t)((size_t)H * FD), fc2_src, 0);
+
+            /* H3_WIDEN_PARITY=1: prove the GPU widen equals the trusted CPU F32 path,
+             * element for element, on block 0. One-to-one or nothing. */
+            if (getenv("H3_WIDEN_PARITY") && bl == 0 && bw.qkv_f16) {
+                struct { wubumm_vk_buf_t *buf; const char *suffix; int64_t n; int64_t ref_off; } chk[] = {
+                    { bq,  "attn.qkv_proj.weight", (int64_t)IH * H,  0 },
+                    { bk,  "attn.qkv_proj.weight", (int64_t)IH * H,  (int64_t)IH * H },
+                    { bv,  "attn.qkv_proj.weight", (int64_t)IH * H,  2 * (int64_t)IH * H },
+                    { bo,  "attn.out_proj.weight", (int64_t)H * IH,  0 },
+                    { bf1, "mlp.fc1.weight",       (int64_t)FD * H,  (int64_t)FD * H },
+                    { bf2, "mlp.fc2.weight",       (int64_t)H * FD,  0 },
+                };
+                for (size_t ci = 0; ci < sizeof(chk) / sizeof(chk[0]); ci++) {
+                    char nm2[256];
+                    snprintf(nm2, 256, "blocks.%d.%s", phys[bl], chk[ci].suffix);
+                    int64_t cnt2 = 0;
+                    float *ref2 = wubumm_st_get_f32(st, nm2, &cnt2);
+                    float *got2 = malloc((size_t)chk[ci].n * sizeof(float));
+                    if (!ref2 || !got2) { printf("PARITY %s: LOAD FAIL\n", nm2); free(ref2); free(got2); continue; }
+                    wubumm_vk_buf_download(vk, chk[ci].buf, got2, (size_t)chk[ci].n * sizeof(float));
+                    double mx = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+                    int64_t exact = 0, nbad = 0;
+                    for (int64_t i = 0; i < chk[ci].n; i++) {
+                        double a = (double)ref2[chk[ci].ref_off + i], b = (double)got2[i];
+                        double d = a - b; if (d < 0) d = -d;
+                        if (d > mx) mx = d;
+                        if (d == 0.0) exact++; else if (d > 1e-6) nbad++;
+                        dot += a * b; na += a * a; nb += b * b;
+                    }
+                    double cos = (na > 0 && nb > 0) ? dot / (sqrt(na) * sqrt(nb)) : 0.0;
+                    printf("PARITY %-46s n=%lld exact=%lld bad>1e-6=%lld max_abs=%.6e cos=%.9f  %s\n",
+                           nm2, (long long)chk[ci].n, (long long)exact, (long long)nbad, mx, cos,
+                           (cos >= 0.999999 && nbad == 0) ? "OK" : "MISMATCH");
+                    fflush(stdout);
+                    free(ref2); free(got2);
+                }
+            }
             }
 
             }

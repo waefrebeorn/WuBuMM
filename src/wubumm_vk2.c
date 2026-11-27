@@ -29,6 +29,7 @@ static double up_now_ms(void) {
 #include "vulkan/elementwise_add_shader.h"
 #include "vulkan/layernorm_shader.h"
 #include "vulkan/bf16_read_shader.h"
+#include "vulkan/f16_to_f32_shader.h"
 #include "vulkan/rotary_shader.h"
 #include "vulkan/add_bias_shader.h"
 #include "vulkan/attention_shader.h"
@@ -328,9 +329,10 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
     vkBeginCommandBuffer(upload_cmd, &bbi);
 }
 
-void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
+                              size_t dst_off, const void *data, size_t size) {
     if (!ctx || !buf || !data || !upload_cmd) return;
-    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
+    if (buf->mapped) { memcpy((char*)buf->mapped + dst_off, data, size); return; }
     /* Capacity is reserved up-front (wubumm_vk_upload_reserve). Never grow
      * mid-batch: destroying upload_stg_buf while upload_cmd holds recorded
      * vkCmdCopyBuffer calls leaves them pointing at a freed handle, which
@@ -355,11 +357,33 @@ void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
     /* Record copy command */
     VkBufferCopy copy = {0};
     copy.srcOffset = upload_stg_used;
-    copy.dstOffset = buf->offset;
+    /* dst_off (not buf->offset): several uploads may target DIFFERENT regions of
+     * ONE buffer (e.g. the F16 weight scratch). Writing them all at buf->offset
+     * made each upload overwrite the previous one at offset 0. */
+    copy.dstOffset = dst_off;
     copy.size = size;
     vkCmdCopyBuffer(upload_cmd, upload_stg_buf, buf->buffer, 1, &copy);
     upload_stg_used += size;
     upload_count++;
+}
+
+void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+    wubumm_vk_upload_add_off(ctx, buf, buf ? buf->offset : 0, data, size);
+}
+
+static int s_f16_to_f32_id = -1;
+
+/* Widen src_f16 (packed halves) into dst_f32 at element offset dst_elem_off.
+ * Returns 0 on success. The caller must have the F16 data already resident on the
+ * device (it is uploaded like any other buffer). */
+int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
+                        wubumm_vk_buf_t *dst_f32, uint32_t n_elems,
+                        uint32_t src_elem_off, uint32_t dst_elem_off) {
+    if (!ctx || s_f16_to_f32_id < 0 || n_elems == 0) return -1;
+    uint32_t p[4] = {n_elems, src_elem_off, dst_elem_off, 0};
+    wubumm_vk_buf_t *bufs[2] = {src_f16, dst_f32};
+    uint32_t groups = (n_elems + 511u) / 512u;
+    return wubumm_vk_dispatch(ctx, s_f16_to_f32_id, bufs, 2, p, 4, groups, 1, 1);
 }
 
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
@@ -1179,6 +1203,11 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     #include "vulkan/h3_fuse_shader.h"
     register_shader(ctx, h3_fuse_shader_data, (size_t)h3_fuse_shader_size, 4, 4);
     register_shader(ctx, dequant_i8_shader, dequant_i8_shader_size, 3, 4);
+    /* F16 -> F32 widen: H3 weights are F16 on disk (737 MB/block) but the GEMM
+     * wants F32 (1474 MB/block). Uploading F16 and widening here halves the
+     * bytes crossing the link. */
+    s_f16_to_f32_id = register_shader(ctx, f16_to_f32_shader,
+                                      f16_to_f32_shader_size, 2, 4);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;

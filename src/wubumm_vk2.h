@@ -47,6 +47,9 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx);
  * buffer that a recording command buffer already references) mid-batch. */
 void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need);
 void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
+/* Upload into a specific byte offset of `buf` (several regions of one buffer). */
+void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
+                              size_t dst_off, const void *data, size_t size);
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx);
@@ -66,6 +69,12 @@ void *wubumm_vk_buf_export_win32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf);
 void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_upload_batch_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_batch_flush(wubumm_vk_ctx_t *ctx);
+
+/* F16 -> F32 widen on the GPU. Upload F16 weights (half the bytes) and widen
+ * into the F32 GEMM buffer instead of converting on the CPU. */
+int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
+                        wubumm_vk_buf_t *dst_f32, uint32_t n_elems,
+                        uint32_t src_elem_off, uint32_t dst_elem_off);
 
 /* Generic dispatch */
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
