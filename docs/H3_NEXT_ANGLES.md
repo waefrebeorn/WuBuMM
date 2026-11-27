@@ -92,26 +92,56 @@ single block at W8A8 falls below 0.999 even with SmoothQuant, the recipe needs
 the fragile-layer protection before it goes further.
 **Effort**: shader + calibration + gate. Days, not hours.
 
-### A2 — the attention interop, but in the opposite direction to the obvious one
+### A2 — attention interop: two full pipeline drains per block
 
-Attention's kernel is 14.4 ms; the surrounding non-kernel time is ~53 ms per block.
+**The import is NOT the problem.** The 4 exported buffers are imported once at setup
+(`for i < 4: export → cuda_h3_import_win32`), and VUDA (arxiv 2605.01352) prices the
+export/import path at ~**1 ms at 4 buffers** — a per-buffer ioctl, once. My earlier
+"import per block" suspicion is refuted by the source.
 
-**Correction from reading the source:** CUDA attention is the *default* path
-(`use_cuda_attn ? ... : (getenv("H3_ATTN_VK") ? 0 : 2)`), and the comment on it says
-tiled CUDA attention **matches the Vulkan shader at cos 1.0000000 and is 7.7×
-faster**. So "just do attention in Vulkan" is wrong — it would be a large
-regression. The Vulkan path exists behind `H3_ATTN_VK=1` and lost by 7.7×.
+**What the source actually does, per block, in the attention section:**
 
-**Real angle**: keep CUDA attention, attack the interop around it. The import runs
-per block (`cuda_h3_import_win32` inside a buffer loop at the attention site); if
-buffers are stable across all 50 blocks and both steps, import once and reuse.
-**Falsify first**: count sync points and import calls per block; time
-`cuda_h3_import_win32` separately. The 53 ms is still tagged ❓ until measured with
-GPU timestamps.
-**Gate**: byte-identical, since the CUDA kernel itself does not change.
-**Expected**: up to ~53 ms/block = 2.65 s/step = 5.3 s/run if the overhead is
-import, not sync. If it turns out to be synchronisation, the answer is different
-(pipeline the attention across blocks).
+```c
+wubumm_vk_queue_wait(vk);              // vkQueueWaitIdle  -- full drain, host blocks
+cuda_h3_qknorm_rope(...);              // CUDA launch
+cuda_h3_attn_device_tiled(...);        // CUDA launch + cudaDeviceSynchronize (verified at L166)
+wubumm_vk_queue_wait(vk);              // vkQueueWaitIdle again -- second full drain
+```
+
+Verified, not inferred: `wubumm_vk_queue_wait` is literally `vkQueueWaitIdle` (L2359),
+and `cuda_h3_attn_device_tiled` ends with `cudaDeviceSynchronize()` — **device-wide**,
+not stream-scoped (L166 of cuda_h3_attn_tiled.cu). So each block pays at least three
+full stalls, 100 times per run, and every one of them idles the GPU while the host
+round-trips. That is the "53 ms of non-kernel time" — stall, not arithmetic, which is
+why the kernel itself is only 14.4 ms.
+
+**Fix, in two tiers:**
+
+*Tier 1 — one line, no protocol change.* `cudaDeviceSynchronize` → `cudaStreamSynchronize`
+on the attention stream. Device-wide means "wait for every stream on the card"; we only
+need "the attention kernel finished". Cheap, safe, immediately measurable.
+
+*Tier 2 — the documented pattern.* NVIDIA's guidance and the CUDA handbook describe
+zero-copy interop: export a **timeline** semaphore from Vulkan, import it with
+`cudaImportExternalSemaphore`, and let each side wait on a per-block value with
+`cudaWaitExternalSemaphoresAsync` / `vkWaitSemaphores`. The host never blocks at all.
+Timeline semaphores are already enabled in this engine. VUDA (arxiv 2605.01352) states
+the boundary clearly: the export/import path costs a per-buffer ioctl (~1 ms at 4
+buffers, once), and after that *"every subsequent kernel launch proceeds at native speed
+with no interception."*
+
+Design (value N = block counter):
+1. Vulkan writes q/k/v, signals `sem_vk = N`
+2. CUDA waits `sem_vk >= N` (stream-ordered, host never blocks)
+3. CUDA runs qknorm+rope then attention on the same stream (no intra-CUDA sync needed)
+4. CUDA signals `sem_cuda = N`
+5. Vulkan waits `sem_cuda >= N` before reading `gpu_attn_buf`
+
+**Gate**: byte-identical — the kernels and their order do not change, only who waits.
+**Expected**: up to ~50 ms/block ⇒ **~2.5 s/step, ~5 s/run (−8%)**.
+**Falsify first**: time the two `wubumm_vk_queue_wait` calls separately. If they are
+already cheap, the 53 ms is elsewhere and tier 2 is unnecessary — measure before
+writing it.
 
 ### A3 — adaLN: **already optimised; the 33.9 ms attribution is stale and must be re-measured**
 
