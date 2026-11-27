@@ -13,6 +13,7 @@
  * file's own seq count, so a mismatch is reported rather than silently decoding garbage.
  */
 #include "../src/tae_gpu.h"
+#include "../src/tae_render.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -154,20 +155,9 @@ int main(int argc, char **argv) {
         t_total += dt;
         if (rc != 0) return 1;
 
-        /* Interleave. The decoder emits PLANAR [3][H][W]; PPM wants RGBRGB... Writing planar
-         * bytes straight into a P6 file produced an image that looked like three repeated
-         * columns - which is exactly what three planes side by side look like - and cost a
-         * detour chasing a decoder bug that did not exist. A horizontal ramp latent is the
-         * test that exposes it: the decode is monotonic, the rendering was not. */
-        const size_t plane = (size_t)OH * (size_t)OW;
-        for (size_t i = 0; i < plane; i++) {
-            for (int c = 0; c < 3; c++) {
-                double v = rgb[(size_t)c * plane + i];
-                if (!(v > 0.0)) v = 0.0;  /* NaN-safe: NaN fails the test and becomes 0 */
-                if (v > 1.0) v = 1.0;
-                px[i * 3 + (size_t)c] = (unsigned char)(v * 255.0 + 0.5);
-            }
-        }
+        /* Planar -> interleaved is its own tested unit (src/tae_render.c): writing planar bytes
+         * straight into a P6 file looked like three tiled columns and cost a session. */
+        tae_rgb_planar_to_interleaved(rgb, (size_t)OH * (size_t)OW, px);
 
         snprintf(path, sizeof(path), "%s/frame_%03d.ppm", outdir, t);
         FILE *o = fopen(path, "wb");
