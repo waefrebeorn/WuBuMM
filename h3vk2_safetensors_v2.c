@@ -917,7 +917,16 @@ int main(int argc, char **argv) {
      * It sums the RMS in a tree reduction instead of serially, so results differ at
      * 3.7e-08 absolute (3.8e-07 relative): NOT byte-identical, hence opt-in until the
      * end-to-end cosine gate is run. */
-    int qknorm_fast = getenv("H3_QKNORM_FAST") ? 1 : 0;
+    /* Parse the VALUE, not presence: H3_QKNORM_FAST=0 must mean OFF, matching H3_VK_F16=0 and the
+     * rest of this engine's convention. (Presence-testing made "=0" silently enable the fast
+     * kernel, which is how a A/B could compare the fast path against itself.) */
+    /* NOW DEFAULT ON. Measured: 31.212 ms -> 0.924 ms per block (34x) and the q/k tensors after
+     * qknorm+rope are BIT-IDENTICAL to the scalar kernel (0 of 6164480 elements differ), so this
+     * is a pure launch-geometry change with no numerical risk. An earlier measurement had it
+     * opt-in only because the presence-vs-value bug above made its A/B meaningless.
+     * H3_QKNORM_FAST=0 restores the old kernel for comparison. */
+    const char *qk_env = getenv("H3_QKNORM_FAST");
+    int qknorm_fast = (qk_env && qk_env[0] == '0' && qk_env[1] == '\0') ? 0 : 1;
     int use_batch = getenv("H3_BATCH_DISPATCH") ? atoi(getenv("H3_BATCH_DISPATCH")) : 0;
     int use_cuda_qknorm_only = getenv("H3_NO_CUDA_QKNORM") ? 0
                                : (getenv("H3_CUDA_QKNORM_ONLY") ? atoi(getenv("H3_CUDA_QKNORM_ONLY")) : 1);

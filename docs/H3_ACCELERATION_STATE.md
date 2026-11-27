@@ -121,9 +121,25 @@ leaves **~30 ms of host time inside `cuda_h3_qknorm_rope`**. That function re-up
 330 KB rope table on every block** (synchronous pageable H2D), while the `_fast` variant already
 guards the same upload. 100 blocks × 330 KB per run.
 
-Fix applied: the upload is now guarded by a **content hash**, not a pointer (a reused-and-rewritten
-buffer would make a pointer guard silently stale); ~0.1 ms of hashing replaces the copy.
-**Predicted** saving ~30 ms/block ≈ 3 s/run — not yet measured.
+**Root cause found, and it was NOT the upload.** Per-kernel CUDA events (`H3_KERNEL_TIMING=1`)
+settled it in one 10 s run:
+
+| kernel | device time |
+|---|---|
+| `qknorm_rope(default)` | **31.2–34.1 ms** |
+| `attn_tiled` | 20.8–22.2 ms |
+| `qknorm_rope(fast)` | **0.92–1.11 ms** |
+
+So the ~30 ms is the **qknorm kernel**, not the 330 KB copy (my first hypothesis — refuted; the
+content-hash guard I added is neutral and kept only because it is provably safe). The in-tree
+`_fast` kernel is **34× faster and bit-identical**: q and k after qknorm+rope differ in
+**0 of 6,164,480** elements each, max|diff| 0.000e+00.
+
+**Now default on** (`H3_QKNORM_FAST=0` restores the old kernel, verified 34.1 ms).
+Saving **~3.0 s per run** (30 ms × 100 block-evals).
+
+Also fixed: the engine tested `H3_QKNORM_FAST` with `getenv() != NULL`, so `=0` silently *enabled*
+it — the same presence-vs-value defect that had made every qknorm A/B compare fast with itself.
 
 Two instrumentation traps this exposed:
 - `attn call X ms` is **host-side submit time** around a synchronising call, so it silently
