@@ -158,3 +158,70 @@ Consequence for the plan: **the measured 75% overlap efficiency is the real prop
 platform**, not an artefact of a disabled scheduler, and there is no free system-level lever to
 pull. The remaining 25% is genuine bandwidth contention between the copy engine and the SMs, and
 the ways to attack it are fewer bytes (R2X, R6) and better chunking (S3) — not an OS toggle.
+
+## 10. S2 design — R2X refactor, written to be mechanical
+
+Why a refactor and not a tweak: `load_block_weights` already gets its F16 weights as **pointers
+into the mmap** (`wubumm_st_get_raw`), so the page cache *is* the source and there is no "read"
+left to remove. The 75 ms is purely the `mmap -> staging` memcpy in `wubumm_vk_upload_add_off`.
+The only way off the critical path is to run that memcpy on the **existing prefetch thread**,
+which already runs during block N's compute loading block N+1.
+
+### 10.1 Extract the upload sequence
+
+Move the ~20 `wubumm_vk_upload_add*` calls currently inlined in the block loop (both the
+`gpu_dequant && bw.qkv_i8` branch and the F32 branch) into one function:
+
+```c
+typedef enum { UPLOAD_IMMEDIATE, UPLOAD_STAGE, UPLOAD_REPLAY } upload_mode_t;
+
+/* mode STAGE  : memcpy every tensor into the R2X staging region, record (dst,off,size,src_off)
+ *               into plan[parity]. No Vulkan calls. Safe on the prefetch thread.
+ * mode REPLAY : for each plan item, vkCmdCopyBuffer(staging[src_off] -> dst[off]); no memcpy.
+ *               Main thread only.
+ * mode IMMEDIATE: today's behaviour, the fallback if anything is off. */
+int upload_block_weights(wubumm_vk_ctx_t *vk, const BlockWeights *bw, upload_mode_t mode, int parity);
+```
+
+This also removes a 60+ line inline block from the block loop, which the creed wants anyway.
+
+### 10.2 The staging region and the plan
+
+- One dedicated host-visible buffer, `r2x_stg`, **800 MB** (a block is 771 MB; the current pipe
+  regions cap at 768 and a block straddles them, which is why parity cannot reuse them).
+- `stage_item_t plan[2][64]` with `{size_t src_off, size_t size; wubumm_vk_buf_t *dst; size_t dst_off;}`
+  — double-buffered by parity so the prefetcher can build N+1 while N is being replayed.
+- A single `int plan_ready[2]` gate: the prefetch thread waits for `plan_ready[p] == 0` before
+  building, sets it to 1 on completion; the main thread clears it after replay.
+
+### 10.3 Threading and ordering
+
+```
+prefetch thread (already exists)                 main thread
+load_block_weights(st, bl+1, &prefetch_bw)
+upload_block_weights(vk, &prefetch_bw, STAGE)    ... compute block bl ...
+  -> memcpy 771 MB into r2x_stg (75 ms, but     at bl+1:
+     it lands under block bl's 206 ms compute)     upload_block_weights(..., REPLAY, p)
+                                                   -> records ~20 copies, submit, wait 66 ms
+```
+
+No new threads, no new VRAM, no external-memory extensions. The weights buffer stays single.
+
+### 10.4 Invariants and gates
+
+1. The `mmap` must stay mapped until the memcpy completes — it already outlives the run.
+2. `r2x_stg` is written by the prefetch thread and read by the DMA engine on submission; the
+   Vulkan spec requires the host write to be visible. Because the two are separated by a
+   thread join (`WaitForSingleObject` on `hPrefetch` at the top of the next block) and the copy
+   is submitted afterwards, a plain `vkQueueSubmit` after the join is sufficient — but we keep
+   the existing per-dispatch `HOST_WRITE -> SHADER_READ` barrier as belt and braces.
+3. Gate: **latent must stay `ecda4cdb…`**. This changes the data path, not one number of
+   arithmetic, so anything other than byte-identical is a bug.
+4. Fallback: `H3_R2X=0` restores `UPLOAD_IMMEDIATE`, which is today's measured path.
+5. Measure as a repeat run, blocks 10/25/49, expecting load+upload ~66-70 ms against today's
+   ~141 ms.
+
+### 10.5 Expected
+
+`347 -> 272 ms/block`, i.e. **62.4 -> ~54 s** for the 2-step run, with the latent unchanged.
+After that, S3 (queue overlap at the measured 75%) hides most of the remaining 66 ms.
