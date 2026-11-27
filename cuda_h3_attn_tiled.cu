@@ -56,15 +56,15 @@ __device__ __forceinline__ void h3t_st4(__half *p, float4 v) {
     p[2] = __float2half(v.z); p[3] = __float2half(v.w);
 }
 
-template <typename Elem>
+template <typename Elem, bool VEC = false>
 __global__ __launch_bounds__(H3T_BLOCK)
 void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K,
                           const Elem *__restrict__ V, Elem *__restrict__ O,
                           int T, int H, int D, float scale)
 {
-    __shared__ float Qs[H3T_WARPS][H3T_DIM];
-    __shared__ float Ks[H3T_KV][H3T_DIM + H3T_PAD];
-    __shared__ float Vs[H3T_KV][H3T_DIM + H3T_PAD];
+    __shared__ __align__(16) float Qs[H3T_WARPS][H3T_DIM];
+    __shared__ __align__(16) float Ks[H3T_KV][H3T_DIM + H3T_PAD];
+    __shared__ __align__(16) float Vs[H3T_KV][H3T_DIM + H3T_PAD];
     __shared__ float Ps[H3T_WARPS][H3T_KV];
 
     const int tid = threadIdx.x;
@@ -119,12 +119,30 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
             const float *qr = Qs[warp];
             const float *kr = Ks[lane];
             float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+            if (VEC) {
+                /* The scalar loop issues TWO shared loads per FMA, which caps this kernel at
+                 * ~1.2 TFLOPS on Turing's 128 B/cycle shared bandwidth (measured 0.446).
+                 * A float4 load feeds four FMAs from one 16-byte transaction, so the same
+                 * arithmetic runs up to the FMA bound instead. IDENTICAL operation order,
+                 * so the result is bit-for-bit the same as the scalar path. */
+                const float4 *q4 = (const float4 *)qr;
+                const float4 *k4 = (const float4 *)kr;
 #pragma unroll
-            for (int i = 0; i < H3T_DIM; i += 4) {
-                s0 = fmaf(qr[i + 0], kr[i + 0], s0);
-                s1 = fmaf(qr[i + 1], kr[i + 1], s1);
-                s2 = fmaf(qr[i + 2], kr[i + 2], s2);
-                s3 = fmaf(qr[i + 3], kr[i + 3], s3);
+                for (int i = 0; i < H3T_DIM / 4; i++) {
+                    float4 a = q4[i], b = k4[i];
+                    s0 = fmaf(a.x, b.x, s0);
+                    s1 = fmaf(a.y, b.y, s1);
+                    s2 = fmaf(a.z, b.z, s2);
+                    s3 = fmaf(a.w, b.w, s3);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < H3T_DIM; i += 4) {
+                    s0 = fmaf(qr[i + 0], kr[i + 0], s0);
+                    s1 = fmaf(qr[i + 1], kr[i + 1], s1);
+                    s2 = fmaf(qr[i + 2], kr[i + 2], s2);
+                    s3 = fmaf(qr[i + 3], kr[i + 3], s3);
+                }
             }
             sc = (s0 + s1) + (s2 + s3);
         } else {
@@ -177,7 +195,7 @@ extern "C" int cuda_h3_attn_device_tiled(const void *Q, const void *K, const voi
     if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
     dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
     float scale = 1.0f / sqrtf((float)dim);
-    h3_attn_tiled_kernel<float><<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
+    h3_attn_tiled_kernel<float, false><<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
                                                      (const float *)V, (float *)O,
                                                      tokens, heads, dim, scale);
     cudaError_t e = cudaGetLastError();
@@ -185,6 +203,25 @@ extern "C" int cuda_h3_attn_device_tiled(const void *Q, const void *K, const voi
     /* Synchronous, like the other paths: callers read the Vulkan alias right after. */
     e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { fprintf(stderr, "tiled attn sync: %s\n", cudaGetErrorString(e)); return -3; }
+    return 0;
+}
+
+/* Vectorised-shared-load variant of the f32 kernel. Same arithmetic, same order, same
+ * result; only the shared-memory access pattern changes (float4 instead of scalars).
+ * Opt-in so the verified default path is untouched until it is measured. */
+extern "C" int cuda_h3_attn_device_tiled_vec(const void *Q, const void *K, const void *V,
+                                             void *O, int tokens, int heads, int dim)
+{
+    if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
+    dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
+    float scale = 1.0f / sqrtf((float)dim);
+    h3_attn_tiled_kernel<float, true><<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
+                                                           (const float *)V, (float *)O,
+                                                           tokens, heads, dim, scale);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { fprintf(stderr, "tiled attn vec launch: %s\n", cudaGetErrorString(e)); return -2; }
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { fprintf(stderr, "tiled attn vec sync: %s\n", cudaGetErrorString(e)); return -3; }
     return 0;
 }
 
@@ -201,7 +238,7 @@ extern "C" int cuda_h3_attn_device_tiled_f16(const void *Q, const void *K, const
     if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
     dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
     float scale = 1.0f / sqrtf((float)dim);
-    h3_attn_tiled_kernel<__half><<<grid, H3T_BLOCK>>>((const __half *)Q, (const __half *)K,
+    h3_attn_tiled_kernel<__half, false><<<grid, H3T_BLOCK>>>((const __half *)Q, (const __half *)K,
                                                       (const __half *)V, (__half *)O,
                                                       tokens, heads, dim, scale);
     cudaError_t e = cudaGetLastError();
