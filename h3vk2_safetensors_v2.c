@@ -989,10 +989,42 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_sla_z = wubumm_vk_buf_create(vk, (size_t)HEADS * HDIM * sizeof(float), 0);
     int use_sla = getenv("H3_SLA") ? atoi(getenv("H3_SLA")) : 0;
     wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, x_bytes, 0);
+    /* H3_VK_F16=1: run the three big FFN GEMMs on the tensor-core f16 kernel (v5,
+     * 7.72 TFLOPS measured vs ~4.05 for shader 33). v5 needs M % 64 == 0, so the
+     * activations and the outputs get padded rows; every downstream stage addresses by
+     * explicit (total_tokens * N) counts and only ever reads the real rows.
+     * Default OFF - the FP32 path below stays exactly as validated. */
+    int h3_f16 = (getenv("H3_VK_F16") != NULL) && wubumm_vk_has_coopmat();
+    int pad_rows = ((total_tokens + 63) / 64) * 64;
+
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_up = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_ff = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    /* f16 tensor-core FFN buffers (only allocated when H3_VK_F16 is on) */
+    wubumm_vk_buf_t *fg16 = NULL, *f1_16 = NULL, *f2_16 = NULL;
+    wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
+    wubumm_vk_buf_t *gpu_gate_p = NULL, *gpu_up_p = NULL, *gpu_o_p = NULL;
+    if (h3_f16) {
+        fg16  = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+        f1_16 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+        f2_16 = wubumm_vk_buf_create(vk, (size_t)H  * FD * sizeof(uint16_t), 0);
+        x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(uint16_t), 0);
+        ff16  = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
+        gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
+        gpu_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
+        gpu_o_p    = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(float), 0);
+        if (!fg16 || !f1_16 || !f2_16 || !x16 || !ff16 ||
+            !gpu_gate_p || !gpu_up_p || !gpu_o_p) {
+            fprintf(stderr, "H3: H3_VK_F16 alloc failed - staying on the FP32 path\n");
+            h3_f16 = 0;
+        } else {
+            fprintf(stderr, "H3: f16 tensor-core FFN ON (pad_rows=%d, f16 weights in VRAM, "
+                            "%.0f MB)\n", pad_rows,
+                    (double)((size_t)2*FD*H + (size_t)H*FD) * 2.0 / 1048576.0);
+        }
+    }
+
     wubumm_vk_buf_t *gpu_temb = wubumm_vk_buf_create(vk, TE * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_cos_sin = wubumm_vk_buf_create(vk, (size_t)total_tokens * 96 * sizeof(float), 0);
     /* gpu_fn removed - final layer now done on CPU per-step */
@@ -1634,9 +1666,14 @@ ub_begin(vk);
                     ub_add(vk, bo, bw.out, out_bytes);
                 }
             }
-            /* FFN fc1: [2*FD, H] FP32 */
+            /* FFN fc1: [2*FD, H] - f16 straight to the tensor-core buffers when
+             * H3_VK_F16 is on (no f32 widening, half the link traffic). */
             {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
-                if (bw.fc1_f16) {
+                if (bw.fc1_f16 && h3_f16) {
+                    ub_add(vk, fg16,  bw.fc1_f16, (size_t)FD * H * sizeof(uint16_t));
+                    ub_add(vk, f1_16, bw.fc1_f16 + (size_t)FD * H,
+                           (size_t)FD * H * sizeof(uint16_t));
+                } else if (bw.fc1_f16) {
                     fc1_src = sc_elem;
                     ub_add_off(vk, scratch_f16, (size_t)fc1_src * sizeof(uint16_t),
                                bw.fc1_f16, (size_t)2 * FD * H * sizeof(uint16_t));
@@ -1646,9 +1683,11 @@ ub_begin(vk);
                 }
                 if (!bw.fc1_f16) ub_add(vk, bf1, bw.fc1 + (size_t)FD * H, fc1_bytes);
             }
-            /* FFN fc2: [H, FD] FP32 */
+            /* FFN fc2: [H, FD] */
             {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
-                if (bw.fc2_f16) {
+                if (bw.fc2_f16 && h3_f16) {
+                    ub_add(vk, f2_16, bw.fc2_f16, (size_t)H * FD * sizeof(uint16_t));
+                } else if (bw.fc2_f16) {
                     fc2_src = sc_elem;
                     ub_add_off(vk, scratch_f16, (size_t)fc2_src * sizeof(uint16_t),
                                bw.fc2_f16, (size_t)H * FD * sizeof(uint16_t));
@@ -1656,6 +1695,7 @@ ub_begin(vk);
                 } else {
                     ub_add(vk, bf2, bw.fc2, fc2_bytes);
                 }
+            }
             ub_end(vk);
 
             /* Widening runs after the copies land (ub_end waited on the fence). */
@@ -1666,11 +1706,11 @@ ub_begin(vk);
             }
             if (bw.out_f16)
                 wubumm_vk_widen_f16(vk, scratch_f16, bo, (uint32_t)((size_t)H * IH), out_src, 0);
-            if (bw.fc1_f16) {
+            if (bw.fc1_f16 && !h3_f16) {
                 wubumm_vk_widen_f16(vk, scratch_f16, bfg, (uint32_t)((size_t)FD * H), fc1_src, 0);
                 wubumm_vk_widen_f16(vk, scratch_f16, bf1, (uint32_t)((size_t)FD * H), fc1_src + (uint32_t)((size_t)FD * H), 0);
             }
-            if (bw.fc2_f16)
+            if (bw.fc2_f16 && !h3_f16)
                 wubumm_vk_widen_f16(vk, scratch_f16, bf2, (uint32_t)((size_t)H * FD), fc2_src, 0);
 
             /* H3_WIDEN_PARITY=1: prove the GPU widen equals the trusted CPU F32 path,
@@ -1708,7 +1748,6 @@ ub_begin(vk);
                     fflush(stdout);
                     free(ref2); free(got2);
                 }
-            }
             }
 
             }
@@ -2256,12 +2295,21 @@ ub_begin(vk);
 
             double ff0 = h3_now_s();
             /* 7. FFN gate + up */
+            if (bw.fc1_f16 && h3_f16) {
+                /* tensor-core f16: one activation cast serves both gate and up */
+                wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
+                gpu_gate = gpu_gate_p;
+                gpu_up   = gpu_up_p;
+                wubumm_vk_gemm_coopmat_v5(vk, gpu_gate, x16, fg16, (uint32_t)pad_rows, FD, H, 1);
+                wubumm_vk_gemm_coopmat_v5(vk, gpu_up,   x16, f1_16, (uint32_t)pad_rows, FD, H, 1);
+            } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
+            }
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double ff1 = h3_now_s();
@@ -2303,9 +2351,15 @@ ub_begin(vk);
             }
 
             /* 9. FFN down */
+            if (bw.fc2_f16 && h3_f16) {
+                wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
+                gpu_o = gpu_o_p;
+                wubumm_vk_gemm_coopmat_v5(vk, gpu_o, ff16, f2_16, (uint32_t)pad_rows, H, FD, 1);
+            } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+            }
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double ff3 = h3_now_s();
