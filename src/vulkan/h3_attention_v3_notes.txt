@@ -1,0 +1,59 @@
+// h3_attention_v3.slang — Full softmax attention for H3 (N=784, HEADS=12, HD=64)
+// Strategy: each workgroup handles ONE (query, head) pair.
+// Workgroup has 128 threads cooperating.
+// Pass 1: compute scores[q,k] for all k, find max via reduction.
+// Pass 2: compute exp(score-max), sum via reduction.
+// Pass 3: weighted sum of V.
+//
+// Layout: Q/K/V are [N, IH] where IH = HEADS*HD = 5120*... wait
+// Actually: Q[qi, h*HD + d] stored as flat [N * IH]
+// IH = HEADS * HD = 12 * 64 = 768... but our IH=7168
+// Hmm, let me check: TE=5120, H=5376, IH=7168
+// HEADS = IH/HDIM? No. Let me check the CPU code:
+// cpu_q[qi * IH + h * HDIM + d] where HDIM=64, HEADS=... 
+// IH = 7168, HDIM = 64, so HEADS = IH/HDIM = 112? No...
+// Actually from the CPU code: for h < HEADS, for d < HDIM
+// cpu_q[qi * IH + h * HDIM + d]
+// So Q is [N, IH] with IH = HEADS * HDIM
+// HEADS * HDIM = 7168, HDIM = 64, so HEADS = 112
+// Wait no — let me check the actual dimensions from the pipeline.
+
+// From the code: IH=7168, HEADS=12, HDIM=64
+// But 12*64 = 768, not 7168!
+// So the layout must be different. Let me re-read the CPU code:
+// cpu_q[qi * IH + h * HDIM + d] — this means each head's data is HDIM apart
+// but there are IH/HDIM = 7168/64 = 112 "heads" if we use this formula
+// Unless HEADS is not the actual head count for attention...
+
+// Looking at the QKV GEMM: output is [N, IH] = [784, 7168]
+// The attention loop: for h in 0..HEADS, for d in 0..HDIM
+//   qi_q = qi*IH + h*HDIM + d
+// With HEADS=12, HDIM=64: each head uses 64 consecutive elements
+// But IH=7168 = 112*64, so there are 112 possible "heads" in the output
+// The code only uses 12 heads (HEADS=12), so it uses h*64 for h=0..11
+// That's 12*64=768 elements per sequence element
+// But wait, the output projection then uses IH=7168...
+// This means the attention only uses a subset of the Q/K/V output?
+
+// Actually no — re-reading more carefully:
+// The QKV output is [N, IH] = [784, 7168]
+// HEADS = 12, HDIM = 64
+// 12 * 64 = 768 ≠ 7168
+// So the layout must be: Q[qi, h, d] = cpu_q[qi * HEADS * HDIM + h * HDIM + d]
+// But the CPU code says cpu_q[qi * IH + h * HDIM + d]
+// With IH=7168, h*HDIM for h=11 is 704, +d for d=63 is 767
+// So the first 768 elements of each row are used for attention
+// And the remaining 7168-768=6400 elements are... unused by attention?
+// That doesn't make sense.
+
+// Let me re-check: maybe HEADS=112 and HDIM=64?
+// 112*64 = 7168 = IH. That works!
+// Or HEADS=16, HDIM=448? 16*448=7168.
+// Or HEADS=8, HDIM=896? 8*896=7168.
+// Or HEADS=4, HDIM=1796? 4*1796=7184. No.
+
+// The most standard: HEADS=112, HDIM=64? That's a lot of heads.
+// Or maybe the GQA pattern: num_kv_heads < num_q_heads
+// With IH=7168 and TE=5120...
+
+// Actually, let me just check what HEADS is defined as in the code.

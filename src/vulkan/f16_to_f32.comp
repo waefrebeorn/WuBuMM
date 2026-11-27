@@ -1,0 +1,39 @@
+#version 450
+// f16_to_f32.comp — widen IEEE half weights to float on the GPU.
+//
+// The H3 checkpoint stores every block weight as F16 (736.7 MB/block), but the
+// GEMM path wants F32 (1473.7 MB/block). Widening on the CPU doubled the bytes
+// crossing a PCIe Gen3 x4 link (482 ms/block of pure transfer). Upload the F16
+// bytes into a scratch buffer and widen here instead: half the transfer, and the
+// CPU no longer spends time on st_f16_as_f32.
+//
+// Buffer 0: src, F16 data as packed uints (two halves per uint)
+// Buffer 1: dst, F32 output
+// Push constants: [n_elems, src_elem_off, dst_elem_off, 0]
+//   Offsets are in ELEMENTS (not uints) and must be even. QKV is uploaded once
+//   and then widened three times by source offset.
+// Dispatch: ((n_elems + 511) / 512, 1, 1)  (256 threads, 2 elems each)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint n_elems;
+    uint src_off;
+    uint dst_off;
+    uint pad0;
+};
+
+layout(set = 0, binding = 0) readonly buffer Src { uint src_u[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { float dst[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint base = i * 2u;
+    if (base >= n_elems) return;
+
+    uint src_idx = (src_off + base) >> 1;
+    vec2 v = unpackHalf2x16(src_u[src_idx]);
+
+    dst[dst_off + base] = v.x;
+    if (base + 1u < n_elems) dst[dst_off + base + 1u] = v.y;
+}

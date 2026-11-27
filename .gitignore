@@ -18,6 +18,19 @@ reference/
 # Stray agent artifacts that prior runs dropped into the repo
 eng_final
 .hermes/knowledge/media_index.json
+
+# Debug dumps and shell-mishap files (not source; the two .bin dumps alone are 53 MB)
+debug_*.bin
+*.i
+*.pdb
+*.npy
+/4
+/4.50
+/4.50'
+nul
+
+# Someone else's clone sitting inside the tree - not our source, not a submodule yet
+research/TA-OPD/
 .hermes/knowledge/media_index.csv
 .hermes/knowledge/audio_training_manifest.json
 

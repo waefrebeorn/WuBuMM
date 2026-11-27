@@ -1,0 +1,44 @@
+#version 450
+#extension GL_EXT_shader_atomic_float : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Hidden { float x[]; } hidden_buf;
+layout(set = 0, binding = 1) buffer Weight { float w[]; } weight_buf;
+layout(set = 0, binding = 2) buffer Bias { float b[]; } bias_buf;
+layout(set = 0, binding = 3) buffer Output { float v[]; } output_buf;
+
+layout(push_constant) uniform Params { 
+    uint H;
+    uint num_tokens;
+    uint out_ch;
+    uint text_len;
+} params;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint total_outputs = params.num_tokens * params.out_ch;
+    if (tid >= total_outputs) return;
+    
+    uint token_idx = tid / params.out_ch;
+    uint out_c = tid % params.out_ch;
+    uint row = params.text_len + token_idx;
+    uint base = row * params.H;
+    
+    // Compute RMSNorm for this token
+    float sum = 0.0;
+    for (uint i = 0; i < params.H; i++) {
+        float val = hidden_buf.x[base + i];
+        sum += val * val;
+    }
+    float rms = sqrt(sum / float(params.H) + 1e-5);
+    
+    // Compute velocity = normed @ weight^T + bias
+    float vel = bias_buf.b[out_c];
+    for (uint i = 0; i < params.H; i++) {
+        float normed = hidden_buf.x[base + i] / rms;
+        vel += normed * weight_buf.w[out_c * params.H + i];
+    }
+    
+    output_buf.v[token_idx * params.out_ch + out_c] = vel;
+}

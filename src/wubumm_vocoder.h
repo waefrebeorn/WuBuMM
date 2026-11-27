@@ -17,6 +17,38 @@ extern "C" {
 
 typedef struct wubumm_vocoder wubumm_vocoder_t;
 
+/* Internal definition (for direct-weight loaders) */
+struct wubumm_vocoder {
+    /* Config */
+    int latent_channels;   /* 128 */
+    int decoder_input_dim; /* 1024 */
+    int decoder_hidden_dim; /* 1536 */
+    int upsample_ratios[4]; /* {8, 8, 4, 2} */
+    int sampling_rate; /* 44100 */
+    
+    /* Weights */
+    float *dec_in_w, *dec_in_b;
+    float *conv_in_w, *conv_in_b;
+    float *conv_out_w, *conv_out_b;
+    
+    /* Per-block weights */
+    struct {
+        float *snake_a;
+        float *up_w, *up_b;
+        struct {
+            float *snake1_a, *snake2_a;
+            float *c1_w, *c1_b;
+            float *c2_w, *c2_b;
+        } res[3];
+    } blocks[4];
+    
+    float *snake_out_a;
+    
+    /* Workspace */
+    float *ws1, *ws2, *ws3;
+    int max_samples;
+};
+
 /* Create vocoder from a directory of raw binary weight files */
 wubumm_vocoder_t *wubumm_vocoder_create(const char *weight_dir, int max_samples);
 

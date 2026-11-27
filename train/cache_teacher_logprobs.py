@@ -2,7 +2,10 @@
 """
 cache_teacher_logprobs.py — Lightning-OPD Phase A: precompute teacher top-k
 logits over the Music3 corpus ONCE. Output: .npz shards of {input_ids,
-topk_ids[.,10], topk_logps[.,10]} per row. Training then runs student-only.
+attention_mask, topk_ids[.,10], topk_logps[.,10], teacher_lse[.,1]} per row.
+teacher_lse = teacher full-vocab logsumexp per position — the TA-OPD tail-correction
+enabler (arXiv:2608.14728): q_tail = log(1 - sum_topk q) = lse - logsumexp(topk).
+Training then runs student-only.
 """
 import os, sys, json, time
 os.environ.setdefault('HF_HOME', 'E:/WuBuMM/build/hf_cache')
@@ -62,7 +65,7 @@ for start in range(0, len(rows), SHARD):
               truncation=True, max_length=MAXLEN).to('cuda')
     # chunked forward: full-vocab logits [B,T,V~152k] blow 8GB VRAM at B=512.
     # Process 16 rows at a time inside the batch; keep top-k only.
-    tk_ids_l, tk_vals_l = [], []
+    tk_ids_l, tk_vals_l, lse_l = [], [], []
     with torch.no_grad():
         for cs in range(0, enc['input_ids'].shape[0], FWD_CHUNK):
             sub = {k: v[cs:cs+FWD_CHUNK] for k, v in enc.items()}
@@ -70,21 +73,24 @@ for start in range(0, len(rows), SHARD):
             # memory-safe topk: never materialize full log_softmax in fp32.
             # topk on raw logits (monotonic) then gather+normalize only k values.
             tv_raw, ti = torch.topk(logits[:, :-1], K, dim=-1)
-            lse = torch.logsumexp(logits[:, :-1], dim=-1, keepdim=True)
-            tv = tv_raw - lse                          # true top-k log-probs
+            lse = torch.logsumexp(logits[:, :-1], dim=-1)   # [B,T-1] full-vocab LSE
+            tv = tv_raw - lse.unsqueeze(-1)            # true top-k log-probs
             tk_ids_l.append(ti.int().cpu())
             tk_vals_l.append(tv.half().cpu())
+            lse_l.append(lse.float().cpu())            # TA-OPD tail term needs this
             del logits, tv_raw, lse, tv, ti
             torch.cuda.empty_cache()
     tk_ids = torch.cat(tk_ids_l).numpy()
     tk_vals = torch.cat(tk_vals_l).numpy()
+    tch_lse = torch.cat(lse_l).numpy()
     ids_list = enc['input_ids'].cpu().numpy()
     attn = enc['attention_mask'].cpu().numpy()
     np.savez_compressed(f'{OUT}/shard_{start//SHARD:05d}.npz',
         input_ids=ids_list.astype(np.int32),
         attention_mask=attn.astype(np.int8),
         topk_ids=tk_ids.astype(np.int32),
-        topk_logps=tk_vals)
+        topk_logps=tk_vals,
+        teacher_lse=tch_lse)
     done = start + len(batch_texts)
     rate = done / (time.time() - t0)
     eta = (len(rows) - done) / max(rate, 1e-9)

@@ -16,6 +16,8 @@
 #ifndef WUBUMM_VK_H
 #define WUBUMM_VK_H
 
+#include <vulkan/vulkan.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,6 +26,31 @@ extern "C" {
 
 typedef struct wubumm_vk_ctx wubumm_vk_ctx_t;
 typedef struct wubumm_vk_buf wubumm_vk_buf_t;
+
+/* Full struct definitions (for direct access in performance-critical code) */
+struct wubumm_vk_buf {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    size_t size;
+    void *mapped;  /* non-NULL if host-visible */
+};
+
+struct wubumm_vk_ctx {
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t queue_family;
+    VkCommandPool cmd_pool;
+    VkDescriptorPool desc_pool;
+    VkPipelineLayout gemm_layout;
+    VkPipeline gemm_pipeline;
+    VkPipelineLayout gemv_layout;
+    VkPipeline gemv_pipeline;
+    VkPipeline dequant_pipeline;
+    VkDescriptorSetLayout set_layout;
+    char device_name[256];
+};
 
 /* Create a Vulkan compute context. Returns NULL on failure. */
 wubumm_vk_ctx_t *wubumm_vk_create(void);
@@ -69,6 +96,53 @@ int wubumm_vk_gemv(wubumm_vk_ctx_t *ctx,
 
 /* Get human-readable device name. */
 const char *wubumm_vk_device_name(wubumm_vk_ctx_t *ctx);
+
+/* Dequantize INT8 → FP32 on GPU: data_fp32[i] = (float)data_i8[i] * scales[i/cols] */
+int wubumm_vk_dequant(wubumm_vk_ctx_t *ctx,
+                       wubumm_vk_buf_t *data_i8, wubumm_vk_buf_t *scales,
+                       wubumm_vk_buf_t *data_fp32,
+                       int rows, int cols);
+
+/* Fast upload using persistent staging buffer (no malloc/free per call). */
+void wubumm_vk_buf_upload_fast(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *stg,
+                                wubumm_vk_buf_t *dst, const void *data, size_t size);
+
+/* Wait for a fence and destroy it. */
+void wubumm_vk_wait_fence(wubumm_vk_ctx_t *ctx, VkFence fence);
+
+/* Batch upload multiple CPU buffers to GPU in a single submit.
+ * srcs[i] → dsts[i] for i in [0,n). stg must be >= max(sizes). */
+void wubumm_vk_batch_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *stg,
+                             const void **srcs, wubumm_vk_buf_t **dsts, size_t *sizes, int n);
+
+/* Batch dequantize: run N INT8→FP32 dequantizes in a single submit.
+ * i8_bufs[i], scale_bufs[i] → fp32_bufs[i] for rows[i]×cols[i]. */
+void wubumm_vk_batch_dequant(wubumm_vk_ctx_t *ctx,
+                              wubumm_vk_buf_t **i8_bufs, wubumm_vk_buf_t **scale_bufs,
+                              wubumm_vk_buf_t **fp32_bufs, int *rows, int *cols, int n);
+
+/* Batched GEMM: execute multiple GEMMs in a single command buffer submission.
+ * This eliminates per-GEMM sync overhead — critical for H3's 350 GEMMs/step. */
+typedef struct {
+    wubumm_vk_buf_t *a, *b, *c;
+    int M, N, K;
+} wubumm_vk_gemm_op_t;
+
+int wubumm_vk_gemm_batch(wubumm_vk_ctx_t *ctx, const wubumm_vk_gemm_op_t *ops, int n_ops);
+
+
+/* Async variants: submit without wait, return VkFence for synchronization.
+ * Wait with vkWaitForFences(1, &fence, VK_TRUE, UINT64_MAX), then vkDestroyFence. */
+
+VkFence wubumm_vk_batch_upload_async(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *stg,
+                                      const void **srcs, wubumm_vk_buf_t **dsts,
+                                      size_t *sizes, int n);
+
+VkFence wubumm_vk_batch_dequant_async(wubumm_vk_ctx_t *ctx,
+        wubumm_vk_buf_t **i8_bufs, wubumm_vk_buf_t **scale_bufs,
+        wubumm_vk_buf_t **fp32_bufs, int *rows, int *cols, int n);
+
+VkFence wubumm_vk_gemm_batch_async(wubumm_vk_ctx_t *ctx, const wubumm_vk_gemm_op_t *ops, int n_ops);
 
 #ifdef __cplusplus
 }

@@ -1,68 +1,65 @@
-/*
- * wubumm_revolver.h — WuBuMM "Revolver": standardized self-diagnostic verifier.
+/* wubumm_revolver.h — Automatic buffer lifecycle management for compute graphs.
  *
- * This is the cure for the ad-hoc debug-binary sprawl. Instead of hand-writing a
- * new static-linked `dbg_*` / `probe_*` executable every time we hit a silent
- * bug (BF16 shader zero-read that falsely PASSES, FMA-NaN, column-major stride,
- * q-loop bound, sign-flip), EVERY kernel funnels through ONE harness that
- * auto-detects the recurring bug classes:
+ * "Revolver" = rotates through ops, automatically detecting buffer conflicts.
+ * "Hive" = shared scratch arena where buffers are allocated and recycled.
  *
- *   1. NaN / Inf           (FMA state corruption, div-by-zero)
- *   2. all-zero output     (dead kernel / BF16 zero-read -> false PASS)
- *   3. collapsed variance  (silent failure, "looks fine" but is dead)
- *   4. differential error  (vs a known-correct SCALAR reference: stride,
- *                           loop bound, sign, packing mistakes)
- *   5. BF16 round-trip     (f32<->bf16 loss, weights not all-zero)
+ * Usage:
+ *   wubumm_hive_t *hive = wubumm_hive_create(1024*1024*1024);  // 1GB arena
  *
- * A kernel test calls wrev_begin(), runs wrev_check()/wrev_autodetect(), then
- * wrev_finish() which returns 1 if ANYTHING failed — so the build gate can fail
- * loud instead of shipping a silent wrong result.
+ *   // Declare buffer needs (size, lifetime = which ops use it)
+ *   wubumm_buf_t *q = wubumm_hive_alloc(hive, "q", tokens*IH*sizeof(float), 0, 3);  // live for ops 0-3
+ *   wubumm_buf_t *up = wubumm_hive_alloc(hive, "up", FD*sizeof(float), 1, 2);  // live for op 1 only
+ *   wubumm_buf_t *ffn_res = wubumm_hive_alloc(hive, "ffn_res", tokens*H*sizeof(float), 2, 4);  // live ops 2-4
  *
- * Self-contained C11, zero deps. Opaque counters (no file-scope static state
- * leaking into test binaries on purpose).
+ *   // Hive automatically detects that 'up' (op 1) doesn't overlap with 'ffn_res' (ops 2-4)
+ *   // and can reuse the same memory region
+ *
+ *   wubumm_hive_destroy(hive);
  */
 #ifndef WUBUMM_REVOLVER_H
 #define WUBUMM_REVOLVER_H
 
-#include <stddef.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Begin a named suite (resets the running tally). */
-void wrev_begin(const char *suite);
+typedef struct wubumm_hive wubumm_hive_t;
+typedef struct wubumm_buf wubumm_buf_t;
 
-/* Tally a single assertion. cond != 0 => PASS, else FAIL (with name). */
-void wrev_check(int cond, const char *name);
+/* Create a hive (scratch arena) with given total size */
+wubumm_hive_t *wubumm_hive_create(size_t total_size);
 
-/* Indented printf passthrough for context lines. */
-void wrev_info(const char *fmt, ...);
+/* Destroy hive and all buffers */
+void wubumm_hive_destroy(wubumm_hive_t *hive);
 
-/* --- scalar statistics helpers (reused by every kernel test) --- */
+/* Reset hive for reuse (clear all buffer registrations, keep memory) */
+void wubumm_hive_reset(wubumm_hive_t *hive);
 
-int   wrev_is_finite(const float *a, long n);
-int   wrev_all_zero(const float *a, long n);
-/* low variance relative to magnitude => collapsed/dead output */
-int   wrev_collapsed(const float *a, long n, float rel_var_thresh);
-float wrev_maxabs(const float *a, const float *b, long n);
-float wrev_rms(const float *a, const float *b, long n);
-float wrev_mean_abs(const float *a, long n);
-float wrev_self_maxabs(const float *a, long n);
+/* Allocate a buffer in the hive.
+ * name: debug label
+ * size: bytes needed
+ * birth_op: first operation that uses this buffer
+ * death_op: last operation that uses this buffer (inclusive)
+ *
+ * The hive tracks liveness and ensures no two buffers with overlapping
+ * lifetimes share the same memory region.
+ */
+wubumm_buf_t *wubumm_hive_alloc(wubumm_hive_t *hive, const char *name, size_t size, int birth_op, int death_op);
 
-/* Run the STANDARD auto-detect battery on an array and print it.
- * Returns 0 if clean (finite, not all-zero, not collapsed), 1 otherwise.
- * diff_tol is the max-abs allowed if `ref` is non-NULL (differential mode). */
-int wrev_autodetect(const char *label, const float *a, long n,
-                    float diff_tol, const float *ref);
+/* Get pointer to buffer data */
+void *wubumm_hive_data(wubumm_buf_t *buf);
 
-void wrev_print_array(const float *a, long n, int max);
+/* Get buffer size */
+size_t wubumm_hive_size(wubumm_buf_t *buf);
 
-/* Finish: prints summary, returns 1 if any check failed (gate fails). */
-int wrev_finish(void);
+/* Print hive layout (for debugging) */
+void wubumm_hive_print(wubumm_hive_t *hive);
 
 #ifdef __cplusplus
 }
 #endif
+
 #endif /* WUBUMM_REVOLVER_H */

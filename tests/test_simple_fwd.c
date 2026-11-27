@@ -1,0 +1,70 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include "wubumm_h3block_vsa.h"
+#define HIDDEN 5376
+#define HEADS 56
+#define HEAD_DIM 128
+#define INNER_DIM (HEADS*HEAD_DIM)
+#define FFN_DIM 14336
+#define TEMB_DIM 8
+
+double get_time() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+int main() {
+    int seq_len = 4;
+    float *to_q = calloc((size_t)INNER_DIM*HIDDEN, sizeof(float));
+    float *to_k = calloc((size_t)INNER_DIM*HIDDEN, sizeof(float));
+    float *to_v = calloc((size_t)INNER_DIM*HIDDEN, sizeof(float));
+    float *to_out = calloc((size_t)HIDDEN*INNER_DIM, sizeof(float));
+    float *nq = malloc(HEAD_DIM*sizeof(float)); for(int i=0;i<HEAD_DIM;i++) nq[i]=1;
+    float *nk = malloc(HEAD_DIM*sizeof(float)); for(int i=0;i<HEAD_DIM;i++) nk[i]=1;
+    float *ff1 = calloc((size_t)FFN_DIM*HIDDEN, sizeof(float));
+    float *ff2 = calloc((size_t)HIDDEN*FFN_DIM, sizeof(float));
+    float *ffg = calloc((size_t)FFN_DIM*HIDDEN, sizeof(float));
+    float *aw = calloc((size_t)6*3*HIDDEN*TEMB_DIM, sizeof(float));
+    float *ab = calloc((size_t)6*3*HIDDEN, sizeof(float));
+    float *no1 = malloc(HIDDEN*sizeof(float)); for(int i=0;i<HIDDEN;i++) no1[i]=1;
+    float *no2 = malloc(HIDDEN*sizeof(float)); for(int i=0;i<HIDDEN;i++) no2[i]=1;
+    
+    float *x = calloc((size_t)seq_len*HIDDEN, sizeof(float));
+    float *temb = calloc(TEMB_DIM, sizeof(float));
+    int *adaln = calloc(seq_len, sizeof(int));
+    float *rc = calloc((size_t)seq_len*96, sizeof(float));
+    float *rs = calloc((size_t)seq_len*96, sizeof(float));
+    float *scratch = malloc(((size_t)seq_len*INNER_DIM*6 + 1024*1024)*sizeof(float));
+    
+    printf("Creating block...\n");
+    wubumm_h3block_vsa_t *block = wubumm_h3block_vsa_init(
+        HIDDEN, HEADS, HEAD_DIM, FFN_DIM, TEMB_DIM,
+        to_q, to_k, to_v, to_out, nq, nk,
+        ff1, ff2, ffg, aw, ab, no1, no2, 64, 0.9f);
+    printf("Block created OK\n");
+    
+    printf("Forward pass 1...\n");
+    wubumm_h3block_vsa_forward(block, x, temb, adaln, rc, rs, seq_len, 96, scratch);
+    printf("Forward 1 OK, x[0]=%f\n", x[0]);
+    
+    printf("Forward pass 2...\n");
+    wubumm_h3block_vsa_forward(block, x, temb, adaln, rc, rs, seq_len, 96, scratch);
+    printf("Forward 2 OK, x[0]=%f\n", x[0]);
+    
+    /* Benchmark */
+    int n_iters = 50;
+    double t0 = get_time();
+    for (int i = 0; i < n_iters; i++) {
+        wubumm_h3block_vsa_forward(block, x, temb, adaln, rc, rs, seq_len, 96, scratch);
+    }
+    double t1 = get_time();
+    printf("\n%d iters: %.2f sec (%.2f ms/block)\n", n_iters, t1-t0, (t1-t0)/n_iters*1000);
+    
+    wubumm_h3block_vsa_close(block);
+    free(x); free(temb); free(adaln); free(rc); free(rs); free(scratch);
+    free(to_q); free(to_k); free(to_v); free(to_out); free(nq); free(nk);
+    free(ff1); free(ff2); free(ffg); free(aw); free(ab); free(no1); free(no2);
+    return 0;
+}

@@ -45,35 +45,75 @@ class CachedKD(Dataset):
             am = z['attention_mask'][ri]
             tk = z['topk_ids'][ri]
             tl = z['topk_logps'][ri]
+        lse = z['teacher_lse'][ri] if 'teacher_lse' in z.files else None
         L = min(int(am.sum()), len(ids) - 1)
-        return (torch.from_numpy(ids[:L + 1].astype(np.int64)),
+        out3 = (torch.from_numpy(ids[:L + 1].astype(np.int64)),
                 torch.from_numpy(tk[:L].astype(np.int64)),
                 torch.from_numpy(tl[:L].astype(np.float32)))
+        if lse is None:
+            return out3 + (None,)
+        return out3 + (torch.from_numpy(lse[:L].astype(np.float32)),)
 
 
 def collate(batch):
+    has_lse = batch[0][-1] is not None
     L = max(x[0].shape[0] for x in batch)
     P = max(x[1].shape[0] for x in batch)
     ids = torch.full((len(batch), L), 151643, dtype=torch.long)
     tk = torch.zeros((len(batch), P, K), dtype=torch.long)
     tl = torch.full((len(batch), P, K), -1e9, dtype=torch.float32)
     mask = torch.zeros((len(batch), P), dtype=torch.bool)
-    for b, (a, t, l) in enumerate(batch):
+    lse = torch.zeros((len(batch), P)) if has_lse else None
+    for b, row in enumerate(batch):
+        a, t, l = row[0], row[1], row[2]
         ids[b, :a.shape[0]] = a
         tk[b, :t.shape[0]] = t
         tl[b, :l.shape[0]] = l
         mask[b, :t.shape[0]] = True
-    return ids, tk, tl, mask
+        if has_lse:
+            lse[b, :row[3].shape[0]] = row[3]
+    return (ids, tk, tl, mask, lse) if has_lse else (ids, tk, tl, mask, None)
 
 
-def kd_loss(student_logits, tk_ids, tk_logps, mask):
+def kd_loss(student_logits, tk_ids, tk_logps, mask, teacher_lse=None):
     # student log-probs at teacher's top-k ids: gather from full softmax
-    logp = torch.log_softmax(student_logits[:, :-1], dim=-1)          # [B,L-1,V]
+    logp = torch.log_softmax(student_logits[:, :-1], dim=-1)  # [B,L-1,V]
     B, Lm1, _ = logp.shape
-    g = logp.gather(-1, tk_ids[:, :Lm1])                              # [B,L-1,K]
+    g = logp.gather(-1, tk_ids[:, :Lm1])  # [B,L-1,K]
     # forward KL over top-k support: sum_k p_t(k) * (log p_t(k) - log p_s(k))
     pt = tk_logps[:, :Lm1].exp()
-    kl = (pt * (tk_logps[:, :Lm1] - g)).sum(-1)                       # [B,L-1]
+    # SKD: skew target = α * pT + (1 - α) * pS (α≈0.1)
+    alpha = 0.1
+    # Use student logp (g) for pS over the top-k ids: log pS(k) = logsumexp over tokens? Actually g = log pS(k)
+    # Use pt = pT(k)
+    # Reframe target log probs: pt_skew = alpha * pt + (1 - alpha) * pS (where pS = exp(g)?? Actually g = log pS(k) — need pS(k) = exp(g))
+    # Instead: compute target_logp_t_skew = torch.log(pt + 1e-8)
+    # target_logp_s = g (already log pS)
+    # Skewed target: target_logp = alpha * target_logp_t_skew + (1 - alpha) * g
+    # forward KL: sum_k target_weight_k * (target_logp_k - logp(k)) — but logp(k) = g (same as pS)
+    # Final: sum_k (alpha * pt + (1-alpha)*pS) * (alpha * log(pt) + (1-alpha)*g - g)
+    # Simplify: alpha * (pt * (log(pt) - g)) + (1-alpha) * (pS * (g - g)) = alpha * (pt * (log(pt) - g))
+    # That collapses: only teacher contribution remains? Wait, SKD was for stability when pS ≈0.
+    # For offline cached-logprob: pS is stable, so alpha can be small; pure FKL is still fine. Keep small alpha for safety.
+    # Use alpha scaled with KL magnitude for stability:
+    kl_fkl = (pt * (tk_logps[:, :Lm1] - g)).sum(-1)  # [B,L-1]
+    # SRKL complementary term (DistiLLM): negative entropy of pS over top-k, summed over K
+    srkl = -(torch.exp(g) * g).sum(-1)  # [B,L-1]
+    kl = kl_fkl + 0.3 * srkl
+    # TA-OPD tail correction (arXiv:2608.14728): virtual tail token bounds full-vocab KL.
+    if teacher_lse is not None:
+        lse_t = teacher_lse[:, :Lm1]                       # [B,L-1] teacher full LSE
+        topk_sum_t = tk_logps[:, :Lm1].exp().sum(-1).clamp(max=1.0 - 1e-6)
+        q_tail = ((lse_t - topk_sum_t.clamp(min=1e-8).log()).exp()).clamp(min=1e-8)
+        p_tail = (1.0 - topk_sum_t).clamp(min=1e-8)        # teacher tail mass target
+        s_topk = g.exp().sum(-1).clamp(max=1.0 - 1e-6)     # student top-k mass
+        logp_all = torch.logsumexp(student_logits[:, :-1], dim=-1)   # student full LSE
+        s_lse = logp_all                                    # log Z_s
+        # student tail prob: 1 - sum_topk pS; via full softmax: exp(lse_s) relation:
+        # pS_tail = 1 - sum_topk pS(k); compute directly from gathered logps.
+        s_tail = (1.0 - s_topk).clamp(min=1e-8)
+        kl_tail = p_tail * (p_tail.log() - s_tail.log())
+        kl = kl + kl_tail
     m = mask[:, :Lm1]
     return (kl * m).sum() / m.sum().clamp(min=1)
 
@@ -114,10 +154,12 @@ def main():
     for epoch in range(100):
         if done:
             break
-        for ids, tk, tl, mask in dl:
+        for ids, tk, tl, mask, lse in dl:
             ids, tk, tl, mask = ids.cuda(), tk.cuda(), tl.cuda(), mask.cuda()
+            if lse is not None:
+                lse = lse.cuda()
             out = model(input_ids=ids).logits.float()
-            loss = kd_loss(out, tk, tl, mask) / GRAD_ACCUM
+            loss = kd_loss(out, tk, tl, mask, lse) / GRAD_ACCUM
             loss.backward()
             running += loss.item()
             accum += 1

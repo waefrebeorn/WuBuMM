@@ -1,10 +1,11 @@
 /*
  * wubumm_gguf.c — WuBuMM engine: GGUF weight loader for H3 model.
  *
- * Self-contained GGUF reader. Supports Q2_K dequantization.
+ * Self-contained GGUF reader. Supports Q2_K, Q4_K, Q5_K dequantization.
  * Uses mmap for zero-copy access to the 7.6GB H3 file.
  */
 #include "wubumm_gguf.h"
+#include "wubumm_gguf_dequant.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +34,7 @@ static void *platform_mmap(const char *path, size_t *size, int *fd) {
     if (!hMap) { CloseHandle(hFile); return NULL; }
     void *p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
     CloseHandle(hMap);
-    *fd = (int)(uintptr_t)hFile;  /* store handle as fd */
+    *fd = (int)(uintptr_t)hFile;
     return p;
 #else
     int f = open(path, O_RDONLY);
@@ -130,7 +131,7 @@ gguf_ctx_t *gguf_open(const char *path) {
     if (pos + 8 > ctx->size) { gguf_close(ctx); return NULL; }
     ctx->magic = *(uint32_t *)(d + pos); pos += 4;
     ctx->version = *(uint32_t *)(d + pos); pos += 4;
-    if (ctx->magic != 0x46554747) { /* "GGUF" */
+    if (ctx->magic != 0x46554747) {
         fprintf(stderr, "gguf: bad magic 0x%08X\n", ctx->magic);
         gguf_close(ctx); return NULL;
     }
@@ -148,10 +149,11 @@ gguf_ctx_t *gguf_open(const char *path) {
 
     for (uint64_t i = 0; i < ctx->n_kv; i++) {
         ctx->keys[i] = gguf_read_string(d, &pos, ctx->size);
-        if (pos + 1 > ctx->size) { gguf_close(ctx); return NULL; }
-        ctx->value_types[i] = d[pos++];
-        /* read value based on type */
-        uint8_t vt = ctx->value_types[i];
+        if (!ctx->keys[i]) { gguf_close(ctx); return NULL; }
+        /* GGUF v3: value type is uint32, not uint8 */
+        if (pos + 4 > ctx->size) { gguf_close(ctx); return NULL; }
+        uint32_t vt = *(uint32_t *)(d + pos); pos += 4;
+        ctx->value_types[i] = (uint8_t)vt;
         switch (vt) {
             case GGUF_TYPE_UINT8:  ctx->values[i] = (void *)(uintptr_t)d[pos]; pos += 1; break;
             case GGUF_TYPE_INT8:   ctx->values[i] = (void *)(uintptr_t)(int8_t)d[pos]; pos += 1; break;
@@ -170,9 +172,34 @@ gguf_ctx_t *gguf_open(const char *path) {
                 double *v = (double *)malloc(sizeof(double)); *v = *(double*)(d+pos);
                 ctx->values[i] = v; pos += 8; break;
             }
+            case GGUF_TYPE_ARRAY: {
+                /* GGUF v3: array element type is uint32, not uint8 */
+                if (pos + 4 > ctx->size) { gguf_close(ctx); return NULL; }
+                uint32_t et = *(uint32_t*)(d+pos); pos += 4;
+                uint64_t cnt = *(uint64_t*)(d+pos); pos += 8;
+                switch (et) {
+                    case GGUF_TYPE_UINT8: case GGUF_TYPE_INT8: case GGUF_TYPE_BOOL: pos += cnt; break;
+                    case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16: pos += cnt * 2; break;
+                    case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: pos += cnt * 4; break;
+                    case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: pos += cnt * 8; break;
+                    case GGUF_TYPE_STRING:
+                        for (uint64_t s = 0; s < cnt; s++) {
+                            uint64_t sl = *(uint64_t*)(d+pos); pos += 8;
+                            pos += sl;
+                        }
+                        break;
+                    default:
+                        fprintf(stderr, "gguf: array elem type %d unknown, skipping array\n", et);
+                        pos += cnt;
+                        break;
+                }
+                ctx->values[i] = NULL;
+                break;
+            }
             default:
-                fprintf(stderr, "gguf: unsupported kv type %d\n", vt);
-                gguf_close(ctx); return NULL;
+                fprintf(stderr, "gguf: unknown kv type %d (%s), skipping 1 byte\n", vt, ctx->keys[i]);
+                pos += 1;
+                break;
         }
     }
 
@@ -205,7 +232,22 @@ void gguf_close(gguf_ctx_t *ctx) {
     if (ctx->data) platform_munmap(ctx->data, ctx->size, ctx->fd);
     if (ctx->keys) { for (uint64_t i = 0; i < ctx->n_kv; i++) free(ctx->keys[i]); free(ctx->keys); }
     if (ctx->value_types) free(ctx->value_types);
-    if (ctx->values) { for (uint64_t i = 0; i < ctx->n_kv; i++) free(ctx->values[i]); free(ctx->values); }
+    if (ctx->values) {
+        for (uint64_t i = 0; i < ctx->n_kv; i++) {
+            /* Only free heap-allocated values (STRING, FLOAT32, FLOAT64). */
+            /* Scalar types store (void*)(uintptr_t)value — do NOT free. */
+            if (ctx->values[i] && ctx->value_types[i] != GGUF_TYPE_UINT8 &&
+                ctx->value_types[i] != GGUF_TYPE_INT8 &&
+                ctx->value_types[i] != GGUF_TYPE_UINT16 &&
+                ctx->value_types[i] != GGUF_TYPE_INT16 &&
+                ctx->value_types[i] != GGUF_TYPE_UINT32 &&
+                ctx->value_types[i] != GGUF_TYPE_INT32 &&
+                ctx->value_types[i] != GGUF_TYPE_BOOL &&
+                ctx->value_types[i] != GGUF_TYPE_INT64)
+                free(ctx->values[i]);
+        }
+        free(ctx->values);
+    }
     if (ctx->tensors) { for (uint64_t i = 0; i < ctx->n_tensors; i++) free(ctx->tensors[i].name); free(ctx->tensors); }
     free(ctx);
 }
@@ -240,8 +282,26 @@ float *gguf_tensor_to_f32(const gguf_ctx_t *ctx, const gguf_tensor_t *t) {
                 out[i] = fp16_to_fp32(src[i]);
             break;
         }
+        case 4: {  /* GGUF_TYPE_UINT32 (norm weights) */
+            const uint32_t *src = (const uint32_t *)data;
+            for (uint64_t i = 0; i < t->n_elements; i++)
+                out[i] = (float)src[i];
+            break;
+        }
+        case 30: {  /* GGUF v3 extended: norm weights (FP16 packed) */
+            const uint16_t *src = (const uint16_t *)data;
+            for (uint64_t i = 0; i < t->n_elements; i++)
+                out[i] = fp16_to_fp32(src[i]);
+            break;
+        }
         case GGML_TYPE_Q2_K:
             dequantize_q2_k((const uint8_t *)data, out, (int)t->n_elements);
+            break;
+        case GGML_TYPE_Q5_K:
+            dequantize_q5_k((const uint8_t *)data, out, (int)t->n_elements);
+            break;
+        case GGML_TYPE_Q4_K:
+            dequantize_q4_k((const uint8_t *)data, out, (int)t->n_elements);
             break;
         default:
             fprintf(stderr, "gguf: unsupported tensor type %d for %s\n", t->type, t->name);

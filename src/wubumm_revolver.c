@@ -1,121 +1,116 @@
-/*
- * wubumm_revolver.c — WuBuMM Revolver diagnostic library (see header).
- * Self-contained C11, stdio+math only.
+/* wubumm_revolver.c — Hive-based buffer lifecycle management.
+ *
+ * The hive tracks which buffers are "alive" at each operation.
+ * Buffers with non-overlapping lifetimes share memory (like a register allocator).
+ * This eliminates manual scratch layout and prevents buffer overlap bugs.
  */
 #include "wubumm_revolver.h"
+#include <stdlib.h>
+#include <string.h>
 #include <stdio.h>
-#include <math.h>
-#include <stdarg.h>
 
-static const char *g_suite = "(none)";
-static long g_checks = 0;
-static long g_passed = 0;
-static long g_failed = 0;
+#define MAX_BUFS 640
 
-void wrev_begin(const char *suite) {
-    g_suite = suite ? suite : "(none)";
-    g_checks = 0; g_passed = 0; g_failed = 0;
-    printf("\n=== WuBuMM Revolver :: %s ===\n", g_suite);
+struct wubumm_buf {
+    char name[64];
+    size_t size;
+    int birth_op;
+    int death_op;
+    size_t offset;  /* offset within hive memory */
+    void *ptr;      /* pointer to actual memory */
+};
+
+struct wubumm_hive {
+    void *memory;       /* contiguous allocation */
+    size_t total_size;  /* total arena size */
+    size_t used_size;   /* high-water mark */
+    wubumm_buf_t bufs[MAX_BUFS];
+    int n_bufs;
+};
+
+wubumm_hive_t *wubumm_hive_create(size_t total_size) {
+    wubumm_hive_t *h = (wubumm_hive_t*)calloc(1, sizeof(*h));
+    h->memory = malloc(total_size);
+    h->total_size = total_size;
+    h->used_size = 0;
+    h->n_bufs = 0;
+    if (!h->memory) { free(h); return NULL; }
+    return h;
 }
 
-void wrev_check(int cond, const char *name) {
-    g_checks++;
-    if (cond) { g_passed++; printf("  [PASS] %s\n", name); }
-    else      { g_failed++; printf("  [FAIL] %s\n", name); }
+void wubumm_hive_destroy(wubumm_hive_t *h) {
+    if (!h) return;
+    free(h->memory);
+    free(h);
 }
 
-void wrev_info(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    printf("  · ");
-    vprintf(fmt, ap);
-    printf("\n");
-    va_end(ap);
+void wubumm_hive_reset(wubumm_hive_t *h) {
+    if (!h) return;
+    h->n_bufs = 0;
+    h->used_size = 0;
+    /* Memory is reused — no need to zero it since all buffers are fully written on each use */
 }
 
-static int is_finite_f(float v) {
-    /* finite = not NaN and not +/-inf. Avoids math.h isfinite portability nits. */
-    return !(v != v) && !(v > 1e30f) && !(v < -1e30f);
-}
-
-int wrev_is_finite(const float *a, long n) {
-    for (long i = 0; i < n; i++) if (!is_finite_f(a[i])) return 0;
-    return 1;
-}
-
-int wrev_all_zero(const float *a, long n) {
-    for (long i = 0; i < n; i++) if (a[i] != 0.0f) return 0;
-    return 1;
-}
-
-int wrev_collapsed(const float *a, long n, float rel_var_thresh) {
-    if (n <= 1) return 0;
-    double mean = 0; for (long i = 0; i < n; i++) mean += (double)a[i];
-    mean /= (double)n;
-    double var = 0; for (long i = 0; i < n; i++) {
-        double d = (double)a[i] - mean; var += d * d;
+wubumm_buf_t *wubumm_hive_alloc(wubumm_hive_t *h, const char *name, size_t size, int birth_op, int death_op) {
+    if (!h || h->n_bufs >= MAX_BUFS) return NULL;
+    
+    /* Align to 64 bytes (cache line) */
+    size_t align = 64;
+    size_t aligned_size = (size + align - 1) & ~(align - 1);
+    
+    /* Find the highest offset used by any buffer that overlaps our lifetime */
+    size_t my_offset = 0;
+    for (int i = 0; i < h->n_bufs; i++) {
+        wubumm_buf_t *other = &h->bufs[i];
+        /* Check if lifetimes overlap */
+        if (birth_op <= other->death_op && death_op >= other->birth_op) {
+            /* They overlap — we must be placed after this buffer */
+            size_t other_end = other->offset + other->size;
+            if (other_end > my_offset) {
+                my_offset = other_end;
+            }
+        }
     }
-    var /= (double)n;
-    double mag = (fabs(mean) + sqrt(var));
-    if (mag < 1e-12) return 0;            /* truly zero handled by all_zero */
-    return (sqrt(var) / mag) < (double)rel_var_thresh;
-}
-
-float wrev_maxabs(const float *a, const float *b, long n) {
-    float md = 0;
-    for (long i = 0; i < n; i++) {
-        float d = fabsf(a[i] - b[i]);
-        if (d > md) md = d;
+    
+    /* Check if we fit */
+    if (my_offset + aligned_size > h->total_size) {
+        fprintf(stderr, "HIVE OUT OF MEMORY: need %zu bytes for '%s' (ops %d-%d), "
+                "but only %zu available at offset %zu\n",
+                aligned_size, name, birth_op, death_op, h->total_size - my_offset, my_offset);
+        return NULL;
     }
-    return md;
+    
+    /* Register the buffer */
+    wubumm_buf_t *b = &h->bufs[h->n_bufs++];
+    strncpy(b->name, name, 63);
+    b->name[63] = 0;
+    b->size = aligned_size;
+    b->birth_op = birth_op;
+    b->death_op = death_op;
+    b->offset = my_offset;
+    b->ptr = (char*)h->memory + my_offset;
+    
+    /* Update high-water mark */
+    size_t end = my_offset + aligned_size;
+    if (end > h->used_size) h->used_size = end;
+    
+    return b;
 }
 
-float wrev_rms(const float *a, const float *b, long n) {
-    double s = 0;
-    for (long i = 0; i < n; i++) { double d = (double)a[i] - (double)b[i]; s += d * d; }
-    return (float)sqrt(s / (double)(n > 0 ? n : 1));
+void *wubumm_hive_data(wubumm_buf_t *buf) {
+    return buf ? buf->ptr : NULL;
 }
 
-float wrev_mean_abs(const float *a, long n) {
-    double s = 0;
-    for (long i = 0; i < n; i++) s += fabsf(a[i]);
-    return (float)(s / (double)(n > 0 ? n : 1));
+size_t wubumm_hive_size(wubumm_buf_t *buf) {
+    return buf ? buf->size : 0;
 }
 
-float wrev_self_maxabs(const float *a, long n) {
-    float mx = 0;
-    for (long i = 0; i < n; i++) { float v = fabsf(a[i]); if (v > mx) mx = v; }
-    return mx;
-}
-
-int wrev_autodetect(const char *label, const float *a, long n,
-                    float diff_tol, const float *ref) {
-    int bad = 0;
-    int finite = wrev_is_finite(a, n);
-    int zero   = wrev_all_zero(a, n);
-    int collapsed = wrev_collapsed(a, n, 1e-4f);
-    float md = ref ? wrev_maxabs(a, ref, n) : 0.0f;
-
-    printf("  [%s] n=%ld finite=%d all_zero=%d collapsed=%d",
-           label, n, finite, zero, collapsed);
-    if (ref) printf(" maxdiff=%.6g (tol %.2g)", md, diff_tol);
-    printf("\n");
-    if (!finite)   { wrev_info("  !! NON-FINITE values (NaN/Inf) -> FMA/div bug"); bad = 1; }
-    if (zero)      { wrev_info("  !! ALL-ZERO output (dead kernel / BF16 zero-read false-PASS)"); bad = 1; }
-    if (collapsed) { wrev_info("  !! COLLAPSED variance (silent dead output)"); bad = 1; }
-    if (ref && md > diff_tol) { wrev_info("  !! DIFFERENTIAL mismatch vs scalar ref (stride/loop/sign)"); bad = 1; }
-    return bad;
-}
-
-void wrev_print_array(const float *a, long n, int max) {
-    int lim = (int)(n < (long)max ? n : (long)max);
-    printf("    [");
-    for (int i = 0; i < lim; i++) printf("%.5g ", a[i]);
-    if (lim < n) printf("... ");
-    printf("]\n");
-}
-
-int wrev_finish(void) {
-    printf("--- %s: %ld checks, %ld passed, %ld FAILED ---\n",
-           g_suite, g_checks, g_passed, g_failed);
-    return g_failed > 0 ? 1 : 0;
+void wubumm_hive_print(wubumm_hive_t *h) {
+    if (!h) return;
+    printf("=== Hive Layout (used %zu / %zu bytes) ===\n", h->used_size, h->total_size);
+    for (int i = 0; i < h->n_bufs; i++) {
+        wubumm_buf_t *b = &h->bufs[i];
+        printf("  [%04d-%04d] %12s: offset=%6zu size=%6zu\n",
+               b->birth_op, b->death_op, b->name, b->offset, b->size);
+    }
 }

@@ -1,0 +1,711 @@
+/*
+ * h3_qwen3vl_textenc_gpu.c — GPU Qwen3-VL Text Encoder for WuBuMM (8GB VRAM safe)
+ * C11 + Vulkan. Layer-by-layer GPU execution with INT8 weights (no FP32 dequant).
+ * Keeps weights as packed INT8 on CPU (~6.5GB), uploads one layer at a time.
+ * Uses gemm_i8_tiled shader (shader 38) for fused INT8 dequant + GEMM.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+#include <io.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <windows.h>
+
+#include "wubumm_vk2.h"
+
+#define QWEN_HIDDEN       5120
+#define QWEN_NUM_LAYERS   50
+#define QWEN_NUM_HEADS    64
+#define QWEN_KV_HEADS     8
+#define QWEN_HEAD_DIM     128
+#define QWEN_INTERMEDIATE 25600
+#define QWEN_VOCAB_SIZE   151936
+#define QWEN_ROPE_THETA   5000000.0f
+#define MAX_SEQ_LEN       128
+
+#define QD  (QWEN_NUM_HEADS * QWEN_HEAD_DIM)   /* 8192 */
+#define KVD (QWEN_KV_HEADS * QWEN_HEAD_DIM)    /* 1024 */
+
+/* Shader IDs */
+#define SHADER_GEMM_TILED  33
+#define SHADER_RMSNORM_V2  18
+#define SHADER_GEMM_I8_TILED 38
+#define SHADER_QWEN3_ROPE  40
+#define SHADER_QWEN3_ATTN  41
+#define SHADER_SWIGLU      21
+#define SHADER_H3_RESIDUAL 26
+#define SHADER_ELEM_ADD    9
+
+typedef struct {
+    char    name[256];
+    int8_t  ndims;
+    int8_t  dtype;     /* 0=BF16, 1=I8 */
+    int     shape[4];
+    int64_t file_offset;
+    int64_t size;
+} TensorInfo;
+
+/* Weight storage: INT8 data + float scale */
+typedef struct {
+    int8_t *data;      /* raw INT8 data */
+    float  *scale;     /* per-row scale [N] */
+    int     n;         /* rows */
+    int     k;         /* cols */
+} I8Weight;
+
+typedef struct {
+    FILE       *fp;
+    int64_t     data_start;
+    char        safetensors_path[512];
+    TensorInfo *tinfos;
+    int         n_tinfos;
+
+    /* Embedding (BF16 -> F32, kept on CPU) */
+    float *embed;
+
+    /* INT8 weights (kept as INT8 on CPU, uploaded packed to GPU per-layer) */
+    I8Weight q_proj[QWEN_NUM_LAYERS], k_proj[QWEN_NUM_LAYERS], v_proj[QWEN_NUM_LAYERS];
+    I8Weight o_proj[QWEN_NUM_LAYERS];
+    float   *q_norm[QWEN_NUM_LAYERS], *k_norm[QWEN_NUM_LAYERS];
+    float   *norm1[QWEN_NUM_LAYERS], *norm2[QWEN_NUM_LAYERS];
+    I8Weight gate_proj[QWEN_NUM_LAYERS], up_proj[QWEN_NUM_LAYERS], down_proj[QWEN_NUM_LAYERS];
+    float   *final_norm;
+
+    /* GPU activation buffers (persistent) */
+    wubumm_vk_buf_t *gpu_hidden;
+    wubumm_vk_buf_t *gpu_q, *gpu_k, *gpu_v;
+    wubumm_vk_buf_t *gpu_attn_out;
+    wubumm_vk_buf_t *gpu_gate_buf, *gpu_up_buf;
+    wubumm_vk_buf_t *gpu_ffn_tmp;
+    wubumm_vk_buf_t *gpu_rope_cos, *gpu_rope_sin;
+
+    /* GPU weight buffers (per-layer, reused) */
+    wubumm_vk_buf_t *gpu_w_q, *gpu_w_k, *gpu_w_v, *gpu_w_o;
+    wubumm_vk_buf_t *gpu_w_qn, *gpu_w_kn, *gpu_w_n1, *gpu_w_n2;
+    wubumm_vk_buf_t *gpu_w_gate, *gpu_w_up, *gpu_w_down;
+    wubumm_vk_buf_t *gpu_s_q, *gpu_s_k, *gpu_s_v, *gpu_s_o;
+    wubumm_vk_buf_t *gpu_s_gate, *gpu_s_up, *gpu_s_down;
+
+    wubumm_vk_ctx_t *vk;
+    int seq_len;
+} QwenModel;
+
+static inline float bf16_to_f32(uint16_t h) {
+    uint32_t v = (uint32_t)h << 16; float f; memcpy(&f, &v, 4); return f;
+}
+
+static int parse_manifest(QwenModel *m, const char *mp) {
+    FILE *f = fopen(mp, "r");
+    if (!f) return -1;
+    m->tinfos = calloc(2000, sizeof(TensorInfo));
+    m->n_tinfos = 0;
+    char line[4096];
+    TensorInfo *cur = NULL;
+    while (fgets(line, sizeof(line), f)) {
+        char *p;
+        if ((p = strstr(line, "\"name\""))) {
+            cur = &m->tinfos[m->n_tinfos++];
+            memset(cur, 0, sizeof(TensorInfo));
+            p = strchr(strchr(p, ':'), '"') + 1;
+            char *e = strchr(p, '"');
+            if (e) { int len = (int)(e - p); if (len > 255) len = 255; memcpy(cur->name, p, len); cur->name[len] = 0; }
+        }
+        if (!cur) continue;
+        if ((p = strstr(line, "\"dtype\""))) {
+            p = strchr(strchr(p, ':'), '"') + 1;
+            cur->dtype = (strncmp(p, "I8", 2) == 0) ? 1 : 0;
+        }
+        if ((p = strstr(line, "\"shape\""))) {
+            p = strchr(p, '[') + 1; int n = 0;
+            while (n < 4) {
+                while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+                if (*p == ']' || !*p) break;
+                cur->shape[n++] = atoi(p);
+                while (*p >= '0' && *p <= '9') p++;
+            }
+            cur->ndims = (int8_t)n;
+        }
+        if ((p = strstr(line, "\"offset\""))) cur->file_offset = atoll(strchr(p, ':') + 1);
+        if ((p = strstr(line, "\"size\""))) cur->size = atoll(strchr(p, ':') + 1);
+    }
+    fclose(f);
+    fprintf(stderr, "[Qwen3-VL GPU] Parsed %d tensors\n", m->n_tinfos);
+    return 0;
+}
+
+static TensorInfo* find_tensor(QwenModel *m, const char *name) {
+    for (int i = 0; i < m->n_tinfos; i++)
+        if (strcmp(m->tinfos[i].name, name) == 0) return &m->tinfos[i];
+    return NULL;
+}
+
+/* Load raw bytes from safetensors — uses seek/read on the already-open file */
+static void* load_raw(QwenModel *m, TensorInfo *t) {
+    void *buf = malloc(t->size);
+    if (!buf) { fprintf(stderr, "OOM: malloc(%lld) for %s\n", t->size, t->name); return NULL; }
+    int64_t pos = t->file_offset;
+
+    /* Clear EOF/error flags before seeking (required after reading to EOF) */
+    clearerr(m->fp);
+    if (_fseeki64(m->fp, pos, SEEK_SET) != 0) {
+        fprintf(stderr, "SEEK ERROR: %s pos=%lld errno=%d\n", t->name, pos, errno);
+        free(buf); return NULL;
+    }
+    size_t rd = fread(buf, 1, t->size, m->fp);
+    if (rd != (size_t)t->size) {
+        fprintf(stderr, "READ ERROR: %s expected %lld got %zu (feof=%d)\n",
+                t->name, t->size, rd, feof(m->fp));
+        free(buf); return NULL;
+    }
+    return buf;
+}
+
+/* Load INT8 weight + scale */
+static int load_i8_weight(QwenModel *m, I8Weight *w, const char *name_base) {
+    char buf[280];
+    TensorInfo *td, *ts;
+
+    snprintf(buf, sizeof(buf), "%s._data", name_base);
+    td = find_tensor(m, buf);
+    snprintf(buf, sizeof(buf), "%s._scale", name_base);
+    ts = find_tensor(m, buf);
+
+    if (!td || !ts) {
+        fprintf(stderr, "ERROR: Missing tensor for %s (data=%p scale=%p)\n", name_base, (void*)td, (void*)ts);
+        return -1;
+    }
+
+    w->n = td->shape[0];
+    w->k = td->shape[1];
+    w->data = (int8_t*)load_raw(m, td);
+    if (!w->data) { fprintf(stderr, "ERROR: load_raw failed for %s._data\n", name_base); return -1; }
+
+    /* Load scale: shape [N, 1] BF16 -> float */
+    void *scale_raw = load_raw(m, ts);
+    if (!scale_raw) { fprintf(stderr, "ERROR: load_raw failed for %s._scale\n", name_base); return -1; }
+    uint16_t *scale_raw_u16 = (uint16_t*)scale_raw;
+    w->scale = (float*)malloc(w->n * sizeof(float));
+    for (int i = 0; i < w->n; i++)
+        w->scale[i] = bf16_to_f32(scale_raw_u16[i]);
+    free(scale_raw);
+
+    return 0;
+}
+
+/* Load all weights to CPU (INT8 for weights, F32 for norms/embedding) */
+static int load_all_weights_cpu(QwenModel *m, const char *safetensors_path) {
+    strncpy(m->safetensors_path, safetensors_path, sizeof(m->safetensors_path) - 1);
+    m->fp = fopen(safetensors_path, "rb");
+    if (!m->fp) return -1;
+    uint64_t hs;
+    fread(&hs, 8, 1, m->fp);
+    m->data_start = 8 + (int64_t)hs;
+
+    char buf[280];
+    TensorInfo *t;
+
+    /* Embedding (BF16) */
+    t = find_tensor(m, "language_model.embed_tokens.weight");
+    uint16_t *embed_raw = (uint16_t*)load_raw(m, t);
+    m->embed = (float*)malloc((size_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN * sizeof(float));
+    for (int64_t i = 0; i < (int64_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN; i++)
+        m->embed[i] = bf16_to_f32(embed_raw[i]);
+    free(embed_raw);
+
+    for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
+        fprintf(stderr, "  Loading layer %d/50...\n", l); fflush(stderr);
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.q_proj.weight", l);
+        if (load_i8_weight(m, &m->q_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d q_proj\n", l); return -1; }
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.k_proj.weight", l);
+        if (load_i8_weight(m, &m->k_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d k_proj\n", l); return -1; }
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.v_proj.weight", l);
+        if (load_i8_weight(m, &m->v_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d v_proj\n", l); return -1; }
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.o_proj.weight", l);
+        if (load_i8_weight(m, &m->o_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d o_proj\n", l); return -1; }
+        fprintf(stderr, "    QKV+O done\n"); fflush(stderr);
+
+        /* Norms (BF16 -> F32) */
+        fprintf(stderr, "    Loading norms for layer %d\n", l); fflush(stderr);
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.q_norm.weight", l);
+        t = find_tensor(m, buf);
+        if (!t) { fprintf(stderr, "FAIL: no q_norm for layer %d\n", l); return -1; }
+        fprintf(stderr, "    q_norm: offset=%lld size=%lld\n", t->file_offset, t->size); fflush(stderr);
+        uint16_t *raw = (uint16_t*)load_raw(m, t);
+        if (!raw) { fprintf(stderr, "FAIL: q_norm load_raw for layer %d\n", l); return -1; }
+        m->q_norm[l] = (float*)malloc(QWEN_HEAD_DIM * sizeof(float));
+        for (int i = 0; i < QWEN_HEAD_DIM; i++) m->q_norm[l][i] = bf16_to_f32(raw[i]);
+        free(raw);
+
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.k_norm.weight", l);
+        t = find_tensor(m, buf);
+        raw = (uint16_t*)load_raw(m, t);
+        if (!raw) { fprintf(stderr, "FAIL: k_norm load_raw for layer %d\n", l); return -1; }
+        m->k_norm[l] = (float*)malloc(QWEN_HEAD_DIM * sizeof(float));
+        for (int i = 0; i < QWEN_HEAD_DIM; i++) m->k_norm[l][i] = bf16_to_f32(raw[i]);
+        free(raw);
+
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.input_layernorm.weight", l);
+        t = find_tensor(m, buf);
+        raw = (uint16_t*)load_raw(m, t);
+        m->norm1[l] = (float*)malloc(QWEN_HIDDEN * sizeof(float));
+        for (int i = 0; i < QWEN_HIDDEN; i++) m->norm1[l][i] = bf16_to_f32(raw[i]);
+        free(raw);
+
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.post_attention_layernorm.weight", l);
+        t = find_tensor(m, buf);
+        raw = (uint16_t*)load_raw(m, t);
+        m->norm2[l] = (float*)malloc(QWEN_HIDDEN * sizeof(float));
+        for (int i = 0; i < QWEN_HIDDEN; i++) m->norm2[l][i] = bf16_to_f32(raw[i]);
+        free(raw);
+
+        /* MLP INT8 */
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.gate_proj.weight", l);
+        if (load_i8_weight(m, &m->gate_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d gate\n", l); return -1; }
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.up_proj.weight", l);
+        if (load_i8_weight(m, &m->up_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d up\n", l); return -1; }
+        snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.down_proj.weight", l);
+        if (load_i8_weight(m, &m->down_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d down\n", l); return -1; }
+
+        if (l % 10 == 0) fprintf(stderr, "  Loaded layer %d/50 to CPU (INT8)\n", l);
+    }
+
+    /* Final norm */
+    t = find_tensor(m, "language_model.model.norm.weight");
+    uint16_t *raw = (uint16_t*)load_raw(m, t);
+    m->final_norm = (float*)malloc(QWEN_HIDDEN * sizeof(float));
+    for (int i = 0; i < QWEN_HIDDEN; i++) m->final_norm[i] = bf16_to_f32(raw[i]);
+    free(raw);
+
+    fclose(m->fp);
+    fprintf(stderr, "[Qwen3-VL GPU] All weights loaded to CPU (INT8 format)\n");
+    return 0;
+}
+
+/* Pack INT8 data for GPU: 4 int8 -> 1 uint32 */
+static uint32_t* pack_int8(const int8_t *data, int64_t count) {
+    int64_t packed_size = (count + 3) / 4;
+    uint32_t *packed = (uint32_t*)calloc(packed_size, sizeof(uint32_t));
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t byte = (uint8_t)data[i];
+        packed[i / 4] |= (uint32_t)byte << ((i % 4) * 8);
+    }
+    return packed;
+}
+
+/* Load a single layer's weights to CPU (INT8), returns 0 on success */
+static int load_single_layer(QwenModel *m, int l) {
+    char buf[280];
+
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.q_proj.weight", l);
+    if (load_i8_weight(m, &m->q_proj[l], buf) != 0) return -1;
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.k_proj.weight", l);
+    if (load_i8_weight(m, &m->k_proj[l], buf) != 0) return -1;
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.v_proj.weight", l);
+    if (load_i8_weight(m, &m->v_proj[l], buf) != 0) return -1;
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.o_proj.weight", l);
+    if (load_i8_weight(m, &m->o_proj[l], buf) != 0) return -1;
+
+    TensorInfo *t;
+    uint16_t *raw;
+
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.q_norm.weight", l);
+    t = find_tensor(m, buf);
+    raw = (uint16_t*)load_raw(m, t);
+    m->q_norm[l] = (float*)malloc(QWEN_HEAD_DIM * sizeof(float));
+    for (int i = 0; i < QWEN_HEAD_DIM; i++) m->q_norm[l][i] = bf16_to_f32(raw[i]);
+    free(raw);
+
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.k_norm.weight", l);
+    t = find_tensor(m, buf);
+    raw = (uint16_t*)load_raw(m, t);
+    m->k_norm[l] = (float*)malloc(QWEN_HEAD_DIM * sizeof(float));
+    for (int i = 0; i < QWEN_HEAD_DIM; i++) m->k_norm[l][i] = bf16_to_f32(raw[i]);
+    free(raw);
+
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.input_layernorm.weight", l);
+    t = find_tensor(m, buf);
+    raw = (uint16_t*)load_raw(m, t);
+    m->norm1[l] = (float*)malloc(QWEN_HIDDEN * sizeof(float));
+    for (int i = 0; i < QWEN_HIDDEN; i++) m->norm1[l][i] = bf16_to_f32(raw[i]);
+    free(raw);
+
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.post_attention_layernorm.weight", l);
+    t = find_tensor(m, buf);
+    raw = (uint16_t*)load_raw(m, t);
+    m->norm2[l] = (float*)malloc(QWEN_HIDDEN * sizeof(float));
+    for (int i = 0; i < QWEN_HIDDEN; i++) m->norm2[l][i] = bf16_to_f32(raw[i]);
+    free(raw);
+
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.gate_proj.weight", l);
+    if (load_i8_weight(m, &m->gate_proj[l], buf) != 0) return -1;
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.up_proj.weight", l);
+    if (load_i8_weight(m, &m->up_proj[l], buf) != 0) return -1;
+    snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.down_proj.weight", l);
+    if (load_i8_weight(m, &m->down_proj[l], buf) != 0) return -1;
+
+    return 0;
+}
+
+/* Free a single layer's CPU weights */
+static void free_single_layer(QwenModel *m, int l) {
+    free(m->q_proj[l].data); free(m->q_proj[l].scale);
+    free(m->k_proj[l].data); free(m->k_proj[l].scale);
+    free(m->v_proj[l].data); free(m->v_proj[l].scale);
+    free(m->o_proj[l].data); free(m->o_proj[l].scale);
+    free(m->gate_proj[l].data); free(m->gate_proj[l].scale);
+    free(m->up_proj[l].data); free(m->up_proj[l].scale);
+    free(m->down_proj[l].data); free(m->down_proj[l].scale);
+    free(m->q_norm[l]); free(m->k_norm[l]);
+    free(m->norm1[l]); free(m->norm2[l]);
+    memset(&m->q_proj[l], 0, sizeof(I8Weight));
+    memset(&m->k_proj[l], 0, sizeof(I8Weight));
+    memset(&m->v_proj[l], 0, sizeof(I8Weight));
+    memset(&m->o_proj[l], 0, sizeof(I8Weight));
+    memset(&m->gate_proj[l], 0, sizeof(I8Weight));
+    memset(&m->up_proj[l], 0, sizeof(I8Weight));
+    memset(&m->down_proj[l], 0, sizeof(I8Weight));
+    m->q_norm[l] = NULL; m->k_norm[l] = NULL;
+    m->norm1[l] = NULL; m->norm2[l] = NULL;
+}
+static void alloc_layer_buffers_gpu(QwenModel *m) {
+    m->gpu_w_q    = wubumm_vk_buf_create(m->vk, (size_t)QD * QWEN_HIDDEN / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_q    = wubumm_vk_buf_create(m->vk, (size_t)QD * sizeof(float), 0);
+    m->gpu_w_k    = wubumm_vk_buf_create(m->vk, (size_t)KVD * QWEN_HIDDEN / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_k    = wubumm_vk_buf_create(m->vk, (size_t)KVD * sizeof(float), 0);
+    m->gpu_w_v    = wubumm_vk_buf_create(m->vk, (size_t)KVD * QWEN_HIDDEN / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_v    = wubumm_vk_buf_create(m->vk, (size_t)KVD * sizeof(float), 0);
+    m->gpu_w_o    = wubumm_vk_buf_create(m->vk, (size_t)QWEN_HIDDEN * QD / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_o    = wubumm_vk_buf_create(m->vk, (size_t)QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_w_qn   = wubumm_vk_buf_create(m->vk, QWEN_HEAD_DIM * sizeof(float), 0);
+    m->gpu_w_kn   = wubumm_vk_buf_create(m->vk, QWEN_HEAD_DIM * sizeof(float), 0);
+    m->gpu_w_n1   = wubumm_vk_buf_create(m->vk, QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_w_n2   = wubumm_vk_buf_create(m->vk, QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_w_gate = wubumm_vk_buf_create(m->vk, (size_t)QWEN_INTERMEDIATE * QWEN_HIDDEN / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_gate = wubumm_vk_buf_create(m->vk, (size_t)QWEN_INTERMEDIATE * sizeof(float), 0);
+    m->gpu_w_up   = wubumm_vk_buf_create(m->vk, (size_t)QWEN_INTERMEDIATE * QWEN_HIDDEN / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_up   = wubumm_vk_buf_create(m->vk, (size_t)QWEN_INTERMEDIATE * sizeof(float), 0);
+    m->gpu_w_down = wubumm_vk_buf_create(m->vk, (size_t)QWEN_HIDDEN * QWEN_INTERMEDIATE / 4 * sizeof(uint32_t), 0);
+    m->gpu_s_down = wubumm_vk_buf_create(m->vk, (size_t)QWEN_HIDDEN * sizeof(float), 0);
+}
+
+static void free_layer_buffers_gpu(QwenModel *m) {
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_q); wubumm_vk_buf_destroy(m->vk, m->gpu_s_q);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_k); wubumm_vk_buf_destroy(m->vk, m->gpu_s_k);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_v); wubumm_vk_buf_destroy(m->vk, m->gpu_s_v);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_o); wubumm_vk_buf_destroy(m->vk, m->gpu_s_o);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_qn);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_kn);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_n1);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_n2);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_gate); wubumm_vk_buf_destroy(m->vk, m->gpu_s_gate);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_up); wubumm_vk_buf_destroy(m->vk, m->gpu_s_up);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_w_down); wubumm_vk_buf_destroy(m->vk, m->gpu_s_down);
+}
+
+/* Upload one layer's weights to GPU */
+static void upload_layer_gpu(QwenModel *m, int l) {
+    /* Pack INT8 and upload */
+    uint32_t *pq = pack_int8(m->q_proj[l].data, (int64_t)m->q_proj[l].n * m->q_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_q, pq, ((int64_t)m->q_proj[l].n * m->q_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_q, m->q_proj[l].scale, m->q_proj[l].n * sizeof(float));
+    free(pq);
+
+    uint32_t *pk = pack_int8(m->k_proj[l].data, (int64_t)m->k_proj[l].n * m->k_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_k, pk, ((int64_t)m->k_proj[l].n * m->k_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_k, m->k_proj[l].scale, m->k_proj[l].n * sizeof(float));
+    free(pk);
+
+    uint32_t *pv = pack_int8(m->v_proj[l].data, (int64_t)m->v_proj[l].n * m->v_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_v, pv, ((int64_t)m->v_proj[l].n * m->v_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_v, m->v_proj[l].scale, m->v_proj[l].n * sizeof(float));
+    free(pv);
+
+    uint32_t *po = pack_int8(m->o_proj[l].data, (int64_t)m->o_proj[l].n * m->o_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_o, po, ((int64_t)m->o_proj[l].n * m->o_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_o, m->o_proj[l].scale, m->o_proj[l].n * sizeof(float));
+    free(po);
+
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_qn, m->q_norm[l], QWEN_HEAD_DIM * sizeof(float));
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_kn, m->k_norm[l], QWEN_HEAD_DIM * sizeof(float));
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_n1, m->norm1[l], QWEN_HIDDEN * sizeof(float));
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_n2, m->norm2[l], QWEN_HIDDEN * sizeof(float));
+
+    uint32_t *pg = pack_int8(m->gate_proj[l].data, (int64_t)m->gate_proj[l].n * m->gate_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_gate, pg, ((int64_t)m->gate_proj[l].n * m->gate_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_gate, m->gate_proj[l].scale, m->gate_proj[l].n * sizeof(float));
+    free(pg);
+
+    uint32_t *pu = pack_int8(m->up_proj[l].data, (int64_t)m->up_proj[l].n * m->up_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_up, pu, ((int64_t)m->up_proj[l].n * m->up_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_up, m->up_proj[l].scale, m->up_proj[l].n * sizeof(float));
+    free(pu);
+
+    uint32_t *pd = pack_int8(m->down_proj[l].data, (int64_t)m->down_proj[l].n * m->down_proj[l].k);
+    wubumm_vk_buf_upload(m->vk, m->gpu_w_down, pd, ((int64_t)m->down_proj[l].n * m->down_proj[l].k + 3) / 4 * sizeof(uint32_t));
+    wubumm_vk_buf_upload(m->vk, m->gpu_s_down, m->down_proj[l].scale, m->down_proj[l].n * sizeof(float));
+    free(pd);
+
+    wubumm_vk_wait(m->vk);
+}
+
+/* Forward one transformer layer on GPU */
+static void transformer_layer_gpu(QwenModel *m, int l) {
+    int S = m->seq_len;
+    int QH = QWEN_NUM_HEADS;
+    int KVH = QWEN_KV_HEADS;
+    int HD = QWEN_HEAD_DIM;
+    int IH = QWEN_INTERMEDIATE;
+
+    /* 1. RMSNorm (input_layernorm) */
+    { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n1};
+      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S, 1, 1); }
+
+    /* 2. QKV INT8 GEMM: hidden @ W^T -> q/k/v */
+    /* Q: [S, H] @ [QD, H]^T -> [S, QD] */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)QD, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_q, m->gpu_s_q, m->gpu_q};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QD+15)/16, 1); }
+
+    /* K: [S, H] @ [KVD, H]^T -> [S, KVD] */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)KVD, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_k, m->gpu_s_k, m->gpu_k};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (KVD+15)/16, 1); }
+
+    /* V: [S, H] @ [KVD, H]^T -> [S, KVD] */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)KVD, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_v, m->gpu_s_v, m->gpu_v};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (KVD+15)/16, 1); }
+
+    wubumm_vk_wait(m->vk);
+
+    /* 3. RoPE on Q and K */
+    /* Upload cos/sin for this sequence length */
+    /* cos/sin are [S, HD] but we only need [S, HD/2] for our shader */
+    /* Actually our shader uses [S, half_dim] */
+    {
+        int half_dim = HD / 2;
+        /* Create cos/sin tables for this seq len */
+        float *cos_data = (float*)malloc((size_t)S * half_dim * sizeof(float));
+        float *sin_data = (float*)malloc((size_t)S * half_dim * sizeof(float));
+        for (int pos = 0; pos < S; pos++) {
+            for (int d = 0; d < half_dim; d++) {
+                float freq = 1.0f / powf(QWEN_ROPE_THETA, (float)(2 * d) / (float)HD);
+                float angle = (float)pos * freq;
+                cos_data[pos * half_dim + d] = cosf(angle);
+                sin_data[pos * half_dim + d] = sinf(angle);
+            }
+        }
+        /* Upload to GPU */
+        wubumm_vk_buf_t *gpu_cos = wubumm_vk_buf_create(m->vk, (size_t)S * half_dim * sizeof(float), 0);
+        wubumm_vk_buf_t *gpu_sin = wubumm_vk_buf_create(m->vk, (size_t)S * half_dim * sizeof(float), 0);
+        wubumm_vk_buf_upload(m->vk, gpu_cos, cos_data, (size_t)S * half_dim * sizeof(float));
+        wubumm_vk_buf_upload(m->vk, gpu_sin, sin_data, (size_t)S * half_dim * sizeof(float));
+        free(cos_data); free(sin_data);
+
+        /* Dispatch RoPE shader */
+        /* Push: [seq_len, heads, half_dim, pad] */
+        { uint32_t p[] = {(uint32_t)S, (uint32_t)QH, (uint32_t)half_dim, 0};
+          wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_k, gpu_cos, gpu_sin};
+          wubumm_vk_dispatch(m->vk, SHADER_QWEN3_ROPE, bufs, 4, p, 4,
+                             (uint32_t)(S * QH * half_dim), 1, 1); }
+
+        wubumm_vk_buf_destroy(m->vk, gpu_cos);
+        wubumm_vk_buf_destroy(m->vk, gpu_sin);
+    }
+
+    wubumm_vk_wait(m->vk);
+
+    /* 4. QK Norm (per-head RMSNorm on Q and K) */
+    /* Q: [S*QH, HD] with q_norm weight [HD] */
+    { uint32_t p[] = {(uint32_t)(S * QH), HD, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_w_qn};
+      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*QH, 1, 1); }
+    /* K: [S*KVH, HD] with k_norm weight [HD] */
+    { uint32_t p[] = {(uint32_t)(S * KVH), HD, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_k, m->gpu_w_kn};
+      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*KVH, 1, 1); }
+
+    /* 5. GQA Attention on GPU */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)QH, (uint32_t)KVH, HD};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_k, m->gpu_v, m->gpu_attn_out};
+      wubumm_vk_dispatch(m->vk, SHADER_QWEN3_ATTN, bufs, 4, p, 4,
+                         (uint32_t)(S * QH), 1, 1); }
+
+    /* 6. Output projection: attn_out @ W_o^T -> [S, H] */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)QWEN_HIDDEN, (uint32_t)QD, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_attn_out, m->gpu_w_o, m->gpu_s_o, m->gpu_ffn_tmp};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QWEN_HIDDEN+15)/16, 1); }
+
+    /* 7. Residual: hidden += ffn_tmp (elem_add with 3 bufs: A, B, out) */
+    { uint32_t p[] = {(uint32_t)(S * QWEN_HIDDEN), 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_ffn_tmp, m->gpu_hidden};
+      wubumm_vk_dispatch(m->vk, SHADER_ELEM_ADD, bufs, 3, p, 4, (S*QWEN_HIDDEN+63)/64, 1, 1); }
+
+    /* 8. RMSNorm (post_attention_layernorm) */
+    { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n2};
+      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S, 1, 1); }
+
+    /* 9. MLP: gate = hidden @ W_gate^T, up = hidden @ W_up^T */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_gate, m->gpu_s_gate, m->gpu_gate_buf};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (IH+15)/16, 1); }
+
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_up, m->gpu_s_up, m->gpu_up_buf};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (IH+15)/16, 1); }
+
+    /* 10. SwiGLU: gate = silu(gate) * up */
+    { uint32_t p[] = {(uint32_t)(S * IH), 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_gate_buf, m->gpu_up_buf, m->gpu_gate_buf};
+      wubumm_vk_dispatch(m->vk, SHADER_SWIGLU, bufs, 3, p, 1, (S*IH+255)/256, 1, 1); }
+
+    /* 11. Down projection: ffn_out = gate @ W_down^T */
+    { uint32_t p[] = {(uint32_t)S, (uint32_t)QWEN_HIDDEN, (uint32_t)IH, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_gate_buf, m->gpu_w_down, m->gpu_s_down, m->gpu_ffn_tmp};
+      wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QWEN_HIDDEN+15)/16, 1); }
+
+    /* 12. Residual: hidden += ffn_tmp */
+    { uint32_t p[] = {(uint32_t)(S * QWEN_HIDDEN), 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_ffn_tmp, m->gpu_hidden};
+      wubumm_vk_dispatch(m->vk, SHADER_ELEM_ADD, bufs, 3, p, 4, (S*QWEN_HIDDEN+63)/64, 1, 1); }
+
+    wubumm_vk_wait(m->vk);
+    fprintf(stderr, "  Layer %d: full forward done\n", l);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "Usage: %s <manifest> <safetensors> <prompt>\n", argv[0]); return 1; }
+
+    QwenModel *m = calloc(1, sizeof(QwenModel));
+
+    if (parse_manifest(m, argv[1]) != 0) return 1;
+
+    m->vk = wubumm_vk2_create();
+    if (!m->vk) { fprintf(stderr, "Failed to create Vulkan context\n"); return 1; }
+    fprintf(stderr, "[Qwen3-VL GPU] VK device: %s\n", wubumm_vk_device_name(m->vk));
+
+    /* Open safetensors for reading */
+    strncpy(m->safetensors_path, argv[2], sizeof(m->safetensors_path) - 1);
+    m->fp = fopen(argv[2], "rb");
+    if (!m->fp) return -1;
+    uint64_t hs;
+    fread(&hs, 8, 1, m->fp);
+    m->data_start = 8 + (int64_t)hs;
+
+    /* Load embedding */
+    TensorInfo *t = find_tensor(m, "language_model.embed_tokens.weight");
+    fprintf(stderr, "DEBUG: embed tensor offset=%lld size=%lld\n", t->file_offset, t->size); fflush(stderr);
+    uint16_t *embed_raw = (uint16_t*)load_raw(m, t);
+    fprintf(stderr, "DEBUG: embed loaded, converting BF16->F32...\n"); fflush(stderr);
+    m->embed = (float*)malloc((size_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN * sizeof(float));
+    for (int64_t i = 0; i < (int64_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN; i++)
+        m->embed[i] = bf16_to_f32(embed_raw[i]);
+    free(embed_raw);
+    fprintf(stderr, "DEBUG: embed done\n"); fflush(stderr);
+
+    /* Skip final norm — this model doesn't have one */
+
+    /* Tokenize (byte-level) */
+    const unsigned char *p = (const unsigned char*)argv[3];
+    int tok[MAX_SEQ_LEN];
+    m->seq_len = 0;
+    while (*p && m->seq_len < MAX_SEQ_LEN) tok[m->seq_len++] = (int)(*p++);
+    fprintf(stderr, "[Qwen3-VL GPU] Tokens: %d\n", m->seq_len);
+
+    /* Initialize RoPE tables */
+    float *cos_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
+    float *sin_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
+    for (int pos = 0; pos < MAX_SEQ_LEN; pos++) {
+        for (int d = 0; d < QWEN_HEAD_DIM / 2; d++) {
+            float freq = 1.0f / powf(QWEN_ROPE_THETA, (float)(2 * d) / (float)QWEN_HEAD_DIM);
+            float angle = (float)pos * freq;
+            cos_data[pos * QWEN_HEAD_DIM + d] = cosf(angle);
+            cos_data[pos * QWEN_HEAD_DIM + d + QWEN_HEAD_DIM/2] = cosf(angle);
+            sin_data[pos * QWEN_HEAD_DIM + d] = sinf(angle);
+            sin_data[pos * QWEN_HEAD_DIM + d + QWEN_HEAD_DIM/2] = sinf(angle);
+        }
+    }
+
+    /* Allocate persistent GPU activation buffers */
+    m->gpu_hidden   = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_q        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QD * sizeof(float), 0);
+    m->gpu_k        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * KVD * sizeof(float), 0);
+    m->gpu_v        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * KVD * sizeof(float), 0);
+    m->gpu_attn_out = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_gate_buf = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_INTERMEDIATE * sizeof(float), 0);
+    m->gpu_up_buf   = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_INTERMEDIATE * sizeof(float), 0);
+    m->gpu_ffn_tmp  = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_rope_cos = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float), 0);
+    m->gpu_rope_sin = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float), 0);
+    wubumm_vk_buf_upload(m->vk, m->gpu_rope_cos, cos_data, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
+    wubumm_vk_buf_upload(m->vk, m->gpu_rope_sin, sin_data, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
+    free(cos_data); free(sin_data);
+
+    /* Allocate per-layer weight buffers */
+    alloc_layer_buffers_gpu(m);
+
+    /* Initialize hidden state from embeddings */
+    float *init_hidden = calloc((size_t)MAX_SEQ_LEN * QWEN_HIDDEN, sizeof(float));
+    for (int i = 0; i < m->seq_len; i++)
+        memcpy(init_hidden + (size_t)i * QWEN_HIDDEN, m->embed + (size_t)tok[i] * QWEN_HIDDEN, QWEN_HIDDEN * sizeof(float));
+    wubumm_vk_buf_upload(m->vk, m->gpu_hidden, init_hidden, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+    free(init_hidden);
+
+    /* Forward pass: layer-by-layer load + GPU compute */
+    fprintf(stderr, "[Qwen3-VL GPU] Forward pass (50 layers)...\n");
+    DWORD t0 = GetTickCount();
+
+    for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
+        fprintf(stderr, "  Layer %d/50: loading...\n", l); fflush(stderr);
+        if (load_single_layer(m, l) != 0) {
+            fprintf(stderr, "FAIL: load layer %d\n", l);
+            return 1;
+        }
+        fprintf(stderr, "  Layer %d/50: uploading...\n", l); fflush(stderr);
+        upload_layer_gpu(m, l);
+        fprintf(stderr, "  Layer %d/50: compute...\n", l); fflush(stderr);
+        transformer_layer_gpu(m, l);
+        free_single_layer(m, l);
+        if (l % 10 == 0) {
+            DWORD elapsed = GetTickCount() - t0;
+            fprintf(stderr, "  Layer %d/50 done (%d ms)\n", l, elapsed);
+        }
+    }
+
+    /* No final norm for this model — download result directly */
+    float *result = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+    wubumm_vk_buf_download(m->vk, m->gpu_hidden, result, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+
+    DWORD total = GetTickCount() - t0;
+    fprintf(stderr, "[Qwen3-VL GPU] Forward pass done in %d ms\n", total);
+
+    /* Save result */
+    FILE *f = fopen("build/qwen3vl_text_embeds.bin", "wb");
+    fwrite(result, sizeof(float), (size_t)m->seq_len * QWEN_HIDDEN, f);
+    fclose(f);
+    fprintf(stderr, "[Qwen3-VL GPU] Saved embeddings: [%d, %d] -> build/qwen3vl_text_embeds.bin\n", m->seq_len, QWEN_HIDDEN);
+
+    /* Cleanup */
+    free(result);
+    free_layer_buffers_gpu(m);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_hidden);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_q);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_k);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_v);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_attn_out);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_gate_buf);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_up_buf);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_ffn_tmp);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_rope_cos);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_rope_sin);
+    if (m->fp) fclose(m->fp);
+    wubumm_vk2_destroy(m->vk);
+    free(m);
+
+    return 0;
+}

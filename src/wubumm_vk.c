@@ -12,6 +12,7 @@
 #include "wubumm_vk.h"
 #include "vulkan/gemm_shader.h"
 #include "vulkan/gemv_shader.h"
+#include "vulkan/h3_dequant_shader.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -29,28 +30,7 @@
 #define TILE_N 16
 #define TILE_K 16
 
-struct wubumm_vk_buf {
-    VkBuffer buffer;
-    VkDeviceMemory memory;
-    size_t size;
-    void *mapped;  /* non-NULL if host-visible */
-};
-
-struct wubumm_vk_ctx {
-    VkInstance instance;
-    VkPhysicalDevice physical;
-    VkDevice device;
-    VkQueue queue;
-    uint32_t queue_family;
-    VkCommandPool cmd_pool;
-    VkDescriptorPool desc_pool;
-    VkPipelineLayout gemm_layout;
-    VkPipeline gemm_pipeline;
-    VkPipelineLayout gemv_layout;
-    VkPipeline gemv_pipeline;
-    VkDescriptorSetLayout set_layout;
-    char device_name[256];
-};
+/* Structs are defined in wubumm_vk.h */
 
 /* ---- Helpers ---- */
 
@@ -217,6 +197,16 @@ wubumm_vk_ctx_t *wubumm_vk_create(void){
         if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &ctx->gemv_pipeline) != VK_SUCCESS){
             fprintf(stderr, "VK: failed to create GEMV pipeline\n"); goto fail;
         }
+        
+        /* Dequantize pipeline (INT8 + scale -> FP32) */
+        VkShaderModule dequant_mod = create_shader(ctx, h3_dequant_shader, h3_dequant_shader_size);
+        if (!dequant_mod) { fprintf(stderr, "VK: failed to create dequant shader\n"); goto fail; }
+        cp_info.stage.module = dequant_mod;
+        cp_info.stage.pName = "main";
+        if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_info, NULL, &ctx->dequant_pipeline) != VK_SUCCESS){
+            fprintf(stderr, "VK: failed to create dequant pipeline\n"); goto fail;
+        }
+        vkDestroyShaderModule(ctx->device, dequant_mod, NULL);
 
         /* Shader modules can be destroyed after pipeline creation */
         vkDestroyShaderModule(ctx->device, gemm_mod, NULL);
@@ -234,6 +224,8 @@ void wubumm_vk_destroy(wubumm_vk_ctx_t *ctx){
     if (ctx->device){
         vkDeviceWaitIdle(ctx->device);
         if (ctx->gemm_pipeline) vkDestroyPipeline(ctx->device, ctx->gemm_pipeline, NULL);
+        if (ctx->gemv_pipeline) vkDestroyPipeline(ctx->device, ctx->gemv_pipeline, NULL);
+        if (ctx->dequant_pipeline) vkDestroyPipeline(ctx->device, ctx->dequant_pipeline, NULL);
         if (ctx->gemm_layout) vkDestroyPipelineLayout(ctx->device, ctx->gemm_layout, NULL);
         if (ctx->set_layout) vkDestroyDescriptorSetLayout(ctx->device, ctx->set_layout, NULL);
         if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, NULL);
@@ -494,4 +486,357 @@ int wubumm_vk_gemv(wubumm_vk_ctx_t *ctx,
     vkQueueWaitIdle(ctx->queue);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
     return 0;
+}
+
+/* Batched GEMM: record N GEMMs into one command buffer, submit once, wait once. */
+int wubumm_vk_gemm_batch(wubumm_vk_ctx_t *ctx, const wubumm_vk_gemm_op_t *ops, int n_ops) {
+    if (!ctx || !ops || n_ops <= 0) return -1;
+    if (!ctx->gemm_pipeline) return -1;
+    
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    if (vkAllocateCommandBuffers(ctx->device, &cai, &cmd) != VK_SUCCESS) return -1;
+    
+    VkCommandBufferBeginInfo cbi = {0};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &cbi);
+    
+    VkDescriptorSet ds_list[64];
+    if (n_ops > 64) n_ops = 64;
+    
+    for (int i = 0; i < n_ops; i++) {
+        VkDescriptorSetAllocateInfo ai = {0};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = ctx->desc_pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &ctx->set_layout;
+        if (vkAllocateDescriptorSets(ctx->device, &ai, &ds_list[i]) != VK_SUCCESS) {
+            vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd); return -1;
+        }
+        VkDescriptorBufferInfo bi[3]; VkWriteDescriptorSet wr[3];
+        memset(bi, 0, sizeof(bi)); memset(wr, 0, sizeof(wr));
+        bi[0].buffer = ops[i].a->buffer; bi[0].range = VK_WHOLE_SIZE;
+        bi[1].buffer = ops[i].b->buffer; bi[1].range = VK_WHOLE_SIZE;
+        bi[2].buffer = ops[i].c->buffer; bi[2].range = VK_WHOLE_SIZE;
+        for (int j = 0; j < 3; j++) {
+            wr[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[j].dstSet = ds_list[i]; wr[j].dstBinding = j; wr[j].descriptorCount = 1;
+            wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[j].pBufferInfo = &bi[j];
+        }
+        vkUpdateDescriptorSets(ctx->device, 3, wr, 0, NULL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds_list[i], 0, NULL);
+        uint32_t push[8] = {(uint32_t)ops[i].M, (uint32_t)ops[i].N, (uint32_t)ops[i].K, 0, 0, 0, 0, 0};
+        vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+        uint32_t gx = (ops[i].K + 7) / 8, gy = (ops[i].M + 7) / 8;
+        vkCmdDispatch(cmd, gx, gy, 1);
+        VkMemoryBarrier mb = {0};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->queue);
+    for (int i = 0; i < n_ops; i++) vkFreeDescriptorSets(ctx->device, ctx->desc_pool, 1, &ds_list[i]);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return 0;
+}
+
+/* Dequantize INT8 -> FP32 on GPU */
+int wubumm_vk_dequant(wubumm_vk_ctx_t *ctx,
+                       wubumm_vk_buf_t *data_i8, wubumm_vk_buf_t *scales,
+                       wubumm_vk_buf_t *data_fp32,
+                       int rows, int cols) {
+    if (!ctx || !data_i8 || !scales || !data_fp32) return -1;
+    if (!ctx->dequant_pipeline) return -1;
+    size_t n = (size_t)rows * cols;
+    VkDescriptorSetAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = ctx->desc_pool; ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &ctx->set_layout;
+    VkDescriptorSet ds;
+    if (vkAllocateDescriptorSets(ctx->device, &ai, &ds) != VK_SUCCESS) return -1;
+    VkDescriptorBufferInfo bi[3]; VkWriteDescriptorSet wr[3];
+    memset(bi, 0, sizeof(bi)); memset(wr, 0, sizeof(wr));
+    bi[0].buffer = data_i8->buffer; bi[0].range = VK_WHOLE_SIZE;
+    bi[1].buffer = scales->buffer; bi[1].range = VK_WHOLE_SIZE;
+    bi[2].buffer = data_fp32->buffer; bi[2].range = VK_WHOLE_SIZE;
+    for (int i = 0; i < 3; i++) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = i; wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &bi[i];
+    }
+    vkUpdateDescriptorSets(ctx->device, 3, wr, 0, NULL);
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo cbi = {0};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &cbi);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->dequant_pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds, 0, NULL);
+    uint32_t push[4] = {(uint32_t)n, (uint32_t)cols, 0, 0};
+    vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    uint32_t gx = ((uint32_t)n + 255) / 256;
+    vkCmdDispatch(cmd, gx, 1, 1);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->queue);
+    vkFreeDescriptorSets(ctx->device, ctx->desc_pool, 1, &ds);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return 0;
+}
+
+void wubumm_vk_buf_upload_fast(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *stg,
+                                wubumm_vk_buf_t *dst, const void *data, size_t size) {
+    if (!ctx || !stg || !dst || !data || size == 0 || size > stg->size) return;
+    memcpy(stg->mapped, data, size);
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    VkBufferCopy copy = {0}; copy.size = size;
+    vkCmdCopyBuffer(cmd, stg->buffer, dst->buffer, 1, &copy);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->queue);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+}
+
+void wubumm_vk_wait_fence(wubumm_vk_ctx_t *ctx, VkFence fence) {
+    if (!ctx || fence == VK_NULL_HANDLE) return;
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(ctx->device, fence, NULL);
+}
+
+/* Batch upload: copy multiple CPU buffers to GPU in a single command buffer */
+void wubumm_vk_batch_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *stg,
+                             const void **srcs, wubumm_vk_buf_t **dsts, size_t *sizes, int n) {
+    if (!ctx || n == 0) return;
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    size_t stg_offset = 0;
+    for (int i = 0; i < n; i++) {
+        if (sizes[i] == 0) continue;
+        memcpy((char*)stg->mapped + stg_offset, srcs[i], sizes[i]);
+        VkBufferCopy copy = {0};
+        copy.srcOffset = stg_offset;
+        copy.size = sizes[i];
+        vkCmdCopyBuffer(cmd, stg->buffer, dsts[i]->buffer, 1, &copy);
+        stg_offset += sizes[i];
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->queue);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+}
+
+/* Batch dequantize: N INT8→FP32 dequantizes in a single command buffer */
+void wubumm_vk_batch_dequant(wubumm_vk_ctx_t *ctx,
+                              wubumm_vk_buf_t **i8_bufs, wubumm_vk_buf_t **scale_bufs,
+                              wubumm_vk_buf_t **fp32_bufs, int *rows, int *cols, int n) {
+    if (!ctx || n == 0) return;
+    VkCommandBufferAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    VkDescriptorSet ds_list[64];
+    for (int d = 0; d < n; d++) {
+        size_t num = (size_t)rows[d] * cols[d];
+        VkDescriptorSetAllocateInfo dai = {0};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = ctx->desc_pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &ctx->set_layout;
+        if (vkAllocateDescriptorSets(ctx->device, &dai, &ds_list[d]) != VK_SUCCESS) continue;
+        VkDescriptorBufferInfo bi2[3]; VkWriteDescriptorSet wr[3];
+        memset(bi2, 0, sizeof(bi2)); memset(wr, 0, sizeof(wr));
+        bi2[0].buffer = i8_bufs[d]->buffer; bi2[0].range = VK_WHOLE_SIZE;
+        bi2[1].buffer = scale_bufs[d]->buffer; bi2[1].range = VK_WHOLE_SIZE;
+        bi2[2].buffer = fp32_bufs[d]->buffer; bi2[2].range = VK_WHOLE_SIZE;
+        for (int j = 0; j < 3; j++) {
+            wr[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[j].dstSet = ds_list[d]; wr[j].dstBinding = j; wr[j].descriptorCount = 1;
+            wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[j].pBufferInfo = &bi2[j];
+        }
+        vkUpdateDescriptorSets(ctx->device, 3, wr, 0, NULL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->dequant_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds_list[d], 0, NULL);
+        uint32_t push[4] = {(uint32_t)num, (uint32_t)cols[d], 0, 0};
+        vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+        uint32_t gx = ((uint32_t)num + 255) / 256;
+        vkCmdDispatch(cmd, gx, 1, 1);
+        VkMemoryBarrier mb = {0};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->queue);
+    for (int d = 0; d < n; d++) vkFreeDescriptorSets(ctx->device, ctx->desc_pool, 1, &ds_list[d]);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+}
+
+
+/* === ASYNC VARIANTS (submit without wait, return fence) === */
+
+VkFence wubumm_vk_batch_upload_async(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *stg,
+                                      const void **srcs, wubumm_vk_buf_t **dsts,
+                                      size_t *sizes, int n) {
+    if (!ctx || n == 0) return VK_NULL_HANDLE;
+    VkFence fence;
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(ctx->device, &fi, NULL, &fence);
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    size_t stg_offset = 0;
+    for (int i = 0; i < n; i++) {
+        if (sizes[i] == 0) continue;
+        memcpy((char*)stg->mapped + stg_offset, srcs[i], sizes[i]);
+        VkBufferCopy copy = {0};
+        copy.srcOffset = stg_offset;
+        copy.size = sizes[i];
+        vkCmdCopyBuffer(cmd, stg->buffer, dsts[i]->buffer, 1, &copy);
+        stg_offset += sizes[i];
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return fence;
+}
+
+VkFence wubumm_vk_batch_dequant_async(wubumm_vk_ctx_t *ctx,
+        wubumm_vk_buf_t **i8_bufs, wubumm_vk_buf_t **scale_bufs,
+        wubumm_vk_buf_t **fp32_bufs, int *rows, int *cols, int n) {
+    if (!ctx || n == 0) return VK_NULL_HANDLE;
+    VkFence fence;
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(ctx->device, &fi, NULL, &fence);
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    for (int d = 0; d < n; d++) {
+        size_t num = (size_t)rows[d] * cols[d];
+        VkDescriptorSetAllocateInfo dai = {0};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = ctx->desc_pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &ctx->set_layout;
+        VkDescriptorSet ds;
+        if (vkAllocateDescriptorSets(ctx->device, &dai, &ds) != VK_SUCCESS) continue;
+        VkDescriptorBufferInfo b2[3]; VkWriteDescriptorSet wr[3];
+        memset(b2, 0, sizeof(b2)); memset(wr, 0, sizeof(wr));
+        b2[0].buffer = i8_bufs[d]->buffer; b2[0].range = VK_WHOLE_SIZE;
+        b2[1].buffer = scale_bufs[d]->buffer; b2[1].range = VK_WHOLE_SIZE;
+        b2[2].buffer = fp32_bufs[d]->buffer; b2[2].range = VK_WHOLE_SIZE;
+        for (int j = 0; j < 3; j++) {
+            wr[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[j].dstSet = ds; wr[j].dstBinding = j; wr[j].descriptorCount = 1;
+            wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[j].pBufferInfo = &b2[j];
+        }
+        vkUpdateDescriptorSets(ctx->device, 3, wr, 0, NULL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->dequant_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds, 0, NULL);
+        uint32_t push[4] = {(uint32_t)num, (uint32_t)cols[d], 0, 0};
+        vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+        uint32_t gx = ((uint32_t)num + 255) / 256;
+        vkCmdDispatch(cmd, gx, 1, 1);
+        VkMemoryBarrier mb = {0};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return fence;
+}
+
+VkFence wubumm_vk_gemm_batch_async(wubumm_vk_ctx_t *ctx, const wubumm_vk_gemm_op_t *ops, int n_ops) {
+    if (!ctx || n_ops <= 0) return VK_NULL_HANDLE;
+    VkFence fence;
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(ctx->device, &fi, NULL, &fence);
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo cbi = {0};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &cbi);
+    VkDescriptorSet ds_list[64];
+    if (n_ops > 64) n_ops = 64;
+    for (int i = 0; i < n_ops; i++) {
+        VkDescriptorSetAllocateInfo dai = {0};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = ctx->desc_pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &ctx->set_layout;
+        if (vkAllocateDescriptorSets(ctx->device, &dai, &ds_list[i]) != VK_SUCCESS) continue;
+        VkDescriptorBufferInfo bi[3]; VkWriteDescriptorSet wr[3];
+        memset(bi, 0, sizeof(bi)); memset(wr, 0, sizeof(wr));
+        bi[0].buffer = ops[i].a->buffer; bi[0].range = VK_WHOLE_SIZE;
+        bi[1].buffer = ops[i].b->buffer; bi[1].range = VK_WHOLE_SIZE;
+        bi[2].buffer = ops[i].c->buffer; bi[2].range = VK_WHOLE_SIZE;
+        for (int j = 0; j < 3; j++) {
+            wr[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[j].dstSet = ds_list[i]; wr[j].dstBinding = j; wr[j].descriptorCount = 1;
+            wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[j].pBufferInfo = &bi[j];
+        }
+        vkUpdateDescriptorSets(ctx->device, 3, wr, 0, NULL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->gemm_layout, 0, 1, &ds_list[i], 0, NULL);
+        uint32_t push[8] = {(uint32_t)ops[i].M, (uint32_t)ops[i].N, (uint32_t)ops[i].K, 0, 0, 0, 0, 0};
+        vkCmdPushConstants(cmd, ctx->gemm_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+        uint32_t gx = (ops[i].K + 7) / 8, gy = (ops[i].M + 7) / 8;
+        vkCmdDispatch(cmd, gx, gy, 1);
+        VkMemoryBarrier mb = {0};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    return fence;
 }

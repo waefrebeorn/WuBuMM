@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Input { float x[]; } input_buf;
+layout(set = 0, binding = 1) buffer Weight { float w[]; } weight_buf;
+layout(set = 0, binding = 2) buffer Output { float data[]; } output_buf;
+
+layout(push_constant) uniform Params { 
+    uint n_rows; 
+    uint hidden; 
+    uint pad; 
+} params;
+
+shared float s_sum[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    
+    if (row >= params.n_rows) return;
+    
+    uint base = row * params.hidden;
+    
+    // Compute sum of squares
+    float sum = 0.0;
+    for (uint i = lid; i < params.hidden; i += 256) {
+        float val = input_buf.x[base + i];
+        sum += val * val;
+    }
+    s_sum[lid] = sum;
+    barrier();
+    
+    // Tree reduction
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (lid < stride)
+            s_sum[lid] += s_sum[lid + stride];
+        barrier();
+    }
+    
+    float rms = sqrt(s_sum[0] / float(params.hidden) + 1e-6);
+    
+    // Apply normalization and weight
+    for (uint i = lid; i < params.hidden; i += 256) {
+        output_buf.data[base + i] = (input_buf.x[base + i] / rms) * weight_buf.w[i];
+    }
+}

@@ -140,8 +140,8 @@ def main():
         normed = _modulate_scale_shift(blk.norm1(hidden).clone(), shift_att, scale_att, tags)
         np.asarray(normed.float().cpu()).tofile(args.engine_out + ".ref_norm1.f32")
         _cap = {}
-        _h1 = blk.attn.to_qkv.register_forward_hook(lambda m, i, o: _cap.__setitem__('qkv', o.detach()))
-        _h2 = blk.attn.to_out.register_forward_hook(lambda m, i, o: _cap.__setitem__('pre', i[0].detach()))
+        _h1 = blk.attn.qkv_proj.register_forward_hook(lambda m, i, o: _cap.__setitem__('qkv', o.detach()))
+        _h2 = blk.attn.out_proj.register_forward_hook(lambda m, i, o: _cap.__setitem__('pre', i[0].detach()))
         attended = blk.attn(normed, rope_cache=rope_cache, cu_seqlens=cu,
                             max_seqlen=N, cu_seqlens_bounds=(0, N, N))
         np.asarray(attended.float().cpu()).reshape(N, -1).tofile(args.engine_out + ".ref_attn.f32")

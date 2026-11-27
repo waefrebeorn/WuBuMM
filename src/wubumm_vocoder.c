@@ -100,36 +100,7 @@ static float *load_w(const char *dir, const char *name, size_t n) {
 
 /* ---- vocoder struct ---- */
 
-struct wubumm_vocoder {
-    /* Config */
-    int latent_channels;   /* 128 */
-    int decoder_input_dim; /* 1024 */
-    int decoder_hidden_dim; /* 1536 */
-    int upsample_ratios[4]; /* {8, 8, 4, 2} */
-    int sampling_rate; /* 44100 */
-    
-    /* Weights */
-    float *dec_in_w, *dec_in_b;
-    float *conv_in_w, *conv_in_b;
-    float *conv_out_w, *conv_out_b;
-    
-    /* Per-block weights */
-    struct {
-        float *snake_a;
-        float *up_w, *up_b;
-        struct {
-            float *snake1_a, *snake2_a;
-            float *c1_w, *c1_b;
-            float *c2_w, *c2_b;
-        } res[3]; /* dilation 1, 3, 9 */
-    } blocks[4];
-    
-    float *snake_out_a;
-    
-    /* Workspace */
-    float *ws1, *ws2, *ws3;
-    int max_samples;
-};
+/* struct defined in wubumm_vocoder.h */
 
 /* ---- create/destroy ---- */
 
@@ -153,6 +124,12 @@ wubumm_vocoder_t *wubumm_vocoder_create(const char *weight_dir, int max_samples)
     v->ws2 = (float *)calloc((size_t)max_T * 1536, sizeof(float));
     v->ws3 = (float *)calloc((size_t)max_T * 1536, sizeof(float));
     if (!v->ws1 || !v->ws2 || !v->ws3) { wubumm_vocoder_destroy(v); return NULL; }
+    
+    /* If weight_dir is NULL, skip file loading (caller fills weights directly) */
+    if (!weight_dir) {
+        fprintf(stderr, "vocoder_create: no weight_dir, skipping file load (caller fills)\n");
+        return v;
+    }
     
     /* Load weights */
     v->dec_in_w = load_w(weight_dir, "dec_in_proj_weight.bin", 1024 * 64);

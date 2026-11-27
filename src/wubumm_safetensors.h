@@ -1,0 +1,90 @@
+/*
+ * wubumm_safetensors.h — Minimal safetensors loader for WuBuMM
+ * Reads .safetensors files directly (JSON header + raw tensor data).
+ * Supports: FP32, FP16, BF16, INT8 tensors. Mmap'd for zero-copy access.
+ *
+ * Usage:
+ *   wubumm_st_t *st = wubumm_st_open("model.safetensors");
+ *   float *data = wubumm_st_get_f32(st, "blocks.0.attn.qkv_proj.weight");
+ *   uint8_t *i8 = wubumm_st_get_i8(st, "blocks.0.attn.qkv_proj.weight");
+ *   wubumm_st_close(st);
+ */
+#ifndef WUBUMM_SAFETENSORS_H
+#define WUBUMM_SAFETENSORS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    ST_DTYPE_ERROR = 0,
+    ST_DTYPE_F32,
+    ST_DTYPE_F16,
+    ST_DTYPE_BF16,
+    ST_DTYPE_I8,
+    ST_DTYPE_I32,
+    ST_DTYPE_F64,
+} st_dtype_t;
+
+typedef struct {
+    char name[256];
+    st_dtype_t dtype;
+    int ndim;
+    int64_t shape[8];
+    int64_t offset;   /* byte offset into data buffer */
+    int64_t size;     /* byte size of tensor data */
+} st_tensor_info_t;
+
+typedef struct {
+    char *path;
+    uint8_t *data;        /* mmap'd file contents */
+    int64_t file_size;    /* total file size */
+    int64_t data_offset;  /* offset to tensor data (after JSON header) */
+    int64_t data_size;    /* size of tensor data region */
+    
+    st_tensor_info_t *tensors;
+    int num_tensors;
+    int num_tensors_cap;
+    
+    /* Windows mmap handles */
+#ifdef _WIN32
+    void *h_file;
+    void *h_map;
+#endif
+} wubumm_st_t;
+
+wubumm_st_t *wubumm_st_open(const char *path);
+void wubumm_st_close(wubumm_st_t *st);
+
+/* Get raw pointer to tensor data (NULL if not found or wrong dtype) */
+const void *wubumm_st_get_raw(wubumm_st_t *st, const char *name, st_dtype_t expected_dtype);
+
+/* Get tensor info */
+const st_tensor_info_t *wubumm_st_find(wubumm_st_t *st, const char *name);
+
+/* Convenience: get as float32 (converts from f16/bf16/i8/f32) */
+float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count);
+
+/* Convenience: get raw int8 data + convert to f32 buffer you provide */
+int wubumm_st_get_i8_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count);
+
+/* Convenience: get raw f16 data + convert to f32 */
+int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count);
+
+/* Convenience: get raw bf16 data + convert to f32 */
+int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count);
+
+/* Get f32 directly (no conversion) */
+int wubumm_st_get_f32_direct(wubumm_st_t *st, const char *name, float *out, int64_t count);
+
+/* List all tensor names (for debugging) */
+void wubumm_st_list(wubumm_st_t *st);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUBUMM_SAFETENSORS_H */

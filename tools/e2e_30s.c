@@ -27,7 +27,10 @@
 #include "wubumm_gpu.h"
 
 extern wubumm_model_t *wubumm_model_load(const char *weight_dir, int max_ctx);
+extern wubumm_model_t *wubumm_model_load_st(const char *model_dir, int max_ctx);
 extern wubumm_flowmodel_t *wubumm_flowmodel_load(const char *weight_dir, int max_len);
+extern wubumm_flowmodel_t *wubumm_flowmodel_load_st(const char *model_dir, int max_len);
+extern wubumm_vocoder_t *wubumm_vocoder_load_st(const char *model_dir, int max_samples);
 
 #define HIDDEN 4096
 #define COND 2048
@@ -301,13 +304,14 @@ static int vocode(wubumm_vocoder_t *voc, const float *latent, float *audio,
 }
 
 int main(int argc, char **argv) {
-    const char *llm_dir = "E:/WuBuMM/build/llm_weights";
-    const char *flow_dir = "E:/WuBuMM/build/transformer_weights";
-    const char *voc_dir = "E:/WuBuMM/build/vocoder_weights";
+    const char *llm_dir = "D:/1aivoice/WuBuMM/models/MiniMax-Music3/language_model";
+    const char *flow_dir = "D:/1aivoice/WuBuMM/models/MiniMax-Music3/transformer";
+    const char *voc_dir = "D:/1aivoice/WuBuMM/models/MiniMax-Music3/vocoder";
     const char *output_path = "E:/WuBuMM/build/e2e_30s_output.wav";
     const char *token_file = "E:/WuBuMM/build/tokens.bin";
     const char *text_input = NULL;
     int use_text = 0;
+    int use_safetensors = 1;  /* DEFAULT: direct from safetensors (no .bin intermediate) */
 
     /* Parse args */
     for (int i = 1; i < argc; i++) {
@@ -318,6 +322,11 @@ int main(int argc, char **argv) {
             token_file = argv[++i];
         } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
             output_path = argv[++i];
+        } else if (strcmp(argv[i], "--bin") == 0) {
+            use_safetensors = 0;
+            llm_dir = "E:/WuBuMM/build/llm_weights";
+            flow_dir = "E:/WuBuMM/build/transformer_weights";
+            voc_dir = "E:/WuBuMM/build/vocoder_weights";
         } else if (argv[i][0] != '-') {
             output_path = argv[i];
         }
@@ -365,10 +374,16 @@ int main(int argc, char **argv) {
         printf("    GPU: not available, using CPU\n");
     }
 
-    /* 3. Load LLM */
+    /* 3. Load LLM — safetensors direct mode首选 */
     printf("[3] Loading LLM (8B Qwen3, BF16)...\n");
     clock_t t0 = clock();
-    wubumm_model_t *llm = wubumm_model_load(llm_dir, n_tokens + 64);
+    wubumm_model_t *llm = NULL;
+    if (use_safetensors) {
+        printf("    Mode: SAFETENSORS DIRECT (no intermediate .bin)\n");
+        llm = wubumm_model_load_st(llm_dir, n_tokens + 64);
+    } else {
+        llm = wubumm_model_load(llm_dir, n_tokens + 64);
+    }
     clock_t t1 = clock();
     if (!llm) { printf("FAIL: LLM load\n"); return 1; }
     printf("    LLM loaded in %.1f s\n", (double)(t1-t0)/CLOCKS_PER_SEC);
@@ -376,7 +391,13 @@ int main(int argc, char **argv) {
     /* 4. Load flow matching transformer */
     printf("[4] Loading flow matching transformer...\n");
     clock_t t2 = clock();
-    wubumm_flowmodel_t *flow = wubumm_flowmodel_load(flow_dir, n_tokens);
+    wubumm_flowmodel_t *flow = NULL;
+    if (use_safetensors) {
+        printf("    Mode: SAFETENSORS DIRECT\n");
+        flow = wubumm_flowmodel_load_st(flow_dir, n_tokens);
+    } else {
+        flow = wubumm_flowmodel_load(flow_dir, n_tokens);
+    }
     clock_t t3 = clock();
     if (!flow) { printf("FAIL: flow load\n"); return 1; }
     printf("    Flow loaded in %.1f s\n", (double)(t3-t2)/CLOCKS_PER_SEC);
@@ -384,7 +405,13 @@ int main(int argc, char **argv) {
     /* 5. Load vocoder */
     printf("[5] Loading vocoder...\n");
     clock_t t4 = clock();
-    wubumm_vocoder_t *voc = wubumm_vocoder_create(voc_dir, n_tokens * 512);
+    wubumm_vocoder_t *voc = NULL;
+    if (use_safetensors) {
+        printf("    Mode: SAFETENSORS DIRECT\n");
+        voc = wubumm_vocoder_load_st(voc_dir, n_tokens * 512);
+    } else {
+        voc = wubumm_vocoder_create(voc_dir, n_tokens * 512);
+    }
     clock_t t5 = clock();
     if (!voc) { printf("FAIL: vocoder load\n"); return 1; }
     printf("    Vocoder loaded in %.1f s\n", (double)(t5-t4)/CLOCKS_PER_SEC);

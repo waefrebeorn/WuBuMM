@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Hidden { float x[]; } hidden_buf;
+layout(set = 0, binding = 1) buffer Weight { float w[]; } weight_buf;
+layout(set = 0, binding = 2) buffer Bias { float b[]; } bias_buf;
+layout(set = 0, binding = 3) buffer Output { float v[]; } output_buf;
+
+layout(push_constant) uniform Params { 
+    uint H;          // hidden dim (5376)
+    uint num_tokens; // number of video tokens (784)
+    uint out_ch;     // output channels (96)
+    uint text_len;   // text token offset (6)
+} params;
+
+shared float s_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint token_idx = gl_WorkGroupID.x;  // which video token (0..783)
+    uint out_c = gl_WorkGroupID.y;      // which output channel (0..95)
+    
+    if (token_idx >= params.num_tokens || out_c >= params.out_ch) return;
+    
+    // Only process video tokens
+    uint row = params.text_len + token_idx;
+    uint base = row * params.H;
+    
+    // Compute RMSNorm for this token
+    float sum = 0.0;
+    for (uint i = tid; i < params.H; i += 256) {
+        float val = hidden_buf.x[base + i];
+        sum += val * val;
+    }
+    s_sum[tid] = sum;
+    barrier();
+    
+    // Tree reduction
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride)
+            s_sum[tid] += s_sum[tid + stride];
+        barrier();
+    }
+    
+    float rms = sqrt(s_sum[0] / float(params.H) + 1e-5);
+    
+    // Compute velocity = normed @ weight^T + bias
+    float vel = bias_buf.b[out_c];
+    for (uint i = tid; i < params.H; i += 256) {
+        float normed = hidden_buf.x[base + i] / rms;
+        vel += normed * weight_buf.w[out_c * params.H + i];
+    }
+    
+    // Reduce across threads
+    s_sum[tid] = vel;
+    barrier();
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride)
+            s_sum[tid] += s_sum[tid + stride];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        output_buf.v[token_idx * params.out_ch + out_c] = s_sum[0];
+    }
+}

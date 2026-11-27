@@ -25,13 +25,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define TAE_MAX_CH 128   /* the H3 TAE peaks at 96; headroom for variants */
 
 typedef enum { M_CLAMP, M_RELU, M_UPSAMPLE, M_CONV, M_BLOCK } mod_kind;
 
 typedef struct {
-    float *w;      /* [co][ci][k][k] */
+    float *w;      /* [co][ci][k][k] as stored in the file */
+    float *wp;     /* packed [ci][ky][kx][co] - inner loop over co becomes contiguous */
     float *b;      /* [co] or NULL */
     int ci, co, k;
 } conv_t;
@@ -94,6 +96,32 @@ static int tensor_dims(tae_t *t, const char *key, int *out, int want) {
     return 0;
 }
 
+/* Pack [co][ci][ky][kx] -> [ci][ky][kx][co].
+ *
+ * The conv's inner loop runs over output channels for a fixed input tap. With the file's
+ * layout that read has stride ci*k*k, which cannot vectorise and misses cache on every tap.
+ * Packed, the 96 weights of one tap are one contiguous row that stays in L1 and the compiler
+ * vectorises the accumulate.
+ *
+ * The accumulation ORDER per output channel is unchanged - still (ci, ky, kx) in sequence -
+ * so this is bit-identical to the direct implementation, not merely close. */
+static int pack_weights(tae_t *t, conv_t *c) {
+    const size_t taps = (size_t)c->ci * (size_t)c->k * (size_t)c->k;
+    c->wp = own(t, taps * (size_t)c->co * sizeof(float));
+    if (!c->wp) return -1;
+    for (int i = 0; i < c->ci; i++)
+        for (int ky = 0; ky < c->k; ky++)
+            for (int kx = 0; kx < c->k; kx++) {
+                const size_t tap = ((size_t)i * (size_t)c->k + (size_t)ky) * (size_t)c->k + (size_t)kx;
+                float *dst = c->wp + tap * (size_t)c->co;
+                for (int o = 0; o < c->co; o++)
+                    dst[o] = c->w[((size_t)o * (size_t)c->ci * (size_t)c->k +
+                                   (size_t)i * (size_t)c->k + (size_t)ky) * (size_t)c->k +
+                                  (size_t)kx];
+            }
+    return 0;
+}
+
 /* sub >= 0 loads "<idx>.conv.<sub>.{weight,bias}"; sub < 0 loads "<idx>.{weight,bias}". */
 static int load_conv(tae_t *t, int idx, int sub, conv_t *c) {
     char key[64], bkey[64];
@@ -119,17 +147,22 @@ static int load_conv(tae_t *t, int idx, int sub, conv_t *c) {
     } else {
         c->b = NULL;   /* the plain convs at 7/12/17/21 genuinely have no bias */
     }
-    return 0;
+    return pack_weights(t, c);
 }
 
 /* ---------- primitives ---------- */
+
+static double now_sec(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 /* NCHW conv with zero padding. Loop order is pixel -> (ci,ky,kx) -> channels so each input
  * tap is loaded once and reused across every output channel. */
 static void conv_apply(const conv_t *c, const float *in, float *out, int h, int w) {
     const int ci = c->ci, co = c->co, k = c->k, r = k / 2;
     const size_t plane = (size_t)h * (size_t)w;
-    const size_t cstride = (size_t)ci * (size_t)k * (size_t)k;
 
     if (co > TAE_MAX_CH) { fprintf(stderr, "TAE: co %d exceeds TAE_MAX_CH\n", co); return; }
 
@@ -143,14 +176,14 @@ static void conv_apply(const conv_t *c, const float *in, float *out, int h, int 
                 for (int ky = 0; ky < k; ky++) {
                     const int sy = y + ky - r;
                     if (sy < 0 || sy >= h) continue;
+                    const float *srow = src + (size_t)sy * (size_t)w;
                     for (int kx = 0; kx < k; kx++) {
                         const int sx = x + kx - r;
                         if (sx < 0 || sx >= w) continue;
-                        const float v = src[(size_t)sy * (size_t)w + (size_t)sx];
-                        const size_t base = (((size_t)i * (size_t)k + (size_t)ky) *
-                                             (size_t)k + (size_t)kx);
-                        for (int o = 0; o < co; o++)
-                            acc[o] += c->w[base + (size_t)o * cstride] * v;
+                        const float v = srow[sx];
+                        const size_t tap = ((size_t)i * (size_t)k + (size_t)ky) * (size_t)k + (size_t)kx;
+                        const float *wrow = c->wp + tap * (size_t)co;   /* contiguous over o */
+                        for (int o = 0; o < co; o++) acc[o] += wrow[o] * v;
                     }
                 }
             }
@@ -323,6 +356,9 @@ fail:
 int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
     if (!t || !latents || !out || h <= 0 || w <= 0) return -1;
 
+    /* Hoisted once: a getenv() inside the module loop would cost more than the profile. */
+    const int prof = getenv("TAE_PROFILE") != NULL;
+
     const size_t cap = max_elems(t, h, w);
     float *buf_a = malloc(cap * sizeof(float));
     float *buf_b = malloc(cap * sizeof(float));
@@ -336,6 +372,7 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
     for (int i = 0; i < t->n_mods; i++) {
         const module_t *m = &t->mods[i];
         const size_t plane = (size_t)cur_h * (size_t)cur_w;
+        const double t_start = prof ? now_sec() : 0.0;
 
         switch (m->kind) {
         case M_CLAMP:
@@ -382,6 +419,11 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
             cur_ch = co;
             break;
         }
+        }
+        if (prof) {
+            fprintf(stderr, "TAE-PROF %2d kind=%d %4dx%-4d ch=%-3d %8.2f ms\n",
+                    m->idx, (int)m->kind, cur_w, cur_h, cur_ch,
+                    (now_sec() - t_start) * 1000.0);
         }
     }
 
@@ -438,14 +480,20 @@ int tae_upsample_ratio(const tae_t *t) { return t ? t->ratio : 0; }
 int tae_selftest_conv(void) {
     enum { CI = 5, CO = 7, K = 3, H = 6, W = 5 };
     conv_t c; c.ci = CI; c.co = CO; c.k = K;
-    float w[CI * CO * K * K], b[CO];
+    float w[CI * CO * K * K], wp[CI * CO * K * K], b[CO];
     unsigned s = 12345u;
     for (int i = 0; i < CI * CO * K * K; i++) {
         s = s * 1664525u + 1013904223u;
         w[i] = ((float)(s >> 8) / 16777216.0f - 0.5f);
     }
     for (int o = 0; o < CO; o++) { s = s * 1664525u + 1013904223u; b[o] = (float)(s >> 8) / 16777216.0f; }
-    c.w = w; c.b = b;
+    /* same packing the loader does: [co][ci][ky][kx] -> [ci][ky][kx][co] */
+    for (int i = 0; i < CI; i++)
+        for (int ky = 0; ky < K; ky++)
+            for (int kx = 0; kx < K; kx++)
+                for (int o = 0; o < CO; o++)
+                    wp[((i * K + ky) * K + kx) * CO + o] = w[((o * CI + i) * K + ky) * K + kx];
+    c.w = w; c.wp = wp; c.b = b;
 
     float in[CI * H * W], out_fast[CO * H * W], out_ref[CO * H * W];
     for (int i = 0; i < CI * H * W; i++) {

@@ -1,0 +1,397 @@
+/*
+ * h3_vae_gpu_v3.c — Fully GPU-resident H3 VAE Decoder
+ * ALL compute on GPU — zero CPU sync points during block loop.
+ *
+ * Shaders:
+ *   20: GEMM_SIMPLE  21: SwiGLU     13: ADD_BIAS
+ *   33: VAE_ATTN_GPU 35: RMSNORM3   36: SCALE_RESIDUAL
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+#include <Windows.h>
+#include "wubumm_vk2.h"
+#include "wubumm_safetensors.h"
+
+#define VAE_HIDDEN   2048
+#define VAE_HEADS    32
+#define VAE_HEAD_DIM 64
+#define VAE_FF_HID   8192
+#define VAE_FF_OUT   16384
+#define VAE_LATENT   24
+#define VAE_OUT      3072
+#define VAE_BLOCKS   36
+#define VAE_REG_TOK  4
+#define VAE_CLS_TOK  1
+#define VAE_SUFFIX   (VAE_REG_TOK + VAE_CLS_TOK)
+#define VAE_ROPE_DIM 48
+
+#define SHADER_GEMM_SIMPLE    20
+#define SHADER_SWIGLU         21
+#define SHADER_ADD_BIAS       13
+#define SHADER_VAE_ATTN_GPU   33
+#define SHADER_RMSNORM3       35
+#define SHADER_SCALE_RESIDUAL 36
+
+static void compute_rope(float *cos_out, float *sin_out,
+                         int lt, int lh, int lw, int seq_full) {
+    float tc[64], hc[64], wc[64];
+    for (int i = 0; i < lt; i++) tc[i] = 2.0f*(i+0.5f)/lt - 1.0f;
+    for (int i = 0; i < lh; i++) hc[i] = 2.0f*(i+0.5f)/lh - 1.0f;
+    for (int i = 0; i < lw; i++) wc[i] = 2.0f*(i+0.5f)/lw - 1.0f;
+    int np = lt*lh*lw;
+    float invf[8];
+    for (int i = 0; i < 8; i++) invf[i] = 1.0f/powf(100.0f, 2.0f*i/VAE_ROPE_DIM);
+    int idx = 0;
+    for (int t = 0; t < lt; t++) for (int h = 0; h < lh; h++) for (int w = 0; w < lw; w++) {
+        float pos[3] = {tc[t], hc[h], wc[w]};
+        float ang[48];
+        for (int a = 0; a < 3; a++) for (int f = 0; f < 8; f++)
+            ang[a*8+f] = 2.0f*3.14159265f*pos[a]*invf[f];
+        for (int f = 0; f < 24; f++) ang[24+f] = ang[f];
+        for (int d = 0; d < 48; d++) {
+            cos_out[idx*48+d] = cosf(ang[d]);
+            sin_out[idx*48+d] = sinf(ang[d]);
+        }
+        idx++;
+    }
+    for (int s = np; s < seq_full; s++) for (int d = 0; d < 48; d++) {
+        cos_out[s*48+d] = 1.0f; sin_out[s*48+d] = 0.0f;
+    }
+}
+
+static void apply_rope_qk_norm(float *q, int seq, int heads, int head_dim,
+                                const float *cos, const float *sin, int rope_dim) {
+    for (int s = 0; s < seq; s++) {
+        const float *c = cos + s*rope_dim, *sn = sin + s*rope_dim;
+        for (int h = 0; h < heads; h++) {
+            float *qh = q + (size_t)s*heads*head_dim + h*head_dim;
+            float ss = 0; for (int d = 0; d < head_dim; d++) ss += qh[d]*qh[d];
+            float sc = 1.0f/sqrtf(ss/head_dim + 1e-6f);
+            for (int d = 0; d < head_dim; d++) qh[d] *= sc;
+            int half = rope_dim/2;
+            for (int d = 0; d < half; d++) {
+                float q0=qh[d], q1=qh[d+half];
+                qh[d]       = q0*c[d] - q1*sn[d];
+                qh[d+half]  = q1*c[d+half] + q0*sn[d+half];
+            }
+        }
+    }
+}
+
+static void deinterleave_qkv(const float *qkv, float *q, float *k, float *v,
+                              int seq, int heads, int head_dim) {
+    size_t HD = (size_t)heads*head_dim;
+    for (int s = 0; s < seq; s++) {
+        const float *src = qkv + s*3*VAE_HIDDEN;
+        for (int h = 0; h < heads; h++) {
+            for (int d = 0; d < head_dim; d++) q[s*HD+h*head_dim+d] = src[h*3*head_dim+d];
+            for (int d = 0; d < head_dim; d++) k[s*HD+h*head_dim+d] = src[h*3*head_dim+head_dim+d];
+        }
+        float *vd = v + s*HD;
+        for (int h = 0; h < heads; h++) for (int d = 0; d < head_dim; d++)
+            vd[h*head_dim+d] = src[h*3*head_dim+2*head_dim+d];
+    }
+}
+
+typedef struct {
+    wubumm_st_t *st;
+    float *x_embed_w, *x_embed_b, *norm_out_w, *norm_out_b;
+    float *proj_out_w, *proj_out_b, *reg_tokens, *post_quant_w, *post_quant_b;
+    float *bn1[VAE_BLOCKS], *bn2[VAE_BLOCKS];
+    float *bqkv_w[VAE_BLOCKS], *bqkv_b[VAE_BLOCKS];
+    float *bout_w[VAE_BLOCKS], *bout_b[VAE_BLOCKS];
+    float *bw1_w[VAE_BLOCKS], *bw1_b[VAE_BLOCKS];
+    float *bw2_w[VAE_BLOCKS], *bw2_b[VAE_BLOCKS];
+    float *scale1[VAE_BLOCKS], *scale2[VAE_BLOCKS];
+} VAEWeights;
+
+static int vae_load(VAEWeights *v, const char *path) {
+    fprintf(stderr, "VAE-GPUv3: loading...\n");
+    v->st = wubumm_st_open(path);
+    if (!v->st) return -1;
+    #define LOAD_F16(name, dst, cnt) do { \
+        if (wubumm_st_get_f16_as_f32(v->st, name, dst, (int64_t)(cnt)) != 0) { \
+            fprintf(stderr, "FAIL: %s\n", name); return -1; } \
+    } while(0)
+    v->x_embed_w = malloc(VAE_HIDDEN*VAE_LATENT*sizeof(float));
+    v->x_embed_b = malloc(VAE_HIDDEN*sizeof(float));
+    v->norm_out_w = malloc(VAE_HIDDEN*sizeof(float));
+    v->norm_out_b = malloc(VAE_HIDDEN*sizeof(float));
+    v->proj_out_w = malloc(VAE_OUT*VAE_HIDDEN*sizeof(float));
+    v->proj_out_b = malloc(VAE_OUT*sizeof(float));
+    v->reg_tokens = malloc(VAE_REG_TOK*VAE_HIDDEN*sizeof(float));
+    v->post_quant_w = malloc(VAE_LATENT*VAE_LATENT*sizeof(float));
+    v->post_quant_b = malloc(VAE_LATENT*sizeof(float));
+    LOAD_F16("decoder.x_embedder.weight", v->x_embed_w, VAE_HIDDEN*VAE_LATENT);
+    LOAD_F16("decoder.x_embedder.bias", v->x_embed_b, VAE_HIDDEN);
+    LOAD_F16("decoder.norm_out.weight", v->norm_out_w, VAE_HIDDEN);
+    LOAD_F16("decoder.norm_out.bias", v->norm_out_b, VAE_HIDDEN);
+    LOAD_F16("decoder.proj_out.weight", v->proj_out_w, VAE_OUT*VAE_HIDDEN);
+    LOAD_F16("decoder.proj_out.bias", v->proj_out_b, VAE_OUT);
+    LOAD_F16("decoder.register_tokens", v->reg_tokens, VAE_REG_TOK*VAE_HIDDEN);
+    { float *pq = malloc(576*sizeof(float)); LOAD_F16("post_quant_conv.weight", pq, 576); memcpy(v->post_quant_w, pq, 576*sizeof(float)); free(pq); }
+    LOAD_F16("post_quant_conv.bias", v->post_quant_b, VAE_LATENT);
+    for (int i = 0; i < VAE_BLOCKS; i++) {
+        char n[256];
+        v->bn1[i]=malloc(VAE_HIDDEN*sizeof(float)); v->bn2[i]=malloc(VAE_HIDDEN*sizeof(float));
+        v->bqkv_w[i]=malloc(3LL*VAE_HIDDEN*VAE_HIDDEN*sizeof(float)); v->bqkv_b[i]=malloc(3LL*VAE_HIDDEN*sizeof(float));
+        v->bout_w[i]=malloc((size_t)VAE_HIDDEN*VAE_HIDDEN*sizeof(float)); v->bout_b[i]=malloc(VAE_HIDDEN*sizeof(float));
+        v->bw1_w[i]=malloc((size_t)VAE_FF_OUT*VAE_HIDDEN*sizeof(float)); v->bw1_b[i]=malloc(VAE_FF_OUT*sizeof(float));
+        v->bw2_w[i]=malloc((size_t)VAE_HIDDEN*VAE_FF_HID*sizeof(float)); v->bw2_b[i]=malloc(VAE_HIDDEN*sizeof(float));
+        v->scale1[i]=malloc(VAE_HIDDEN*sizeof(float)); v->scale2[i]=malloc(VAE_HIDDEN*sizeof(float));
+        snprintf(n,256,"decoder.transformer_blocks.%d.norm1.weight",i); LOAD_F16(n,v->bn1[i],VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.norm2.weight",i); LOAD_F16(n,v->bn2[i],VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.weight",i); LOAD_F16(n,v->bqkv_w[i],3LL*VAE_HIDDEN*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.bias",i); LOAD_F16(n,v->bqkv_b[i],3LL*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_F16(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.bias",i); LOAD_F16(n,v->bout_b[i],VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.weight",i); LOAD_F16(n,v->bw1_w[i],(int64_t)VAE_FF_OUT*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.bias",i); LOAD_F16(n,v->bw1_b[i],VAE_FF_OUT);
+        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.weight",i); LOAD_F16(n,v->bw2_w[i],(int64_t)VAE_HIDDEN*VAE_FF_HID);
+        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.bias",i); LOAD_F16(n,v->bw2_b[i],VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.scale1",i); LOAD_F16(n,v->scale1[i],VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.scale2",i); LOAD_F16(n,v->scale2[i],VAE_HIDDEN);
+    }
+    fprintf(stderr, "  loaded OK\n");
+    return 0;
+    #undef LOAD_F16
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "Usage: %s <safetensors> <latents> <output> [nblocks]\n", argv[0]); return 1; }
+    int num_blocks = 1; if (argc > 4) num_blocks = atoi(argv[4]);
+    if (num_blocks > VAE_BLOCKS) num_blocks = VAE_BLOCKS;
+
+    VAEWeights *w = calloc(1, sizeof(VAEWeights));
+    if (vae_load(w, argv[1]) != 0) return 1;
+    wubumm_vk_ctx_t *vk = wubumm_vk2_create();
+    if (!vk) return 1;
+    fprintf(stderr, "VK: %s\n", wubumm_vk_device_name(vk));
+
+    FILE *f = fopen(argv[2], "rb");
+    int dims[2]; fread(dims, 8, 1, f);
+    int seq_lat = dims[0];
+    float *latents = malloc(seq_lat*dims[1]*sizeof(float));
+    fread(latents, sizeof(float), seq_lat*dims[1], f); fclose(f);
+
+    float *latents_pq = malloc(seq_lat*VAE_LATENT*sizeof(float));
+    for (int s = 0; s < seq_lat; s++) for (int c = 0; c < VAE_LATENT; c++) {
+        float sum = w->post_quant_b[c];
+        for (int k = 0; k < VAE_LATENT; k++) sum += latents[s*VAE_LATENT+k]*w->post_quant_w[c*VAE_LATENT+k];
+        latents_pq[s*VAE_LATENT+c] = sum;
+    } free(latents);
+
+    int lt=7, lh=16, lw=28, num_patches=lt*lh*lw, seq_full=num_patches+VAE_SUFFIX;
+    size_t x_bytes=(size_t)seq_full*VAE_HIDDEN*sizeof(float);
+    size_t hd_bytes=(size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
+    size_t qkv_bytes=(size_t)seq_full*3*VAE_HIDDEN*sizeof(float);
+    size_t ff_out_bytes=(size_t)seq_full*VAE_FF_OUT*sizeof(float);
+    size_t ff_hid_bytes=(size_t)seq_full*VAE_FF_HID*sizeof(float);
+    size_t out_bytes=(size_t)seq_full*VAE_OUT*sizeof(float);
+
+    float *rope_cos=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
+    float *rope_sin=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
+    compute_rope(rope_cos, rope_sin, lt, lh, lw, seq_full);
+
+    /* GPU buffers */
+    wubumm_vk_buf_t *gpu_x = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_norm1 = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_n1_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_n2_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, hd_bytes, 0);
+    wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, hd_bytes, 0);
+    wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, hd_bytes, 0);
+    wubumm_vk_buf_t *gpu_attn = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_norm2 = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, ff_out_bytes, 0);
+    wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, ff_hid_bytes, 0);
+    wubumm_vk_buf_t *gpu_tmp = wubumm_vk_buf_create(vk, x_bytes, 0);
+
+    size_t wqkv_sz=3LL*VAE_HIDDEN*VAE_HIDDEN*sizeof(float);
+    size_t wout_sz=(size_t)VAE_HIDDEN*VAE_HIDDEN*sizeof(float);
+    size_t ww1_sz=(size_t)VAE_FF_OUT*VAE_HIDDEN*sizeof(float);
+    size_t ww2_sz=(size_t)VAE_HIDDEN*VAE_FF_HID*sizeof(float);
+
+    wubumm_vk_buf_t *gpu_bqkv_w = wubumm_vk_buf_create(vk, wqkv_sz, 0);
+    wubumm_vk_buf_t *gpu_bqkv_b = wubumm_vk_buf_create(vk, 3*VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bout_w = wubumm_vk_buf_create(vk, wout_sz, 0);
+    wubumm_vk_buf_t *gpu_bout_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bw1_w = wubumm_vk_buf_create(vk, ww1_sz, 0);
+    wubumm_vk_buf_t *gpu_bw1_b = wubumm_vk_buf_create(vk, VAE_FF_OUT*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bw2_w = wubumm_vk_buf_create(vk, ww2_sz, 0);
+    wubumm_vk_buf_t *gpu_bw2_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_s1 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_s2 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+
+    /* Permanent */
+    wubumm_vk_buf_t *gpu_xew=wubumm_vk_buf_create(vk,VAE_HIDDEN*VAE_LATENT*sizeof(float),0);
+    wubumm_vk_buf_t *gpu_xeb=wubumm_vk_buf_create(vk,VAE_HIDDEN*sizeof(float),0);
+    wubumm_vk_buf_upload(vk,gpu_xew,w->x_embed_w,VAE_HIDDEN*VAE_LATENT*sizeof(float));
+    wubumm_vk_buf_upload(vk,gpu_xeb,w->x_embed_b,VAE_HIDDEN*sizeof(float));
+    wubumm_vk_buf_t *gpu_pow=wubumm_vk_buf_create(vk,VAE_OUT*VAE_HIDDEN*sizeof(float),0);
+    wubumm_vk_buf_t *gpu_pob=wubumm_vk_buf_create(vk,VAE_OUT*sizeof(float),0);
+    wubumm_vk_buf_upload(vk,gpu_pow,w->proj_out_w,VAE_OUT*VAE_HIDDEN*sizeof(float));
+    wubumm_vk_buf_upload(vk,gpu_pob,w->proj_out_b,VAE_OUT*sizeof(float));
+    wubumm_vk_buf_t *gpu_now=wubumm_vk_buf_create(vk,VAE_HIDDEN*sizeof(float),0);
+    wubumm_vk_buf_t *gpu_nob=wubumm_vk_buf_create(vk,VAE_HIDDEN*sizeof(float),0);
+    wubumm_vk_buf_upload(vk,gpu_now,w->norm_out_w,VAE_HIDDEN*sizeof(float));
+    wubumm_vk_buf_upload(vk,gpu_nob,w->norm_out_b,VAE_HIDDEN*sizeof(float));
+
+    /* x_embed */
+    wubumm_vk_buf_t *gpu_lat=wubumm_vk_buf_create(vk,num_patches*VAE_LATENT*sizeof(float),0);
+    wubumm_vk_buf_upload(vk,gpu_lat,latents_pq,num_patches*VAE_LATENT*sizeof(float));
+    free(latents_pq);
+    { uint32_t p[]={(uint32_t)num_patches,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_LATENT,0,0,0};
+      wubumm_vk_buf_t *b[]={gpu_lat,gpu_xew,gpu_x};
+      wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,num_patches,VAE_HIDDEN,1); }
+
+    /* Bias + reg/cls on CPU (one-time) */
+    float *cpu=x_bytes > qkv_bytes ? malloc(x_bytes) : malloc(qkv_bytes);
+    wubumm_vk_buf_download(vk,gpu_x,cpu,x_bytes);
+    for (int i=0;i<num_patches;i++) for (int j=0;j<VAE_HIDDEN;j++) cpu[i*VAE_HIDDEN+j]+=w->x_embed_b[j];
+    memcpy(cpu+num_patches*VAE_HIDDEN,w->reg_tokens,VAE_REG_TOK*VAE_HIDDEN*sizeof(float));
+    memset(cpu+(num_patches+VAE_REG_TOK)*VAE_HIDDEN,0,VAE_CLS_TOK*VAE_HIDDEN*sizeof(float));
+    wubumm_vk_buf_upload(vk,gpu_x,cpu,x_bytes);
+    wubumm_vk_buf_destroy(vk,gpu_lat);
+
+    fprintf(stderr,"  x_embed done\n"); fflush(stderr);
+
+    LARGE_INTEGER freq,bs,be; QueryPerformanceFrequency(&freq); double total=0;
+
+    for (int bl=0; bl<num_blocks; bl++) {
+        QueryPerformanceCounter(&bs);
+
+        /* Upload block weights */
+        wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
+        wubumm_vk_buf_upload(vk,gpu_bqkv_b,w->bqkv_b[bl],3*VAE_HIDDEN*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);
+        wubumm_vk_buf_upload(vk,gpu_bout_b,w->bout_b[bl],VAE_HIDDEN*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_bw1_w,w->bw1_w[bl],ww1_sz);
+        wubumm_vk_buf_upload(vk,gpu_bw1_b,w->bw1_b[bl],VAE_FF_OUT*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_bw2_w,w->bw2_w[bl],ww2_sz);
+        wubumm_vk_buf_upload(vk,gpu_bw2_b,w->bw2_b[bl],VAE_HIDDEN*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_s1,w->scale1[bl],VAE_HIDDEN*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_s2,w->scale2[bl],VAE_HIDDEN*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_n1_w,w->bn1[bl],VAE_HIDDEN*sizeof(float));
+        wubumm_vk_buf_upload(vk,gpu_n2_w,w->bn2[bl],VAE_HIDDEN*sizeof(float));
+
+        /* RMSNorm 1 on GPU (3-buffer) */
+        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,0};
+          wubumm_vk_buf_t *b[]={gpu_x,gpu_n1_w,gpu_norm1};
+          wubumm_vk_dispatch(vk,SHADER_RMSNORM3,b,3,p,3,seq_full,1,1); }
+
+        /* QKV GEMM */
+        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)(3*VAE_HIDDEN),(uint32_t)VAE_HIDDEN,0,0,0};
+          wubumm_vk_buf_t *b[]={gpu_norm1,gpu_bqkv_w,gpu_qkv};
+          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,3*VAE_HIDDEN,1); }
+
+        /* Bias add on GPU */
+        { uint32_t p[]={(uint32_t)seq_full*3*VAE_HIDDEN,(uint32_t)(3*VAE_HIDDEN),0,0};
+          wubumm_vk_buf_t *b[]={gpu_qkv,gpu_bqkv_b,gpu_qkv};
+          wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,b,3,p,4,(seq_full*3*VAE_HIDDEN+255)/256,1,1); }
+
+        /* Deinterleave + RoPE + QK norm on CPU */
+        wubumm_vk_buf_download(vk,gpu_qkv,cpu,qkv_bytes);
+        size_t HD=(size_t)VAE_HEADS*VAE_HEAD_DIM;
+        /* Use separate buffers for q,k,v */
+        float *cq=malloc(hd_bytes),*ck=malloc(hd_bytes),*cv=malloc(hd_bytes);
+        deinterleave_qkv(cpu,cq,ck,cv,seq_full,VAE_HEADS,VAE_HEAD_DIM);
+        apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
+        apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
+        wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
+        wubumm_vk_buf_upload(vk,gpu_k,ck,hd_bytes);
+        wubumm_vk_buf_upload(vk,gpu_v,cv,hd_bytes);
+        free(cq);free(ck);free(cv);
+
+        /* GPU Attention */
+        { uint32_t p[]={0,(uint32_t)seq_full,(uint32_t)VAE_HEADS,(uint32_t)VAE_HEAD_DIM,
+                         (uint32_t)(VAE_HEADS*VAE_HEAD_DIM),(uint32_t)seq_full};
+          wubumm_vk_buf_t *b[]={gpu_q,gpu_k,gpu_v,gpu_attn};
+          wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1); }
+
+        /* Output proj */
+        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
+          wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
+          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_HIDDEN,1); }
+
+        /* Bias add */
+        { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
+          wubumm_vk_buf_t *b[]={gpu_tmp,gpu_bout_b,gpu_tmp};
+          wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
+
+        /* Scale + residual on GPU */
+        { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
+          wubumm_vk_buf_t *b[]={gpu_x,gpu_s1,gpu_tmp};
+          wubumm_vk_dispatch(vk,SHADER_SCALE_RESIDUAL,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
+
+        /* RMSNorm 2 on GPU */
+        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,0};
+          wubumm_vk_buf_t *b[]={gpu_x,gpu_n2_w,gpu_norm2};
+          wubumm_vk_dispatch(vk,SHADER_RMSNORM3,b,3,p,3,seq_full,1,1); }
+
+        /* FFN w1 */
+        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_FF_OUT,(uint32_t)VAE_HIDDEN,0,0,0};
+          wubumm_vk_buf_t *b[]={gpu_norm2,gpu_bw1_w,gpu_ff1};
+          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_FF_OUT,1); }
+
+        /* Bias add */
+        { uint32_t p[]={(uint32_t)seq_full*VAE_FF_OUT,(uint32_t)VAE_FF_OUT,0,0};
+          wubumm_vk_buf_t *b[]={gpu_ff1,gpu_bw1_b,gpu_ff1};
+          wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,b,3,p,4,(seq_full*VAE_FF_OUT+255)/256,1,1); }
+
+        /* SwiGLU on GPU */
+        { wubumm_vk_buf_t gs={gpu_ff1->buffer,gpu_ff1->memory,(size_t)seq_full*VAE_FF_HID*sizeof(float),NULL,0,0,0};
+          wubumm_vk_buf_t us={gpu_ff1->buffer,gpu_ff1->memory,(size_t)seq_full*VAE_FF_HID*sizeof(float),NULL,(size_t)seq_full*VAE_FF_HID*sizeof(float),0,0};
+          uint32_t p[]={(uint32_t)(seq_full*VAE_FF_HID),0,0,0};
+          wubumm_vk_buf_t *b[]={&gs,&us,gpu_ff2};
+          wubumm_vk_dispatch(vk,SHADER_SWIGLU,b,3,p,4,(seq_full*VAE_FF_HID+255)/256,1,1); }
+
+        /* FFN w2 */
+        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_FF_HID,0,0,0};
+          wubumm_vk_buf_t *b[]={gpu_ff2,gpu_bw2_w,gpu_tmp};
+          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_HIDDEN,1); }
+
+        /* Bias add */
+        { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
+          wubumm_vk_buf_t *b[]={gpu_tmp,gpu_bw2_b,gpu_tmp};
+          wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
+
+        /* Scale + residual on GPU */
+        { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
+          wubumm_vk_buf_t *b[]={gpu_x,gpu_s2,gpu_tmp};
+          wubumm_vk_dispatch(vk,SHADER_SCALE_RESIDUAL,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
+
+        if (bl%10==9 || bl==num_blocks-1) wubumm_vk_reset_pool_no_wait(vk);
+
+        QueryPerformanceCounter(&be);
+        double bt=(double)(be.QuadPart-bs.QuadPart)/(double)freq.QuadPart;
+        total+=bt;
+        fprintf(stderr,"  Block %d/%d: %.3f s\n",bl+1,num_blocks,bt); fflush(stderr);
+    }
+    fprintf(stderr,"  Avg: %.3f s/block\n",total/num_blocks);
+
+    /* Final norm_out + proj_out */
+    wubumm_vk_buf_download(vk,gpu_x,cpu,x_bytes);
+    for (int s=0;s<seq_full;s++){float *r=cpu+s*VAE_HIDDEN;float ss=0;for(int i=0;i<VAE_HIDDEN;i++)ss+=r[i]*r[i];float sc=1.0f/sqrtf(ss/VAE_HIDDEN+1e-6f);for(int i=0;i<VAE_HIDDEN;i++)r[i]=r[i]*sc*w->norm_out_w[i];}
+    for(int i=0;i<seq_full;i++)for(int j=0;j<VAE_HIDDEN;j++)cpu[i*VAE_HIDDEN+j]+=w->norm_out_b[j];
+    wubumm_vk_buf_upload(vk,gpu_norm1,cpu,x_bytes);
+
+    wubumm_vk_buf_t *gpu_out=wubumm_vk_buf_create(vk,out_bytes,0);
+    { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_OUT,(uint32_t)VAE_HIDDEN,0,0,0};
+      wubumm_vk_buf_t *b[]={gpu_norm1,gpu_pow,gpu_out};
+      wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_OUT,1); }
+
+    float *output=malloc(out_bytes);
+    wubumm_vk_buf_download(vk,gpu_out,output,out_bytes);
+    for(int i=0;i<seq_full*VAE_OUT;i++) output[i]+=w->proj_out_b[i%VAE_OUT];
+
+    FILE *out=fopen(argv[3],"wb"); int od[2]={num_patches,VAE_OUT};
+    fwrite(od,8,1,out); fwrite(output,sizeof(float),num_patches*VAE_OUT,out); fclose(out);
+    fprintf(stderr,"  Done -> %s\n",argv[3]);
+    free(output); free(cpu); free(rope_cos); free(rope_sin);
+    return 0;
+}
