@@ -683,6 +683,8 @@ static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_
  * block 0's - a silent wrong-weights run, not a crash. */
 uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
 int g_f16_weights_ready = 0;
+/* End-of-compute timestamp of the previous block, for the inter-block gap probe. */
+double g_t_prev_done = 0.0;
 
 /* Weight preparation for one block: INT8+GPU-dequant branch, or the F16/F32 branch plus
  * the widening passes. Extracted verbatim from the block loop so the same code path can
@@ -1972,6 +1974,12 @@ int main(int argc, char **argv) {
             if (bl < start_bl) continue;
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
             double t_load0 = h3_now_s();
+            /* Inter-block gap: the loop measures 353 ms/block but load+upload and compute only
+             * account for 272 of it. Whatever runs between the previous block's compute finishing
+             * and this block's load starting is invisible to both timers, so time it explicitly. */
+            if (getenv("H3_TIMING") && g_t_prev_done > 0.0)
+                fprintf(stderr, "    GAP block %d prev_done_to_load=%.2fms\n",
+                        bl + 1, (t_load0 - g_t_prev_done) * 1000.0);
 
             /* Load block weights (one block ahead, overlapped with compute) */
             BlockWeights bw;
@@ -2714,6 +2722,7 @@ int main(int argc, char **argv) {
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_compute_done = h3_now_s();
+            g_t_prev_done = t_compute_done;
             if (getenv("H3_TIMING")) {
                 fprintf(stderr, "    TIMING block %d load+upload=%.2fms compute=%.2fms dispatches=%d\n",
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
@@ -3056,8 +3065,27 @@ int main(int argc, char **argv) {
     free(adaln_table); free(text_emb_backup);
     free(dit_rope_cos_sin);
     /* NOTE: rope_inv_freq is stack-allocated, do NOT free it */
-    wubumm_st_close(st);
+    /* Teardown measured 7.03 s of a 44.37 s run (16%) - more than the whole text conditioning
+     * used to cost, and it is pure shutdown. Stamp the three parts so the cost is attributed
+     * instead of guessed: the 40 GB munmap, the GPU drain, or the buffer/device destruction. */
+    /* Munmapping the 40 GB checkpoint costs 6.77 s (measured, 44.65 s run). Skipping it with
+     * H3_FAST_EXIT=1 drops the REPORTED total to 37.78 s, but paired wall-clock timing shows the
+     * real run is unchanged: 44796 ms with the unmap, 44846 ms without, because the kernel does
+     * the same page-table teardown at process exit.
+     *
+     * So this is a MEASUREMENT aid only - it keeps one-shot phase timings from being dominated by
+     * shutdown - and NOT a speedup. Do not quote 37.8 s as a run time. The only way to stop paying
+     * it per run is to keep the process (and the mapping) alive, which is what an inference server
+     * does: setup and this teardown are then paid once, and the per-request cost is the loop. */
+    const char *fe = getenv("H3_FAST_EXIT");
+    const int fast_exit = (fe && fe[0] && !(fe[0] == '0' && fe[1] == '\0')) ? 1 : 0;
+    if (!fast_exit)
+        wubumm_st_close(st);
+    else
+        fprintf(stderr, "H3_FAST_EXIT: leaving the 40 GB mapping to process exit\n");
+    h3_phase("  st closed (40 GB munmap)");
     wubumm_vk_wait(vk);
+    h3_phase("  vk drained");
     wubumm_vk2_destroy(vk);
     h3_phase("teardown done");
     h3_phase_dump();
