@@ -1877,6 +1877,46 @@ int main(int argc, char **argv) {
      * before it is wired into the model path. Takes a slice of gpu_x, rotates a copy on the CPU
      * with the engine's own wubumm_convrot_group256, runs the shader on the same slice, and
      * compares. Prints only; the model output is untouched. */
+    /* H3_GEMM_BENCH=1: measure the coopmat kernel in ISOLATION across shapes, so its scaling law
+     * comes from data instead of from reading the source. Four successive models of this kernel
+     * have been wrong this session; this prints TFLOPS and effective GB/s per shape, varying M
+     * (which sets the number of workgroups) at fixed N,K and then N,K at fixed M. */
+    if (getenv("H3_GEMM_BENCH")) {
+        struct { uint32_t M, N, K; } shapes[] = {
+            { 896, 7168, 5376 },   /* qkv           */
+            { 896, 5376, 7168 },   /* out_proj      */
+            { 896, 14336, 5376 },  /* ffn up/gate   */
+            { 896, 5376, 14336 },  /* ffn down      */
+            { 64,  7168, 5376 },   /* 1 M-tile      */
+            { 256, 7168, 5376 },   /* 4 M-tiles     */
+            { 512, 7168, 5376 },   /* 8 M-tiles     */
+        };
+        for (unsigned si = 0; si < sizeof(shapes)/sizeof(shapes[0]); si++) {
+            uint32_t M = shapes[si].M, N = shapes[si].N, K = shapes[si].K;
+            wubumm_vk_buf_t *ba = wubumm_vk_buf_create(vk, (size_t)M * K * sizeof(uint16_t), 0);
+            wubumm_vk_buf_t *bw2 = wubumm_vk_buf_create(vk, (size_t)N * K * sizeof(uint16_t), 0);
+            wubumm_vk_buf_t *bc = wubumm_vk_buf_create(vk, (size_t)M * N * sizeof(float), 0);
+            if (!ba || !bw2 || !bc) { fprintf(stderr, "GEMM_BENCH: alloc failed\n"); break; }
+            /* Warm the shape first: the very first cooperative-matrix dispatch in a process pays a
+             * large one-time cost (the first shape read 61 ms against 10.4 ms in-engine, which is
+             * pipeline/cache warm-up, not the kernel). Time the second call only. */
+            int rr = 0;
+            double dt = 0.0;
+            for (int rep = 0; rep < 2; rep++) {
+                double t0 = h3_now_s();
+                rr = wubumm_vk_gemm_coopmat_v6(vk, bc, ba, bw2, M, N, K);
+                wubumm_vk_wait(vk);
+                dt = h3_now_s() - t0;
+            }
+            /* traffic: A read once per N/64 workgroup column, W once per M/64 row block */
+            double gb = ((double)(M/64)*(N/64)*2.0*(64.0*K)*2.0) / 1e9;
+            double gf = 2.0*M*N*K/1e9;
+            fprintf(stderr, "GEMM_BENCH M=%u N=%u K=%u rc=%d %.2f ms  %.2f TFLOPS  %.0f GB/s eff\n",
+                    M, N, K, rr, dt*1000.0, gf/dt/1000.0, gb/dt);
+            wubumm_vk_buf_destroy(vk, ba); wubumm_vk_buf_destroy(vk, bw2); wubumm_vk_buf_destroy(vk, bc);
+        }
+    }
+
     if (getenv("H3_ROT_SELFTEST")) {
         const int st_rows = 8, st_cols = 1024;          /* 4 column groups per row */
         size_t n_f = (size_t)st_rows * st_cols;
