@@ -59,6 +59,8 @@ void main() {
     } else if (pc.mode == 4u) {
         const float s = v + b[i];
         o[i] = (s < 0.0) ? 0.0 : s;
+    } else if (pc.mode == 5u) {
+        o[i] = v;   // explicit copy, used for a block's identity skip
     } else {
         // Unknown mode: write NaN rather than copying the input. A silent copy would make a
         // wiring mistake look like a working pass.

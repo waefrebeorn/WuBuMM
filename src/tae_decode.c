@@ -401,6 +401,9 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
 
     /* Hoisted once: a getenv() inside the module loop would cost more than the profile. */
     const int prof = getenv("TAE_PROFILE") != NULL;
+    /* Per-module checksums for cross-checking a backend step by step; see TAE-TRACE in
+     * tae_gpu.c. Costs a full pass over the activations per step, so it is off by default. */
+    const int trace = getenv("TAE_TRACE") != NULL;
 
     const size_t cap = max_elems(t, h, w);
     const size_t padcap = pad_capacity(t, h, w);
@@ -466,6 +469,16 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
             cur_ch = co;
             break;
         }
+        }
+        if (trace) {
+            const size_t tn = (size_t)cur_ch * plane;
+            double sum = 0.0, amax = 0.0;
+            for (size_t p2 = 0; p2 < tn; p2++) {
+                sum += cur[p2];
+                if (fabs((double)cur[p2]) > amax) amax = fabs((double)cur[p2]);
+            }
+            fprintf(stderr, "TAE-TRACE %2d kind=%d %dx%d ch=%d n=%zu sum=%.6f absmax=%.6f\n",
+                    i, (int)m->kind, cur_w, cur_h, cur_ch, tn, sum, amax);
         }
         if (prof) {
             fprintf(stderr, "TAE-PROF %2d kind=%d %4dx%-4d ch=%-3d %8.2f ms\n",
@@ -580,3 +593,47 @@ int tae_selftest_conv(void) {
     return 0;
 }
 #endif
+
+/* ---------- introspection for alternative backends ---------- */
+
+int tae_num_steps(const tae_t *t) { return t ? t->n_mods : 0; }
+
+int tae_in_channels(const tae_t *t) { return t ? t->ch_in : 0; }
+
+int tae_out_channels(const tae_t *t) { return t ? t->ch_out : 0; }
+
+size_t tae_scratch_elems(const tae_t *t, int h, int w) {
+    if (!t || h <= 0 || w <= 0) return 0;
+    return max_elems(t, h, w);
+}
+
+int tae_get_step(const tae_t *t, int idx, tae_step_t *out) {
+    if (!t || !out || idx < 0 || idx >= t->n_mods) return -1;
+    const module_t *m = &t->mods[idx];
+    memset(out, 0, sizeof(*out));
+
+    switch (m->kind) {
+    case M_CLAMP:    out->kind = TAE_STEP_CLAMP;    return 0;
+    case M_RELU:     out->kind = TAE_STEP_RELU;     return 0;
+    case M_UPSAMPLE: out->kind = TAE_STEP_UPSAMPLE; return 0;
+
+    case M_CONV:
+        out->kind = TAE_STEP_CONV;
+        out->ci = m->conv.ci; out->co = m->conv.co; out->k = m->conv.k;
+        out->w[0] = m->conv.wp; out->b[0] = m->conv.b;
+        return 0;
+
+    case M_BLOCK:
+        out->kind = TAE_STEP_BLOCK;
+        out->ci = m->block.ci; out->co = m->block.co; out->k = 3;
+        for (int j = 0; j < 3; j++) {
+            out->w[j] = m->block.c[j].wp;
+            out->b[j] = m->block.c[j].b;
+            out->cci[j] = m->block.c[j].ci;
+            out->cco[j] = m->block.c[j].co;
+        }
+        out->skip = m->block.skip_w;
+        return 0;
+    }
+    return -1;
+}
