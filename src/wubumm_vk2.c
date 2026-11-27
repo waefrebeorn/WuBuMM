@@ -270,6 +270,21 @@ static VkQueue upload_queue = VK_NULL_HANDLE;
 static VkCommandPool upload_pool = VK_NULL_HANDLE;
 static int upload_count = 0;
 
+/* ── pipelined upload (H3_UPLOAD_PIPE=1) ──────────────────────────────────────────
+ * A block's batch currently does every host memcpy (77 ms) and only THEN submits one
+ * copy and waits (64 ms): 141 ms serialized per block. With two staging regions we
+ * submit each region as it fills and refill the other while the first is on the bus, so
+ * only the last transfer is exposed. Staging offsets change; destination offsets and the
+ * bytes copied do not, so the latent hash must stay identical. */
+static int up_pipe = -1;              /* -1 = not probed yet, 0 = off, 1 = on */
+static VkCommandBuffer up_cmd[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+static VkFence up_fence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+static int up_slot = 0;               /* region currently being filled */
+static int up_flight[2] = {0, 0};     /* region has an outstanding submit */
+static size_t up_cap = 0;             /* bytes per region (0 disables pipelining) */
+static size_t up_base[2] = {0, 0};    /* byte offset of each region within staging */
+static int up_pending = 0;            /* copies recorded into the current region */
+
 /* Allocate (or grow) the upload staging buffer. MUST NOT be called while a
  * command buffer is recording against upload_stg_buf: growing destroys the
  * old VkBuffer and leaves recorded vkCmdCopyBuffer calls pointing at a freed
@@ -366,6 +381,16 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
 
 void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
     if (!ctx || need == 0) return;
+    if (up_pipe_on()) {
+        if (upload_stg_alloc(ctx, need * 2) != 0) {
+            fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", (need * 2) >> 20);
+            return;
+        }
+        up_cap = need;
+        up_base[0] = 0;
+        up_base[1] = need;
+        return;
+    }
     if (upload_stg_alloc(ctx, need) != 0)
         fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", need >> 20);
 }
@@ -373,6 +398,24 @@ void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
 void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
     upload_stg_used = 0;
     upload_count = 0;
+    if (up_pipe_on() && up_cap > 0) {
+        if (!up_cmd[0]) {
+            VkCommandBufferAllocateInfo pcai = {0};
+            pcai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            pcai.commandPool = ctx->cmd_pool;
+            pcai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            pcai.commandBufferCount = 2;
+            vkAllocateCommandBuffers(ctx->device, &pcai, up_cmd);
+        }
+        up_slot = 0;
+        up_pending = 0;
+        upload_cmd = up_cmd[0];
+        VkCommandBufferBeginInfo pbbi = {0};
+        pbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        pbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(up_cmd[0], &pbbi);
+        return;
+    }
     if (!upload_cmd) {
         /* persistent staging + one reusable command buffer */
         if (upload_stg_alloc(ctx, (size_t)80 << 20) != 0)
@@ -432,10 +475,83 @@ static void stg_copy_run(void *dst, const void *src, size_t bytes) {
     for (int i = 0; i < n; i++) if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
 }
 
+static int up_pipe_on(void) {
+    if (up_pipe < 0) {
+        /* Default ON. Measured on the 2-step run: submit+wait 6467 -> 3799 ms and wall
+         * 70.2 -> 67.9 s, latent byte-identical. Staging cost rises 7806 -> 8422 ms because
+         * the host copy now shares DRAM with the in-flight DMA read, and 770 MB written +
+         * 770 MB read at 13.2 GB/s = 117 ms/block is the floor for this scheme (we measure
+         * 122 ms). H3_UPLOAD_PIPE=0 restores the serialised path. */
+        const char *e = getenv("H3_UPLOAD_PIPE");
+        up_pipe = (e && atoi(e) == 0) ? 0 : 1;
+    }
+    return up_pipe;
+}
+
+static void up_wait_slot(int sl) {
+    if (up_flight[sl] && up_fence[sl]) {
+        double g0 = up_now_ms();
+        vkWaitForFences(upload_dev, 1, &up_fence[sl], VK_TRUE, 60000000000ULL);
+        up_gpu_ms += up_now_ms() - g0;
+        vkResetFences(upload_dev, 1, &up_fence[sl]);
+        up_flight[sl] = 0;
+    }
+}
+
+/* Submit the region being filled, then flip to the other and make sure it is free. */
+static void up_flush(wubumm_vk_ctx_t *ctx) {
+    (void)ctx;
+    if (!up_pending) return;
+    VkCommandBuffer cb = up_cmd[up_slot];
+    vkEndCommandBuffer(cb);
+    if (!up_fence[up_slot]) {
+        VkFenceCreateInfo fi = {0};
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        vkCreateFence(upload_dev, &fi, NULL, &up_fence[up_slot]);
+    }
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    vkQueueSubmit(upload_queue, 1, &si, up_fence[up_slot]);
+    up_flight[up_slot] = 1;
+    up_pending = 0;
+    up_slot ^= 1;
+    up_wait_slot(up_slot);          /* cannot overwrite a region still being read */
+    VkCommandBufferBeginInfo bbi = {0};
+    bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(up_cmd[up_slot], &bbi);
+    upload_cmd = up_cmd[up_slot];
+    upload_stg_used = 0;
+}
+
 void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
                               size_t dst_off, const void *data, size_t size) {
     if (!ctx || !buf || !data || !upload_cmd) return;
     if (buf->mapped) { memcpy((char*)buf->mapped + dst_off, data, size); return; }
+    if (up_pipe_on() && up_cap > 0 && upload_cmd && upload_stg_ptr) {
+        /* Region full? Ship it and continue into the other region. */
+        if (upload_stg_used + size > up_cap) up_flush(ctx);
+        size_t soff = up_base[up_slot] + upload_stg_used;
+        double pt0 = up_now_ms();
+        stg_copy_run((uint8_t*)upload_stg_ptr + soff, data, size);
+        up_cpu_ms += up_now_ms() - pt0;
+        VkBufferCopy pcopy = {0};
+        pcopy.srcOffset = soff;
+        pcopy.dstOffset = dst_off;
+        pcopy.size = size;
+        vkCmdCopyBuffer(upload_cmd, upload_stg_buf, buf->buffer, 1, &pcopy);
+        upload_stg_used += size;
+        upload_count++;
+        up_pending++;
+        /* Ship this tensor immediately so its transfer overlaps the next tensor's host
+         * copy. With two regions and one submit per tensor the copy and the bus run
+         * concurrently; flushing only on overflow put the single split at the end of the
+         * batch, where there was nothing left to overlap (measured: no gain). */
+        up_flush(ctx);
+        return;
+    }
     /* Capacity is reserved up-front (wubumm_vk_upload_reserve). Never grow
      * mid-batch: destroying upload_stg_buf while upload_cmd holds recorded
      * vkCmdCopyBuffer calls leaves them pointing at a freed handle, which
@@ -649,6 +765,17 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 }
 
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
+    if (up_pipe_on() && up_cap > 0) {
+        if (upload_count) {
+            up_flush(ctx);            /* ship the last region */
+            up_wait_slot(0);          /* then drain both */
+            up_wait_slot(1);
+        }
+        if (getenv("H3_UPLOAD_SPLIT"))
+            fprintf(stderr, "VK-UPLOAD-PIPE: cpu memcpy %.1fms, submit+wait %.1fms (cumulative)\n",
+                    up_cpu_ms, up_gpu_ms);
+        return;
+    }
     if (!upload_cmd || upload_count == 0) return;
     vkEndCommandBuffer(upload_cmd);
     /* Submit and wait */
