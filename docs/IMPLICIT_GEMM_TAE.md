@@ -44,9 +44,16 @@ Explicit im2col, `M×K` floats, at the sizes this chain actually runs:
 | 256×448 | 252 MB | 7.58 MAC/byte |
 
 7.58 MAC/byte is above the ~5 MAC/byte needed to stay compute-bound at 4 TMAC/s against
-~400 GB/s of effective bandwidth, so an explicit materialisation is defensible. At 256×448 the
-buffer is 252 MB — it fits in 8 GB but it is the one size where a fused/implicit gather would
-be preferable to materialising.
+~400 GB/s of effective bandwidth, so an explicit materialisation is defensible. At ci=96 the
+figure is better still: **11.37 MAC/byte**. At 256×448 the buffer is 252 MB — it fits in 8 GB
+but it is the one size where a fused/implicit gather would be preferable to materialising.
+
+**The algebra is already verified on the CPU** — `python tools/im2col_check.py` (numpy, float64)
+reproduces the direct conv for 96→96, 96→64, 64→64 (with and without bias) to max|diff| 3e-14,
+confirms module 1's K=216 works both raw and padded, and proves that **zero-padding K from 216 to
+224 changes nothing** (5.8e-15). Do this before writing the shader: a wrong tap order or padding
+convention yields a kernel that looks plausible and is subtly wrong, which is exactly the class of
+bug that cost a session at L82.
 
 Two implementations, in order of effort:
 
