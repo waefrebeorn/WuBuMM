@@ -44,6 +44,58 @@ def quant_per_row(w):
     return q, scale.reshape(-1)
 
 
+
+def write_safetensors(path, entries):
+    """entries: list of (name, dtype_str, shape, bytes) written in the given order.
+
+    Safetensors layout: [u64 LE header_len][JSON header][data]. Every data_offset is
+    relative to the start of the data section, and the header must be 8-byte padded with
+    spaces. Offsets must tile the data section in order, which this writer guarantees.
+    """
+    header = {}
+    off = 0
+    blobs = []
+    for name, dtype, shape, raw in entries:
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [off, off + len(raw)]}
+        blobs.append(raw)
+        off += len(raw)
+    js = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(js)) % 8
+    js += b" " * pad
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(js)))
+        f.write(js)
+        for b in blobs:
+            f.write(b)
+    return off
+
+
+def verify_file(path, expect):
+    """Re-read the written file and check it dequantises back to `expect` exactly."""
+    hdr, base = read_header(path)
+    ok = True
+    for name, (q, s, dq) in expect.items():
+        m = hdr[name]
+        with open(path, "rb") as f:
+            f.seek(base + m["data_offsets"][0])
+            q2 = np.frombuffer(f.read(m["data_offsets"][1] - m["data_offsets"][0]),
+                               dtype=np.int8).reshape(m["shape"])
+        sn = name.replace(".weight", ".weight_scale")
+        m2 = hdr[sn]
+        with open(path, "rb") as f:
+            f.seek(base + m2["data_offsets"][0])
+            s2 = np.frombuffer(f.read(m2["data_offsets"][1] - m2["data_offsets"][0]),
+                               dtype=np.float32)
+        same_q = np.array_equal(q, q2)
+        same_s = np.array_equal(s, s2)
+        rt = (q2.astype(np.float32) * s2[:, None])
+        err = float(np.abs(rt - dq).max())
+        print(f"  verify {name:44s} q={'same' if same_q else 'DIFF'} "
+              f"scale={'same' if same_s else 'DIFF'} dequant_maxerr={err:.2e}")
+        ok &= same_q and same_s and err == 0.0
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
@@ -92,8 +144,31 @@ def main():
     if a.dry_run:
         print("dry run: nothing written")
         return 0
-    print("full write path not enabled yet: it needs the writer validated on one block first")
-    return 0
+
+    # Real write: quantise, emit a valid safetensors, then re-read and verify byte-exactly.
+    expect = {}
+    entries = []
+    written = 0
+    with open(a.src, "rb") as f:
+        for n in targets:
+            m = hdr[n]
+            f.seek(base + m["data_offsets"][0])
+            raw = f.read(m["data_offsets"][1] - m["data_offsets"][0])
+            dt = {"F16": np.float16, "F32": np.float32}[m["dtype"]]
+            w = np.frombuffer(raw, dtype=dt).reshape(m["shape"])
+            q, s = quant_per_row(w)
+            dq = q.astype(np.float32) * s[:, None]
+            expect[n] = (q, s, dq)
+            entries.append((n, "I8", m["shape"], q.tobytes()))
+            entries.append((n.replace(".weight", ".weight_scale"), "F32", list(s.shape), s.tobytes()))
+            written += 1
+    total = write_safetensors(a.dst, entries)
+    print(f"\nwrote {a.dst}: {written} tensors quantised, {total/1048576:.1f} MB of data")
+    if verify_file(a.dst, expect):
+        print("VERIFY: byte-exact round trip (int8 values, scales, and dequant) — OK")
+        return 0
+    print("VERIFY: FAILED")
+    return 1
 
 
 if __name__ == "__main__":
