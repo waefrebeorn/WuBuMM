@@ -91,3 +91,79 @@ decode in sub-second bursts.
 
 So: TAE is the **GPU** answer, not the CPU answer, and its cost is small enough to run as
 short bursts inside the sharing protocol.
+
+
+---
+
+## Status: implemented and verified (was projection above)
+
+Everything above was a projection when it was written. It has since been built and measured,
+and the projection held - with one number that came out better than predicted.
+
+### The three conv kernels
+
+| kernel | 64->64 3x3 @128x128 | GFLOPS | note |
+|---|---|---|---|
+| `conv2d_tae` (plain, thread per output) | 3.793 ms | 318 | correct, memory-bound |
+| `conv2d_tae_tiled` (shared tile, 4 out-ch) | 2.032 ms | 594 | input traffic /28 |
+| `conv2d_tae_tiled8` (8 in-ch staged, 8 out-ch) | 1.418 ms | 852 | 2.68x over plain |
+
+The jump from tiled to tiled8 was predicted from barrier count, not guessed: tiled did
+load/barrier/compute/barrier per input channel (128 barriers per workgroup) and sat at 3% of its
+own shared-bandwidth ceiling, so it was stalling rather than saturating. Cutting it to 16
+barriers delivered 1.43x. Still ~6.5% of f32 peak today; lifting that needs a real profiler.
+
+### Whole-chain parity
+
+24 modules, 24 -> 3 channels, 16x upscale, all on the GPU. Against the C11 CPU oracle:
+
+| latent | output | cosine | rel L2 | max abs |
+|---|---|---|---|---|
+| 8x8 | 128x128 | **1.000000000** | 7.7e-07 | 5.8e-06 |
+| 16x16 | 256x256 | **1.000000000** | 9.1e-07 | 7.4e-06 |
+| real dump frame | 448x256 | **0.999999997** (byte domain) | - | 1 LSB |
+
+### Wall clock (upload + download included)
+
+| frame | CPU | GPU | speedup |
+|---|---|---|---|
+| 128x128 | 2586 ms | 42.6-46.8 ms | ~55x |
+| 256x256 | 9032 ms | 96.8-96.9 ms | **92x** |
+| 448x256 real frame | 17403 ms | ~100-135 ms | **174x** |
+
+Sub-second for a whole 7-frame clip, as predicted. Three optimisations got there: pack all
+9.79 MB of weights into one arena uploaded once, put every upload in a single submit, and record
+all 96 dispatches into one command buffer.
+
+### Using it
+
+    build\h3_decode.exe build/<engine output>.bin build/frames [--cpu] [--max N]
+    build\h3_decode.exe anything.bin out --ramp     # known-answer control
+    build\h3_decode.exe anything.bin out --random   # decoder-bias control
+
+### Two bugs worth remembering
+
+**Per-conv shapes in a block.** A TAE block is `conv(ci->co)` followed by TWO `conv(co->co)`.
+The runner passed `ci` to all three. Invisible in every block where `ci == co` - which is all of
+them except module 13 (96->64), the single block that made the whole frame wrong (cosine 0.972).
+Found by per-step checksum bisection, not by reading code.
+
+**Planar vs interleaved.** The decoder emits planar `[3][H][W]`; the PPM writer emitted those
+bytes into an interleaved file, so R, G and B planes appeared side by side. `448/3 = 149.3 px`
+was exactly the period an autocorrelation flagged at 0.999. It passed every numeric gate because
+CPU and GPU renders shared the same bug, and a random latent looks like noise either way. A
+horizontal *ramp* latent - which must decode to a monotonic gradient - exposed it in one run.
+L81's conclusion that the tiling came from the latent is retracted in L82.
+
+Both layout steps at the decoder boundary (planar->interleaved, token-major->NCHW) now have
+known-answer tests in `tests/test_tae_render.c`, because they are the two components with no
+independent oracle: both decoders read the same buffer, so they agree with each other while
+being wrong.
+
+### Still open
+
+- The conv sits at ~6.5% of f32 peak and ~2% of its shared-bandwidth ceiling; the next step is
+  a profiler run, not another blind rewrite.
+- About a third of the 45 ms at 128x128 is still per-dispatch overhead.
+- `build/a.bin` decodes to a coherent single subject, but its provenance as a debug dump says
+  nothing about DiT quality. A fresh engine run is the uncontested test.
