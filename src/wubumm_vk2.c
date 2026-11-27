@@ -2692,6 +2692,10 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
      * inside dispatch() itself (that totals only 2.9 ms). Times the interval since the previous
      * dispatch returned and names the shader that follows, so the offending host call is
      * identified by measurement instead of guessed. */
+    /* H3_DISPATCH_TRACE=1: log the dispatch sequence (id + grid) so a grid seen in the VK_TIME
+     * table can be matched to its call site by ORDER instead of guessed by shape. */
+    if (getenv("H3_DISPATCH_TRACE"))
+        fprintf(stderr, "DISP %d %ux%ux%u\n", shader_id, gx, gy, gz);
     if (getenv("H3_HOSTGAP") && hg_last_end > 0.0) {
         double gp = up_now_ms() - hg_last_end;
         if (gp > 3.0) fprintf(stderr, "HOSTGAP before shader %d: %.1f ms\n", shader_id, gp);
