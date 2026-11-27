@@ -69,6 +69,13 @@ int  wubumm_vk_conv2d_tae_tiled(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
                                 wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
                                 uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
                                 uint32_t has_bias);
+
+/* 8-in / 8-out channel variant: 2*ci/8 barriers instead of 2*ci, 8 FMAs per shared load.
+ * Requires k == 3, ci % 8 == 0, co % 8 == 0; returns -2 otherwise. */
+int  wubumm_vk_conv2d_tae_tiled8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                                 wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                                 uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                                 uint32_t has_bias);
 int  wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
                           wubumm_vk_buf_t *src_f32, uint32_t n);
 int  wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,

@@ -1,0 +1,100 @@
+#version 450
+// conv2d_tae_tiled8.comp — 8 input channels x 8 output channels per workgroup.
+//
+// Why this exists: the 4-output-channel tiled kernel measured 579 GFLOPS, only 4% of f32 peak
+// and 3% of its own shared-bandwidth ceiling, so it was stalling rather than saturating. Its
+// channel loop issued load/barrier/compute/barrier for each of 64 input channels - 128 barriers
+// per workgroup. This version stages EIGHT input channels per tile (8 * 18 * 18 * 4 B = 10.4 KB
+// of shared) so the barrier count falls to 2 * ci/8 (16 for ci = 64), and it computes EIGHT
+// output channels per workgroup in two vec4 accumulators, so each shared load feeds 8 FMAs
+// instead of 4.
+//
+// Requires ci % 8 == 0 and co % 8 == 0; the caller falls back to the plain kernel otherwise
+// (the decoder's final 64->3 layer takes that path).
+//
+// Accumulation order is preserved: bias, then i ascending, then ky, then kx. Input channels are
+// processed in ascending blocks of 8, so the summation order over i is identical to the
+// reference - that keeps a bit-comparison meaningful rather than merely close.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Inbuf  { float inx[];  };
+layout(set = 0, binding = 1) readonly buffer Wbuf   { float wgt[];  };
+layout(set = 0, binding = 2) readonly buffer Bbuf   { float bia[];  };
+layout(set = 0, binding = 3) writeonly buffer Outbuf{ float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint ci;
+    uint co;
+    uint k;
+    uint h;
+    uint w;
+    uint has_bias;
+} pc;
+
+shared float stile[8][18][18];   // 8 channels x (16 + 2) halo
+
+void main() {
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 gid = ivec2(gl_WorkGroupID.xy);
+    const uint plane = pc.h * pc.w;
+
+    const int base_x = gid.x * 16;
+    const int base_y = gid.y * 16;
+    const uint ob = gl_WorkGroupID.z * 8u;
+
+    const int ox = base_x + lid.x;
+    const int oy = base_y + lid.y;
+    const bool inside = (ox < int(pc.w)) && (oy < int(pc.h));
+    const uint tid = uint(lid.y) * 16u + uint(lid.x);
+
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    if (pc.has_bias != 0u) {
+        a0 = vec4(bia[ob + 0u], bia[ob + 1u], bia[ob + 2u], bia[ob + 3u]);
+        a1 = vec4(bia[ob + 4u], bia[ob + 5u], bia[ob + 6u], bia[ob + 7u]);
+    }
+
+    for (uint ib = 0u; ib < pc.ci; ib += 8u) {
+        // Stage 8 channels: 8 * 324 = 2592 elements over 256 threads.
+        for (uint t = tid; t < 2592u; t += 256u) {
+            const uint c  = t / 324u;
+            const uint r  = t % 324u;
+            const int  sy = int(r / 18u);
+            const int  sx = int(r % 18u);
+            const int  gy = base_y + sy - 1;
+            const int  gx = base_x + sx - 1;
+            stile[c][sy][sx] = (gy >= 0 && gy < int(pc.h) && gx >= 0 && gx < int(pc.w))
+                             ? inx[(ib + c) * plane + uint(gy) * pc.w + uint(gx)]
+                             : 0.0;
+        }
+        barrier();
+
+        if (inside) {
+            for (uint c = 0u; c < 8u; ++c) {
+                for (uint ky = 0u; ky < 3u; ++ky) {
+                    for (uint kx = 0u; kx < 3u; ++kx) {
+                        const float v = stile[c][lid.y + int(ky)][lid.x + int(kx)];
+                        const uint tap = ((ib + c) * 3u + ky) * 3u + kx;
+                        const uint wo = tap * pc.co + ob;
+                        a0 += v * vec4(wgt[wo + 0u], wgt[wo + 1u], wgt[wo + 2u], wgt[wo + 3u]);
+                        a1 += v * vec4(wgt[wo + 4u], wgt[wo + 5u], wgt[wo + 6u], wgt[wo + 7u]);
+                    }
+                }
+            }
+        }
+        barrier();   // stile is reused by the next block of channels
+    }
+
+    if (inside) {
+        const uint o = uint(oy) * pc.w + uint(ox);
+        outx[(ob + 0u) * plane + o] = a0.x;
+        outx[(ob + 1u) * plane + o] = a0.y;
+        outx[(ob + 2u) * plane + o] = a0.z;
+        outx[(ob + 3u) * plane + o] = a0.w;
+        outx[(ob + 4u) * plane + o] = a1.x;
+        outx[(ob + 5u) * plane + o] = a1.y;
+        outx[(ob + 6u) * plane + o] = a1.z;
+        outx[(ob + 7u) * plane + o] = a1.w;
+    }
+}
