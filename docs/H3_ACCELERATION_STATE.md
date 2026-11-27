@@ -231,6 +231,36 @@ matters: fix throughput first, then the split converts accuracy from a liability
 Endianness only enters if the hi/lo pair is packed into one `uint32`; this design keeps them in
 separate f16 buffers so the packing hazard never arises.
 
+
+### 3.13 Why the coopmat f16 GEMM sits at 5.6 TFLOPS: 336 staging instructions per MMA
+
+Counted from `shaders/gemm_coopmat_v6.comp`, per K-chunk of 32 and per workgroup of 128 threads:
+
+| stage | per thread | per workgroup |
+|---|---|---|
+| global `uvec4` loads | 4 | 512 |
+| `unpackHalf2x16` | 16 | 2,048 |
+| `float16_t()` conversions | 32 | 4,096 |
+| 2-byte shared stores | 32 | 4,096 |
+| **staging total** | | **10,752** |
+| cooperative-matrix MMAs | | **32** |
+
+**336 staging instructions per MMA**, plus 336 barriers over K=5376. Over 99% of the instruction
+stream is converting f16→f32 and back and doing 2-byte shared stores — the instruction-bound
+behaviour the shader's own v4 comment recorded at ~100 GB/s effective against 496 GB/s peak.
+
+**Why the conversion exists at all:** glslang 16.4 has no `float16BitsToFloat16`, so each half must
+round-trip through f32 via `unpackHalf2x16` before it can be stored.
+
+**The fix that follows: delete shared staging and let `coopMatLoad` read straight from the storage
+buffers.** Their offsets are already 16-byte aligned (`row*K` halves, K=5376 → 10,752 B per row;
+`k0` a multiple of 32 halves = 64 B), so nothing blocks it. That removes the unpack, the conversion,
+the 2-byte stores **and** the barriers in one move. Predicted 5.6 → 20–30 TFLOPS if staging is
+essentially the whole cost, as 336:1 implies. **Unverified — no v7 shader written yet.**
+
+This is the gate the split-f16 scheme (3.12) is waiting behind: past 8.88 TFLOPS, the 3-term split
+beats f32 *and* carries f32 accuracy. One kernel rewrite lights up both.
+
 ## 4. Open gates — what is NOT yet proven
 
 | item | gate needed | cost |
