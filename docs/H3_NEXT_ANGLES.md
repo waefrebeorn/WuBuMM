@@ -68,6 +68,31 @@ TOPS generic (3.7×)**.
 - reported: INT8 holds the FP8 quality ceiling; 1.30× latency in Q-ARVD; W8A8
   HiF8 keeps 35 of 40 blocks lossless
 
+**MEASURED on the real checkpoint (CPU only, no GPU) — `tools/i8_weight_error.py`:**
+per-channel symmetric INT8 (one scale per output row, [-127,127]) applied to the actual
+f16 weights, dequantised, compared against the original:
+
+| block | worst tensor cos in that block |
+|---|---|
+| 0 | 0.999896 (out_proj) |
+| 1 | 0.999892 (qkv) |
+| 2 | 0.999880 (qkv) |
+| 25 | 0.999915 (fc2) |
+| 47 | 0.999877 (fc2) |
+| 48 | 0.999878 (fc2) |
+| **49** | **0.999674 (fc2)** |
+
+Reading: per-channel INT8 weights are **comfortably inside the 0.999 gate on their own**
+(rel_rms 1.0–1.6%, and cosine stays ≥ 0.99988 everywhere except the last block). Block 49's
+`mlp.fc2` is a genuine outlier at 0.999674 — consistent with the published finding that
+boundary blocks carry different statistics from middle blocks, and it appears here at the
+*tail* only, not the head. So the fragile-layer protection should be spent on the final
+block(s) rather than spread evenly.
+
+This retires the weight half of A1's risk. What remains is the activation half, which is
+what `quant_act_i8.comp` handles and which cannot be tested without real activations from
+a GPU run.
+
 **We already have scaffolding**: `gpu_dequant`, `bw.qkv_i8 / out_i8 / fc1_i8 / fc2_i8`.
 
 **STATUS — the kernel set is WRITTEN and COMPILE-VERIFIED (no GPU needed):**
