@@ -69,6 +69,7 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_v5_shader.h"
 #include "vulkan/gemm_coopmat_v6_shader.h"
 #include "vulkan/gemm_coopmat_v7_shader.h"
+#include "vulkan/gemm_coopmat_v8_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
 
 #include <stdlib.h>
@@ -1431,7 +1432,8 @@ int wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
 
 /* v6: as v5 but the accumulator is zero-initialised by the cooperative-matrix constructor,
  * so the caller does NOT need to clear C. Drop-in for v5 with zero_c ignored. */
-static int s_gemm_v7_id = -1;   /* same tiling as v6, no shared staging (see the .comp header) */
+static int s_gemm_v7_id = -1;
+static int s_gemm_v8_id = -1;   /* same tiling as v6, no shared staging (see the .comp header) */
 
 static int s_rmsnorm_wide_id = -1;   /* 512 threads/row, 4 interleaved accumulators */
 static int s_rmsnorm_generic_id = -1; /* 256 threads/row, the existing kernel */
@@ -1475,6 +1477,18 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
         uint32_t pv7[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b7[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
         return wubumm_vk_dispatch(ctx, s_gemm_v7_id, b7, 5, pv7, 4, N / 64u, M / 64u, 1);
+    }
+    /* v8 is v6 with the shared staging rows padded 32 -> 36 halves, which spreads the staging
+     * stores over 16 distinct banks instead of 2 (8-way conflicts removed). Opt-in until it is
+     * measured and cosine-compared against v6. */
+    const char *v8env = getenv("H3_CMAT_V8");
+    static int use_v8 = -1;
+    if (use_v8 < 0)
+        use_v8 = (v8env && v8env[0] && !(v8env[0] == '0' && v8env[1] == '\0')) ? 1 : 0;
+    if (use_v8 && s_gemm_v8_id >= 0 && !(M % 64u) && !(N % 64u) && !(K % 32u)) {
+        uint32_t p8[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b8[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v8_id, b8, 5, p8, 4, N / 64u, M / 64u, 1);
     }
     if (s_gemm_v6_id < 0) return -1;
     if ((M % 64u) || (N % 64u) || (K % 32u)) {
@@ -2499,6 +2513,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                            gemm_coopmat_v5_shader_size, 5, 4);
             s_gemm_v7_id = register_shader(ctx, gemm_coopmat_v7_shader,
                                            gemm_coopmat_v7_shader_size, 5, 4);
+
+            s_gemm_v8_id = register_shader(ctx, gemm_coopmat_v8_shader,
+
+                                               sizeof(gemm_coopmat_v8_shader), 5, 4);
             s_gemm_v6_id = register_shader(ctx, gemm_coopmat_v6_shader,
                                            gemm_coopmat_v6_shader_size, 5, 4);
         }
