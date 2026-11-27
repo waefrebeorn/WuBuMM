@@ -430,7 +430,15 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     bw->norm_k = malloc(HDIM * sizeof(float));
 
     int8_t *tmp = malloc(3 * wq_bytes);
-    float *sc = malloc(3 * IH * sizeof(float));
+    /* sc is reused as the staging buffer for EVERY matrix's scale tensor, so it must be sized for
+     * the largest of them, not for qkv. qkv and out_proj need 3*IH = 21504 and H = 5376, but fc1
+     * needs 2*FD = 28672 - writing that into a 21504-float buffer overran the heap by 7168 floats
+     * (28,672 bytes) on EVERY block. This was invisible until now because the engine had never run
+     * an INT8 checkpoint: the fallout is silent corruption of neighbouring allocations, which is
+     * exactly what produced cos 0.84-0.87 from weights that are provably correct on disk. */
+    const size_t sc_max = (size_t)((2 * FD > 3 * IH) ? 2 * FD : 3 * IH);
+    float *sc = malloc(sc_max * sizeof(float));
+    if (!sc) return -1;
 
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight", bi);
     wubumm_st_t *st_qkv = i8_src(st, name);
@@ -521,11 +529,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
             for (int i = 0; i < 1000; i++) { s1 += bw->fc1[i]; a1 += fabs(bw->fc1[i]); }
             fprintf(stderr, "DUMP_W0 fc1[0..4] = %.6f %.6f %.6f %.6f %.6f sum1000=%.6f abssum1000=%.6f scale0=%.6f\n",
                     bw->fc1[0], bw->fc1[1], bw->fc1[2], bw->fc1[3], bw->fc1[4], s1, a1, bw->fc1_scale[0]);
-            fprintf(stderr, "DUMP_W0 fc1 idx100=%.6f idx500=%.6f idx999=%.6f idx5376=%.6f (row 1) idx5377=%.6f\n",
-                    bw->fc1[100], bw->fc1[500], bw->fc1[999], bw->fc1[5376], bw->fc1[5377]);
-            fprintf(stderr, "DUMP_W0 fc1 i8 idx0=%d idx100=%d idx500=%d idx999=%d\n",
-                    ((const int8_t *)tmp_fc1)[0], ((const int8_t *)tmp_fc1)[100],
-                    ((const int8_t *)tmp_fc1)[500], ((const int8_t *)tmp_fc1)[999]);
+
         } }
     }
 
@@ -547,6 +551,19 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
     else { dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
+        if (getenv("H3_DUMP_W0") && bi == 0) {
+            struct { const char *nm; float *p; size_t n; } mm[4] = {
+                { "qkv", bw->qkv, (size_t)3 * IH * H },
+                { "out", bw->out, (size_t)H * IH },
+                { "fc1", bw->fc1, (size_t)2 * FD * H },
+                { "fc2", bw->fc2, (size_t)H * FD } };
+            for (int mi = 0; mi < 4; mi++) {
+                double s1 = 0.0, s2 = 0.0;
+                for (size_t i = 0; i < mm[mi].n; i++) { double v = mm[mi].p[i]; s1 += v; s2 += v * v; }
+                fprintf(stderr, "DUMP_FULL %-4s n=%zu sum=%.6f sumsq=%.6f\n",
+                        mm[mi].nm, mm[mi].n, s1, s2);
+            }
+        }
         if (getenv("H3_DUMP_W0") && bi == 0) {
             double s2 = 0, a2 = 0;
             for (int i = 0; i < 1000; i++) { s2 += bw->fc2[i]; a2 += fabs(bw->fc2[i]); }
