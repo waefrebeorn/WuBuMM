@@ -1,0 +1,80 @@
+#version 450
+// gemm_coopmat_v7.comp — C[M,N] = A[M,K] @ W[N,K]^T, same 64x64/4-warp tiling as v6 but with the
+// shared-memory staging REMOVED: coopMatLoad reads straight from the storage buffers.
+//
+// Why: v6 issues, per K-chunk of 32 and per workgroup of 128 threads,
+//     512 uvec4 global loads + 2048 unpackHalf2x16 + 4096 float16_t conversions
+//     + 4096 two-byte shared stores = 10,752 staging instructions
+// against only 32 cooperative-matrix MMAs — a 336:1 ratio, plus 336 barriers over K=5376.
+// Over 99% of the instruction stream was moving f16 data through f32 and back, which is why the
+// kernel measures 5.6 TFLOPS against a ~34-41 TFLOPS rating on this card.
+//
+// The conversion exists only because glslang 16.4 lacks float16BitsToFloat16, so a half could not
+// be stored into a float16_t shared array without a round-trip. The fix is not a faster conversion:
+// it is to stop staging at all. coopMatLoad accepts any buffer and a stride, and every offset used
+// here is 32-byte aligned (row*K halves with K even -> row*K*2 bytes, K=5376 gives 10752 B/row;
+// k0 is a multiple of 16 halves = 32 B), so direct loads are legal.
+//
+// Requires M % 64 == 0, N % 64 == 0, K % 16 == 0.
+//
+// Bindings 3/4 (uvec4 aliases of a/w) are kept declared but UNUSED so the caller can keep passing
+// the same 5 descriptors as v6 and switch shaders without touching buffer setup.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf  { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf  { float16_t w[]; };
+layout(set = 0, binding = 2) buffer        Cbuf   { float c[]; };
+layout(set = 0, binding = 3) readonly buffer A32buf { uvec4 a32[]; };
+layout(set = 0, binding = 4) readonly buffer W32buf { uvec4 w32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint warp = tid >> 5u;
+    const uint wm   = (warp >> 1u) * 32u;   // A rows this warp owns (0 or 32)
+    const uint wn   = (warp & 1u) * 32u;    // B cols this warp owns (0 or 32)
+
+    const uint i = gl_WorkGroupID.y * 64u;  // M origin
+    const uint j = gl_WorkGroupID.x * 64u;  // N origin
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0, A1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00, C01, C10, C11;
+
+    const uint r0 = i + wm, c0 = j + wn;
+
+    // Zero in registers: no dependency on the caller having cleared C.
+    const coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Z =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    C00 = Z; C01 = Z; C10 = Z; C11 = Z;
+
+    // No shared staging and no barriers: each warp streams its own 32x16 A and 32x16 B fragments
+    // directly out of global memory, 16 K-elements at a time.
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        coopMatLoad(A0, a, (r0 +  0u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(A1, a, (r0 + 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B0, w, (c0 +  0u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(B1, w, (c0 + 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+
+        C00 = coopMatMulAdd(A0, B0, C00);
+        C01 = coopMatMulAdd(A0, B1, C01);
+        C10 = coopMatMulAdd(A1, B0, C10);
+        C11 = coopMatMulAdd(A1, B1, C11);
+    }
+
+    coopMatStore(C00, c, (r0 +  0u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C01, c, (r0 +  0u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C10, c, (r0 + 16u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C11, c, (r0 + 16u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+}

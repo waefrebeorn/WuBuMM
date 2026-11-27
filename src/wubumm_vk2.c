@@ -65,6 +65,7 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_warp4_shader.h"
 #include "vulkan/gemm_coopmat_v5_shader.h"
 #include "vulkan/gemm_coopmat_v6_shader.h"
+#include "vulkan/gemm_coopmat_v7_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
 
 #include <stdlib.h>
@@ -1365,10 +1366,29 @@ int wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
 
 /* v6: as v5 but the accumulator is zero-initialised by the cooperative-matrix constructor,
  * so the caller does NOT need to clear C. Drop-in for v5 with zero_c ignored. */
+static int s_gemm_v7_id = -1;   /* same tiling as v6, no shared staging (see the .comp header) */
+
 int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                               uint32_t M, uint32_t N, uint32_t K) {
-    if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_v6_id < 0) return -1;
+    if (!ctx || !c_f32 || !a_f16 || !w_f16) return -1;
+    /* v7 is the same tiling with the shared-memory staging removed: coopMatLoad reads straight
+     * from the storage buffers, which deletes 10,752 staging instructions per 32 MMAs (L104)
+     * along with all 336 barriers. Opt-in until it is measured against v6. */
+    const char *v7env = getenv("H3_CMAT_V7");
+    static int use_v7 = -1;
+    if (use_v7 < 0)
+        use_v7 = (v7env && v7env[0] && !(v7env[0] == '0' && v7env[1] == '\0')) ? 1 : 0;
+    if (use_v7 && s_gemm_v7_id >= 0) {
+        if ((M % 64u) || (N % 64u) || (K % 16u)) {
+            fprintf(stderr, "VK-COOPMAT-V7: shape %ux%ux%u needs M%64 N%64 K%16\n", M, N, K);
+            return -1;
+        }
+        uint32_t pv7[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b7[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v7_id, b7, 5, pv7, 4, N / 64u, M / 64u, 1);
+    }
+    if (s_gemm_v6_id < 0) return -1;
     if ((M % 64u) || (N % 64u) || (K % 32u)) {
         fprintf(stderr, "VK-COOPMAT-V6: shape %ux%ux%u needs M%64 N%64 K%32\n", M, N, K);
         return -1;
@@ -2382,6 +2402,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                               gemm_coopmat_warp4_shader_size, 3, 4);
             s_gemm_v5_id = register_shader(ctx, gemm_coopmat_v5_shader,
                                            gemm_coopmat_v5_shader_size, 5, 4);
+            s_gemm_v7_id = register_shader(ctx, gemm_coopmat_v7_shader,
+                                           gemm_coopmat_v7_shader_size, 5, 4);
             s_gemm_v6_id = register_shader(ctx, gemm_coopmat_v6_shader,
                                            gemm_coopmat_v6_shader_size, 5, 4);
         }

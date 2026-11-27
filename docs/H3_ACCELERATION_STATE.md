@@ -252,8 +252,16 @@ behaviour the shader's own v4 comment recorded at ~100 GB/s effective against 49
 **Why the conversion exists at all:** glslang 16.4 has no `float16BitsToFloat16`, so each half must
 round-trip through f32 via `unpackHalf2x16` before it can be stored.
 
-**The fix that follows: delete shared staging and let `coopMatLoad` read straight from the storage
-buffers.** Their offsets are already 16-byte aligned (`row*K` halves, K=5376 → 10,752 B per row;
+**REFUTED BY MEASUREMENT (L105).** I built exactly that as `gemm_coopmat_v7` and it is **33%
+slower**: v6 24.4 ms / 5.66 TFLOPS vs v7 32.5 ms / 4.25 TFLOPS on the fc1 shape — though
+**bit-identical** (0 of 75264 elements differ). Instruction count was not the binding constraint.
+The staging was doing two things the analysis ignored: coalescing global reads into 128-bit loads
+once per workgroup, and giving the two warps that share each tile cross-warp reuse. Without it every
+warp cooperative-loads from DRAM itself, doubling A/B traffic and exposing full latency. `v7` stays
+in the tree as an exact-but-slower control, opt-in via `H3_CMAT_V7=1`, default off.
+
+**The original (now refuted) reasoning, kept for the record:** delete shared staging and let `coopMatLoad` read straight from the storage
+buffers. Their offsets are already 16-byte aligned (`row*K` halves, K=5376 → 10,752 B per row;
 `k0` a multiple of 32 halves = 64 B), so nothing blocks it. That removes the unpack, the conversion,
 the 2-byte stores **and** the barriers in one move. Predicted 5.6 → 20–30 TFLOPS if staging is
 essentially the whole cost, as 336:1 implies. **Unverified — no v7 shader written yet.**
