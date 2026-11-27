@@ -53,8 +53,13 @@ static void ub_begin(wubumm_vk_ctx_t *vk) {
     wubumm_vk_upload_begin(vk);
     ub_used = 0; ub_count = 0; ub_open = 1;
 }
+/* Total bytes actually handed to the upload path for the current block. The log line
+ * "Uploading QKV: N bytes" is a FIXED string that does not reflect what is really staged, so the
+ * volume has to be counted rather than read. */
+double g_ub_bytes = 0.0;
 static void ub_add(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
                    const void *d, size_t sz) {
+    g_ub_bytes += (double)sz;
     if (!ub_open) ub_begin(vk);
     if (ub_count && ub_used + sz > UB_CAP) {
         wubumm_vk_upload_end(vk);
@@ -65,6 +70,7 @@ static void ub_add(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
 }
 static void ub_add_off(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b, size_t off,
                        const void *d, size_t sz) {
+    g_ub_bytes += (double)sz;
     if (!ub_open) ub_begin(vk);
     if (ub_count && ub_used + sz > UB_CAP) {
         wubumm_vk_upload_end(vk);
@@ -787,6 +793,9 @@ uint32_t sc_elem = 0;
     } else {
         ub_add(vk, bq, bw->qkv, qkv_bytes);
     }
+    fprintf(stderr, "    W-BRANCH qkv=%s outs=%s fc1=%s fc2=%s\n",
+            bw->qkv_f16 ? "f16" : "f32", bw->out_f16 ? "f16" : "f32",
+            bw->fc1_f16 ? "f16" : "f32", bw->fc2_f16 ? "f16" : "f32");
     fprintf(stderr, "    QKV upload done\n");
     if (!bw->qkv_f16) ub_add(vk, bk, bw->qkv + (size_t)IH * H, qkv_bytes);
     fprintf(stderr, "    K upload done\n");
@@ -2864,6 +2873,8 @@ int main(int argc, char **argv) {
                         wubumm_vk_dispatch_count());
                 fprintf(stderr, "      BCAST block %d %.1f ms\n", bl + 1, g_bcast_ms);
                 g_bcast_ms = 0.0;
+                fprintf(stderr, "      UPLOAD block %d %.1f MB\n", bl + 1, g_ub_bytes / 1048576.0);
+                g_ub_bytes = 0.0;
                 fprintf(stderr, "      DP block %d desc=%.1f rec=%.1f submit=%.1f wait=%.1f clean=%.1f ms\n",
                         bl + 1, wubumm_vk_dp_desc(), wubumm_vk_dp_rec(),
                         wubumm_vk_dp_sub(), wubumm_vk_dp_wait(), wubumm_vk_dp_clean());
