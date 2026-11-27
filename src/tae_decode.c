@@ -158,39 +158,64 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/* NCHW conv with zero padding. Loop order is pixel -> (ci,ky,kx) -> channels so each input
- * tap is loaded once and reused across every output channel. */
-static void conv_apply(const conv_t *c, const float *in, float *out, int h, int w) {
+/* NCHW conv with zero padding, padded ONCE so the hot loop is branch-free.
+ *
+ * The inner statement `d[x] += wv * s[x]` runs over contiguous x, which is what makes the
+ * compiler emit packed AVX2 FMAs. The previous version walked pixel -> taps -> channels with
+ * a 96-float stack accumulator, costing two memory operations per FMA and vectorising
+ * nothing; the profile showed module 22 alone at 1163 ms.
+ *
+ * Accumulation order per output element is unchanged: bias first, then taps in (i, ky, kx)
+ * order. Same sequence of float adds, so results are bit-identical to the direct version. */
+static void conv_apply(const conv_t *c, const float *in, float *out, int h, int w, float *pad) {
     const int ci = c->ci, co = c->co, k = c->k, r = k / 2;
+    const int ph = h + 2 * r, pw = w + 2 * r;
+    const size_t pplane = (size_t)ph * (size_t)pw;
     const size_t plane = (size_t)h * (size_t)w;
 
     if (co > TAE_MAX_CH) { fprintf(stderr, "TAE: co %d exceeds TAE_MAX_CH\n", co); return; }
 
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            float acc[TAE_MAX_CH];
-            for (int o = 0; o < co; o++) acc[o] = c->b ? c->b[o] : 0.0f;
+    for (int i = 0; i < ci; i++) {
+        float *dst = pad + (size_t)i * pplane;
+        memset(dst, 0, pplane * sizeof(float));
+        const float *src = in + (size_t)i * plane;
+        for (int y = 0; y < h; y++)
+            memcpy(dst + (size_t)(y + r) * (size_t)pw + (size_t)r,
+                   src + (size_t)y * (size_t)w, (size_t)w * sizeof(float));
+    }
 
-            for (int i = 0; i < ci; i++) {
-                const float *src = in + (size_t)i * plane;
-                for (int ky = 0; ky < k; ky++) {
-                    const int sy = y + ky - r;
-                    if (sy < 0 || sy >= h) continue;
-                    const float *srow = src + (size_t)sy * (size_t)w;
-                    for (int kx = 0; kx < k; kx++) {
-                        const int sx = x + kx - r;
-                        if (sx < 0 || sx >= w) continue;
-                        const float v = srow[sx];
-                        const size_t tap = ((size_t)i * (size_t)k + (size_t)ky) * (size_t)k + (size_t)kx;
-                        const float *wrow = c->wp + tap * (size_t)co;   /* contiguous over o */
-                        for (int o = 0; o < co; o++) acc[o] += wrow[o] * v;
+    /* One output channel at a time, vectorising over x. OC-blocking (4 channels sharing an
+     * input load) was implemented and measured SLOWER here - 40.4 s vs 35.9 s for the same
+     * 512x512 frame, and 42.9 s when the nb tests sat inside the x loop. This conv is bound by
+     * dst read-modify-write traffic, not by input reads, so cutting input traffic buys nothing
+     * and the extra accumulator streams cost. Do not re-add it without new evidence. */
+    for (int o = 0; o < co; o++) {
+        float *dst = out + (size_t)o * plane;
+        const float bias = c->b ? c->b[o] : 0.0f;
+        for (size_t p = 0; p < plane; p++) dst[p] = bias;
+
+        for (int i = 0; i < ci; i++) {
+            const float *src = pad + (size_t)i * pplane;
+            for (int ky = 0; ky < k; ky++) {
+                for (int kx = 0; kx < k; kx++) {
+                    const size_t tap = ((size_t)i * (size_t)k + (size_t)ky) * (size_t)k + (size_t)kx;
+                    const float wv = c->wp[tap * (size_t)co + (size_t)o];
+                    for (int y = 0; y < h; y++) {
+                        /* padded coords: input row y+ky, column x+kx (the +r cancels the -r) */
+                        const float *s = src + (size_t)(y + ky) * (size_t)pw + (size_t)kx;
+                        float *d = dst + (size_t)y * (size_t)w;
+                        for (int x = 0; x < w; x++) d[x] += wv * s[x];
                     }
                 }
             }
-            for (int o = 0; o < co; o++)
-                out[(size_t)o * plane + (size_t)y * (size_t)w + (size_t)x] = acc[o];
         }
     }
+}
+
+/* padded scratch elements a conv of this shape needs */
+static size_t conv_pad_elems(const conv_t *c, int h, int w) {
+    const int r = c->k / 2;
+    return (size_t)c->ci * (size_t)(h + 2 * r) * (size_t)(w + 2 * r);
 }
 
 /* 1x1 conv used as a channel-mixing skip: out[o] = sum_i w[o][i] * in[i] */
@@ -241,6 +266,24 @@ static size_t max_elems(const tae_t *t, int h, int w) {
         else if (m->kind == M_BLOCK) ch = m->block.co;
         size_t n = (size_t)ch * (size_t)(h * scale) * (size_t)(w * scale);
         if (n > best) best = n;
+    }
+    return best;
+}
+
+/* Largest padded scratch any conv in the chain needs. */
+static size_t pad_capacity(const tae_t *t, int h, int w) {
+    size_t best = 1;
+    int scale = 1;
+    for (int i = 0; i < t->n_mods; i++) {
+        const module_t *m = &t->mods[i];
+        if (m->kind == M_UPSAMPLE) { scale *= 2; continue; }
+        if (m->kind == M_CONV) {
+            size_t n = conv_pad_elems(&m->conv, h * scale, w * scale);
+            if (n > best) best = n;
+        } else if (m->kind == M_BLOCK) {
+            size_t n = conv_pad_elems(&m->block.c[0], h * scale, w * scale);
+            if (n > best) best = n;
+        }
     }
     return best;
 }
@@ -360,10 +403,14 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
     const int prof = getenv("TAE_PROFILE") != NULL;
 
     const size_t cap = max_elems(t, h, w);
+    const size_t padcap = pad_capacity(t, h, w);
     float *buf_a = malloc(cap * sizeof(float));
     float *buf_b = malloc(cap * sizeof(float));
     float *skip  = malloc(cap * sizeof(float));
-    if (!buf_a || !buf_b || !skip) { free(buf_a); free(buf_b); free(skip); return -1; }
+    float *pad   = malloc(padcap * sizeof(float));
+    if (!buf_a || !buf_b || !skip || !pad) {
+        free(buf_a); free(buf_b); free(skip); free(pad); return -1;
+    }
 
     int cur_ch = t->ch_in, cur_h = h, cur_w = w;
     float *cur = buf_a, *nxt = buf_b;
@@ -390,7 +437,7 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
             break;
 
         case M_CONV:
-            conv_apply(&m->conv, cur, nxt, cur_h, cur_w);
+            conv_apply(&m->conv, cur, nxt, cur_h, cur_w, pad);
             cur_ch = m->conv.co;
             { float *s = cur; cur = nxt; nxt = s; }
             break;
@@ -401,15 +448,15 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
             if (m->block.skip_w) conv1x1_apply(m->block.skip_w, cur, skip, ci, co, plane);
             else memcpy(skip, cur, (size_t)co * plane * sizeof(float));
 
-            conv_apply(&m->block.c[0], cur, nxt, cur_h, cur_w);
+            conv_apply(&m->block.c[0], cur, nxt, cur_h, cur_w, pad);
             relu_inplace(nxt, (size_t)co * plane);
             { float *s = cur; cur = nxt; nxt = s; }
 
-            conv_apply(&m->block.c[1], cur, nxt, cur_h, cur_w);
+            conv_apply(&m->block.c[1], cur, nxt, cur_h, cur_w, pad);
             relu_inplace(nxt, (size_t)co * plane);
             { float *s = cur; cur = nxt; nxt = s; }
 
-            conv_apply(&m->block.c[2], cur, nxt, cur_h, cur_w);
+            conv_apply(&m->block.c[2], cur, nxt, cur_h, cur_w, pad);
             { float *s = cur; cur = nxt; nxt = s; }
 
             for (size_t p = 0; p < (size_t)co * plane; p++) {
@@ -432,6 +479,7 @@ int tae_decode_frame(tae_t *t, const float *latents, int h, int w, float *out) {
     free(buf_a);
     free(buf_b);
     free(skip);
+    free(pad);
     return 0;
 }
 
@@ -501,7 +549,8 @@ int tae_selftest_conv(void) {
         in[i] = ((float)(s >> 8) / 16777216.0f - 0.5f);
     }
 
-    conv_apply(&c, in, out_fast, H, W);
+    float padbuf[(CI) * (H + 2) * (W + 2)];
+    conv_apply(&c, in, out_fast, H, W, padbuf);
 
     /* reference: for every output element, sum over all taps, reading weights [co][ci][ky][kx] */
     for (int o = 0; o < CO; o++)
