@@ -115,3 +115,32 @@ latency the top of the list.
 - The page cache stops holding 37.5 GB under pressure → the disk (2.72 GB/s → 283 ms/block)
   becomes the wall and every schedule in §5 becomes disk-bound. This is the one environmental
   risk, and it is why S2 must be measured with `H3_NO_DEBUG=1` and a repeat run.
+
+## 8. R2X — measured: removing the staging write is worth 75 ms/block
+
+`H3_SKIP_STG=1` records every vkCmdCopyBuffer but never fills the staging region. The latent
+output is garbage by construction; the timings are not.
+
+```
+load+upload, blocks 10/25/49, staging ON :  141.36  148.21  138.77 ms
+load+upload, blocks 10/25/49, staging OFF:   66.15   66.88   67.77 ms
+```
+
+**75 ms/block = 3.75 s per 2-step run** sits in route R2 alone, and it is exactly the
+`770 MB write + 770 MB read` DRAM cost predicted in §2. Removing it does not need
+`VK_EXT_external_memory_host` and does not need double-buffered VRAM: **have
+`load_block_weights` read the file straight into the staging mapping** instead of into
+malloc'd host buffers that a second pass then copies.
+
+The file read is already off the critical path — the existing prefetch thread loads block N+1
+during block N's compute. So merging the load with the staging keeps that overlap and deletes
+the copy:
+
+- today: prefetch read (overlapped) → **staging memcpy 75 ms** → DMA 66 ms → compute 206 ms ⇒ 347 ms
+- R2X:   prefetch read directly into staging (overlapped) → DMA 66 ms → compute 206 ms ⇒ **272 ms**
+
+That is −13.5% for a contained change to one function plus a deterministic offset table, and it
+composes with the queue overlap (§5), which then hides most of the remaining 66 ms.
+
+Sequence that follows: **R2X first** (measured, contained, no new VRAM), then the prefetch
+pipeline, then R5 only if the DMA still shows up in the block.

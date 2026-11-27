@@ -554,9 +554,15 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
         /* Region full? Ship it and continue into the other region. */
         if (upload_stg_used + size > up_cap) up_flush(ctx);
         size_t soff = up_base[up_slot] + upload_stg_used;
-        double pt0 = up_now_ms();
-        stg_copy_run((uint8_t*)upload_stg_ptr + soff, data, size);
-        up_cpu_ms += up_now_ms() - pt0;
+        /* H3_SKIP_STG=1 is a TIMING PROBE ONLY: it records the copy but never fills the
+         * staging region, so the latent output is garbage. It prices what removing route R2
+         * (page-cache -> staging, ~770 MB/block of DRAM writes) would be worth, before
+         * anybody refactors load_block_weights to read straight into the mapping. */
+        if (!getenv("H3_SKIP_STG")) {
+            double pt0 = up_now_ms();
+            stg_copy_run((uint8_t*)upload_stg_ptr + soff, data, size);
+            up_cpu_ms += up_now_ms() - pt0;
+        }
         VkBufferCopy pcopy = {0};
         pcopy.srcOffset = soff;
         pcopy.dstOffset = dst_off;
