@@ -23,6 +23,7 @@ static int s_has_coopmat_nv = 0;
 static int g_conv2d_tae_id = -1;
 static int g_conv2d_tae_tiled_id = -1;
 static int g_conv2d_tae_tiled8_id = -1;
+static int g_conv2d_tae_tiled8w_id = -1;
 static int g_tae_ops_id = -1;
 static double up_now_ms(void) {
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
@@ -35,6 +36,7 @@ static double up_now_ms(void) {
 #include "vulkan/conv2d_tae_shader.h"
 #include "vulkan/conv2d_tae_tiled_shader.h"
 #include "vulkan/conv2d_tae_tiled8_shader.h"
+#include "vulkan/conv2d_tae_tiled8w_shader.h"
 #include "vulkan/tae_ops_shader.h"
 #include "vulkan/rmsnorm_shader.h"
 #include "vulkan/softmax_shader.h"
@@ -1072,6 +1074,32 @@ int wubumm_vk_tae_op(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_t
     return wubumm_vk_dispatch(ctx, g_tae_ops_id, bufs, 3, p, 5, gx, 1, 1);
 }
 
+/* tiled8 with the weights staged in shared memory. Same numerics as tiled8; replaces the two
+ * vec4 global weight loads per inner iteration (1 load per 4 FMAs) with shared reads. */
+int wubumm_vk_conv2d_tae_tiled8w(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                                 wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                                 uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                                 uint32_t has_bias) {
+    if (!ctx || !out || !in || !wgt || !bias) return -1;
+    if (g_conv2d_tae_tiled8w_id < 0) {
+        fprintf(stderr, "VK: conv2d_tae_tiled8w shader was never registered\n");
+        return -1;
+    }
+    if (ci == 0 || co == 0 || k != 3 || h == 0 || w == 0) return -1;
+    if ((ci % 8u) != 0u || (co % 8u) != 0u) return -2;
+
+    uint32_t p[6];
+    p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+
+    wubumm_vk_buf_t *bufs[4];
+    bufs[0] = in; bufs[1] = wgt; bufs[2] = bias; bufs[3] = out;
+
+    const uint32_t gx = (w + 15u) / 16u;
+    const uint32_t gy = (h + 15u) / 16u;
+    const uint32_t gz = co / 8u;
+    return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8w_id, bufs, 4, p, 6, gx, gy, gz);
+}
+
 /* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
  * GEMM: glslang 16.4 has no coopMatFill, so the shader initialises its accumulator
  * by loading C from memory (L21). */
@@ -1094,10 +1122,35 @@ int wubumm_vk_tae_conv(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx, wubumm_vk_buf
 
     int id;
     uint32_t gx, gy, gz = 1;
-    if (k == 3u && (ci % 8u) == 0u && (co % 8u) == 0u && g_conv2d_tae_tiled8_id >= 0) {
+    /* tiled8w stages 576 weights per workgroup into shared, which pays off only when a tile
+     * carries enough pixels to amortise it. Measured: 1.43x faster on a 64->64 conv at 128x128
+     * (1.242 vs 1.776 ms, same process and buffers), but SLOWER end-to-end on the decoder chain
+     * where most blocks run at 8x8/16x16 - there the coverage is a fraction of one 16x16 tile.
+     * Hence the size gate rather than a blanket switch. */
+    /* Kernel choice can be forced for A/B work: H3_TAE_KERNEL=tiled8|tiled8w|plain. Comparing
+     * two kernels across separate runs on this machine is unsound - the same binary has read
+     * 42.6 to 71.0 ms for a 128x128 frame within one session - so an in-process switch is the
+     * only honest way to measure a kernel change. */
+    static int forced = -1;   /* 0 auto, 1 force tiled8w, 2 force tiled8, 3 force plain */
+    if (forced < 0) {
+        const char *e = getenv("H3_TAE_KERNEL");
+        forced = 0;
+        if (e) {
+            if (!strcmp(e, "tiled8w")) forced = 1;
+            else if (!strcmp(e, "tiled8")) forced = 2;
+            else if (!strcmp(e, "plain")) forced = 3;
+        }
+    }
+    const int wide_enough = (forced == 1) || (forced == 0 && (h >= 32u) && (w >= 32u));
+    if (k == 3u && (ci % 8u) == 0u && (co % 8u) == 0u && wide_enough &&
+        g_conv2d_tae_tiled8w_id >= 0) {
+        id = g_conv2d_tae_tiled8w_id;
+        gx = (w + 15u) / 16u; gy = (h + 15u) / 16u; gz = co / 8u;
+    } else if (k == 3u && (ci % 8u) == 0u && (co % 8u) == 0u && forced != 3 &&
+               g_conv2d_tae_tiled8_id >= 0) {
         id = g_conv2d_tae_tiled8_id;
         gx = (w + 15u) / 16u; gy = (h + 15u) / 16u; gz = co / 8u;
-    } else if (k == 3u && (co % 4u) == 0u && g_conv2d_tae_tiled_id >= 0) {
+    } else if (k == 3u && (co % 4u) == 0u && forced != 3 && g_conv2d_tae_tiled_id >= 0) {
         id = g_conv2d_tae_tiled_id;
         gx = (w + 15u) / 16u; gy = (h + 15u) / 16u; gz = co / 4u;
     } else {
@@ -2292,6 +2345,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             (size_t)sizeof(conv2d_tae_tiled_shader), 4, 6);
     g_conv2d_tae_tiled8_id = register_shader(ctx, conv2d_tae_tiled8_shader,
                                              (size_t)sizeof(conv2d_tae_tiled8_shader), 4, 6);
+    g_conv2d_tae_tiled8w_id = register_shader(ctx, conv2d_tae_tiled8w_shader,
+                                              (size_t)sizeof(conv2d_tae_tiled8w_shader), 4, 6);
     g_tae_ops_id = register_shader(ctx, tae_ops_shader,
                                    (size_t)sizeof(tae_ops_shader), 3, 5);
 

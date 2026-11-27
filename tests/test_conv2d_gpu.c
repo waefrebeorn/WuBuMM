@@ -94,7 +94,8 @@ static int run_case(wubumm_vk_ctx_t *ctx, int ci, int co, int k, int h, int w,
     const uint32_t uci = (uint32_t)ci, uco = (uint32_t)co, uk = (uint32_t)k;
     const uint32_t uh = (uint32_t)h, uw = (uint32_t)w, ub = has_bias ? 1u : 0u;
     int rc;
-    if (tiled == 2)      rc = wubumm_vk_conv2d_tae_tiled8(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
+    if (tiled == 3)      rc = wubumm_vk_conv2d_tae_tiled8w(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
+    else if (tiled == 2) rc = wubumm_vk_conv2d_tae_tiled8(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
     else if (tiled == 1) rc = wubumm_vk_conv2d_tae_tiled(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
     else                 rc = wubumm_vk_conv2d_tae(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
     if (rc != 0) { printf("  FAIL %s: dispatch returned %d\n", label, rc); return 1; }
@@ -112,7 +113,8 @@ static int run_case(wubumm_vk_ctx_t *ctx, int ci, int co, int k, int h, int w,
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&a);
         for (int it = 0; it < time_iters; it++) {
-            if (tiled == 2)      wubumm_vk_conv2d_tae_tiled8(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
+            if (tiled == 3)      wubumm_vk_conv2d_tae_tiled8w(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
+            else if (tiled == 2) wubumm_vk_conv2d_tae_tiled8(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
             else if (tiled == 1) wubumm_vk_conv2d_tae_tiled(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
             else                 wubumm_vk_conv2d_tae(ctx, bout, bin, bw, bb, uci, uco, uk, uh, uw, ub);
         }
@@ -135,10 +137,18 @@ static int run_case(wubumm_vk_ctx_t *ctx, int ci, int co, int k, int h, int w,
     return ok ? 0 : 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     wubumm_vk_ctx_t *ctx = wubumm_vk2_create();
     if (!ctx) { printf("FAIL: could not create a Vulkan context\n"); return 1; }
     printf("device: %s\n\n", wubumm_vk_device_name(ctx));
+
+    /* --profile: exactly ONE tiled8 dispatch at 128x128, so a profiler sees a clean single
+     * launch instead of having to find it among the correctness cases and timing loops. */
+    if (argc > 1 && strcmp(argv[1], "--profile") == 0) {
+        const int rc = run_case(ctx, 64, 64, 3, 128, 128, 1, "profile tiled8", 0, 2);
+        wubumm_vk2_destroy(ctx);
+        return rc;
+    }
 
     int fails = 0;
     printf("== shader correctness vs independent CPU reference ==\n");
@@ -155,12 +165,16 @@ int main(void) {
     fails += run_case(ctx, 96, 64, 3, 16, 16, 1, "tiled 96->64 16x16", 0, 1);
     fails += run_case(ctx, 64, 64, 3, 37, 41, 1, "tiled odd size 37x41", 0, 1);
     fails += run_case(ctx, 96, 96, 3, 16, 16, 1, "tiled8 96->96 16x16", 0, 2);
+    fails += run_case(ctx, 96, 96, 3, 16, 16, 1, "tiled8w 96->96 16x16", 0, 3);
+    fails += run_case(ctx, 96, 64, 3, 16, 16, 1, "tiled8w 96->64 16x16", 0, 3);
+    fails += run_case(ctx, 64, 64, 3, 37, 41, 1, "tiled8w odd 37x41", 0, 3);
     fails += run_case(ctx, 64, 64, 3, 37, 41, 1, "tiled8 odd size 37x41", 0, 2);
 
     printf("\n== timing: untiled vs tiled4 vs tiled8 ==\n");
     fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "untiled 64->64 128x128", 20, 0);
     fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "tiled   64->64 128x128", 20, 1);
     fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "tiled8  64->64 128x128", 20, 2);
+    fails += run_case(ctx, 64, 64, 3, 128, 128, 1, "tiled8w 64->64 128x128", 20, 3);
 
     /* the whole point: how the last-scale block compares to the 14 GFLOPS CPU */
     printf("\n== reference points ==\n");

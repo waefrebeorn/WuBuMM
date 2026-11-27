@@ -1,0 +1,111 @@
+#version 450
+// conv2d_tae_tiled8w.comp — tiled8 plus WEIGHTS IN SHARED MEMORY.
+//
+// Why: Nsight Compute cannot profile Vulkan compute shaders ("No kernels were profiled"), so
+// the limiter had to come from arithmetic instead. Counting the inner loop of tiled8 gives
+//   1 shared load (activation) + 2 vec4 global loads (weights) + 8 FMAs
+// i.e. one load issue per 4 FMAs. A Turing SM issues 64 f32 FMA/cycle but only a handful of
+// loads, so that ratio makes the kernel load-issue bound long before it is math bound - which
+// is consistent with measuring 852 GFLOPS, 6.5% of peak, while sitting at only 2% of its
+// shared-bandwidth ceiling.
+//
+// Fix: stage the 8x9x8 = 576 weights for the current output-channel group and input-channel
+// block into shared ONCE per workgroup (576 loads) instead of per thread per tap (36864 loads
+// across 256 threads). Shared reads then replace global broadcast reads inside the hot loop.
+//
+// Numerics are unchanged: same accumulation order (bias, then i ascending, then ky, then kx),
+// same float precision. Only where the operands come from changes, so the CPU comparison stays
+// meaningful.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Inbuf  { float inx[];  };
+layout(set = 0, binding = 1) readonly buffer Wbuf   { float wgt[];  };
+layout(set = 0, binding = 2) readonly buffer Bbuf   { float bia[];  };
+layout(set = 0, binding = 3) writeonly buffer Outbuf{ float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint ci;
+    uint co;
+    uint k;        // must be 3
+    uint h;
+    uint w;
+    uint has_bias;
+} pc;
+
+shared float stile[8][18][18];   // 8 input channels x 16+2 halo
+shared float swgt[8 * 9 * 8];    // [c][tap][o] for this (in-block, out-block)
+
+void main() {
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 gid = ivec2(gl_WorkGroupID.xy);
+    const uint plane = pc.h * pc.w;
+
+    const int base_x = gid.x * 16;
+    const int base_y = gid.y * 16;
+    const uint ob = gl_WorkGroupID.z * 8u;
+
+    const int ox = base_x + lid.x;
+    const int oy = base_y + lid.y;
+    const bool inside = (ox < int(pc.w)) && (oy < int(pc.h));
+    const uint tid = uint(lid.y) * 16u + uint(lid.x);
+
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    if (pc.has_bias != 0u) {
+        a0 = vec4(bia[ob + 0u], bia[ob + 1u], bia[ob + 2u], bia[ob + 3u]);
+        a1 = vec4(bia[ob + 4u], bia[ob + 5u], bia[ob + 6u], bia[ob + 7u]);
+    }
+
+    for (uint ib = 0u; ib < pc.ci; ib += 8u) {
+        // Stage activations: 8 * 324 = 2592 elements over 256 threads.
+        for (uint t = tid; t < 2592u; t += 256u) {
+            const uint c  = t / 324u;
+            const uint r  = t % 324u;
+            const int  sy = int(r / 18u);
+            const int  sx = int(r % 18u);
+            const int  gy = base_y + sy - 1;
+            const int  gx = base_x + sx - 1;
+            stile[c][sy][sx] = (gy >= 0 && gy < int(pc.h) && gx >= 0 && gx < int(pc.w))
+                             ? inx[(ib + c) * plane + uint(gy) * pc.w + uint(gx)]
+                             : 0.0;
+        }
+        // Stage weights: 576 elements over 256 threads (3 iterations for most threads).
+        for (uint t = tid; t < 576u; t += 256u) {
+            const uint c   = t / 72u;          // input channel within the block
+            const uint r   = t % 72u;
+            const uint tap = r / 8u;           // ky*3 + kx
+            const uint o   = r % 8u;           // output channel within the group
+            swgt[t] = wgt[((ib + c) * 9u + tap) * pc.co + ob + o];
+        }
+        barrier();
+
+        if (inside) {
+            for (uint c = 0u; c < 8u; ++c) {
+                for (uint ky = 0u; ky < 3u; ++ky) {
+                    for (uint kx = 0u; kx < 3u; ++kx) {
+                        const float v = stile[c][lid.y + int(ky)][lid.x + int(kx)];
+                        const uint base = c * 72u + (ky * 3u + kx) * 8u;
+                        a0 += v * vec4(swgt[base + 0u], swgt[base + 1u],
+                                       swgt[base + 2u], swgt[base + 3u]);
+                        a1 += v * vec4(swgt[base + 4u], swgt[base + 5u],
+                                       swgt[base + 6u], swgt[base + 7u]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (inside) {
+        const uint o = uint(oy) * pc.w + uint(ox);
+        outx[(ob + 0u) * plane + o] = a0.x;
+        outx[(ob + 1u) * plane + o] = a0.y;
+        outx[(ob + 2u) * plane + o] = a0.z;
+        outx[(ob + 3u) * plane + o] = a0.w;
+        outx[(ob + 4u) * plane + o] = a1.x;
+        outx[(ob + 5u) * plane + o] = a1.y;
+        outx[(ob + 6u) * plane + o] = a1.z;
+        outx[(ob + 7u) * plane + o] = a1.w;
+    }
+}
