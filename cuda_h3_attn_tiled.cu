@@ -188,10 +188,23 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
                 const int kk = k0 + j;
                 if (kk >= T) break;
                 const float pj = Ps[warp][j];
-                acc0 = fmaf(pj, Vs[j][d0 + 0], acc0);
-                acc1 = fmaf(pj, Vs[j][d0 + 1], acc1);
-                acc2 = fmaf(pj, Vs[j][d0 + 2], acc2);
-                acc3 = fmaf(pj, Vs[j][d0 + 3], acc3);
+                if (VEC) {
+                    /* Four scalar shared reads at lane*4 stride hit only 8 distinct banks
+                     * across 32 lanes - a 4-way conflict, on every V row, for every key.
+                     * One float4 read moves 16 B per lane: 32 lanes cover 512 contiguous
+                     * bytes, serviced as four conflict-free 128-byte phases. Same FMA order,
+                     * so the result stays bit-identical. */
+                    const float4 vv = *reinterpret_cast<const float4 *>(&Vs[j][d0]);
+                    acc0 = fmaf(pj, vv.x, acc0);
+                    acc1 = fmaf(pj, vv.y, acc1);
+                    acc2 = fmaf(pj, vv.z, acc2);
+                    acc3 = fmaf(pj, vv.w, acc3);
+                } else {
+                    acc0 = fmaf(pj, Vs[j][d0 + 0], acc0);
+                    acc1 = fmaf(pj, Vs[j][d0 + 1], acc1);
+                    acc2 = fmaf(pj, Vs[j][d0 + 2], acc2);
+                    acc3 = fmaf(pj, Vs[j][d0 + 3], acc3);
+                }
             }
         }
         m_run = m_new;
