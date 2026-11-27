@@ -62,3 +62,6 @@ The long-standing '43.8 s per-step first block' is a DEBUG ARTIFACT. do_debug = 
 
 **L17** | 2-step wall 80.6 s (was 126.0 s with debug on), latent still 4d106bd70db5... ; upload cpu 17.12 s + link 6.37 s over 2 steps | `H3_NO_DEBUG=1 H3_UPLOAD_SPLIT=1 time ./build/h3vk2_pi_tiled.exe <ckpt> 2 build/h3_clean2.bin` | Ryzen 5 3600 / 64 GB / RTX 2080 SUPER Gen3 x16 | uncommitted | 2026-11-26 |
 NEW PERFORMANCE BASELINE. Supersedes L07/L08 for speed (their latents are still valid). Steady step ~23 s, of which compute ~13.7 s (50 x 273 ms) and upload 6.6-11.7 s. The ~34 s process/init is one-time and is what residency removes.
+
+**L18** | H3_BATCH_DISPATCH=1: 2-step wall 79.34 s vs 80.60 s clean (1.6% faster), latent identical 4d106bd7 | `H3_NO_DEBUG=1 H3_BATCH_DISPATCH=1 time ./build/h3vk2_pi_tiled.exe <ckpt> 2 build/h3_batch2.bin` | Ryzen 5 3600 / 64 GB / RTX 2080 SUPER Gen3 x16 | uncommitted | 2026-11-26 |
+Single A/B, so 1.6% is within noise - needs 3 runs to claim. Explains itself: the batched path only merges the 3 QKV GEMMs into one submit, which is ~18 ms of a 273 ms block. Per-block budget from the synced attribution: ffn 117.6 ms (43%), attn 68.3 (25%), adaln 37.5 (14%), qkv 18.3 (7%), outproj 18.2 (7%), norm 7.5. Measured GEMM rates: qkv 11.9 TFLOPS, but fc1/fc2/outproj only ~4.0 TFLOPS - those are the tensor-core targets (36 TFLOPS available).
