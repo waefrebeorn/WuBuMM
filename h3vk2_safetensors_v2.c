@@ -78,6 +78,7 @@ static void ub_end(wubumm_vk_ctx_t *vk) {
     ub_open = 0; ub_count = 0; ub_used = 0;
 }
 #include "wubumm_h3_text.h"
+#include "h3_text_cache.h"
 #include "cuda_h3_attn.h"
 #define SHADER_DEQUANT_I8 48
 #include <windows.h>
@@ -1055,8 +1056,43 @@ int main(int argc, char **argv) {
                  * refine_prompt_embeds). Skipping this yields mosaic video. */
                 text_len = seq_len;
                 text_emb = malloc((size_t)text_len * H * sizeof(float));
-                float *refined = wubumm_h3_text_refine(st, raw_emb, seq_len, 5120,
-                                                       H, HEADS, HDIM, FD, 1e-5f);
+                /* Refiner result cache (H3_TEXT_CACHE=1). The refiner is 88-90% of setup, so
+                 * re-running it for identical conditioning is the single most expensive avoidable
+                 * thing in the engine. The key is the raw embedding file's identity plus shape;
+                 * any mismatch is a miss, never a guess. A miss falls through to the real refiner,
+                 * so a bad cache can only cost time, not correctness. */
+                float *refined = NULL;
+                h3_text_cache_key_t tck;
+                memset(&tck, 0, sizeof tck);
+                tck.tokens = text_len;
+                tck.hidden = H;
+                { /* FNV-1a over the raw embedding in memory: exact, ~1 ms, and immune to the
+                   * same-second/same-size stale hit that mtime alone allows. */
+                  const unsigned char *pb = (const unsigned char *)raw_emb;
+                  const size_t nb = (size_t)seq_len * 5120u * sizeof(float);
+                  unsigned long long hh = 1469598103934665603ULL;
+                  for (size_t ii = 0; ii < nb; ii++) { hh ^= pb[ii]; hh *= 1099511628211ULL; }
+                  tck.src_hash = hh; }
+                const int cache_on = (getenv("H3_TEXT_CACHE") != NULL &&
+                                      !(getenv("H3_TEXT_CACHE")[0] == '0' &&
+                                        getenv("H3_TEXT_CACHE")[1] == '\0'));
+                if (cache_on && h3_text_cache_stat("build/text_embeds_raw.bin", &tck) == 0) {
+                    refined = malloc((size_t)text_len * H * sizeof(float));
+                    if (refined && h3_text_cache_load("build/c_text_refined_cache.bin", &tck,
+                                                      refined) == 0) {
+                        fprintf(stderr, "TEXT CACHE: hit (%d tok x %d)\n", text_len, H);
+                    } else {
+                        free(refined);
+                        refined = NULL;
+                        fprintf(stderr, "TEXT CACHE: miss, running refiner\n");
+                    }
+                }
+                if (!refined) {
+                    refined = wubumm_h3_text_refine(st, raw_emb, seq_len, 5120,
+                                                    H, HEADS, HDIM, FD, 1e-5f);
+                    if (cache_on && refined)
+                        h3_text_cache_store("build/c_text_refined_cache.bin", &tck, refined);
+                }
                 if (text_emb && refined) {
                     memcpy(text_emb, refined, (size_t)text_len * H * sizeof(float));
                     free(refined);

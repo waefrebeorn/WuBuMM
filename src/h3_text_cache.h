@@ -13,7 +13,7 @@
  * A stale cache here does not crash or look wrong numerically — it silently conditions the model
  * on the WRONG prompt, and the only symptom is a video about something else. So the key is strict
  * and every field is checked: magic, token count, hidden size, source file size, source file
- * mtime, and the cache file's own payload length. Any mismatch is a miss, never a "close enough".
+ * mtime, a content hash of the raw embeddings, and the cache file's own payload length. Any mismatch is a miss, never a "close enough".
  *
  * Deliberately opt-in at the call site via H3_TEXT_CACHE=1.
  */
@@ -23,6 +23,10 @@ typedef struct {
     int hidden;
     long long src_size;    /* identity of the conditioning input */
     long long src_mtime;
+    unsigned long long src_hash;  /* FNV-1a over the raw embedding bytes. mtime has 1-second
+                                   * granularity, so two prompts rewritten inside the same second
+                                   * with the same token count can share size AND mtime - this
+                                   * hash is what makes that case a miss instead of a stale hit. */
 } h3_text_cache_key_t;
 
 /* Returns 0 and fills `out` (tokens*hidden floats, caller-allocated) only on an exact match.

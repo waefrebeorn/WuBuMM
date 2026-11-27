@@ -16,6 +16,7 @@ typedef struct {
     int hidden;
     long long src_size;
     long long src_mtime;
+    unsigned long long src_hash;
     long long payload_bytes;
 } h3_tc_header_t;
 
@@ -42,7 +43,7 @@ int h3_text_cache_load(const char *path, const h3_text_cache_key_t *key, float *
     if (h.magic != H3_TC_MAGIC || h.version != H3_TC_VERSION ||
         h.tokens != key->tokens || h.hidden != key->hidden ||
         h.src_size != key->src_size || h.src_mtime != key->src_mtime ||
-        h.payload_bytes != want) {
+        h.src_hash != key->src_hash || h.payload_bytes != want) {
         fclose(f);
         return -1;
     }
@@ -69,6 +70,7 @@ int h3_text_cache_store(const char *path, const h3_text_cache_key_t *key, const 
     h.hidden = key->hidden;
     h.src_size = key->src_size;
     h.src_mtime = key->src_mtime;
+    h.src_hash = key->src_hash;
     h.payload_bytes = (long long)key->tokens * (long long)key->hidden * (long long)sizeof(float);
 
     FILE *f = fopen(tmp, "wb");

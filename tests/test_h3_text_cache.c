@@ -28,7 +28,7 @@ static void fill(float *v, float base) { for (int i = 0; i < N; i++) v[i] = base
 
 int main(void) {
     const char *path = "build/test_text_cache.bin";
-    h3_text_cache_key_t key = { TOK, HID, 1234567, 987654 };
+    h3_text_cache_key_t key = { TOK, HID, 1234567, 987654, 0xABCDEF0123456789ULL };
     float src[N], dst[N], sentinel[N];
     fill(src, 1.0f);
     fill(sentinel, -99.0f);
@@ -57,6 +57,9 @@ int main(void) {
     check(h3_text_cache_load(path, &k2, dst) != 0, "source size mismatch is a miss");
     k2 = key; k2.src_mtime = key.src_mtime + 1;
     check(h3_text_cache_load(path, &k2, dst) != 0, "source mtime mismatch is a miss");
+    k2 = key; k2.src_hash = key.src_hash ^ 1ULL;
+    check(h3_text_cache_load(path, &k2, dst) != 0,
+          "content hash mismatch is a miss (same size AND mtime, different prompt)");
 
     /* corrupted magic */
     {
