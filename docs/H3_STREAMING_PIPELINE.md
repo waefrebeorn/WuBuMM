@@ -215,14 +215,19 @@ this only matters if we increase resolution or frame count.
 
 | phase | step time | change |
 |---|---|---|
-| today | 25.35 s | 167 ms host staging copy + 64 ms link + 274 ms compute, fully serialized |
-| + P0 residency | 25.35 s | **measured: no change** (L33). Opt-in only |
-| + P1a hide the host copy | ~16.9 s | −33%; cheap, host-side only |
-| + P1b hide the GPU copy | ~13.7 s | −19% more; 1.54 GB VRAM for two slots |
+| baseline | 25.35 s | 167 ms host staging copy + 64 ms link + 274 ms compute, fully serialized |
+| P0 residency | 25.35 s | **measured: no change** (L33). Opt-in only |
+| **P1a parallel staging copy** | **17.7 s** | **DONE, L34: −30%, byte-identical, default 8 workers, no VRAM cost** |
+| + P1b hide the GPU copy | ~13.7 s | −23% more; 1.54 GB VRAM for two slots |
 | + P2 single fence/block | ~9 s | −34% more; GPU utilisation 47% → 80%+ |
 
-The tensor-core work bought 5.5%. **P1a alone is worth more than 6x that** and touches only
-host-side buffers. The order is now evidence-based rather than assumed: residency was measured
-and dropped from the critical path, because the copy it was supposed to speed up is bound by
-Vulkan host-visible writes (4.6 GB/s) and not by the disk. Gate every phase on the
-byte-identical latent — none of them changes arithmetic.
+**P1a is landed and measured.** The copy was never destination-limited in the way I assumed:
+it was a *single-core* write-combine limit. Threading it took the copy from 16830 ms to
+7666 ms (4.6 → 10.0 GB/s, against a 13.22 GB/s ordinary-RAM ceiling) and the wall from 80.2 s
+to 70.4 s, with the latent byte-identical at 1/4/8/12/16 threads. Three candidate explanations
+were tested — destination memory type, disk residency, per-core write bandwidth — and only the
+third was real. The transfer term is now 77 + 64 = 141 ms/block against 274 ms of compute, so
+**λ = 1.95** and there is real margin for P1b.
+
+The tensor-core campaign bought 5.5%. P1a alone bought 12.2%, for a few dozen lines. Gate every
+remaining phase on the byte-identical latent — none of them changes arithmetic.
