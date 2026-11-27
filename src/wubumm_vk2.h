@@ -102,6 +102,23 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 /* Generic dispatch */
 /* Dispatch accounting + per-dispatch phase timings (ms, cumulative since last reset). */
 void wubumm_vk_probe_copy_async(wubumm_vk_ctx_t *ctx, size_t bytes);
+/* R2X: stage block weights on the prefetch thread, replay them as pure DMA. */
+extern int wubumm_vk_r2x_mode;   /* 0 immediate, 1 stage, 2 replay */
+/* Host-memory import: DMA straight out of a CPU mapping (the page-cached checkpoint). */
+extern int wubumm_vk_hostimp_on;
+void wubumm_vk_hostimp_set_alignment(uint64_t a);
+uint64_t wubumm_vk_hostimp_alignment(void);
+int  wubumm_vk_hostimp_count(void);
+int  wubumm_vk_probe_hostimp(wubumm_vk_ctx_t *ctx, size_t bytes);
+const wubumm_vk_buf_t *wubumm_vk_hostimp_get(wubumm_vk_ctx_t *ctx, const void *ptr,
+                                             size_t size, size_t *head_out);
+int  wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes);
+void wubumm_vk_r2x_set_parity(int parity);
+void wubumm_vk_r2x_stage_begin(int parity);
+int  wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size);
+void wubumm_vk_r2x_stage_end(int parity);
+int  wubumm_vk_r2x_stage_ready(int parity);
+int  wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity);
 int  wubumm_vk_dispatch_count(void);
 void wubumm_vk_dispatch_count_reset(void);
 double wubumm_vk_dp_desc(void);

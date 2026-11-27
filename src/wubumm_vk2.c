@@ -415,7 +415,294 @@ void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
         fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", need >> 20);
 }
 
+
+/* ===========================================================================
+ * R2X — stage a block's weights into host memory on the prefetch thread, then
+ * replay them as pure DMA at block start.
+ *
+ * Why: load_block_weights already hands us F16 weights as pointers into the
+ * mmap, so the page cache IS the source. The 75 ms/block measured in
+ * docs/H3_TIME_PATH_PLAN.md section 8 is the mmap->staging memcpy, and the only
+ * way off the critical path is to run it under the previous block's compute.
+ *
+ * modes: 0 immediate (today's path), 1 stage (prefetch thread, no Vulkan),
+ *        2 replay (main thread: record the copies, submit on the copy queue).
+ * =========================================================================== */
+#define R2X_MAX_ITEMS 96
+typedef struct { wubumm_vk_buf_t *dst; size_t dst_off, size, src_off; } r2x_item_t;
+static r2x_item_t r2x_plan[2][R2X_MAX_ITEMS];
+static int   r2x_n[2]     = {0, 0};
+static int   r2x_ready[2] = {0, 0};
+static VkBuffer r2x_buf = VK_NULL_HANDLE;
+static VkDeviceMemory r2x_mem = VK_NULL_HANDLE;
+static void *r2x_map = NULL;
+static size_t r2x_cap = 0, r2x_used = 0;
+static int   r2x_parity = 0;
+int wubumm_vk_r2x_mode = 0;
+
+int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
+    if (r2x_buf && r2x_cap >= bytes) return 0;
+    if (r2x_buf) {
+        vkUnmapMemory(ctx->device, r2x_mem);
+        vkDestroyBuffer(ctx->device, r2x_buf, NULL);
+        vkFreeMemory(ctx->device, r2x_mem, NULL);
+        r2x_buf = VK_NULL_HANDLE; r2x_mem = VK_NULL_HANDLE; r2x_map = NULL; r2x_cap = 0;
+    }
+    VkBufferCreateInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateBuffer(ctx->device, &bi, NULL, &r2x_buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(ctx->device, r2x_buf, &mr);
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX) return -1;
+    if (vkAllocateMemory(ctx->device, &ai, NULL, &r2x_mem) != VK_SUCCESS) return -1;
+    if (vkBindBufferMemory(ctx->device, r2x_buf, r2x_mem, 0) != VK_SUCCESS) return -1;
+    if (vkMapMemory(ctx->device, r2x_mem, 0, VK_WHOLE_SIZE, 0, &r2x_map) != VK_SUCCESS) return -1;
+    r2x_cap = bytes; r2x_used = 0;
+    {   VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
+        VkMemoryPropertyFlags f = mp.memoryTypes[ai.memoryTypeIndex].propertyFlags;
+        fprintf(stderr, "R2X: staging %.0f MB memtype %u%s%s%s (VRAM untouched: no DEVICE_LOCAL)\n",
+                bytes / 1048576.0, ai.memoryTypeIndex,
+                (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? " HOST_VISIBLE" : "",
+                (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " COHERENT" : "",
+                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " DEVICE_LOCAL(!)" : ""); }
+    return 0;
+}
+
+void wubumm_vk_r2x_set_parity(int parity) { r2x_parity = parity & 1; }
+void wubumm_vk_r2x_stage_begin(int parity) {
+    r2x_parity = parity & 1;
+    r2x_n[r2x_parity] = 0;
+    r2x_used = 0;
+    r2x_ready[r2x_parity] = 0;
+}
+int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size) {
+    int p = r2x_parity;
+    if (r2x_n[p] >= R2X_MAX_ITEMS) { fprintf(stderr, "R2X: plan overflow\n"); return -1; }
+    if (r2x_used + size > r2x_cap) { fprintf(stderr, "R2X: staging overflow (+%.0f MB)\n", (r2x_used + size) / 1048576.0); return -1; }
+    memcpy((char *)r2x_map + r2x_used, data, size);
+    r2x_plan[p][r2x_n[p]].dst = dst;
+    r2x_plan[p][r2x_n[p]].dst_off = dst_off;
+    r2x_plan[p][r2x_n[p]].size = size;
+    r2x_plan[p][r2x_n[p]].src_off = r2x_used;
+    r2x_n[p]++;
+    r2x_used += size;
+    return 0;
+}
+void wubumm_vk_r2x_stage_end(int parity) { r2x_ready[parity & 1] = 1; }
+int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
+
+int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
+    int p = parity & 1;
+    if (!r2x_buf || r2x_n[p] == 0) return 0;
+    if (!r2x_ready[p]) { fprintf(stderr, "R2X: replay before stage (parity %d)\n", p); return -1; }
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(ctx->device, &cai, &cmd) != VK_SUCCESS) return -1;
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    size_t bytes = 0;
+    for (int i = 0; i < r2x_n[p]; i++) {
+        VkBufferCopy c;
+        c.srcOffset = r2x_plan[p][i].src_off;
+        c.dstOffset = r2x_plan[p][i].dst_off;
+        c.size      = r2x_plan[p][i].size;
+        vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
+        bytes += c.size;
+    }
+    VkMemoryBarrier mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+    vkEndCommandBuffer(cmd);
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) return -1;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    double t0 = up_now_ms();
+    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL);
+    double dt = up_now_ms() - t0;
+    vkDestroyFence(ctx->device, fence, NULL);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    if (getenv("H3_R2X_VERBOSE"))
+        fprintf(stderr, "R2X: replayed %d copies, %.0f MB in %.1f ms\n", r2x_n[p], bytes / 1048576.0, dt);
+    r2x_ready[p] = 0;
+    return 0;
+}
+
+
+/* ===========================================================================
+ * Host-memory import — let the GPU accelerate the *copy itself*.
+ *
+ * The safetensors file is mmap'd, so its bytes are already in the page cache.
+ * VK_EXT_external_memory_host lets us wrap that mapping in a VkBuffer and DMA
+ * straight out of it: no CPU memcpy, no staging region, and one DRAM crossing
+ * instead of two. This is the difference between "the CPU feeds the GPU" and
+ * "the GPU is the accelerator".
+ *
+ * Cache keyed on the 4096-aligned base pointer, so each tensor is imported once
+ * and reused for all 50 blocks.
+ * =========================================================================== */
+typedef struct {
+    const void *base; size_t size;
+    VkBuffer buf; VkDeviceMemory mem;
+    wubumm_vk_buf_t view;
+} hostimp_t;
+#define HOSTIMP_MAX 96
+static hostimp_t hostimp[HOSTIMP_MAX];
+static int n_hostimp = 0;
+int wubumm_vk_hostimp_on = 0;
+static uint64_t hostimp_align = 4096;
+uint64_t wubumm_vk_hostimp_alignment(void) { return hostimp_align; }
+void wubumm_vk_hostimp_set_alignment(uint64_t a) { if (a) hostimp_align = a; }
+int wubumm_vk_hostimp_count(void) { return n_hostimp; }
+
+/* Returns a buffer view whose ->buffer is the imported region and reports the byte offset
+ * from the start of that buffer to `ptr`. NULL if the import is unavailable. */
+const wubumm_vk_buf_t *wubumm_vk_hostimp_get(wubumm_vk_ctx_t *ctx, const void *ptr,
+                                             size_t size, size_t *head_out) {
+    uintptr_t a = (uintptr_t)hostimp_align;
+    const char *base = (const char *)((uintptr_t)ptr & ~(a - 1));
+    size_t head = (size_t)((const char *)ptr - base);
+    size_t need = head + size;
+    for (int i = 0; i < n_hostimp; i++)
+        if (hostimp[i].base == (const void *)base && hostimp[i].size >= need) {
+            if (head_out) *head_out = head;
+            return &hostimp[i].view;
+        }
+    if (n_hostimp >= HOSTIMP_MAX) return NULL;
+
+    VkBufferCreateInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = need;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(ctx->device, &bi, NULL, &buf) != VK_SUCCESS) {
+        fprintf(stderr, "HOSTIMP: vkCreateBuffer FAILED (%.0f MB)\n", need / 1048576.0); return NULL; }
+
+    PFN_vkGetMemoryHostPointerPropertiesEXT pget =
+        (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(ctx->device,
+                                                                     "vkGetMemoryHostPointerPropertiesEXT");
+    if (!pget) return NULL;
+    VkMemoryHostPointerPropertiesEXT hpp = {0};
+    hpp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (pget(ctx->device,
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, base, &hpp) != VK_SUCCESS) {
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return NULL;
+    }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(ctx->device, buf, &mr);
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_mem_type(ctx->physical, hpp.memoryTypeBits & mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX) {
+        fprintf(stderr, "HOSTIMP: no memory type for import (hpp.bits=0x%x mr.bits=0x%x, %.0f MB)\n",
+                hpp.memoryTypeBits, mr.memoryTypeBits, need / 1048576.0);
+        vkDestroyBuffer(ctx->device, buf, NULL); return NULL; }
+    VkImportMemoryHostPointerInfoEXT imp = {0};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = (void *)base;
+    ai.pNext = &imp;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    { VkResult ar = vkAllocateMemory(ctx->device, &ai, NULL, &mem);
+      if (ar != VK_SUCCESS) {
+        fprintf(stderr, "HOSTIMP: vkAllocateMemory FAILED %d (%.0f MB, memtype %u)\n",
+                (int)ar, need / 1048576.0, ai.memoryTypeIndex);
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return NULL;
+      } }
+    if (vkBindBufferMemory(ctx->device, buf, mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(ctx->device, mem, NULL); vkDestroyBuffer(ctx->device, buf, NULL);
+        return NULL;
+    }
+    hostimp[n_hostimp].base = (const void *)base;
+    hostimp[n_hostimp].size = need;
+    hostimp[n_hostimp].buf = buf;
+    hostimp[n_hostimp].mem = mem;
+    hostimp[n_hostimp].view.buffer = buf;
+    hostimp[n_hostimp].view.offset = 0;
+    hostimp[n_hostimp].view.size = need;
+    n_hostimp++;
+    if (getenv("H3_HOSTIMP_VERBOSE"))
+        fprintf(stderr, "HOSTIMP: imported %.1f MB at %p (memtype %u)\n", need / 1048576.0, base, ai.memoryTypeIndex);
+    if (head_out) *head_out = head;
+    return &hostimp[n_hostimp - 1].view;
+}
+
+
+/* Isolated host-import test: can the copy engine read plain host RAM at link speed,
+ * and does it return the right bytes? Reported as GB/s plus an exact byte comparison. */
+int wubumm_vk_probe_hostimp(wubumm_vk_ctx_t *ctx, size_t bytes) {
+    unsigned char *src = (unsigned char *)malloc(bytes);
+    if (!src) { fprintf(stderr, "HOSTIMP-PROBE: malloc failed\n"); return -1; }
+    for (size_t i = 0; i < bytes; i++) src[i] = (unsigned char)(i * 31 + (i >> 8));
+    size_t head = 0;
+    const wubumm_vk_buf_t *imp = wubumm_vk_hostimp_get(ctx, src, bytes, &head);
+    if (!imp) { fprintf(stderr, "HOSTIMP-PROBE: import failed (%.0f MB)\n", bytes / 1048576.0); free(src); return -1; }
+    wubumm_vk_buf_t *dst = wubumm_vk_buf_create(ctx, bytes, 0);
+    if (!dst) { fprintf(stderr, "HOSTIMP-PROBE: dst create failed\n"); free(src); return -1; }
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    VkBufferCopy cp; cp.srcOffset = head; cp.dstOffset = 0; cp.size = bytes;
+    vkCmdCopyBuffer(cmd, imp->buffer, dst->buffer, 1, &cp);
+    vkEndCommandBuffer(cmd);
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(ctx->device, &fi, NULL, &fence);
+    VkSubmitInfo si = {0}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    double t0 = up_now_ms();
+    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 60000000000ULL);
+    double dt = up_now_ms() - t0;
+    unsigned char *back = (unsigned char *)malloc(bytes);
+    wubumm_vk_buf_download(ctx, dst, back, bytes);
+    size_t bad = 0, firstbad = (size_t)-1;
+    for (size_t i = 0; i < bytes; i++) if (back[i] != src[i]) { if (!bad) firstbad = i; bad++; }
+    fprintf(stderr, "HOSTIMP-PROBE: %.0f MB in %.1f ms = %.2f GB/s, mismatched bytes %zu%s%zu\n",
+            bytes / 1048576.0, dt, (bytes / 1e9) / (dt / 1000.0), bad,
+            bad ? " first at " : "", bad ? firstbad : 0);
+    free(back); free(src);
+    vkDestroyFence(ctx->device, fence, NULL);
+    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    wubumm_vk_buf_destroy(ctx, dst);
+    return 0;
+}
+
 void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
+    if (wubumm_vk_r2x_mode != 0) return;   /* stage: no Vulkan; replay: nothing to record */
     upload_stg_used = 0;
     upload_count = 0;
     if (up_pipe_on() && up_cap > 0) {
@@ -548,11 +835,36 @@ static void up_flush(wubumm_vk_ctx_t *ctx) {
 
 void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
                               size_t dst_off, const void *data, size_t size) {
+    if (wubumm_vk_r2x_mode == 1) { wubumm_vk_r2x_stage_add(buf, dst_off, data, size); return; }
+    if (wubumm_vk_r2x_mode == 2) return;
     if (!ctx || !buf || !data || !upload_cmd) return;
     if (buf->mapped) { memcpy((char*)buf->mapped + dst_off, data, size); return; }
     if (up_pipe_on() && up_cap > 0 && upload_cmd && upload_stg_ptr) {
         /* Region full? Ship it and continue into the other region. */
         if (upload_stg_used + size > up_cap) up_flush(ctx);
+        /* GPU-accelerated copy: DMA straight out of the page-cached mapping when the
+         * caller's pointer can be imported. No CPU memcpy, no staging, one DRAM crossing. */
+        /* Only import LARGE transfers. Small ones (qkw, norms, scales) can be stack or
+         * temporary buffers, and the copy is asynchronous: if the frame is gone by the time
+         * the DMA engine reads it, we upload garbage. Measured cost of the bug: wrong latent
+         * plus 620-816 ms/block. The big weight tensors are mmap-backed and stable, and they
+         * are >99% of the bytes, so nothing is lost by staging the small ones. */
+        if (wubumm_vk_hostimp_on && size >= ((size_t)4 << 20)) {
+            size_t head = 0;
+            const wubumm_vk_buf_t *imp = wubumm_vk_hostimp_get(ctx, data, size, &head);
+            if (imp) {
+                VkBufferCopy hc;
+                hc.srcOffset = head;
+                hc.dstOffset = dst_off;
+                hc.size = size;
+                vkCmdCopyBuffer(upload_cmd, imp->buffer, buf->buffer, 1, &hc);
+                upload_stg_used += size;   /* keep the region accounting identical */
+                upload_count++;
+                up_pending++;
+                up_flush(ctx);
+                return;
+            }
+        }
         size_t soff = up_base[up_slot] + upload_stg_used;
         /* H3_SKIP_STG=1 is a TIMING PROBE ONLY: it records the copy but never fills the
          * staging region, so the latent output is garbage. It prices what removing route R2
@@ -613,6 +925,8 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
 }
 
 void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
+    if (wubumm_vk_r2x_mode == 1) { wubumm_vk_r2x_stage_add(buf, 0, data, size); return; }
+    if (wubumm_vk_r2x_mode == 2) return;
     wubumm_vk_upload_add_off(ctx, buf, buf ? buf->offset : 0, data, size);
 }
 
@@ -791,6 +1105,8 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 }
 
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
+    if (wubumm_vk_r2x_mode == 1) return;
+    if (wubumm_vk_r2x_mode == 2) { wubumm_vk_r2x_replay(ctx, r2x_parity); return; }
     if (up_pipe_on() && up_cap > 0) {
         if (upload_count) {
             up_flush(ctx);            /* ship the last region */
@@ -1410,6 +1726,28 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+    /* Host-memory import: lets the copy engine DMA straight out of the page-cached
+     * safetensors mapping, so the CPU never stages the weights at all. */
+    int have_emh = 0;
+    {   uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(ctx->physical, NULL, &n, NULL);
+        VkExtensionProperties *e = (VkExtensionProperties *)calloc(n ? n : 1, sizeof(*e));
+        if (e && n) vkEnumerateDeviceExtensionProperties(ctx->physical, NULL, &n, e);
+        for (uint32_t i = 0; e && i < n; i++)
+            if (strcmp(e[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) have_emh = 1;
+        free(e);
+    }
+    if (have_emh && n_dev_exts < 7) dev_exts[n_dev_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    {   VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {0};
+        hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2 = {0};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &hp;
+        vkGetPhysicalDeviceProperties2(ctx->physical, &p2);
+        fprintf(stderr, "VK-HOSTIMPORT: ext=%s minImportedHostPointerAlignment=%llu\n",
+                have_emh ? "yes" : "NO", (unsigned long long)hp.minImportedHostPointerAlignment);
+        if (hp.minImportedHostPointerAlignment) wubumm_vk_hostimp_set_alignment(hp.minImportedHostPointerAlignment);
+    }
 
     /* Tensor cores via VK_KHR_cooperative_matrix (see tools/probe_coopmat.c, L20).
      * Only enabled when the device both advertises the extension AND reports the
