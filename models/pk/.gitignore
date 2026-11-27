@@ -1,0 +1,5 @@
+# Binary adapter weights: never in git (largest is 220MB > GitHub limit).
+# Re-acquire with: xargs -P 6 -I{} curl -sL -C - -o "{}" "$BASE/{}" < _keys20.txt
+*.safetensors
+_keys20.txt
+_keylist.txt
