@@ -428,3 +428,23 @@ the ~43.8 s recurring first-block cost is ~57 % of the whole step.
    ~13 GB/s. Ceiling: 12.69 s -> ~6.4 s sequential, ~2.9 s if host-resident.
 3. Re-test the INT8 GPU-dequant path now that the link is fast: fewer bytes matter much
    less at 12.6 GB/s, so it should be ranked by *CPU work removed*, not bytes saved.
+
+### 5. Cross-check: F16-widen vs F32 reference, TWO steps (not just one)
+
+Same binary, same checkpoint, 2 steps, 100 blocks, 77.07 GB uploaded:
+
+| run | wall | latent SHA-256 |
+|---|---|---|
+| F32 reference path (`H3_NO_GPU_WIDEN=1`) | 2m52.7 s | `4d106bd70db5c2bd…` |
+| F16 widen path (fixed) | **2m6.0 s** | `4d106bd70db5c2bd…` |
+
+**Byte-identical**, and the fixed path is **46.7 s faster**. Final `Velocity rms =
+1.94455 mean=-0.05008` in both.
+
+Link stability over all 100 batches (per-batch, not averaged): median **12.59 GB/s**,
+min 9.79, max 12.82 — no batch below 8 GB/s. Per-block transfer 61.2 ms median vs
+482 ms on the x4 slot (**7.9x per block**).
+
+Staging per batch varied 49.5-376.3 ms and *fell* as the run progressed (page-cache
+warm), confirming it is disk-read bound, not code bound. A host-resident F16 cache
+(38.4 GB into 51.5 GB free RAM) should hold it at the ~49.5 ms warm floor.
