@@ -1,0 +1,47 @@
+// h3_bcast.comp — replicate one AdaLN modulation row across all tokens ON THE GPU.
+//
+// Replaces the CPU path in h3_fill_bcast(), which is called 6x per block and each time
+// mallocs an 18.5 MB host buffer (860 tokens * 5376 hidden * 4 B), memcpys one row into it
+// 860 times, and then uploads the whole 18.5 MB to VRAM. That is 111 MB of host writes plus
+// 111 MB of PCIe upload per block to deliver 6 rows of 21.5 KB.
+//
+// This kernel writes the replication directly into the destination VRAM buffer, so the host
+// only ever stages the 3 rows it actually needs (3 * hidden floats = 64 KB).
+//
+// Row selection matches the CPU code exactly:
+//   [0, text_len)                -> text  row (rows[1*hidden + i])
+//   [text_len, mid_end)          -> audio row (rows[2*hidden + i])
+//   [mid_end, total_tokens)      -> video row (rows[0*hidden + i])
+//
+// Push constants: [hidden, total_tokens, text_len, mid_end, pad]
+// Buffer 0: rows  [3 * hidden]
+// Buffer 1: dst   [total_tokens * hidden]
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConstants {
+    uint hidden;
+    uint total_tokens;
+    uint text_len;
+    uint mid_end;
+    uint pad;
+};
+
+layout(set = 0, binding = 0) buffer Rows { float rows[]; };
+layout(set = 0, binding = 1) buffer Dst  { float dst[]; };
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= total_tokens * hidden) return;
+
+    uint s = gid / hidden;          // token index
+    uint i = gid - s * hidden;      // hidden index
+
+    uint which = 0u;                // video
+    if (s < text_len)       which = 1u;
+    else if (s < mid_end)   which = 2u;
+
+    dst[gid] = rows[which * hidden + i];
+}

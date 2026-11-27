@@ -82,6 +82,11 @@ int  wubumm_vk_conv2d_tae_tiled8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
 int  wubumm_vk_tae_op(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_t *a,
                       wubumm_vk_buf_t *b, uint32_t mode, uint32_t n,
                       uint32_t c, uint32_t h, uint32_t w);
+/* GPU AdaLN row replication: replaces the CPU h3_fill_bcast (18.5 MB host fill + upload per
+ * call, 6 calls per block). rows is a 3*hidden buffer of {video, text, audio}. */
+int  wubumm_vk_bcast_rows(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *rows, wubumm_vk_buf_t *dst,
+                          uint32_t hidden, uint32_t total_tokens, uint32_t text_len,
+                          uint32_t mid_end);
 int  wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
                           wubumm_vk_buf_t *src_f32, uint32_t n);
 int  wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,

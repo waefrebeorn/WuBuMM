@@ -60,6 +60,7 @@ static double up_now_ms(void) {
 #include "vulkan/dequant_i8_shader.h"
 #include "vulkan/swiglu_shader.h"
 #include "vulkan/f32_to_f16_shader.h"
+#include "vulkan/h3_bcast_shader.h"
 #include "vulkan/gemm_coopmat_f16_shader.h"
 #include "vulkan/gemm_coopmat_smem_shader.h"
 #include "vulkan/gemm_coopmat_warp4_shader.h"
@@ -983,6 +984,7 @@ void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
 static int s_f16_to_f32_id = -1;
 static int s_f32_to_f16_id = -1;   /* tensor-core operand cast */
 static int s_gemm_cm_id = -1;      /* cooperative-matrix GEMM */
+static int s_bcast_id = -1;        /* GPU AdaLN row replication (replaces h3_fill_bcast) */
 static int s_gemm_smem_id = -1;    /* cooperative-matrix GEMM, shared-memory tiled */
 static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 tile */
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
@@ -1310,6 +1312,19 @@ int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes)
 
 /* Narrow a float buffer to float16 for the tensor-core A operand. H3 GEMM inputs are
  * RMSNorm-bounded (max |x| = 18.83 measured), so no power-of-two scaling is needed. */
+/* dst[s] = rows[which*hidden + i] for every token row s, replicated on the GPU.
+ * which is 1 (text) for s < text_len, 2 (audio) for s < mid_end, else 0 (video) - identical
+ * selection to the CPU h3_fill_bcast it replaces. rows is a 3*hidden buffer. */
+int wubumm_vk_bcast_rows(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *rows, wubumm_vk_buf_t *dst,
+                         uint32_t hidden, uint32_t total_tokens, uint32_t text_len,
+                         uint32_t mid_end) {
+    if (!ctx || !rows || !dst || s_bcast_id < 0 || hidden == 0 || total_tokens == 0) return -1;
+    uint32_t p[5] = { hidden, total_tokens, text_len, mid_end, 0 };
+    wubumm_vk_buf_t *bufs[2] = { rows, dst };
+    const uint32_t n = (uint32_t)((size_t)total_tokens * hidden);
+    return wubumm_vk_dispatch(ctx, s_bcast_id, bufs, 2, p, 5, (n + 255u) / 256u, 1, 1);
+}
+
 int wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
                          wubumm_vk_buf_t *src_f32, uint32_t n) {
     if (!ctx || !dst_f16 || !src_f32 || s_f32_to_f16_id < 0 || n == 0) return -1;
@@ -2444,6 +2459,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         if (s_has_coopmat) {
             s_gemm_cm_id = register_shader(ctx, gemm_coopmat_f16_shader,
                                            gemm_coopmat_f16_shader_size, 3, 4);
+    s_bcast_id = register_shader(ctx, h3_bcast_shader, h3_bcast_shader_size, 2, 5);
             s_gemm_smem_id = register_shader(ctx, gemm_coopmat_smem_shader,
                                              gemm_coopmat_smem_shader_size, 3, 4);
             s_gemm_warp4_id = register_shader(ctx, gemm_coopmat_warp4_shader,
