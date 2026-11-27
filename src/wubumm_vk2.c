@@ -298,6 +298,8 @@ static int upload_count = 0;
 /* Instrumentation: how many compute dispatches (each currently one submit + one
  * fence wait) does a block cost? Sizes the batching prize. */
 static int vk_dispatch_count = 0;
+/* HOSTGAP probe state (see wubumm_vk_dispatch). */
+static double hg_last_end = 0.0, hg_worst = 0.0;
 int wubumm_vk_dispatch_count(void) { return vk_dispatch_count; }
 
 /* Phase breakdown of one dispatch, in ms: descriptor alloc+write, record, submit
@@ -2639,6 +2641,16 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        const uint32_t *push_constants, uint32_t push_count,
                        uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_dispatch_count++;
+    /* HOSTGAP: attribute the ~72 ms/block of host work that sits BETWEEN dispatches but is not
+     * inside dispatch() itself (that totals only 2.9 ms). Times the interval since the previous
+     * dispatch returned and names the shader that follows, so the offending host call is
+     * identified by measurement instead of guessed. */
+    if (getenv("H3_HOSTGAP") && hg_last_end > 0.0) {
+        double gp = up_now_ms() - hg_last_end;
+        if (gp > 3.0) fprintf(stderr, "HOSTGAP before shader %d: %.1f ms\n", shader_id, gp);
+        if (gp > hg_worst) { hg_worst = gp;
+            fprintf(stderr, "HOSTGAP-WORST before shader %d: %.1f ms\n", shader_id, gp); }
+    }
     double dp_t0 = up_now_ms();
     if (!ctx || shader_id < 0 || shader_id >= ctx->num_shaders) {
         fprintf(stderr, "VK-DISPATCH: invalid ctx or shader_id %d/%d\n", shader_id, ctx?ctx->num_shaders:-1);
@@ -2780,6 +2792,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
     vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
     dp_clean_ms += up_now_ms() - dp_t4;
+    hg_last_end = up_now_ms();
 
     return 0;
 }
