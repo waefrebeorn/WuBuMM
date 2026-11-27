@@ -103,6 +103,34 @@ Each of these was a plausible, textbook-correct optimisation that **lost** on me
 
 ---
 
+
+### 3.9 The attention stage has ~36 ms/block that is not the attention kernel
+
+Recovered from logs already on disk — no GPU work needed:
+
+| evidence | value |
+|---|---|
+| `STAGE ... attn=` | 66.4–69.9 ms/block |
+| `CUDA_INTEROP: attn call` (mode=2) | 30.3–33.2 ms |
+| `ATTN-SYNC: drain1 / drain2` | **0.04 ms / 0.04 ms** |
+| `ATTN-SYNC: cuda_span` | 50.4–61.2 ms |
+
+Drains are free, so the gap is not synchronisation. `cuda_h3_attn_device_tiled` ends in
+`cudaDeviceSynchronize()`, so its ~31 ms already includes pending qknorm work; the ~61 ms span
+leaves **~30 ms of host time inside `cuda_h3_qknorm_rope`**. That function re-uploads the **entire
+330 KB rope table on every block** (synchronous pageable H2D), while the `_fast` variant already
+guards the same upload. 100 blocks × 330 KB per run.
+
+Fix applied: the upload is now guarded by a **content hash**, not a pointer (a reused-and-rewritten
+buffer would make a pointer guard silently stale); ~0.1 ms of hashing replaces the copy.
+**Predicted** saving ~30 ms/block ≈ 3 s/run — not yet measured.
+
+Two instrumentation traps this exposed:
+- `attn call X ms` is **host-side submit time** around a synchronising call, so it silently
+  includes whatever was queued before it. It is not a kernel time.
+- `grep -iE "A2 "` matches hex dumps; the `ATTN-SYNC` lines sat unread because of a loose pattern.
+  Grep for the exact marker.
+
 ## 4. Open gates — what is NOT yet proven
 
 | item | gate needed | cost |

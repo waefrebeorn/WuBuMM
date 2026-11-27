@@ -13,6 +13,7 @@
  * Layout: native engine [token][head][dim], F32. D must be 128.
  */
 #include <cuda_runtime.h>
+#include "cuda_kernel_timer.h"
 #include <cuda_fp16.h>
 #include <math_constants.h>
 #include <stdio.h>
@@ -239,9 +240,11 @@ extern "C" int cuda_h3_attn_device_tiled(const void *Q, const void *K, const voi
     if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
     dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
     float scale = 1.0f / sqrtf((float)dim);
+    H3KT_BEGIN();
     h3_attn_tiled_kernel<float, false><<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
                                                      (const float *)V, (float *)O,
                                                      tokens, heads, dim, scale);
+    H3KT_END("attn_tiled");
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { fprintf(stderr, "tiled attn launch: %s\n", cudaGetErrorString(e)); return -2; }
     /* Synchronous, like the other paths: callers read the Vulkan alias right after. */

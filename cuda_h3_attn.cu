@@ -3,6 +3,7 @@
  * Internal GEMMs use FP16 tensor cores with FP32 accumulation.
  */
 #include <cuda_fp16.h>
+#include "cuda_kernel_timer.h"
 #include <cublas_v2.h>
 #include <cstdlib>
 #include <cmath>
@@ -285,7 +286,9 @@ extern "C" int cuda_h3_qknorm_rope_fast(void *Q, void *K, const float *norm_q,
         last_cs = cs; last_tokens = tokens; last_rot = rot_dim;
     }
     dim3 blk((unsigned)dim, 1, 1), grid((unsigned)heads, (unsigned)tokens, 1);
+    H3KT_BEGIN();
     h3_qknorm_rope_fast<<<grid, blk>>>((float *)Q, (float *)K, dnq, dnk, dcs, heads, dim, rot_dim);
+    H3KT_END("qknorm_rope(fast)");
     return 0;
 }
 
@@ -345,9 +348,30 @@ extern "C" int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
     }
     CHECK_CU(cudaMemcpy(dnq,norm_q,dim*sizeof(float),cudaMemcpyHostToDevice));
     CHECK_CU(cudaMemcpy(dnk,norm_k,dim*sizeof(float),cudaMemcpyHostToDevice));
-    CHECK_CU(cudaMemcpy(dcs,cs,need_cs,cudaMemcpyHostToDevice));
+    /* The rope table is (tokens, rot_dim)-sized and identical for every block and step, but this
+     * default path re-uploaded all 330 KB on every call - 100 synchronous pageable H2D copies per
+     * run. ATTN-SYNC showed drain1/drain2 at 0.04 ms yet a cuda_span of 61 ms around a 31 ms
+     * attention launch, which is how this surfaced.
+     *
+     * Guarded by CONTENT, not by pointer: the fast variant trusts `cs != last_cs`, but a caller
+     * that reuses one buffer and rewrites it would then silently run on a stale table. Hashing the
+     * bytes costs ~0.1 ms and cannot be fooled that way. */
+    {
+        static unsigned long long last_hash = 0;
+        static size_t last_bytes = 0;
+        const unsigned char *pb = (const unsigned char *)cs;
+        unsigned long long h = 1469598103934665603ULL;
+        for (size_t i = 0; i < need_cs; i++) { h ^= pb[i]; h *= 1099511628211ULL; }
+        if (h != last_hash || need_cs != last_bytes) {
+            CHECK_CU(cudaMemcpy(dcs,cs,need_cs,cudaMemcpyHostToDevice));
+            last_hash = h;
+            last_bytes = need_cs;
+        }
+    }
     dim3 blk(64,1,1), grid((heads+63)/64,tokens,1);
+    H3KT_BEGIN();
     h3_qknorm_rope<<<grid,blk>>>((float*)Q,(float*)K,dnq,dnk,dcs,heads,dim,rot_dim);
+    H3KT_END("qknorm_rope(default)");
     /* No device-wide sync: the attention kernel is enqueued on the same stream
      * right after and syncs before anything reads the Vulkan alias. */
     return 0;
