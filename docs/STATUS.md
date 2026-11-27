@@ -74,3 +74,18 @@ sm_75, **PCIe Gen3 x16 in the CPU slot since 2026-11-26**), checkpoints on C: NV
 - A fresh reboot makes the first host-side timing look 2.6x worse (cold page cache).
 - Bills-of-materials style claims need the file, flags and machine recorded, or they
   get re-litigated next session (see `docs/LEDGER.md`).
+
+## Serving (new objective, 2026-11-26)
+
+WuBuMM is to become an HTTP inference endpoint for other agents (shitpost clips,
+slopcannon). Current state: **no server code exists at all** — zero sockets/HTTP in
+`src/`, `tools/` or the driver. Every run is a fresh process that loads 38 GB.
+
+Per-request pieces measured: DiT 77.3 s (1 step) / 126.0 s (2 steps). **Unmeasured and
+probably dominant: the 26.7 GB 32B text encoder on CPU** (`tools/encode_text_wan2gp.py`
+does `model.to("cpu")`), plus VAE decode and MP4 encode. Measure those three before
+optimising anything else — see `.hermes/plans/2026-11-26_2300-api-service.md`.
+
+Note the convergence: the ~28 s/step unaccounted cost (see open problem 1) is probably
+per-process init, so **model residency is simultaneously the biggest serving win and the
+resolution of that mystery**. Do them as one job.

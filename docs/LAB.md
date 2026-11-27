@@ -69,6 +69,8 @@ ComfyUI parity nodes) + `models/pk/tests/`. Generator for the engine:
 - `docs/LEDGER.md` — provenance per number (L01…)
 - `docs/README.md` — entry point
 - `.hermes/plans/2026-11-26_2145-h3-gains.md` — ranked execution plan (P0…P5)
+- `.hermes/plans/2026-11-26_2300-api-service.md` — **API endpoint** assessment: gaps for
+  speed and accuracy when serving agents (residency, PK conditioning, queue, quality gate)
 
 ## Reference arithmetic (do not re-derive)
 
