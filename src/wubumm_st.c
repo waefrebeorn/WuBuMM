@@ -37,7 +37,7 @@ static wst_dtype_t parse_dtype(const char *s, size_t len) {
     if (len==3 && !strncmp(s,"F16",3)) return WST_F16;
     if (len==4 && !strncmp(s,"BF16",4)) return WST_BF16;
     if (len==2 && !strncmp(s,"F8",2)) return WST_F8;
-    if (len==3 && !strncmp(s,"I8",2)) return WST_I8;
+    if (len==2 && !strncmp(s,"I8",2)) return WST_I8;
     if (len==3 && !strncmp(s,"I16",3)) return WST_I16;
     if (len==3 && !strncmp(s,"I32",3)) return WST_I32;
     if (len==3 && !strncmp(s,"I64",3)) return WST_I64;
