@@ -72,11 +72,29 @@ or 96, K = 576–864), so they will not reach 7.72. A realistic band is **3–4 
 **3–4× speedup on conv-bound work**, taking a 448×256 frame from ~100 ms to roughly
 **30–50 ms** if the decode stays conv-bound.
 
-It would not make decoding free, and it would not touch the real bottleneck: the DiT is ~500 ms
-per block × 100 block-evaluations ≈ 50 s of a 62 s run, and its GEMMs are *already* on the
-cooperative-matrix path. **Speeding the TAE conv is a 70 ms/frame improvement; the engine is a
-50 s problem.** Do this when decode latency matters; do not expect it to move end-to-end
-generation time.
+### Correction: the engine is not GEMM-bound, so this is not where the time is
+
+An earlier draft of this note said the DiT is ~500 ms/block ≈ 50 s and implied GEMM dominates.
+That was wrong. The measured block (from the engine's own stage timings) is **~298 ms**, split:
+
+| stage | per block | over 100 block-evals |
+|---|---|---|
+| ffn (coopmat, 7.72 TFLOPS) | 123.0 ms | 12.3 s |
+| attention | 72.0 ms | 7.2 s |
+| adaLN | 64.6 ms | 6.5 s |
+| qkv (shader 33) | 19.0 ms | 1.9 s |
+| out_proj (shader 33) | 19.0 ms | 1.9 s |
+| **block compute total** | **297.6 ms** | **29.8 s** |
+
+So **GEMM is 54% of a block but only ~16 s (26%) of a 62.4 s run**. The other ~32 s sits outside
+block compute entirely — init, weight uploads and staging. That reframes everything: the largest
+single item in a 2-step run is probably **setup, not any kernel**, and the phase timing added in
+`805dcbb` (setup / diffusion / teardown) has never been run. Measure that before optimising
+another kernel of any kind.
+
+Implication for this document: implicit GEMM would improve a decode path that is already
+~100 ms/frame. It would not touch a run whose remaining 32 s is unmeasured setup. Build it for
+decode latency if that matters; do not build it expecting generation time to move.
 
 ## Prerequisite that has nothing to do with kernels
 
