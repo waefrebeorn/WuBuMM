@@ -16,6 +16,11 @@ static double up_cpu_ms = 0.0, up_gpu_ms = 0.0;
 /* Tensor-core availability, resolved once at device creation (VK_KHR_cooperative_matrix). */
 static int s_has_coopmat = 0;
 static int s_has_coopmat_nv = 0;
+
+/* TAE 2D conv shader id, captured from register_shader at init. Not hardcoded: several
+ * registrations sit inside #ifdefs, so a positional index would silently dispatch the wrong
+ * shader (wrong output, no error) if the registry ever shifted. */
+static int g_conv2d_tae_id = -1;
 static double up_now_ms(void) {
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
@@ -24,6 +29,7 @@ static double up_now_ms(void) {
 #include "vulkan/gemv_shader.h"
 #include "vulkan/conv1d_shader.h"
 #include "vulkan/conv_transpose1d_shader.h"
+#include "vulkan/conv2d_tae_shader.h"
 #include "vulkan/rmsnorm_shader.h"
 #include "vulkan/softmax_shader.h"
 #include "vulkan/snake_shader.h"
@@ -947,6 +953,34 @@ static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register
 static int s_gemm_cm_nv_id = -1;   /* cooperative-matrix GEMM, NV flavour */
 
 int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
+
+/* TAE-H3 2D conv dispatch. Weights must already be packed [tap][co]; the shader walks NCHW
+ * planes with zero padding via bounds tests and one invocation per output element. */
+int wubumm_vk_conv2d_tae(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                         wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                         uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                         uint32_t has_bias) {
+    if (!ctx || !out || !in || !wgt || !bias) return -1;
+    if (g_conv2d_tae_id < 0) {
+        fprintf(stderr, "VK: conv2d_tae shader was never registered\n");
+        return -1;
+    }
+    if (ci == 0 || co == 0 || k == 0 || h == 0 || w == 0) return -1;
+
+    /* push constant order is fixed by conv2d_tae.comp's PC block */
+    uint32_t p[6];
+    p[0] = ci; p[1] = co; p[2] = k; p[3] = h; p[4] = w; p[5] = has_bias ? 1u : 0u;
+
+    wubumm_vk_buf_t *bufs[4];
+    bufs[0] = in;    /* binding 0 */
+    bufs[1] = wgt;   /* binding 1, packed [tap][co] */
+    bufs[2] = bias;  /* binding 2, 1 element minimum even when has_bias == 0 */
+    bufs[3] = out;   /* binding 3 */
+
+    const uint64_t total = (uint64_t)co * (uint64_t)h * (uint64_t)w;
+    const uint32_t gx = (uint32_t)((total + 255ull) / 256ull);
+    return wubumm_vk_dispatch(ctx, g_conv2d_tae_id, bufs, 4, p, 6, gx, 1, 1);
+}
 
 /* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
  * GEMM: glslang 16.4 has no coopMatFill, so the shader initialises its accumulator
@@ -2089,6 +2123,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         fprintf(stderr, "VK: tensor-core GEMM (f32_to_f16=%d, khr=%d, nv=%d)\n",
                 s_f32_to_f16_id, s_gemm_cm_id, s_gemm_cm_nv_id);
     }
+
+    g_conv2d_tae_id = register_shader(ctx, conv2d_tae_shader,
+                                      (size_t)sizeof(conv2d_tae_shader), 4, 6);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;

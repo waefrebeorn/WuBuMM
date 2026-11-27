@@ -53,6 +53,15 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
 /* Tensor cores via VK_KHR_cooperative_matrix (see tools/probe_coopmat.c). */
 int  wubumm_vk_has_coopmat(void);
 int  wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes);
+
+/* TAE-H3 2D conv (3x3, zero padding, no dilation) on NCHW float planes.
+ * wgt must be pre-packed as [tap][co] with tap = (i*k + ky)*k + kx.
+ * bias must still be a valid (>= 4 byte) buffer when has_bias == 0; it is not read.
+ * Returns 0 on success. */
+int  wubumm_vk_conv2d_tae(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
+                          wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
+                          uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
+                          uint32_t has_bias);
 int  wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
                           wubumm_vk_buf_t *src_f32, uint32_t n);
 int  wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,

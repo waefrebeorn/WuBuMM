@@ -1,0 +1,65 @@
+#version 450
+// conv2d_tae.comp — NCHW 2D conv for the TAE-H3 decoder (3x3, zero padding, no dilation).
+//
+// One invocation per output element, flat index = o*plane + y*w + x, so adjacent threads walk
+// adjacent x and their input reads coalesce. Neighbouring threads also share the same weight
+// tap (the weight index depends on o, not on x), so the tap broadcast comes from cache.
+//
+// Weights arrive pre-packed as [tap][co] with tap = (i*k + ky)*k + kx. The file stores them as
+// [co][i][ky][kx]; packing happens once at load on the host, which makes this inner read
+// contiguous in o and lets the CPU reference and this kernel share one layout.
+//
+// Zero padding is done by the bounds test: there is no padded buffer on the device. That costs
+// two compares per tap but avoids materialising (h+2)*(w+2) copies of every activation.
+//
+// The accumulation order matches the C reference exactly - bias, then i, then ky, then kx -
+// so a bit-comparison between the two is meaningful rather than approximate.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Inbuf  { float inx[];  };
+layout(set = 0, binding = 1) readonly buffer Wbuf   { float wgt[];  };
+layout(set = 0, binding = 2) readonly buffer Bbuf   { float bia[];  };
+layout(set = 0, binding = 3) writeonly buffer Outbuf{ float outx[]; };
+
+layout(push_constant) uniform PC {
+    uint ci;        // input channels
+    uint co;        // output channels
+    uint k;         // kernel edge (3)
+    uint h;         // output height (== input height)
+    uint w;         // output width
+    uint has_bias;  // 0 or 1
+} pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint plane = pc.h * pc.w;
+    const uint total = pc.co * plane;
+    if (idx >= total) return;
+
+    const uint x = idx % pc.w;
+    const uint t = idx / pc.w;
+    const uint y = t % pc.h;
+    const uint o = t / pc.h;
+
+    const int r = int(pc.k) / 2;
+
+    float acc = (pc.has_bias != 0u) ? bia[o] : 0.0;
+
+    for (uint i = 0u; i < pc.ci; ++i) {
+        const uint in_plane = i * plane;
+        for (uint ky = 0u; ky < pc.k; ++ky) {
+            const int sy = int(y) + int(ky) - r;
+            if (sy < 0 || sy >= int(pc.h)) continue;
+            for (uint kx = 0u; kx < pc.k; ++kx) {
+                const int sx = int(x) + int(kx) - r;
+                if (sx < 0 || sx >= int(pc.w)) continue;
+                const uint tap = (i * pc.k + ky) * pc.k + kx;
+                const float v = inx[in_plane + uint(sy) * pc.w + uint(sx)];
+                acc += wgt[tap * pc.co + o] * v;
+            }
+        }
+    }
+
+    outx[idx] = acc;
+}
