@@ -1449,9 +1449,20 @@ int main(int argc, char **argv) {
 
     { uint32_t p[] = {(uint32_t)NUM_PATCHES, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {gpu_patches, gpu_patch_w, gpu_x};
-      // Use shader 20 (simple GEMM) — one thread per output element
-      int gemm_ret = wubumm_vk_dispatch(vk, 20, bufs, 3, p, 6, NUM_PATCHES, H, 1);
-      fprintf(stderr, "Patch proj GEMM dispatch (shader 20) returned: %d\n", gemm_ret); }
+      /* Shader 33 (tiled GEMM), not 20 (one thread per output element).
+       *
+       * Measured with VkQueryPool timestamps: shader 20 took 39.55 ms for M=784 N=5376 K=96 =
+       * 0.405 GMAC, i.e. 20 GFLOPS, while the same shader-33 path achieves ~2.9 TFLOPS on the
+       * qkv GEMM - roughly 100x off for this one dispatch.
+       *
+       * It is also an inconsistency, not just a slow choice: the per-step re-projection inside the
+       * sampler ALREADY dispatches shader 33 with these exact buffers, so step 0 and steps 1+ were
+       * computing the same projection with different kernels. Using 33 here makes the run
+       * self-consistent. Grid order matches the existing shader-33 call site: (ceil(N/64),
+       * ceil(M/64), 1). */
+      int gemm_ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64,
+                                        (NUM_PATCHES + 63) / 64, 1);
+      fprintf(stderr, "Patch proj GEMM dispatch (shader 33) returned: %d\n", gemm_ret); }
     
     /* Debug: check patch projection output */
     {
