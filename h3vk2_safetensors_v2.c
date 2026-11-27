@@ -685,6 +685,8 @@ uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
 int g_f16_weights_ready = 0;
 /* End-of-compute timestamp of the previous block, for the inter-block gap probe. */
 double g_t_prev_done = 0.0;
+/* End-of-body marker: separates "between iterations" from "inside the next block's head". */
+double g_t_tail = 0.0;
 
 /* Weight preparation for one block: INT8+GPU-dequant branch, or the F16/F32 branch plus
  * the widening passes. Extracted verbatim from the block loop so the same code path can
@@ -906,6 +908,26 @@ static void h3_phase_dump(void) {
 }
 
 int main(int argc, char **argv) {
+    /* Diagnostic for the periodic stall: the loop shows a ~535 ms gap at blocks 11, 21, 31, 41
+     * - every ~3.5 s - with nothing in the code between blocks. That cadence looks like the
+     * Windows balance-set manager trimming the working set of a process holding a 40 GB mapping.
+     * H3_WS_MIN_MB=<mb> pins a minimum working set so the trim cannot evict us; if the stalls
+     * disappear, the theory is confirmed. Opt-in because a large minimum is a real commitment. */
+#ifdef _WIN32
+    { const char *ws = getenv("H3_WS_MIN_MB");
+      if (ws && *ws) {
+          SIZE_T mb = (SIZE_T)atoi(ws) << 20;
+          SIZE_T cur_min = 0, cur_max = 0;
+          if (SetProcessWorkingSetSize(GetCurrentProcess(), mb, mb * 2)) {
+              GetProcessWorkingSetSize(GetCurrentProcess(), &cur_min, &cur_max);
+              fprintf(stderr, "H3_WS_MIN_MB: working set pinned min=%zu MB max=%zu MB\n",
+                      (size_t)(cur_min >> 20), (size_t)(cur_max >> 20));
+          } else {
+              fprintf(stderr, "H3_WS_MIN_MB: SetProcessWorkingSetSize(%zu MB) FAILED err=%lu\n",
+                      (size_t)mb, (unsigned long)GetLastError());
+          }
+      } }
+#endif
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <safetensors_path> <num_steps>\n", argv[0]);
         return 1;
@@ -1936,6 +1958,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "  === Pass %d: logical blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl_logical = bl_start; bl_logical < bl_end; bl_logical++) {
             int bl = phys[bl_logical];
+            /* Where does the mystery 9 s go? Split it: this stamp is the first statement of the
+             * iteration, so (head - previous tail) is pure inter-iteration time and (t_load0 - head)
+             * is the loop head's own work. */
+            { double t_head = h3_now_s();
+              if (getenv("H3_TIMING") && g_t_tail > 0.0)
+                  fprintf(stderr, "    HEAD block %d iter_gap=%.2fms head_to_load=%.2fms\n",
+                          bl_logical + 1, (t_head - g_t_tail) * 1000.0,
+                          (h3_now_s() - t_head) * 1000.0); }
             /* S1.5 overlap probe (docs/H3_TIME_PATH_PLAN.md): fire once, mid-run, while the
              * compute queue is genuinely busy. If the copy lands in ~64 ms the copy engine
              * runs beside the SMs and the double-buffered trade plan is viable. */
@@ -2827,9 +2857,23 @@ int main(int argc, char **argv) {
             /* Periodic GPU sync — DISABLED (causes readback NaN on Turing) */
             // if (bl % 10 == 9)
             //     wubumm_vk_wait(vk);
+            g_t_tail = h3_now_s();
             } /* end inner block loop */
-            /* Checkpoint: read back gpu_x after each pass, upload back for next pass */
-            if (pass < n_passes - 1) {
+            /* Checkpoint: read back gpu_x after each pass, upload back for next pass.
+             *
+             * This is a NO-OP ROUND TRIP: gpu_x -> gpu_copy -> gpu_rb -> host -> gpu_x, the same
+             * bytes coming back to the buffer they started in, with two full device waits around
+             * it. gpu_x lives in VRAM across passes, so nothing needs to leave the device.
+             *
+             * Measured cost: it is the unexplained ~535 ms stall at every pass boundary (passes are
+             * 10 blocks), and the 2336 ms one before pass 1. With 5 passes that is 8 boundaries per
+             * 2-step run = ~4.3 s, 10% of the run.
+             *
+             * Default OFF; H3_PASS_CHECKPOINT=1 restores it for debugging. Gated on evidence: the
+             * output is bit-identical without it. */
+            const char *pck_env = getenv("H3_PASS_CHECKPOINT");
+            const int pass_ckpt = (pck_env && pck_env[0] && !(pck_env[0] == '0' && pck_env[1] == '\0'));
+            if (pass_ckpt && pass < n_passes - 1) {
                 fprintf(stderr, "  Checkpoint: reading back gpu_x after block %d...\n", bl_end);
                 float *cpu_checkpoint = malloc(x_bytes);
                 {
