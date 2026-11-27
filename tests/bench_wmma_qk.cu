@@ -22,6 +22,41 @@ using namespace nvcuda;
 
 /* One warp computes a 16x16 tile of S = Q·K^T for one head.
  * Q, K are [T][D] f16 for this head; S is [T][T] f32. */
+/* 2x2 register blocking: one warp computes a 32x32 output block from two A tiles and two B
+ * tiles, so each operand load feeds two tiles instead of one. The naive version reloads both
+ * operands for every 16x16 tile, which is why it sits at 2.4 TFLOPS. */
+__global__ void qk_wmma_kernel2(const __half *__restrict__ Q, const __half *__restrict__ K,
+                                float *__restrict__ S, int T, int D, float scale) {
+    const int row0 = blockIdx.y * 32;
+    const int col0 = blockIdx.x * 32;
+    if (row0 >= T || col0 >= T) return;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b0, b1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+    wmma::fill_fragment(c00, 0.f); wmma::fill_fragment(c01, 0.f);
+    wmma::fill_fragment(c10, 0.f); wmma::fill_fragment(c11, 0.f);
+
+    for (int k0 = 0; k0 < D; k0 += 16) {
+        if (row0 + 16 < T) wmma::load_matrix_sync(a1, Q + (size_t)(row0 + 16) * D + k0, D);
+        if (col0 + 16 < T) wmma::load_matrix_sync(b1, K + (size_t)(col0 + 16) * D + k0, D);
+        wmma::load_matrix_sync(a0, Q + (size_t)row0 * D + k0, D);
+        wmma::load_matrix_sync(b0, K + (size_t)col0 * D + k0, D);
+        wmma::mma_sync(c00, a0, b0, c00);
+        if (col0 + 16 < T) wmma::mma_sync(c01, a0, b1, c01);
+        if (row0 + 16 < T) {
+            wmma::mma_sync(c10, a1, b0, c10);
+            if (col0 + 16 < T) wmma::mma_sync(c11, a1, b1, c11);
+        }
+    }
+    wmma::store_matrix_sync(S + (size_t)row0 * T + col0, c00, T, wmma::mem_row_major);
+    if (col0 + 16 < T) wmma::store_matrix_sync(S + (size_t)row0 * T + col0 + 16, c01, T, wmma::mem_row_major);
+    if (row0 + 16 < T) {
+        wmma::store_matrix_sync(S + (size_t)(row0 + 16) * T + col0, c10, T, wmma::mem_row_major);
+        if (col0 + 16 < T) wmma::store_matrix_sync(S + (size_t)(row0 + 16) * T + col0 + 16, c11, T, wmma::mem_row_major);
+    }
+}
+
 __global__ void qk_wmma_kernel(const __half *__restrict__ Q, const __half *__restrict__ K,
                                float *__restrict__ S, int T, int D, float scale) {
     const int row0 = blockIdx.y * 16;
@@ -108,7 +143,30 @@ int main(int argc, char **argv) {
         for (int h = 0; h < H; h++) qk_wmma_kernel<<<grid, 32>>>(dq, dk, dS, T, D, 0.f);
     cudaEventRecord(e1); cudaEventSynchronize(e1);
     float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1); ms /= iters;
-    printf("QK^T only, all %d heads: %.2f ms  = %.3f TFLOPS\n", H, ms, flops / (ms * 1e-3) / 1e12);
+    printf("QK^T naive 16x16, all %d heads: %.2f ms  = %.3f TFLOPS\n", H, ms, flops / (ms * 1e-3) / 1e12);
+
+    /* 2x2 register-blocked variant: same result, half the operand traffic */
+    {
+        dim3 g2((T + 31) / 32, (T + 31) / 32, 1);
+        qk_wmma_kernel2<<<g2, 32>>>(dq, dk, dS, T, D, 0.f);
+        cudaDeviceSynchronize();
+        std::vector<float> got2((size_t)T * T);
+        cudaMemcpy(got2.data(), dS, (size_t)T * T * 4, cudaMemcpyDeviceToHost);
+        double mx2 = 0.0;
+        for (size_t i = 0; i < (size_t)T * T; i++) {
+            double d = fabs((double)got2[i] - (double)want[i]);
+            if (d > mx2) mx2 = d;
+        }
+        printf("QK^T 2x2 vs CPU f32: max|diff|=%.4e\n", mx2);
+        for (int i = 0; i < 2; i++) for (int h = 0; h < H; h++) qk_wmma_kernel2<<<g2, 32>>>(dq, dk, dS, T, D, 0.f);
+        cudaDeviceSynchronize();
+        cudaEventRecord(e0);
+        for (int i = 0; i < iters; i++) for (int h = 0; h < H; h++) qk_wmma_kernel2<<<g2, 32>>>(dq, dk, dS, T, D, 0.f);
+        cudaEventRecord(e1); cudaEventSynchronize(e1);
+        float ms2 = 0.f; cudaEventElapsedTime(&ms2, e0, e1); ms2 /= iters;
+        printf("QK^T 2x2 blocked, all %d heads: %.2f ms  = %.3f TFLOPS  (%.2fx)\n",
+               H, ms2, flops / (ms2 * 1e-3) / 1e12, ms / ms2);
+    }
     printf("(shipping scalar attention does the whole QK+PV at ~0.9 TFLOPS; QK alone is\n"
            " half its FLOPs, so any figure above ~2 TFLOPS justifies the rewrite)\n");
     return 0;

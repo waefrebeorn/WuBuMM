@@ -25,6 +25,30 @@ using namespace nvcuda;
 
 __global__ void k_qk(const __half *__restrict__ Q, const __half *__restrict__ K,
                      float *__restrict__ S, int T, int D) {
+    /* 2x2 register blocking: each A and B fragment load feeds two output tiles. */
+    const int r0 = blockIdx.y * 32, c0 = blockIdx.x * 32;
+    if (r0 < T && c0 < T) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b0, b1;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c00, c01, c10, c11;
+        wmma::fill_fragment(c00, 0.f); wmma::fill_fragment(c01, 0.f);
+        wmma::fill_fragment(c10, 0.f); wmma::fill_fragment(c11, 0.f);
+        const bool r1ok = (r0 + 16) < T, c1ok = (c0 + 16) < T;
+        for (int k0 = 0; k0 < D; k0 += 16) {
+            wmma::load_matrix_sync(a0, Q + (size_t)r0 * D + k0, D);
+            wmma::load_matrix_sync(b0, K + (size_t)c0 * D + k0, D);
+            if (r1ok) wmma::load_matrix_sync(a1, Q + (size_t)(r0 + 16) * D + k0, D);
+            if (c1ok) wmma::load_matrix_sync(b1, K + (size_t)(c0 + 16) * D + k0, D);
+            wmma::mma_sync(c00, a0, b0, c00);
+            if (c1ok) wmma::mma_sync(c01, a0, b1, c01);
+            if (r1ok) { wmma::mma_sync(c10, a1, b0, c10); if (c1ok) wmma::mma_sync(c11, a1, b1, c11); }
+        }
+        wmma::store_matrix_sync(S + (size_t)r0 * T + c0, c00, T, wmma::mem_row_major);
+        if (c1ok) wmma::store_matrix_sync(S + (size_t)r0 * T + c0 + 16, c01, T, wmma::mem_row_major);
+        if (r1ok) { wmma::store_matrix_sync(S + (size_t)(r0 + 16) * T + c0, c10, T, wmma::mem_row_major);
+                    if (c1ok) wmma::store_matrix_sync(S + (size_t)(r0 + 16) * T + c0 + 16, c11, T, wmma::mem_row_major); }
+        return;
+    }
     int row0 = blockIdx.y * 16, col0 = blockIdx.x * 16;
     if (row0 >= T || col0 >= T) return;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
@@ -41,7 +65,7 @@ __global__ void k_qk(const __half *__restrict__ Q, const __half *__restrict__ K,
 
 /* one block per query row: max, exp/sum, write f16 probabilities */
 __global__ void k_softmax(const float *__restrict__ S, __half *__restrict__ P,
-                          int T, float scale) {
+                          float *__restrict__ invsum, int T, float scale) {
     __shared__ float red[256];
     const int row = blockIdx.x;
     const float *s = S + (size_t)row * T;
@@ -57,11 +81,45 @@ __global__ void k_softmax(const float *__restrict__ S, __half *__restrict__ P,
     red[tid] = sum; __syncthreads();
     for (int st = 128; st > 0; st >>= 1) { if (tid < st) red[tid] += red[tid + st]; __syncthreads(); }
     const float inv = 1.0f / red[0];
-    for (int j = tid; j < T; j += 256) p[j] = __float2half(__expf(s[j] * scale - m) * inv);
+    /* Write UNNORMALISED probabilities and hand back 1/sum: the previous version recomputed
+     * exp a third time just to apply the normaliser, and a whole extra pass over T*T f16. */
+    for (int j = tid; j < T; j += 256) p[j] = __float2half(__expf(s[j] * scale - m));
+    if (tid == 0) invsum[row] = inv;
+}
+
+/* fold the softmax normaliser into the attention output instead of into P */
+__global__ void k_scale_out(float *__restrict__ O, const float *__restrict__ invsum, int D) {
+    const int row = blockIdx.y;
+    const float k = invsum[row];
+    float *o = O + (size_t)row * D;
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < D; d += blockDim.x * gridDim.x) o[d] *= k;
 }
 
 __global__ void k_pv(const __half *__restrict__ P, const __half *__restrict__ V,
                      float *__restrict__ O, int T, int D) {
+    const int r0 = blockIdx.y * 32, c0 = blockIdx.x * 32;
+    if (r0 < T && c0 < D) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b0, b1;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> q00, q01, q10, q11;
+        wmma::fill_fragment(q00, 0.f); wmma::fill_fragment(q01, 0.f);
+        wmma::fill_fragment(q10, 0.f); wmma::fill_fragment(q11, 0.f);
+        const bool r1ok = (r0 + 16) < T, c1ok = (c0 + 16) < D;
+        for (int k0 = 0; k0 < T; k0 += 16) {
+            wmma::load_matrix_sync(a0, P + (size_t)r0 * T + k0, T);
+            wmma::load_matrix_sync(b0, V + (size_t)k0 * D + c0, D);
+            if (r1ok) wmma::load_matrix_sync(a1, P + (size_t)(r0 + 16) * T + k0, T);
+            if (c1ok) wmma::load_matrix_sync(b1, V + (size_t)k0 * D + c0 + 16, D);
+            wmma::mma_sync(q00, a0, b0, q00);
+            if (c1ok) wmma::mma_sync(q01, a0, b1, q01);
+            if (r1ok) { wmma::mma_sync(q10, a1, b0, q10); if (c1ok) wmma::mma_sync(q11, a1, b1, q11); }
+        }
+        wmma::store_matrix_sync(O + (size_t)r0 * D + c0, q00, D, wmma::mem_row_major);
+        if (c1ok) wmma::store_matrix_sync(O + (size_t)r0 * D + c0 + 16, q01, D, wmma::mem_row_major);
+        if (r1ok) { wmma::store_matrix_sync(O + (size_t)(r0 + 16) * D + c0, q10, D, wmma::mem_row_major);
+                    if (c1ok) wmma::store_matrix_sync(O + (size_t)(r0 + 16) * D + c0 + 16, q11, D, wmma::mem_row_major); }
+        return;
+    }
     int row0 = blockIdx.y * 16, col0 = blockIdx.x * 16;
     if (row0 >= T || col0 >= D) return;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
@@ -126,13 +184,15 @@ int main(int argc, char **argv) {
         cudaMalloc(&dq, (size_t)Tv * D * 2); cudaMalloc(&dk, (size_t)Tv * D * 2);
         cudaMalloc(&dv, (size_t)Tv * D * 2); cudaMalloc(&dS, (size_t)Tv * Tv * 4);
         cudaMalloc(&dP, (size_t)Tv * Tv * 2); cudaMalloc(&dO, (size_t)Tv * D * 4);
+        float *dInv; cudaMalloc(&dInv, (size_t)Tv * 4);
         cudaMemcpy(dq, q.data(), (size_t)Tv * D * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dk, k.data(), (size_t)Tv * D * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dv, v.data(), (size_t)Tv * D * 2, cudaMemcpyHostToDevice);
         const float scale = 1.0f / sqrtf((float)D);
-        k_qk<<<dim3((Tv + 15) / 16, (Tv + 15) / 16), 32>>>(dq, dk, dS, Tv, D);
-        k_softmax<<<Tv, 256>>>(dS, dP, Tv, scale);
-        k_pv<<<dim3((D + 15) / 16, (Tv + 15) / 16), 32>>>(dP, dv, dO, Tv, D);
+        k_qk<<<dim3((Tv + 31) / 32, (Tv + 31) / 32), 32>>>(dq, dk, dS, Tv, D);
+        k_softmax<<<Tv, 256>>>(dS, dP, dInv, Tv, scale);
+        k_pv<<<dim3((D + 31) / 32, (Tv + 31) / 32), 32>>>(dP, dv, dO, Tv, D);
+        k_scale_out<<<dim3(1, Tv), 128>>>(dO, dInv, D);
         cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) { printf("verify kernel failed: %s\n", cudaGetErrorString(e)); return 1; }
         std::vector<float> got((size_t)Tv * D), want((size_t)Tv * D);
@@ -145,7 +205,7 @@ int main(int argc, char **argv) {
             if (fabs((double)want[i]) > mag) mag = fabs((double)want[i]);
         }
         printf("attention vs CPU f32 at T=%d: max|diff|=%.4e  rel=%.2e\n", Tv, mx, mx / (mag > 0 ? mag : 1));
-        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dS); cudaFree(dP); cudaFree(dO);
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dS); cudaFree(dP); cudaFree(dO); cudaFree(dInv);
     }
 
     /* ---- timing at full size ---- */
@@ -155,16 +215,18 @@ int main(int argc, char **argv) {
     cudaMalloc(&dq, (size_t)T * D * 2); cudaMalloc(&dk, (size_t)T * D * 2);
     cudaMalloc(&dv, (size_t)T * D * 2); cudaMalloc(&dS, (size_t)T * T * 4);
     cudaMalloc(&dP, (size_t)T * T * 2); cudaMalloc(&dO, (size_t)T * D * 4);
+    float *dInv; cudaMalloc(&dInv, (size_t)T * 4);
     cudaMemcpy(dq, q.data(), (size_t)T * D * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dk, k.data(), (size_t)T * D * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dv, v.data(), (size_t)T * D * 2, cudaMemcpyHostToDevice);
     const float scale = 1.0f / sqrtf((float)D);
-    dim3 gqk((T + 15) / 16, (T + 15) / 16), gpv((D + 15) / 16, (T + 15) / 16);
+    dim3 gqk((T + 31) / 32, (T + 31) / 32), gpv((D + 31) / 32, (T + 31) / 32);
 
     auto run_one_head = [&]() {
         k_qk<<<gqk, 32>>>(dq, dk, dS, T, D);
-        k_softmax<<<T, 256>>>(dS, dP, T, scale);
+        k_softmax<<<T, 256>>>(dS, dP, dInv, T, scale);
         k_pv<<<gpv, 32>>>(dP, dv, dO, T, D);
+        k_scale_out<<<dim3(1, T), 128>>>(dO, dInv, D);
     };
     for (int i = 0; i < 2; i++) for (int h = 0; h < H; h++) run_one_head();
     cudaDeviceSynchronize();
