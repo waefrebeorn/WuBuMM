@@ -174,6 +174,31 @@ does, so 11% is not the full-run ratio.)
 20 GFLOPS**, while the engine's own coopmat path measures 7.72 TFLOPS. That single dispatch should
 be ~0.10 ms — it is ~400× off, and it was invisible to every previous measurement.
 
+
+### 3.11 Per-block device budget, and the two remaining targets ranked
+
+From `H3_VK_TIME=1` on a 2-block/1-step run, per DiT block:
+
+| shader | what | dispatches | ms/block | rate |
+|---|---|---|---|---|
+| 33 | tiled GEMM (qkv ×3, out_proj ×1) | 4 | **90** | 2.96 TFLOPS |
+| 55 | coopmat FFN | 3 | **71** | 5.6 TFLOPS |
+| 43 | rmsnorm_generic | 2 | 17.6 | 8.82 ms/call |
+| 49 | elementwise | 4 | 3.1 | 0.77 ms |
+| 8/9 | elementwise | 2 | 0.5 | 0.124 ms |
+
+**Target 1 — qkv/out_proj at 2.96 TFLOPS vs 5.6 TFLOPS coopmat** (1.9× on 90 ms/block ≈ 4.3 s/run).
+Not a free swap: `wubumm_vk_gemm_coopmat_v6` is **f16-only** (f16 A, B and out), so converting qkv is
+a precision change needing the cosine gate — and this path has previously produced two sessions of
+zeros. Gate it, do not assume it.
+
+**Target 2 — rmsnorm_generic at 8.82 ms/call**, 860 rows × 5376, twice per block. Both existing
+alternatives are *worse*: `h3_rmsnorm3` loops all of `hidden` in every thread (256× redundant), and
+`rmsnorm_v2` hardcodes shared memory for ≤4096 elements — which is why the generic shader exists.
+Its per-element rate (~98M elem/s) matches the tiny 75k-element shaders, so the block is
+**latency/occupancy-bound**, not bandwidth-bound: only 860 workgroups ≈ 2 waves on 48 SMs with a
+21-deep dependent accumulation chain per thread.
+
 ## 4. Open gates — what is NOT yet proven
 
 | item | gate needed | cost |
