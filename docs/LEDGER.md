@@ -47,3 +47,9 @@ Three other flag/ld combinations compiled and returned SUCCESS while producing g
 
 **L12** | FP16 tensor throughput on H3 shapes, correct layout: `34-41 TFLOPS` (f32 accum) | `tools/bench_gemm_tc.cu` | 2026-11-26 | `18ee29b` |
 Supersedes L03's numbers only in that L03 was measured through a transposed layout (sizes identical, so the TFLOPS stand); BF16 6.8-7.1 TFLOPS unchanged.
+
+**L13** | CUDA kernels in a full 1-step run: `h3_qknorm_rope` 848.7 ms (50 calls, avg 16.97 ms) + `h3_attn_tiled_kernel` 718.4 ms (50, avg 14.37 ms) = **1.567 s total, ~2% of the 77.3 s run** | `nsys profile --trace=cuda,vulkan,nvtx` (Nsight Systems 2023.4.4), then `nsys stats --report cuda_gpu_kern_sum` | 2026-11-26 | `65b0a71` |
+Two consequences: (1) the CUDA side is NOT the bottleneck, so any CUDA optimisation is noise; (2) the logged `CUDA_INTEROP: attn call ~30 ms` includes ~15.6 ms of host/interop overhead per call on top of the 14.4 ms kernel (~780 ms/step of pure overhead).
+
+**L14** | **Vulkan API tracing is NOT available on Windows** in Nsight Systems 2023.4.4 — `vulkan_api_sum` reports "does not contain Vulkan API trace data" even with `--trace=vulkan` | same profile | 2026-11-26 | `65b0a71` |
+So the Vulkan compute side (the GEMMs) is invisible to nsys here. To attribute it: NVTX ranges (nsys does honour NVTX) plus synced host timers around each Vulkan stage, or Nsight Compute per-dispatch. This is why the ~28 s remainder must be attacked with host-side synced timing first.
