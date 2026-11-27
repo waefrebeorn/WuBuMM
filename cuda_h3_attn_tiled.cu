@@ -30,7 +30,9 @@
  * conflict-free configuration to measure against. */
 #define H3T_PAD 4
 #endif
-#define H3T_WARPS 8               /* one query row per warp */
+#ifndef H3T_WARPS
+#define H3T_WARPS 8               /* query rows per block; overridable to trade K/V re-reads */
+#endif
 #define H3T_BLOCK (H3T_WARPS * 32)
 
 __device__ __forceinline__ float h3t_warp_sum(float v)
