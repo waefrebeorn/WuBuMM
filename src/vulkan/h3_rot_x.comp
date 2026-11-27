@@ -1,0 +1,79 @@
+// h3_rot_x.comp — apply the ComfyUI INT8 ConvRot Hadamard-256 rotation to an ACTIVATION, and
+// write it out as FP16 in one pass.
+//
+// Why this exists: the checkpoint's linear weights are stored INT8 and rotated, W_rot = W@H.
+// The engine currently dequantizes AND unrotates them on the CPU: ~38.5M elements per qkv
+// matrix, four matrices, every block, 113 ms/block on the staging thread.
+//
+// But H(256) is symmetric and orthogonal, so H@H = I and
+//     y = x@W^T = (x@H)@W_rot^T
+// which means the rotation can be applied to the ACTIVATION instead - 860 rows x K for qkv
+// (4.6M elements) instead of 7168 x K of weight (38.5M), 8x less work, and 25x for fc2.
+// The weights then need only dequantization, so INT8 can travel over PCIe unrotated.
+//
+// The transform is the engine's own radix-4 butterfly (src/wubumm_convrot.c):
+//   H(256) = h4 (x) h4 (x) h4 (x) h4 / 16, strides (64,16,4,1), four stages, each x0.5
+// Verified numerically against the literal Kronecker product to 1.3e-15.
+//
+// One workgroup per (row, 256-column group). 256 threads, one element each, exchanging through
+// shared memory with a barrier per stage.
+//
+// Push: [rows, cols, pad0, pad1]
+// Binding 0: FP32 input  [rows * cols]
+// Binding 1: FP16 output [rows * cols]
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint pad0;
+    uint pad1;
+};
+
+layout(set = 0, binding = 0) buffer InBuf  { float in_x[]; };
+layout(set = 0, binding = 1) buffer OutBuf { float16_t out_x[]; };
+
+shared float s[256];
+
+void main() {
+    uint g   = gl_WorkGroupID.x;      // column group index within the row
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (row >= rows) return;
+    if ((g + 1u) * 256u > cols) return;   // partial groups are not expected; K is a multiple of 256
+
+    uint base = row * cols + g * 256u;
+
+    s[tid] = in_x[base + tid];
+    barrier();
+
+    // Four radix-4 stages. Each thread owns one output index and reads the four inputs of its
+    // butterfly from shared memory, so a barrier is required between stages.
+    for (int st = 64; st >= 1; st /= 4) {
+        uint ust = uint(st);
+        uint blk = ust * 4u;
+        uint b   = (tid / blk) * blk;
+        uint i   = tid % ust;
+        uint k   = (tid / ust) % 4u;
+        uint p0  = b + i;
+        float t0 = s[p0];
+        float t1 = s[p0 + ust];
+        float t2 = s[p0 + 2u * ust];
+        float t3 = s[p0 + 3u * ust];
+        float r;
+        if      (k == 0u) r = 0.5 * ( t0 + t1 + t2 - t3);
+        else if (k == 1u) r = 0.5 * ( t0 + t1 - t2 + t3);
+        else if (k == 2u) r = 0.5 * ( t0 - t1 + t2 + t3);
+        else              r = 0.5 * (-t0 + t1 + t2 + t3);
+        barrier();
+        s[tid] = r;
+        barrier();
+    }
+
+    out_x[base + tid] = float16_t(s[tid]);
+}

@@ -1,0 +1,45 @@
+// dequant_i8_f16.comp — row-scaled INT8 -> FP16 weight dequantization, no rotation.
+//
+// The checkpoint's linear weights are INT8 with a per-row scale AND a Hadamard-256 rotation
+// applied along K. The engine's current path dequantizes them on the CPU, rotates them on the
+// CPU, widens to f16 and uploads 770 MB/block.
+//
+// Because H(256) is symmetric and orthogonal (H@H = I), the rotation can be moved to the
+// ACTIVATION instead: y = x@W^T = (x@H)@W_rot^T. So the weights can be dequantized exactly as
+// stored - still rotated - and used directly by the cooperative-matrix GEMM.
+//
+// That lets the INT8 cross PCIe (385 MB/block instead of 770 MB of F16) and removes the
+// 113 ms/block CPU dequant+rotate entirely.
+//
+// Push: [src_offset_bytes, dst_offset_elems, count, cols]
+// Binding 0: packed INT8 weights (as uint words, 4 bytes each)
+// Binding 1: per-row scales [count/cols]
+// Binding 2: FP16 output [count]
+
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint src_offset;
+    uint dst_offset;
+    uint count;
+    uint cols;
+};
+
+layout(set = 0, binding = 0) buffer IBuf { uint packed[]; };
+layout(set = 0, binding = 1) buffer SBuf { float scales[]; };
+layout(set = 0, binding = 2) buffer OBuf { float16_t dst[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= count) return;
+
+    uint byte_idx = src_offset + idx;
+    uint word = packed[byte_idx / 4];
+    int val = int((word >> ((byte_idx % 4) * 8)) & 0xFFu);
+    if (val > 127) val -= 256;
+
+    dst[dst_offset + idx] = float16_t(float(val) * scales[byte_idx / cols]);
+}
