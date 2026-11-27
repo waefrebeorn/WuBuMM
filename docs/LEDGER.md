@@ -1,0 +1,40 @@
+# LEDGER — provenance for every quoted number
+
+Monotonic id space. Never reset, never renumber. One id = one measurement as taken.
+If a number is re-measured under different conditions, add a **new** id.
+
+Convention: `id | value | command/flags | machine | commit | date`
+
+Machine for all rows unless noted: Ryzen 5 3600, 64 GB DDR4, RTX 2080 SUPER 8 GB
+(TU104, sm_75) at **PCIe Gen3 x16**, ckpt `C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors`.
+
+---
+
+**L01** | `pci.bus_id=08:00.0, gen 3, width 16/16, replays 0` | `nvidia-smi --query-gpu=…` + 34 samples under load | 2026-11-26 | `3cf7b9b` (pre-fix) |
+GPU is in the CPU slot (ACPI `GPP8`/`03.1`), not the chipset slot. Bus is 08, NOT the predicted 01 — do not use a bus number as the acceptance test.
+
+**L02** | `3.19 -> 13.155 GB/s` H2D pinned 1 GiB; 13.198 D2H | `./pcie_bw.exe` (same binary before and after the move) | 2026-11-26 | `44f0c17` |
+The clean link A/B: same exe, 4.12x. D2H pre-move was not separately measured.
+
+**L03** | FP16 tensor `34-41 TFLOPS` (f32 accum), `74-77` (f16 accum), **BF16 `6.8-7.1`** | `nvcc -arch=sm_75 bench_gemm_tc.cu -lcublas`; shapes 944x28672x5376, 944x5376x14336, 944x21504x5376, 944x5376x7168 | 2026-11-26 | `44f0c17` |
+Turing has FP16 tensor cores and no BF16 tensor path. Vulkan FP32 engine GEMM is ~3.6 TFLOPS, so the tensor-core lever is ~10x. First run reported 5,331 TFLOPS — invalid: `CUBLAS_COMPUTE_16F` reads alpha/beta as half pointers, float 1.0f read as 0.0, BLAS short-circuited. Re-measured with `__half` alpha/beta.
+
+**L04** | `exact == n, max_abs == 0.0, cos == 1.000000000` on qkv Q/K/V, out, fc1, fc2 | `H3_WIDEN_PARITY=1 ./build/h3vk2_pi_tiled.exe <ckpt> 1 out.bin` | 2026-11-26 | `44f0c17` |
+GPU F16->F32 widen is exact vs `wubbum_st_get_f32`. Before the fix the same probe gave cos 7.1e-5 / 2.9e-4 / -2.6e-4 and exactly 0.0 for fc1/fc2 (untouched VRAM).
+
+**L05** | `12.60 GB/s` on the real upload path (38.54 GB / 3.06 s); per batch median `61.2 ms` | `H3_UPLOAD_SPLIT=1`, 2-step run, 100 batches | 2026-11-26 | `44f0c17` |
+Per-batch range 9.79-12.82 GB/s, none below 8. Pre-move same path: 3.197 GB/s (77.07 GB / 24.11 s).
+
+**L06** | staging `12.7 s/step` (3.03 GB/s) vs raw file read `5.97 GB/s` | `H3_UPLOAD_SPLIT=1`; `time cat <ckpt> > /dev/null` twice (6.4 s each) | 2026-11-26 | `44f0c17` |
+Cold first run after reboot: 33.0 s cold -> 12.7 s warm. Staging is disk-read bound, not code bound.
+
+**L07** | `1 step = 77.3 s` (cpu memcpy 12.69 s + submit 3.06 s, rest compute) | `time ./build/h3vk2_pi_tiled.exe <ckpt> 1 out.bin` | 2026-11-26 | `44f0c17` |
+Correct latent. Pre-move, F32 path, older binary: 100.2 s (not a clean A/B — different exe).
+
+**L08** | `2 steps: F16 126.0 s vs F32 172.7 s`, latent identical `4d106bd70db5c2bd…` | same exe, `H3_NO_GPU_WIDEN=1` for the F32 arm | 2026-11-26 | `8ecd2a0` |
+Byte-identical at 2 steps; the F16 widen path is 46.7 s faster because it skips host dequant/unrotate.
+
+**L09** | `1-step latent = eebe29c574f980750456e3a07ecf486de1a3e39dd0e40a45b593ce21cf66f4a5` | `sha256sum build/h3_dit_output_vae_format.bin` | 2026-11-26 | `44f0c17` |
+The golden reference for every future 1-step gate.
+
+---
