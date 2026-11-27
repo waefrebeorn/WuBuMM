@@ -879,6 +879,7 @@ int main(int argc, char **argv) {
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
     int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
     int use_prefetch = getenv("H3_NO_PREFETCH") ? 0 : 1;
+    int probe_resid = getenv("H3_PROBE_RESID") ? 1 : 0;
     int use_batch = getenv("H3_BATCH_DISPATCH") ? atoi(getenv("H3_BATCH_DISPATCH")) : 0;
     int use_cuda_qknorm_only = getenv("H3_NO_CUDA_QKNORM") ? 0
                                : (getenv("H3_CUDA_QKNORM_ONLY") ? atoi(getenv("H3_CUDA_QKNORM_ONLY")) : 1);
@@ -2530,6 +2531,26 @@ int main(int argc, char **argv) {
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
                         (t_compute_done - t_compute0) * 1000.0,
                         wubumm_vk_dispatch_count());
+            /* f16 safety probe: the residual stream is the one tensor that cannot go f16
+             * naively. MiniMax-H3's residual peaks near 5e5 on the real model against an
+             * fp16 limit of 65504, so measure OUR peak before converting anything.
+             * Downloads ~20 MB at sampled blocks only. */
+            if (probe_resid && (bl_logical % 13 == 0)) {
+                size_t nres = (size_t)total_tokens * H;
+                float *rt = (float *)malloc(nres * sizeof(float));
+                if (rt) {
+                    wubumm_vk_buf_download(vk, gpu_x, rt, nres * sizeof(float));
+                    float mx = 0.f; size_t nf = 0; int firstbad = -1;
+                    for (size_t q = 0; q < nres; q++) {
+                        if (!isfinite(rt[q])) { nf++; if (firstbad < 0) firstbad = (int)q; }
+                        else { float av = fabsf(rt[q]); if (av > mx) mx = av; }
+                    }
+                    fprintf(stderr, "RESID block %d maxabs=%.1f nonfinite=%zu%s%d  (fp16 max 65504, %s)\n",
+                            bl_logical, mx, nf, nf ? " first=" : "", nf ? firstbad : 0,
+                            mx > 65504.f ? "WOULD OVERFLOW f16" : "fits f16");
+                    free(rt);
+                }
+            }
                 fprintf(stderr, "      DPBLOCK %d desc=%.2f rec=%.2f sub=%.2f wait=%.2f clean=%.2f ms\n",
                         bl + 1, wubumm_vk_dp_desc(), wubumm_vk_dp_rec(), wubumm_vk_dp_sub(),
                         wubumm_vk_dp_wait(), wubumm_vk_dp_clean());
