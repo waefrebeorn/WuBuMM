@@ -27,14 +27,31 @@ In-engine gate: `H3_WIDEN_PARITY=1` dumps widened weights and diffs them against
 
 ## Model adapters — Plato's Key (`models/pk/`)
 
-20 closed-form Ridge adapters that map a small donor text encoder into MiniMax-H3's
-native 5120-dim space. **See `models/pk/LAB.md`** for the full table with measured
-cos/p10/R² per key, and `models/pk/manifest.json` for machine-readable metadata.
+**20/20 keys acquired and size-verified against the HF tree API (1.7 GB).** Closed-form
+Ridge adapters that map a donor text encoder into MiniMax-H3's native 5120-dim space.
+Full table with cos/p10/R² per key: **`models/pk/LAB.md`**; machine-readable:
+`models/pk/manifest.json`.
 
-- Best small: `qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_0.8b.safetensors` (21 MB, cos 91.1%)
-- Best cross-family: `gemma4/*_4layer_*` (93–95% cos, 4-layer concat)
-- Tooling: `models/pk/tooling/` (reference implementation, calibration script, ComfyUI
-  parity nodes) + `models/pk/tests/`
+**Picks, ranked by measured val cosine (from each file's own metadata):**
+
+| use | key | donor | cos | p10 | size |
+|---|---|---|---|---|---|
+| best overall | `gemma4/*_4layer_gemma4_31b` | gemma-4-31B (4 layers) | 95.78% | 89.49% | 220 MB |
+| practical cross-family | `gemma4/*_4layer_gemma4_e4b` | gemma-4-E4B (4 layers) | 95.14% | 87.91% | 105 MB |
+| **best small (8 GB box)** | `qwen3.5/*_ridge_qwen3.5_0.8b` | Qwen3.5-0.8B | 91.11% | 84.44% | **21 MB** |
+| avoid | `gemma4/*_ridge_gemma4_e2b` | gemma-4-E2B | 65.19% | **-6.32%** | 31 MB |
+
+Two traps the card does not spell out:
+- **Cross-family needs the 4-layer keys.** `gemma4_31b` single-layer is only 72.00%
+  (p10 14.13%) while its 4-layer key is 95.78%. 4-layer keys concatenate the hidden states
+  at `donor_layers` (e.g. `[-2,-15,-28,-40]`), so d_donor = 4 x d_model, and their `R` is
+  **F16** (single-layer keys are F32) — the C11 port must handle both.
+- **Ridge is load-bearing.** The Procrustes variant for qwen3.8_27b scores R² 0.0338 vs
+  0.9846 for ridge, on the same donor. Do not "simplify" to Procrustes.
+
+Tooling: `models/pk/tooling/` (reference math, calibration script to make our own keys,
+ComfyUI parity nodes) + `models/pk/tests/`. Generator for the engine:
+`tools/encode_text_pk.py`.
 
 ## Build environment
 
