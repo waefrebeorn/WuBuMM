@@ -24,6 +24,8 @@ extern "C" int cuda_h3_attn_device_tiled(const void *Q, const void *K, const voi
                                          int tokens, int heads, int dim);
 extern "C" int cuda_h3_attn_device_tiled_vec(const void *Q, const void *K, const void *V, void *O,
                                              int tokens, int heads, int dim);
+extern "C" int cuda_h3_attn_device_tiled_ilp8(const void *Q, const void *K, const void *V, void *O,
+                                              int tokens, int heads, int dim);
 extern "C" int cuda_h3_qknorm_rope(void *Q, void *K, const float *norm_q,
                                    const float *norm_k, const float *cs,
                                    int tokens, int heads, int dim, int rot_dim);
@@ -75,19 +77,40 @@ int main(int argc, char **argv) {
            ndiff == 0 ? "IDENTICAL" : "DIFFERS", maxd, ndiff, n);
 
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
-    struct { const char *name; int vec; } variants[2] = {{"scalar shared", 0}, {"float4 shared", 1}};
-    for (int v = 0; v < 2; v++) {
-        for (int i = 0; i < 2; i++)   /* warm */
-            v ? cuda_h3_attn_device_tiled_vec(dq, dk, dv, ob, T, H, D)
-              : cuda_h3_attn_device_tiled(dq, dk, dv, oa, T, H, D);
+    /* ILP-8 correctness vs the shipping scalar kernel, before timing it */
+    cuda_h3_attn_device_tiled(dq, dk, dv, oa, T, H, D);
+    cuda_h3_attn_device_tiled_ilp8(dq, dk, dv, ob, T, H, D);
+    {
+        float *h1 = (float *)malloc(n * 4), *h2 = (float *)malloc(n * 4);
+        cudaMemcpy(h1, oa, n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h2, ob, n * 4, cudaMemcpyDeviceToHost);
+        double mx = 0.0, mg = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            double d = fabs((double)h1[i] - (double)h2[i]);
+            if (d > mx) mx = d;
+            if (fabs((double)h1[i]) > mg) mg = fabs((double)h1[i]);
+        }
+        printf("attn scalar vs ilp8 : max|diff|=%.3e (rel %.2e)\n", mx, mx / (mg > 0 ? mg : 1.0));
+        free(h1); free(h2);
+    }
+
+    const char *names[3] = {"scalar shared", "float4 shared", "float4+ilp8"};
+    for (int v = 0; v < 3; v++) {
+        for (int i = 0; i < 2; i++) {   /* warm */
+            if (v == 0) cuda_h3_attn_device_tiled(dq, dk, dv, oa, T, H, D);
+            else if (v == 1) cuda_h3_attn_device_tiled_vec(dq, dk, dv, oa, T, H, D);
+            else cuda_h3_attn_device_tiled_ilp8(dq, dk, dv, oa, T, H, D);
+        }
         cudaEventRecord(e0);
-        for (int i = 0; i < iters; i++)
-            v ? cuda_h3_attn_device_tiled_vec(dq, dk, dv, ob, T, H, D)
-              : cuda_h3_attn_device_tiled(dq, dk, dv, oa, T, H, D);
+        for (int i = 0; i < iters; i++) {
+            if (v == 0) cuda_h3_attn_device_tiled(dq, dk, dv, oa, T, H, D);
+            else if (v == 1) cuda_h3_attn_device_tiled_vec(dq, dk, dv, oa, T, H, D);
+            else cuda_h3_attn_device_tiled_ilp8(dq, dk, dv, oa, T, H, D);
+        }
         cudaEventRecord(e1); cudaEventSynchronize(e1);
         float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1); ms /= iters;
         printf("%-15s %8.2f ms   %7.3f TFLOPS   (of ~40 f16-tensor / ~11 f32-CUDA peak)\n",
-               variants[v].name, ms, flops / (ms * 1e-3) / 1e12);
+               names[v], ms, flops / (ms * 1e-3) / 1e12);
     }
     printf("note: these entry points include a cudaDeviceSynchronize each, so subtract that\n"
            "      constant when comparing to a kernel-only figure.\n");

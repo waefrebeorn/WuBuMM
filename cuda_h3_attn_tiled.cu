@@ -56,7 +56,7 @@ __device__ __forceinline__ void h3t_st4(__half *p, float4 v) {
     p[2] = __float2half(v.z); p[3] = __float2half(v.w);
 }
 
-template <typename Elem, bool VEC = false>
+template <typename Elem, bool VEC = false, int ILP = 4>
 __global__ __launch_bounds__(H3T_BLOCK)
 void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K,
                           const Elem *__restrict__ V, Elem *__restrict__ O,
@@ -119,7 +119,24 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
             const float *qr = Qs[warp];
             const float *kr = Ks[lane];
             float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-            if (VEC) {
+            float s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+            if (VEC && ILP == 8) {
+                /* 8 independent accumulator chains instead of 4: the dot product is a
+                 * 4-cycle-latency FMA sequence, and 4 chains cannot hide that. Same loads,
+                 * same total FMAs, twice the instruction-level parallelism. */
+                const float4 *q4 = (const float4 *)qr;
+                const float4 *k4 = (const float4 *)kr;
+#pragma unroll
+                for (int i = 0; i < H3T_DIM / 4; i += 2) {
+                    float4 a = q4[i], b = k4[i];
+                    float4 c = q4[i + 1], e = k4[i + 1];
+                    s0 = fmaf(a.x, b.x, s0); s1 = fmaf(a.y, b.y, s1);
+                    s2 = fmaf(a.z, b.z, s2); s3 = fmaf(a.w, b.w, s3);
+                    s4 = fmaf(c.x, e.x, s4); s5 = fmaf(c.y, e.y, s5);
+                    s6 = fmaf(c.z, e.z, s6); s7 = fmaf(c.w, e.w, s7);
+                }
+                sc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+            } else if (VEC) {
                 /* The scalar loop issues TWO shared loads per FMA, which caps this kernel at
                  * ~1.2 TFLOPS on Turing's 128 B/cycle shared bandwidth (measured 0.446).
                  * A float4 load feeds four FMAs from one 16-byte transaction, so the same
@@ -144,7 +161,7 @@ void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K
                     s3 = fmaf(qr[i + 3], kr[i + 3], s3);
                 }
             }
-            sc = (s0 + s1) + (s2 + s3);
+            if (!(VEC && ILP == 8)) sc = (s0 + s1) + (s2 + s3);
         } else {
             sc = -CUDART_INF_F;
         }
@@ -222,6 +239,26 @@ extern "C" int cuda_h3_attn_device_tiled_vec(const void *Q, const void *K, const
     if (e != cudaSuccess) { fprintf(stderr, "tiled attn vec launch: %s\n", cudaGetErrorString(e)); return -2; }
     e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { fprintf(stderr, "tiled attn vec sync: %s\n", cudaGetErrorString(e)); return -3; }
+    return 0;
+}
+
+/* ILP-8 variant: float4 shared loads plus eight independent FMA chains, to test whether the
+ * attention dot product is latency-bound (4 chains) or load-bound. Opt-in, unmeasured until
+ * benchmarked, and not bit-identical to the 4-chain version because the reduction order
+ * differs. */
+extern "C" int cuda_h3_attn_device_tiled_ilp8(const void *Q, const void *K, const void *V,
+                                              void *O, int tokens, int heads, int dim)
+{
+    if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
+    dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
+    float scale = 1.0f / sqrtf((float)dim);
+    h3_attn_tiled_kernel<float, true, 8><<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
+                                                              (const float *)V, (float *)O,
+                                                              tokens, heads, dim, scale);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { fprintf(stderr, "tiled attn ilp8 launch: %s\n", cudaGetErrorString(e)); return -2; }
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { fprintf(stderr, "tiled attn ilp8 sync: %s\n", cudaGetErrorString(e)); return -3; }
     return 0;
 }
 
