@@ -294,8 +294,26 @@ of those four terms has never been measured.
 **Done without the GPU**: `VAE-TIMING: decode=<s> cpu=<s>` is now printed by
 `vae_decode_main.c` (built successfully, `BUILD SUCCESS: build\vae_decode.exe`),
 so the number exists on the next run.
+
+**What the number should be, from published H3 measurements:**
+- Diffusers reference implementation: **6.5–9 s** for video+audio decode
+- SGLang: **~13 s** with VAE layers resident, **60 s** streamed, **209 s** on a busy host
+- Sol-Engine's fast decoder: 14.99 s → **1.58 s**
+- TileShare: 1.4–2× over batched tiling, at 1.3–2.5 GB *less* peak memory
+
+So the plausible range is 6–15 s — i.e. **10–25% of a 62 s request**, which is too much
+to leave unmeasured but not a catastrophe.
+
+**The catastrophe to watch for is VRAM spill.** A ComfyUI node's own notes document it:
+at 480px+ on an 8 GB card the decoder's intermediate feature maps exceed VRAM and the
+Windows driver spills to system memory at roughly **100× slowdown**, producing "40–80
+minute decode hangs". We are on 8 GB with 7.5 GB already in use. If `VAE-TIMING` comes
+back in minutes rather than seconds, that is what is happening, and the fix is spatial
+tiling with feathered overlap — which is also what SGLang's overlapping tiled decode and
+TileShare both do.
+
 **Still open**: which decoder an endpoint should use — the torch call or the native
-one — and what each costs. Measure both.
+`h3_vae_gpu_v3` — and what each costs on this card.
 
 ---
 
