@@ -1974,6 +1974,10 @@ int main(int argc, char **argv) {
             if (bl < start_bl) continue;
             fprintf(stderr, "  Block %d/%d: loading...\n", bl+1, LAYERS);
             double t_load0 = h3_now_s();
+            /* Reset the per-dispatch host timers so the block printout attributes the gap between
+             * the compute bracket (180 ms) and device time (96.5 ms): descriptor setup, recording,
+             * submit, fence wait, cleanup. Each dispatch does ALL FIVE, 26 times per block. */
+            { extern void wubumm_vk_dp_reset(void); wubumm_vk_dp_reset(); }
             /* Inter-block gap: the loop measures 353 ms/block but load+upload and compute only
              * account for 272 of it. Whatever runs between the previous block's compute finishing
              * and this block's load starting is invisible to both timers, so time it explicitly. */
@@ -2724,10 +2728,17 @@ int main(int argc, char **argv) {
             double t_compute_done = h3_now_s();
             g_t_prev_done = t_compute_done;
             if (getenv("H3_TIMING")) {
+            {
+                extern double wubumm_vk_dp_desc(void), wubumm_vk_dp_wait(void);
+                extern double wubumm_vk_dp_rec(void), wubumm_vk_dp_sub(void), wubumm_vk_dp_clean(void);
                 fprintf(stderr, "    TIMING block %d load+upload=%.2fms compute=%.2fms dispatches=%d\n",
                         bl + 1, (t_upload_done - t_load0) * 1000.0,
                         (t_compute_done - t_compute0) * 1000.0,
                         wubumm_vk_dispatch_count());
+                fprintf(stderr, "      DP block %d desc=%.1f rec=%.1f submit=%.1f wait=%.1f clean=%.1f ms\n",
+                        bl + 1, wubumm_vk_dp_desc(), wubumm_vk_dp_rec(),
+                        wubumm_vk_dp_sub(), wubumm_vk_dp_wait(), wubumm_vk_dp_clean());
+            }
             /* f16 safety probe: the residual stream is the one tensor that cannot go f16
              * naively. MiniMax-H3's residual peaks near 5e5 on the real model against an
              * fp16 limit of 65504, so measure OUR peak before converting anything.

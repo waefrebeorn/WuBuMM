@@ -1268,6 +1268,7 @@ int wubumm_vk_tae_ops(wubumm_vk_batch_t *b, wubumm_vk_ctx_t *ctx,
 
 int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes) {
     if (!ctx || !buf || bytes == 0) return -1;
+
     VkCommandBufferAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = ctx->cmd_pool;
