@@ -335,6 +335,57 @@ term after the VAE.
   944/16 × 28672/64 = **26,432 workgroups** over 48 SMs, roughly 550 waves of work. Stream-K
   would add a reduction for no occupancy gain. Closed.
 
+### A11 — f16 adaptation: where the pipeline is still f32 (NEW, from the dtype map)
+
+The user's direction is f16, and the code audit says we have only done half of it. We
+converted the **weights** to f16 (`H3_VK_F16`) but the **activations and attention are still
+f32 throughout**:
+
+| buffer | dtype now | bytes/block | f16 would be |
+|---|---|---|---|
+| attention q, k, v (3 × 944×7168) | f32 | ~81 MB | ~40 MB |
+| FFN gate / up / ff (3 × 944×28672) | f32 | 324 MB | 162 MB |
+| adaLN param buffers (6 × 944×5376) | f32 | 101 MB | 50 MB |
+| GEMM outputs (`buffer Cbuf { float c[] }`) | f32 | — | f16 |
+
+Two things follow.
+
+**1. Attention is not using tensor cores at all.** `cuda_h3_attn_device_tiled` casts
+`(const float *)Q` and runs a float kernel. On Turing there are **no f32 tensor cores** —
+f32 matmul runs on CUDA cores at ~14 TFLOPS, against 53.8 TFLOPS for f16 tensor ops. Moving
+attention to f16 inputs with f32 accumulate is the standard FlashAttention precision
+allocation, and the literature is unusually clear that it is *safe*: FlashAttention-3
+validates that "FP16 FlashAttention yields the same numerical error as FlashAttention-2 and
+is **better than the standard attention implementation** as intermediate results (softmax
+rescaling) are kept in FP32." A separate study of FP16 accumulators for the P·V matmul
+measured **identical** cosine similarity between FP32 and FP16 accumulation (99.98% both,
+same rel-L1 and RMSE).
+
+**2. f16 activations halve the DRAM traffic on the elementwise chain.** Converting the
+three FFN buffers alone removes **162 MB/block** (~12 ms at 13 GB/s), the adaLN buffers
+another ~51 MB (~4 ms). Total roughly **19 ms/block ≈ 1.0 s/run** — and it composes with
+everything else because it is the same bytes-in-flight argument that priced staging.
+
+**3. f16 accumulate is available in principle.** Khronos' cooperative-matrix deck states
+NVIDIA supports `A=B=fp16, C=D={fp16 or fp32}` — both accumulate widths. On GeForce the
+f32-accumulate form is the **half-rate** one (A9). Full-rate would mean K=5376 summed in
+f16, which drifts; the published compromise is a short fp16-accumulate chunk with promotion
+into f32 (1.26× median, 1.54–1.63× small-M). That trick needs register-level promotion,
+which Vulkan's `coopmat` type system does not expose cleanly — it is a CUDA `mma.sync` move.
+So: f16 **inputs** in Vulkan now; f16 **accumulate** only if we go to CUDA for GEMMs.
+
+**Order of work**, cheapest first:
+1. Attention to f16 + f32 accumulate (CUDA, one kernel signature change + conversion shaders)
+2. FFN/adaLN buffers to f16 (Vulkan, buffer dtype + shader changes)
+3. GEMMs to CUDA with f16-accumulate + promotion (A9) — the only route to full tensor rate
+
+**Gate**: cos ≥ 0.999 for each step. Byte-identical is impossible for a dtype change; the
+f16-weights precedent (`4d106bd7` → cos 0.999893, PSNR 39.44 dB) is the standard to match.
+
+**Falsify first**: convert **only** the attention kernel to f16 and A/B it. It is one
+signature, one conversion, and it answers whether our attention tolerates f16 at all before
+any buffer plumbing changes.
+
 ### A7 — VRAM budget is now the binding constraint
 
 Task Manager: **7.5 GB of 8 GB in use (4.9 physical + 2.7 shared)** during a run.

@@ -13,6 +13,7 @@
  * Layout: native engine [token][head][dim], F32. D must be 128.
  */
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <math_constants.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,9 +38,28 @@ __device__ __forceinline__ float h3t_warp_max(float v)
     return v;
 }
 
+/* Element-type access helpers so one kernel serves f32 and f16 storage.
+ * f16 keeps the SAME float compute path: inputs are widened on load, results narrowed on
+ * store, so the numerics differ from the f32 kernel only by the storage rounding. This is
+ * the standard FlashAttention precision allocation (f16 operands, f32 accumulate/softmax),
+ * which FlashAttention-3 measured as no worse than the f32 reference. */
+__device__ __forceinline__ float4 h3t_ld4(const float *p) { return *reinterpret_cast<const float4 *>(p); }
+__device__ __forceinline__ float4 h3t_ld4(const __half *p) {
+    float4 r;
+    r.x = __half2float(p[0]); r.y = __half2float(p[1]);
+    r.z = __half2float(p[2]); r.w = __half2float(p[3]);
+    return r;
+}
+__device__ __forceinline__ void h3t_st4(float *p, float4 v) { *reinterpret_cast<float4 *>(p) = v; }
+__device__ __forceinline__ void h3t_st4(__half *p, float4 v) {
+    p[0] = __float2half(v.x); p[1] = __float2half(v.y);
+    p[2] = __float2half(v.z); p[3] = __float2half(v.w);
+}
+
+template <typename Elem>
 __global__ __launch_bounds__(H3T_BLOCK)
-void h3_attn_tiled_kernel(const float *__restrict__ Q, const float *__restrict__ K,
-                          const float *__restrict__ V, float *__restrict__ O,
+void h3_attn_tiled_kernel(const Elem *__restrict__ Q, const Elem *__restrict__ K,
+                          const Elem *__restrict__ V, Elem *__restrict__ O,
                           int T, int H, int D, float scale)
 {
     __shared__ float Qs[H3T_WARPS][H3T_DIM];
@@ -62,7 +82,7 @@ void h3_attn_tiled_kernel(const float *__restrict__ Q, const float *__restrict__
         const int qd = (idx - r * (H3T_DIM / 4)) * 4;
         const int row = blockIdx.x * H3T_WARPS + r;
         float4 qv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < T) qv = *reinterpret_cast<const float4 *>(Q + (size_t)row * stride + hoff + qd);
+        if (row < T) qv = h3t_ld4(Q + (size_t)row * stride + hoff + qd);
         Qs[r][qd + 0] = qv.x; Qs[r][qd + 1] = qv.y;
         Qs[r][qd + 2] = qv.z; Qs[r][qd + 3] = qv.w;
     }
@@ -83,8 +103,8 @@ void h3_attn_tiled_kernel(const float *__restrict__ Q, const float *__restrict__
             float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
             float4 vv = make_float4(0.f, 0.f, 0.f, 0.f);
             if (kk < T) {
-                kv = *reinterpret_cast<const float4 *>(K + (size_t)kk * stride + hoff + qd);
-                vv = *reinterpret_cast<const float4 *>(V + (size_t)kk * stride + hoff + qd);
+                kv = h3t_ld4(K + (size_t)kk * stride + hoff + qd);
+                vv = h3t_ld4(V + (size_t)kk * stride + hoff + qd);
             }
             Ks[j][qd + 0] = kv.x; Ks[j][qd + 1] = kv.y;
             Ks[j][qd + 2] = kv.z; Ks[j][qd + 3] = kv.w;
@@ -147,7 +167,7 @@ void h3_attn_tiled_kernel(const float *__restrict__ Q, const float *__restrict__
         const float inv = 1.f / (l_run + 1e-10f);
         float4 o;
         o.x = acc0 * inv; o.y = acc1 * inv; o.z = acc2 * inv; o.w = acc3 * inv;
-        *reinterpret_cast<float4 *>(O + (size_t)qrow * stride + hoff + d0) = o;
+        h3t_st4(O + (size_t)qrow * stride + hoff + d0, o);
     }
 }
 
@@ -157,14 +177,37 @@ extern "C" int cuda_h3_attn_device_tiled(const void *Q, const void *K, const voi
     if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
     dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
     float scale = 1.0f / sqrtf((float)dim);
-    h3_attn_tiled_kernel<<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
-                                              (const float *)V, (float *)O,
-                                              tokens, heads, dim, scale);
+    h3_attn_tiled_kernel<float><<<grid, H3T_BLOCK>>>((const float *)Q, (const float *)K,
+                                                     (const float *)V, (float *)O,
+                                                     tokens, heads, dim, scale);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { fprintf(stderr, "tiled attn launch: %s\n", cudaGetErrorString(e)); return -2; }
     /* Synchronous, like the other paths: callers read the Vulkan alias right after. */
     e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { fprintf(stderr, "tiled attn sync: %s\n", cudaGetErrorString(e)); return -3; }
+    return 0;
+}
+
+/* f16 storage variant: same algorithm, same float compute path, only operands and output
+ * are half precision. Halves the q/k/v and output traffic per block.
+ *
+ * NOT wired into the engine and NOT yet measured on a GPU. The gate before wiring it is
+ * cos >= 0.999 against the current f32 attention output (build/c_cuda_q.bin style dumps,
+ * or end-to-end on the latent). f16 operands change results, so this cannot be
+ * byte-identical by construction - that is why it is opt-in and separate. */
+extern "C" int cuda_h3_attn_device_tiled_f16(const void *Q, const void *K, const void *V,
+                                             void *O, int tokens, int heads, int dim)
+{
+    if (!Q || !K || !V || !O || tokens <= 0 || heads <= 0 || dim != H3T_DIM) return -1;
+    dim3 grid((tokens + H3T_WARPS - 1) / H3T_WARPS, heads, 1);
+    float scale = 1.0f / sqrtf((float)dim);
+    h3_attn_tiled_kernel<__half><<<grid, H3T_BLOCK>>>((const __half *)Q, (const __half *)K,
+                                                      (const __half *)V, (__half *)O,
+                                                      tokens, heads, dim, scale);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { fprintf(stderr, "tiled attn f16 launch: %s\n", cudaGetErrorString(e)); return -2; }
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { fprintf(stderr, "tiled attn f16 sync: %s\n", cudaGetErrorString(e)); return -3; }
     return 0;
 }
 
