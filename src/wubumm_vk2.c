@@ -381,14 +381,32 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
 /* H3_STG_CACHED=1 adds a pass demanding HOST_CACHED. The default prefers non-cached host
      * memory (write-combined), but ordinary cached RAM memcpys 735 MB at 13.2 GB/s on this box
      * while the staging copy measures 4.3 GB/s - a 3x destination penalty worth testing. */
-    int want_cached = getenv("H3_STG_CACHED") != NULL;
-    static VkFlags want[3][2];
+    /* Parse the value: H3_STG_CACHED=0 must mean OFF, per this engine's convention. (Presence
+     * testing has already caused two misleading A/Bs in this project.) */
+    /* Default ON: host-cached staging measured 403.87 -> 380.70 ms/block load+upload and cut the
+     * cumulative CPU memcpy by 88 ms per 2 blocks, with a BIT-IDENTICAL latent (0 of 75264
+     * elements differ) - the memory type cannot affect the maths. H3_STG_CACHED=0 restores the
+     * uncached selection. */
+    const char *stg_env = getenv("H3_STG_CACHED");
+    int want_cached = (stg_env && stg_env[0] == '0' && stg_env[1] == '\0') ? 0 : 1;
+    static VkFlags want[4][2];
     int nwant = 0;
     if (want_cached) {
+        /* Cached + device-local first (Bar memory), but on a discrete GPU that combination
+         * usually does not exist, so the NEXT pass must be cached WITHOUT device-local. Without
+         * it the search fell through to plain visible|coherent system RAM that is NOT host-cached,
+         * which is the memory this project already measured at a 193x penalty for CPU writes -
+         * and the upload path pays it on every block: memcpy into staging measured 266.9 ms for
+         * ~770 MB (2.9 GB/s) while the DMA after it ran at 3.7 GB/s. */
         want[nwant][0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         want[nwant][1] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        nwant++;
+        want[nwant][0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        want[nwant][1] = 0;
         nwant++;
     }
     want[nwant][0] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
