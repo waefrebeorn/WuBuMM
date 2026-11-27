@@ -23,6 +23,7 @@ static int s_has_coopmat_nv = 0;
 static int g_conv2d_tae_id = -1;
 static int g_conv2d_tae_tiled_id = -1;
 static int g_conv2d_tae_tiled8_id = -1;
+static int g_tae_ops_id = -1;
 static double up_now_ms(void) {
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
@@ -34,6 +35,7 @@ static double up_now_ms(void) {
 #include "vulkan/conv2d_tae_shader.h"
 #include "vulkan/conv2d_tae_tiled_shader.h"
 #include "vulkan/conv2d_tae_tiled8_shader.h"
+#include "vulkan/tae_ops_shader.h"
 #include "vulkan/rmsnorm_shader.h"
 #include "vulkan/softmax_shader.h"
 #include "vulkan/snake_shader.h"
@@ -1038,6 +1040,36 @@ int wubumm_vk_conv2d_tae_tiled8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
     const uint32_t gy = (h + 15u) / 16u;
     const uint32_t gz = co / 8u;
     return wubumm_vk_dispatch(ctx, g_conv2d_tae_tiled8_id, bufs, 4, p, 6, gx, gy, gz);
+}
+
+/* TAE elementwise/resample op. Modes: 0 relu, 1 clamp(tanh x/3 *3), 2 upsample2 nearest,
+ * 3 add, 4 add+relu. b may be a 4-byte dummy for modes 0-2 (never read). n is the element
+ * count for modes 0/1/3/4; modes 2 sizes the grid from c, h, w instead. */
+int wubumm_vk_tae_op(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_t *a,
+                     wubumm_vk_buf_t *b, uint32_t mode, uint32_t n,
+                     uint32_t c, uint32_t h, uint32_t w) {
+    if (!ctx || !out || !a || !b) return -1;
+    if (g_tae_ops_id < 0) {
+        fprintf(stderr, "VK: tae_ops shader was never registered\n");
+        return -1;
+    }
+    uint64_t total;
+    if (mode == 2u) {
+        if (c == 0 || h == 0 || w == 0) return -1;
+        total = (uint64_t)c * (uint64_t)(h * 2u) * (uint64_t)(w * 2u);
+    } else {
+        if (n == 0) return -1;
+        total = n;
+    }
+
+    uint32_t p[5];
+    p[0] = mode; p[1] = n; p[2] = c; p[3] = h; p[4] = w;
+
+    wubumm_vk_buf_t *bufs[3];
+    bufs[0] = a; bufs[1] = b; bufs[2] = out;
+
+    const uint32_t gx = (uint32_t)((total + 255ull) / 256ull);
+    return wubumm_vk_dispatch(ctx, g_tae_ops_id, bufs, 3, p, 5, gx, 1, 1);
 }
 
 /* Zero a device buffer via vkCmdFillBuffer. Required before the cooperative-matrix
@@ -2188,6 +2220,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             (size_t)sizeof(conv2d_tae_tiled_shader), 4, 6);
     g_conv2d_tae_tiled8_id = register_shader(ctx, conv2d_tae_tiled8_shader,
                                              (size_t)sizeof(conv2d_tae_tiled8_shader), 4, 6);
+    g_tae_ops_id = register_shader(ctx, tae_ops_shader,
+                                   (size_t)sizeof(tae_ops_shader), 3, 5);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;

@@ -76,6 +76,12 @@ int  wubumm_vk_conv2d_tae_tiled8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out,
                                  wubumm_vk_buf_t *in, wubumm_vk_buf_t *wgt, wubumm_vk_buf_t *bias,
                                  uint32_t ci, uint32_t co, uint32_t k, uint32_t h, uint32_t w,
                                  uint32_t has_bias);
+
+/* TAE elementwise/resample: 0 relu, 1 clamp(tanh x/3*3), 2 upsample2 nearest, 3 add,
+ * 4 add+relu. b is unread for modes 0-2. Mirrors src/tae_decode.c exactly. */
+int  wubumm_vk_tae_op(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out, wubumm_vk_buf_t *a,
+                      wubumm_vk_buf_t *b, uint32_t mode, uint32_t n,
+                      uint32_t c, uint32_t h, uint32_t w);
 int  wubumm_vk_f32_to_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst_f16,
                           wubumm_vk_buf_t *src_f32, uint32_t n);
 int  wubumm_vk_gemm_coopmat(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,

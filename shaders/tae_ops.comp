@@ -1,0 +1,67 @@
+#version 450
+// tae_ops.comp — the non-conv operations of the TAE-H3 decoder, one shader with a mode switch.
+//
+// The chain needs four elementwise ops and one resample:
+//   mode 0  relu        out = max(a, 0)
+//   mode 1  clamp       out = tanh(a / 3) * 3          (the TAE's input clamp)
+//   mode 2  upsample2   nearest 2x, out[c][2h][2w] from in[c][h][w], dst = src[x >> 1]
+//   mode 3  add         out = a + b                    (block residual)
+//   mode 4  add_relu    out = max(a + b, 0)            (block fuse)
+//
+// Every formula is copied from src/tae_decode.c, which is the oracle: relu_apply, clamp_apply,
+// upsample2_nearest, and the block's fuse-through-ReLU. Mode 2 uses x >> 1 rather than a
+// computed ratio because that is what the reference does, and an off-by-one in nearest
+// neighbour upsampling is invisible in a cosine score but wrong on screen.
+//
+// B may be bound to a dummy buffer for the ops that ignore it; it is then never read.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf  { float a[]; };
+layout(set = 0, binding = 1) readonly buffer Bbuf  { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer Obuf { float o[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint n;    // element count for elementwise modes
+    uint c;    // channels, for upsample2
+    uint h;    // input height, for upsample2
+    uint w;    // input width, for upsample2
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 2u) {
+        // out is [c][2h][2w]; work out where this output element reads from
+        const uint w2 = pc.w * 2u;
+        const uint h2 = pc.h * 2u;
+        const uint total = pc.c * h2 * w2;
+        if (i >= total) return;
+        const uint x = i % w2;
+        const uint t = i / w2;
+        const uint y = t % h2;
+        const uint ch = t / h2;
+        const uint src = ch * pc.h * pc.w + (y >> 1) * pc.w + (x >> 1);
+        o[i] = a[src];
+        return;
+    }
+
+    if (i >= pc.n) return;
+    const float v = a[i];
+
+    if (pc.mode == 0u) {
+        o[i] = (v < 0.0) ? 0.0 : v;
+    } else if (pc.mode == 1u) {
+        o[i] = tanh(v / 3.0) * 3.0;
+    } else if (pc.mode == 3u) {
+        o[i] = v + b[i];
+    } else if (pc.mode == 4u) {
+        const float s = v + b[i];
+        o[i] = (s < 0.0) ? 0.0 : s;
+    } else {
+        // Unknown mode: write NaN rather than copying the input. A silent copy would make a
+        // wiring mistake look like a working pass.
+        o[i] = uintBitsToFloat(0x7FC00000u);
+    }
+}
