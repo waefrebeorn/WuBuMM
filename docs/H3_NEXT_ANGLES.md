@@ -76,12 +76,28 @@ at int8, precisely 50.0%**, worth roughly 31 ms of link plus 40 ms of staging pe
 (~3.5 s/run). The accuracy risk sits entirely on the activation side, and W8A16 does not
 touch it.
 
-**Enabling problem, stated plainly**: the checkpoint we run has 1082 tensors and **zero
-I8 tensors** (only 350 leftover `weight_scale` entries), so `gpu_dequant` has nothing to
-dequantise and we ship f16. `gpu_dequant` is additionally forced off for the pi3 adapter
-(`!pi3_adapter`), which is our checkpoint. `tools/quantize_i8_weights.py` is the
-conversion step; its dry run confirms the 50.0% reduction, and the writer still needs
-validating on one block before it is trusted with a 19 GB file.
+**Enabling problem, stated plainly**: the checkpoint we run has 1082 tensors —
+360 F32, 302 F16, 220 BF16, and 200 U8 that are only 72-byte `comfy_quant` markers,
+**zero I8 weights**. The weight loader checks `st_is_i8()` *per tensor*, so every block
+falls into the F16 branch and points `bw->qkv_f16` straight at the mmap. That is why we
+upload ~770 MB/block.
+
+A trap worth knowing: the startup banner prints `WEIGHT_DEQUANT: CPU + CONVROT UNROTATE`
+because `comfy_quant` exists, but that is only the *mode flag*. With no I8 tensors the
+dequant code never executes. Reading the banner as "we are already dequantising" is wrong
+— the arithmetic says otherwise (770 MB/block at 13 GB/s ≈ 59 ms, and the link measures
+66 ms; an int8 block would be ~30 ms).
+
+`tools/quantize_i8_weights.py` therefore produces a file the engine will consume as-is:
+same names, `.weight` as I8, `.weight_scale` as F32, and deliberately **no**
+`comfy_quant` markers so `convrot` stays off and `gpu_dequant` stays on. Then `st_is_i8()`
+is true, the int8 branch runs, and the weights go up the link at half size.
+**Validated on block 0** (L46): 735 MB → 367.7 MB, byte-exact round trip, offsets tile
+correctly, and the canonical `safetensors` library parses it.
+
+Two open items: the full 50-block conversion (≈9 GB of int8 weights, and either a whole
+converted checkpoint or an int8 overlay the loader prefers by name), and the fact that
+`gpu_dequant` is still forced off whenever `pi3_adapter` is set.
 
 The three shaders below remain the right artefacts if the gate is ever relaxed or the
 activations turn out tamer than the simulation's kurtosis-900 stress case.
