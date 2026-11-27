@@ -117,13 +117,15 @@ cosine **1.000000000000** (rel 3.99e-05). Strong, but **not** the full-depth gat
 opt-in and must be described that way.
 
 ```bash
-# the outstanding gate, when the GPU is quiet
-for mode in 0 1; do
-  H3_TIMING=1 H3_NO_DEBUG=1 H3_TEXT_FAST=$mode ./build/h3vk2_pi_tiled.exe \
-    "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors" 2 build/gate_full_$mode.bin
-done
-# then cosine(gate_full_0.bin, gate_full_1.bin) must be >= 0.999
+./tools/gate_text_fast.sh            # gates H3_TEXT_BF16 vs naive
+./tools/gate_text_fast.sh --fast     # gates H3_TEXT_FAST (f32 copy) vs naive
 ```
+
+One command, 1 step × all 50 blocks (full model depth, one Euler step) per arm, prints cosine and
+PASS/FAIL against 0.999. **It refuses to run when the GPU encoder is busy** (exit 2) because it
+needs ~20 s of full GPU per arm — override only with `H3_GATE_FORCE=1`. The guard and the
+comparison logic are both verified: the guard returns exit 2 at 45% encoder, and the cosine code
+reproduces 1.000000000000 on the existing 4-block pair.
 
 ---
 
