@@ -9,6 +9,25 @@ Read these three, in this order, before changing anything:
 Everything else in `knowledge/` is **history**: the chronological record of how we got
 here (including the wrong turns). History is evidence; the three files above are truth.
 
+## Workflow (the loop that makes claims cheap to verify)
+
+```bash
+tools/gate.sh fast      # seconds: docs/hash + harness + staging-memory checks. Safe anytime.
+tools/gate.sh full      # minutes + GPU: rebuild, 1-step latent vs golden, weight parity.
+                        #   DO NOT run while streaming/gaming - it owns the GPU.
+python tools/record_ledger.py --value "..." --cmd "..." --note "..."   # provenance
+```
+
+Every session:
+1. Read `docs/STATUS.md` (truth) and `docs/GOALS.md` (scoreboard).
+2. Before changing anything: `tools/gate.sh fast` — know the floor you are starting from.
+3. Make one change. `tools/gate.sh full`.
+4. If the number is worth quoting, `record_ledger.py` it, then update the GOALS status.
+5. Copy/layout/scheduling change must be byte-identical; arithmetic change must be
+   cos >= 0.999. Anything else is a regression regardless of speed.
+
+**A goal is met when the gate passes and a LEDGER row records it. No row, no credit.**
+
 ## Non-negotiables (short form)
 
 - No claim without an artifact — a latent hash, a parity table, or a synced phase split.

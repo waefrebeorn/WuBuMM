@@ -17,8 +17,9 @@ own output and record it. Never average, never pick by preference.
 ## 2. Gates: exact for copies, cos for arithmetic
 
 - Any change that only reorders **copies, layout, staging or dtype conversion** must land
-  on a **byte-identical** latent (`sha256sum`), plus identical printed `Euler: max_abs`
-  and `Velocity: rms`.
+  on a **byte-identical** latent `eebe29c574f980750456e3a07ecf486de1a3e39dd0e40a45b593ce21cf66f4a5`
+  (1 step), plus identical printed `Euler: max_abs` and `Velocity: rms`. Two-step golden is
+  `4d106bd70db5c2bd56fe6468eb9fb56f09822d4733c37590b2a2252564d553a2`.
 - Any change to **actual arithmetic** (tensor cores, different accumulate order, quant)
   cannot be byte-identical. Gate it on **cos >= 0.999** against the F32 path on the
   identical tensors, plus unchanged top-line quality.
