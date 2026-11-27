@@ -123,6 +123,43 @@ is what made the disk reading look causal. It was coincidence.
 overlap, as originally designed. P0 stays available for a long-lived service where a one-time
 cost amortises, but it is not part of the critical path.
 
+## 3a. "Keep the heavy pieces on the GPU" — priced, and it loses to overlap
+
+This is the right instinct (it is what accelerate/device_map does for LLMs), so it deserves
+arithmetic rather than a preference. Per-block f16 weights, exactly:
+
+| tensor | bytes | share of block | compute (L17) | λ per tensor |
+|---|---|---|---|---|
+| qkv (3·IH·H) | 231 MB | 30% | 18.3 ms | **0.95 — cannot hide its own transfer** |
+| out (IH·H) | 77 MB | 10% | 18.2 ms | 2.8 |
+| fc1 (2·FD·H) | 308 MB | 40% | ~58.8 ms | 2.3 |
+| fc2 (H·FD) | 154 MB | 20% | ~58.8 ms | 4.6 |
+| **block** | **771 MB** | | **274 ms** | |
+
+50 blocks = **38.5 GB of weights against 3.88 GB of free VRAM**. A working set that is 10×
+oversubscribed cannot be held. Concretely:
+
+- **Residency holds 5 of 50 blocks = 10% of the stream.** Best case it removes 10% of the
+  ~4 s/step transfer, i.e. ~0.4 s/step.
+- **Two streaming slots cost 1.54 GB and remove up to 100%** of that same 4 s/step.
+
+The same VRAM buys 10% via residency or ~100% via overlap. Residency loses by an order of
+magnitude, and it loses *because* the working set is 10× VRAM — the LLM analogy does not carry
+over, since a 70B model's layer weights are held to avoid re-reading hundreds of MB per token,
+whereas here every byte is used exactly once per step and then evicted regardless.
+
+Two refinements the pricing does reveal:
+
+1. **qkv is the one tensor that cannot hide itself** (λ = 0.95: 19.2 ms of transfer against
+   18.3 ms of compute). If any residency is spent, spend it there — but qkv is per-block, so
+   that still only buys 5 blocks' worth.
+2. **The lever that actually "picks and chooses" is precision, not placement.** int8 halves the
+   stream to 385 MB/block (and Turing runs INT8 tensor cores at 2× fp16), which is worth 2× what
+   any placement decision can buy. That needs a cos ≥ 0.999 gate like the f16 work had.
+
+So the order stays: **overlap first (P1b), then precision (int8/Q8) if the accuracy gate holds.**
+Residency is a real technique that does not apply to a 10× oversubscribed working set.
+
 ### P1 — Overlap the upload, in two instalments
 
 **P1a (cheap, do first): hide the 167 ms CPU staging copy behind compute.** The prefetch
