@@ -1534,6 +1534,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "  === Pass %d: logical blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl_logical = bl_start; bl_logical < bl_end; bl_logical++) {
             int bl = phys[bl_logical];
+            /* S1.5 overlap probe (docs/H3_TIME_PATH_PLAN.md): fire once, mid-run, while the
+             * compute queue is genuinely busy. If the copy lands in ~64 ms the copy engine
+             * runs beside the SMs and the double-buffered trade plan is viable. */
+            { static int probe_done = 0;
+              if (!probe_done && getenv("H3_PROBE_OVERLAP") && bl_logical == start_bl + 5) {
+                  probe_done = 1;
+                  wubumm_vk_probe_copy_async(vk, (size_t)768 << 20);
+              } }
             int do_debug = (bl_logical == start_bl) && !getenv("H3_NO_DEBUG");
             fprintf(stderr, "    logical %d -> physical %d\n", bl_logical + 1, bl + 1);
                 if (do_debug) {

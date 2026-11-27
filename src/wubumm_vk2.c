@@ -66,6 +66,8 @@ struct wubumm_vk_ctx {
     VkPhysicalDevice physical;
     VkDevice device;
     VkQueue queue;
+    VkQueue copy_queue;      /* second queue, same family: transfer engine runs alongside compute */
+    uint32_t queue_count;
     uint32_t queue_family;
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
@@ -1387,8 +1389,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     VkDeviceQueueCreateInfo qinfo = {0};
     qinfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qinfo.queueFamilyIndex = ctx->queue_family;
-    qinfo.queueCount = 1;
-    qinfo.pQueuePriorities = &qprio;
+    /* Two queues from the same family: queue 0 drives compute, queue 1 drives the copy
+     * engine. NVIDIA exposes 16 queues per compute family, so the transfer of block N+1
+     * can run on the DMA engine while the SMs chew block N -- see docs/H3_CODE_FLOW_AUDIT.md
+     * sections 6-7. Falls back to 1 queue (serialised) if the family only reports one. */
+    uint32_t want_q = (qf[ctx->queue_family].queueCount >= 2) ? 2u : 1u;
+    float qprio2[2] = {1.0f, 1.0f};
+    qinfo.queueCount = want_q;
+    qinfo.pQueuePriorities = (want_q == 2) ? qprio2 : &qprio;
     const char *dev_exts[7];
     uint32_t n_dev_exts = 0;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
@@ -1492,6 +1500,12 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         fprintf(stderr, "VK: failed to create device\n"); goto fail;
     }
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
+    ctx->queue_count = want_q;
+    ctx->copy_queue = ctx->queue;
+    if (want_q >= 2) vkGetDeviceQueue(ctx->device, ctx->queue_family, 1, &ctx->copy_queue);
+    fprintf(stderr, "VK-QUEUES: family %u reports %u, requested %u (copy queue %s)\n",
+            ctx->queue_family, qf[ctx->queue_family].queueCount, want_q,
+            (want_q >= 2) ? "separate" : "shared");
 
     /* Persistent pipeline cache. Turing compiles every compute pipeline from
      * SPIR-V at first use, and H3's first DiT block absorbed ~43 s of it.
@@ -1773,6 +1787,85 @@ void wubumm_vk2_destroy(wubumm_vk_ctx_t *ctx) {
 }
 
 /* ---- Generic dispatch ---- */
+
+
+/* ---------------------------------------------------------------------------
+ * Overlap probe (H3_TIME_PATH_PLAN.md S1.5).
+ *
+ * Question: on this Turing/driver pair, does a copy submitted to queue 1 make
+ * progress while queue 0 is busy computing? If yes, the island can be fed by
+ * boats that sail beside it and block time becomes max(compute, transfer). If
+ * the driver serialises queues, the plan collapses back to the sum and only
+ * fewer bytes (R5/R6) can help.
+ *
+ * Runs on its own thread, its own command pool (Vulkan command pools are
+ * externally synchronised and ctx->cmd_pool belongs to the compute thread),
+ * and copies into a throwaway device buffer. It only READS the staging buffer,
+ * whose contents are irrelevant to a bandwidth measurement.
+ * --------------------------------------------------------------------------- */
+typedef struct { wubumm_vk_ctx_t *ctx; size_t bytes; } probe_job_t;
+
+static DWORD probe_thread(void *arg) {
+    probe_job_t *job = (probe_job_t *)arg;
+    wubumm_vk_ctx_t *ctx = job->ctx;
+    size_t bytes = job->bytes;
+    free(job);
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pci = {0};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.queueFamilyIndex = ctx->queue_family;
+    if (vkCreateCommandPool(ctx->device, &pci, NULL, &pool) != VK_SUCCESS) {
+        fprintf(stderr, "VK-PROBE: pool create failed\n"); return 0;
+    }
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
+
+    wubumm_vk_buf_t *dst = wubumm_vk_buf_create(ctx, bytes, 0);
+    if (!dst) { fprintf(stderr, "VK-PROBE: dst buffer create failed (%.0f MB)\n", bytes/1048576.0); return 0; }
+
+    VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    for (int trial = 0; trial < 3; trial++) {
+        VkCommandBufferBeginInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        VkBufferCopy cp = {0}; cp.srcOffset = 0; cp.dstOffset = 0; cp.size = bytes;
+        vkCmdCopyBuffer(cmd, upload_stg_buf, dst->buffer, 1, &cp);
+        vkEndCommandBuffer(cmd);
+
+        VkFence fence = VK_NULL_HANDLE;
+        vkCreateFence(ctx->device, &fi, NULL, &fence);
+        VkSubmitInfo si = {0};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        double t0 = up_now_ms();
+        vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+        vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 60000000000ULL);
+        double dt = up_now_ms() - t0;
+        vkDestroyFence(ctx->device, fence, NULL);
+        fprintf(stderr, "VK-PROBE-OVERLAP: trial %d copied %.0f MB in %.1f ms (%.2f GB/s) while compute queue was busy\n",
+                trial, bytes/1048576.0, dt, (bytes/1e9)/(dt/1000.0));
+        vkResetCommandBuffer(cmd, 0);
+    }
+    wubumm_vk_buf_destroy(ctx, dst);
+    vkFreeCommandBuffers(ctx->device, pool, 1, &cmd);
+    vkDestroyCommandPool(ctx->device, pool, NULL);
+    return 0;
+}
+
+void wubumm_vk_probe_copy_async(wubumm_vk_ctx_t *ctx, size_t bytes) {
+    if (!ctx || !upload_stg_buf) { fprintf(stderr, "VK-PROBE: staging not ready\n"); return; }
+    if (bytes > upload_stg_size) bytes = upload_stg_size;
+    probe_job_t *job = (probe_job_t *)malloc(sizeof(*job));
+    if (!job) return;
+    job->ctx = ctx; job->bytes = bytes;
+    HANDLE h = CreateThread(NULL, 0, probe_thread, job, 0, NULL);
+    if (h) { CloseHandle(h); fprintf(stderr, "VK-PROBE-OVERLAP: thread launched\n"); }
+}
 
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,

@@ -101,6 +101,7 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 
 /* Generic dispatch */
 /* Dispatch accounting + per-dispatch phase timings (ms, cumulative since last reset). */
+void wubumm_vk_probe_copy_async(wubumm_vk_ctx_t *ctx, size_t bytes);
 int  wubumm_vk_dispatch_count(void);
 void wubumm_vk_dispatch_count_reset(void);
 double wubumm_vk_dp_desc(void);
