@@ -1368,6 +1368,29 @@ int wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
  * so the caller does NOT need to clear C. Drop-in for v5 with zero_c ignored. */
 static int s_gemm_v7_id = -1;   /* same tiling as v6, no shared staging (see the .comp header) */
 
+static int s_rmsnorm_wide_id = -1;   /* 512 threads/row, 4 interleaved accumulators */
+static int s_rmsnorm_generic_id = -1; /* 256 threads/row, the existing kernel */
+
+/* RMSNorm dispatch. rmsnorm_generic measured 8.82 ms/call at 860x5376 - latency-bound, because a
+ * 256-thread row means 21 sequential iterations down a single dependency chain. The wide variant
+ * uses 512 threads and four independent accumulators. Its summation ORDER differs, so it is not
+ * bit-identical; gate on cosine. H3_RMSNORM_WIDE=1 selects it, default off until measured. */
+int wubumm_vk_rmsnorm(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *x, wubumm_vk_buf_t *w,
+                      wubumm_vk_buf_t *out, uint32_t rows, uint32_t hidden) {
+    if (!ctx || !x || !w || !out) return -1;
+    static int wide = -1;
+    if (wide < 0) {
+        const char *e = getenv("H3_RMSNORM_WIDE");
+        wide = (e && e[0] && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
+    }
+    const int use_wide = wide && s_rmsnorm_wide_id >= 0;
+    const int id = use_wide ? s_rmsnorm_wide_id : s_rmsnorm_generic_id;
+    if (id < 0) return -1;
+    uint32_t p[3] = { rows, hidden, 0 };
+    wubumm_vk_buf_t *bufs[3] = { x, w, out };
+    return wubumm_vk_dispatch(ctx, id, bufs, 3, p, 3, rows, 1, 1);
+}
+
 int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                               uint32_t M, uint32_t N, uint32_t K) {
@@ -2372,7 +2395,11 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     register_shader(ctx, h3_rmsnorm3_shader, (size_t)h3_rmsnorm3_shader_size, 3, 3);
     /* Generic RMSNorm: GLSL version, supports any hidden dim */
     #include "vulkan/rmsnorm_generic_shader.h"
-    register_shader(ctx, rmsnorm_generic_shader_data, (size_t)rmsnorm_generic_shader_size, 3, 3);
+#include "vulkan/rmsnorm_wide_shader.h"
+    s_rmsnorm_generic_id = register_shader(ctx, rmsnorm_generic_shader_data,
+                                          (size_t)rmsnorm_generic_shader_size, 3, 3);
+    s_rmsnorm_wide_id = register_shader(ctx, rmsnorm_wide_shader,
+                                        rmsnorm_wide_shader_size, 3, 3);
     /* Clamp: clamp values to [-50, 50], replace NaN/Inf with 0 */
     #include "vulkan/clamp_shader.h"
     register_shader(ctx, clamp_shader_data, (size_t)clamp_shader_size, 1, 1);
@@ -2655,10 +2682,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &cbi);
     const int vk_timed = vk_time_on() && vk_time_pool(ctx) == 0;
-    if (vk_timed) {
-        vkCmdResetQueryPool(cmd, ctx->ts_pool, 0, 2);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 0);
-    }
+    if (vk_timed) vkCmdResetQueryPool(cmd, ctx->ts_pool, 0, 2);
     /* Memory barrier: ensure transfer writes (upload copy) are visible to shader reads */
     VkMemoryBarrier barrier = {0};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2670,6 +2694,12 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     if (push_constants && push_count > 0) {
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_count * sizeof(uint32_t), push_constants);
     }
+    /* Timestamp 0 goes HERE, after the pipeline barrier and binds, not at the top of the command
+     * buffer. Placed at the top it also measured the barrier draining whatever the queue had not
+     * finished - which reported rmsnorm at 8.82 ms when its real cost is 0.13 ms, and would
+     * silently inflate any dispatch that followed unwaited work. */
+    if (vk_timed)
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 0);
     vkCmdDispatch(cmd, gx, gy, gz);
     if (vk_timed)
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 1);

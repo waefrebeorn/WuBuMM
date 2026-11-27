@@ -1,0 +1,79 @@
+#version 450
+// rmsnorm_wide.comp — same maths as rmsnorm_generic.comp, restructured for H=5376.
+//
+// rmsnorm_generic measured 8.82 ms per call (2 calls per DiT block, 17.6 ms/block) for
+// 860 rows x 5376 = 4.6M elements. That is ~98M elements/s, the same order as the engine's tiny
+// 75k-element elementwise shaders, so the dispatch is latency-bound rather than bandwidth-bound.
+// Two specific causes:
+//   1. 256 threads per row means 21 sequential iterations per thread, and the accumulator is a
+//      single dependency chain: each FMA waits on the previous one, so DRAM latency is NOT hidden.
+//   2. Only 860 workgroups exist, i.e. ~2 waves on 48 SMs, so there is no other work to interleave.
+//
+// This variant attacks (1): 512 threads per row (halving the iteration count to ~11) and FOUR
+// independent accumulators per thread, which breaks the dependency chain into 4 concurrent streams.
+// The reduction is over 512 partials instead of 256.
+//
+// Cause (2) is structural (one workgroup per row) and is NOT addressed here.
+//
+// Numerics: the sum-of-squares order changes (4-way interleave + 512-wide reduction vs 1 chain +
+// 256-wide), so the output is NOT bit-identical to the generic shader. Gate on cosine, not equality.
+//
+// Same bindings and push constants as rmsnorm_generic: {x, weight, out}, {n_rows, hidden, pad}.
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Input { float x[]; } input_buf;
+layout(set = 0, binding = 1) buffer Weight { float w[]; } weight_buf;
+layout(set = 0, binding = 2) buffer Output { float data[]; } output_buf;
+
+layout(push_constant) uniform Params {
+    uint n_rows;
+    uint hidden;
+    uint pad;
+} params;
+
+shared float s_sum[512];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    if (row >= params.n_rows) return;
+
+    const uint base = row * params.hidden;
+    const uint H = params.hidden;
+
+    // Four independent accumulators: consecutive loads land in different chains, so the scheduler
+    // can keep four in flight instead of stalling on one.
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    uint i = lid;
+    for (; i + 3u * 512u < H; i += 4u * 512u) {
+        const float v0 = input_buf.x[base + i];
+        const float v1 = input_buf.x[base + i + 512u];
+        const float v2 = input_buf.x[base + i + 1024u];
+        const float v3 = input_buf.x[base + i + 1536u];
+        s0 += v0 * v0;
+        s1 += v1 * v1;
+        s2 += v2 * v2;
+        s3 += v3 * v3;
+    }
+    // Tail continues from the SAME i, so it can never re-cover what the 4-way loop already summed.
+    // (An earlier version computed a fresh start from H/2048 and double-counted whenever the main
+    // loop exited early - e.g. H=2047 summed 4091 terms for a 2047-element row.)
+    for (; i < H; i += 512u) {
+        const float v = input_buf.x[base + i];
+        s0 += v * v;
+    }
+
+    s_sum[lid] = (s0 + s1) + (s2 + s3);
+    barrier();
+
+    for (uint stride = 256u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) s_sum[lid] += s_sum[lid + stride];
+        barrier();
+    }
+
+    const float rms = sqrt(s_sum[0] / float(H) + 1e-6);
+
+    for (uint i = lid; i < H; i += 512u) {
+        output_buf.data[base + i] = (input_buf.x[base + i] / rms) * weight_buf.w[i];
+    }
+}

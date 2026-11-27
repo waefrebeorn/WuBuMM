@@ -2121,11 +2121,7 @@ int main(int argc, char **argv) {
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double p_copy = h3_now_s();
             /* 1a. RMSNorm (norm1) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
-            {
-                uint32_t p[] = {(uint32_t)total_tokens, H, 0};
-                wubumm_vk_buf_t *bufs[] = {gpu_x, norm1_w, gpu_rms_out};
-                wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
-            }
+            wubumm_vk_rmsnorm(vk, gpu_x, norm1_w, gpu_rms_out, (uint32_t)total_tokens, H);
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double p_norm = h3_now_s();
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
@@ -2503,11 +2499,7 @@ int main(int argc, char **argv) {
 
             /* === MLP BRANCH === */
             /* 6a. RMSNorm (norm2) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
-            {
-                uint32_t p[] = {(uint32_t)total_tokens, H, 0};
-                wubumm_vk_buf_t *bufs[] = {gpu_x, norm2_w, gpu_rms_out};
-                wubumm_vk_dispatch(vk, 43, bufs, 3, p, 3, total_tokens, 1, 1);
-            }
+            wubumm_vk_rmsnorm(vk, gpu_x, norm2_w, gpu_rms_out, (uint32_t)total_tokens, H);
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
             /* 6b. Modulate: x = x * (1 + scale_mlp) + shift_mlp */

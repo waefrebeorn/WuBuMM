@@ -175,7 +175,29 @@ does, so 11% is not the full-run ratio.)
 be ~0.10 ms — it is ~400× off, and it was invisible to every previous measurement.
 
 
-### 3.11 Per-block device budget, and the two remaining targets ranked
+### 3.11 (CORRECTED) Per-block device budget — GEMM is 97.8% of the block
+
+**The earlier version of this table was wrong**: `ts0` was written at the top of the command buffer,
+before the memory barrier, so a dispatch absorbed whatever the queue had not finished. That inflated
+the 2-block device total from **355.83 ms to 428.65 ms** and invented an rmsnorm cost of 8.82 ms when
+its true cost is **0.13 ms**. `ts0` now sits immediately before `vkCmdDispatch`.
+
+| component | ms/block | share |
+|---|---|---|
+| **qkv (shader 33, ×3)** | **78.0** | **44.0%** |
+| FFN up/gate (shader 57, ×2) | 49.6 | 28.0% |
+| out_proj (shader 33) | 23.1 | 13.1% |
+| FFN down (shader 57) | 22.6 | 12.8% |
+| FFN elementwise (×4) | 2.4 | 1.4% |
+| everything else | 1.5 | 0.8% |
+| **total** | **177.2** | |
+
+**GEMM is 97.8% of the block.** There is no hidden elementwise or norm cost to find — the
+"target 2: rmsnorm" entry below is **withdrawn** as an artifact, and `rmsnorm_wide` measures
+0.10 ms against the generic 0.13 ms, i.e. nothing. The one real target is GEMM, and inside it
+**qkv at 78 ms/block (7.8 s/run)** at 2.96 TFLOPS against coopmat's 5.6.
+
+### 3.11b (WITHDRAWN) The original, artifact-contaminated ranking
 
 From `H3_VK_TIME=1` on a 2-block/1-step run, per DiT block:
 
