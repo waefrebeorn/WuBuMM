@@ -54,6 +54,10 @@ sm_75, **PCIe Gen3 x16 in the CPU slot since 2026-11-26**), checkpoints on C: NV
    CUDA interop both falsified. Needs a properly synced stage split before more theory.
 2. **Compute is the bottleneck** (~61 s of 77 s). The biggest lever is the GEMM: the
    Vulkan FP32 path runs ~3.6 TFLOPS vs **34-41 TFLOPS** available on FP16 tensor cores.
+   **Gate PASSED on real data (L10):** real ckpt weight x real RMSNorm dump gives
+   `cos 0.999999987` at **8.2x** the FP32 cuBLAS time. Not yet wired into the engine —
+   the next step is one block end-to-end, gated on the latent (cos >= 0.999), because
+   this changes arithmetic and cannot be byte-identical.
 3. **Host staging is disk-bound** (3.03 GB/s vs 5.97 GB/s raw). Sequential read into a
    pinned buffer, or a host-resident F16 cache (38.4 GB into 51.5 GB free RAM).
 

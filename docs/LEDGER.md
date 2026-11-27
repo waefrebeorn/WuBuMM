@@ -38,3 +38,12 @@ Byte-identical at 2 steps; the F16 widen path is 46.7 s faster because it skips 
 The golden reference for every future 1-step gate.
 
 ---
+
+**L10** | FP16 tensor-core GEMM vs FP32, **real H3 qkv data** (784x21504x5376): `cos 0.999999987`, rms|diff| `1.29e-3`, max|diff| `1.37e-2`; **5.02 ms vs 41.20 ms = 8.2x** (36.10 vs 4.40 TFLOPS) | `tools/gemm_parity.cu` — A = real RMSNorm dump, B = real `blocks.0.attn.qkv_proj.weight` (F16) | 2026-11-26 | `18ee29b` |
+Gate PASS at cos >= 0.999. Activation cast to FP16 alone costs rms err 1.96e-4 / max 4.46e-3; max|RE| is meaningless here (2.8e3) because it is relative to near-zero outputs — judge on cos and rms|diff|.
+
+**L11** | cuBLAS row-major `A@B^T` convention = `OP_T, OP_N`, m=N, n=M, k=K, lda=ldb=K, ldc=N | `tools/test_gemm_layout.cu` (hand-checkable 2x3x4: expects [[1,2,10],[5,6,26]]) | 2026-11-26 | `18ee29b` |
+Three other flag/ld combinations compiled and returned SUCCESS while producing garbage (T,T gave [[1,5,6],[2,6,8]]; N,T gave [[8,7,15],[10,8,18]]). A cos comparison between two arms CANNOT catch this because both arms share the layout — only an independent CPU double-dot can. Any GEMM added to this engine gets the unit test first.
+
+**L12** | FP16 tensor throughput on H3 shapes, correct layout: `34-41 TFLOPS` (f32 accum) | `tools/bench_gemm_tc.cu` | 2026-11-26 | `18ee29b` |
+Supersedes L03's numbers only in that L03 was measured through a transposed layout (sizes identical, so the TFLOPS stand); BF16 6.8-7.1 TFLOPS unchanged.
