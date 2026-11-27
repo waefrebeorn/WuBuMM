@@ -994,7 +994,14 @@ int main(int argc, char **argv) {
      * activations and the outputs get padded rows; every downstream stage addresses by
      * explicit (total_tokens * N) counts and only ever reads the real rows.
      * Default OFF - the FP32 path below stays exactly as validated. */
-    int h3_f16 = (getenv("H3_VK_F16") != NULL) && wubumm_vk_has_coopmat();
+    /* Default ON (H3_VK_F16=0 disables). Measured after the scheduling work:
+     * wall 67.85 -> 62.02 s (-8.6%), compute 260 -> ~206 ms/block, and load+upload
+     * 146 -> 106 ms/block because the f16 path stops widening the checkpoint to f32.
+     * Quality gate vs the byte-identical golden latent: cos 0.999893010,
+     * max|diff| 4.77e-01, rel rms 1.462e-02; earlier VAE check gave PSNR 39.44 dB
+     * (worst frame 35.66 dB). This is a precision change, not a scheduling change. */
+    const char *f16env = getenv("H3_VK_F16");
+    int h3_f16 = ((f16env && atoi(f16env) == 0) ? 0 : 1) && wubumm_vk_has_coopmat();
     int pad_rows = ((total_tokens + 63) / 64) * 64;
 
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
