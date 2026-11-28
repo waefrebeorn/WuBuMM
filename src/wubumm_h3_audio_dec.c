@@ -129,19 +129,69 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
     for (int i = 0; i < C * T; i++) y[i] += x[i];
 }
 
+
+/* ---------------------------------------------------------------------------------------------
+ * LATENT DENORMALISATION - the step the decoder never had.
+ *
+ * Wan2GP models/minimax_h3/audio_vae.py, MiniMaxH3AudioVAE.decode():
+ *     mean = self._latents_mean.view(1, -1, 1)
+ *     std  = self._latents_std.view(1, -1, 1)
+ *     waveform = super().decode(latents * std + mean, ...)
+ * so the audio latent is stored NORMALISED and must be denormalised before dec_in_proj.
+ * This decoder fed the raw latent straight in, the same omission that was found in the video
+ * VAE - and the same class of silent failure: the waveform still comes out, just wrong.
+ * Constants are Wan2GP's LATENTS_MEAN / LATENTS_STD verbatim (32 latent channels).
+ * H3_AUDIO_NO_DENORM=1 reproduces the old behaviour for comparison.
+ * ------------------------------------------------------------------------------------------- */
+static const float H3A_MEAN[32] = {
+    -0.020211687488382354f, 0.38764664799505022f, -0.043982797991867668f, -0.28591514936373003f,
+    0.081796862145616711f, -0.35782641352446604f, 0.040623809960919084f, -0.015525345019566039f,
+    -0.223362481667332f, 0.18210068425090911f, 0.2941778783780663f, -0.079011676019708849f,
+    -0.056815072777200999f, -0.36990282218600951f, -0.31616315591624855f, 0.59059513774253913f,
+    -0.052139568068853864f, 0.013673160263486295f, -0.036916478646305768f, 0.097326606532981627f,
+    -0.33946623287884981f, -0.30685677538541667f, -0.24504598907458763f, -0.034698524462007344f,
+    0.028680321847675379f, -0.21217779266454084f, -0.1678263169941987f, 0.32212878890406138f,
+    -0.1223055851554907f, 0.43566049281284641f, -0.050259920223625298f, 0.39792583762117972f,
+};
+static const float H3A_STD[32] = {
+    1.6895524230479284f, 2.76263727217653f, 1.7945344281264435f, 1.6801681847309828f,
+    1.6390226546605453f, 2.7788298348882177f, 1.7659090095747236f, 1.6199757612137327f,
+    2.6336525640336896f, 1.8539356672817833f, 2.5056497896915633f, 1.811019237886178f,
+    1.9579657790720237f, 1.6685498243529284f, 1.4922469314453364f, 3.2986701980673732f,
+    1.9491804496832168f, 1.8720003270431442f, 1.8334080103291832f, 1.6488070416529093f,
+    1.6176957696319716f, 1.9131449234774398f, 1.5695245398428617f, 1.6943659940418612f,
+    1.8318420762504692f, 1.5540637421583379f, 1.9344930328968526f, 1.599198216109855f,
+    1.718045989838149f, 1.6307219190837705f, 1.8661226051202384f, 1.5613768203168363f,
+};
+
 /* ---- Full decoder forward ---- */
 int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
                     int num_latent_frames) {
     if (!dec || !latent || !audio || num_latent_frames <= 0) return 0;
 
     int T = num_latent_frames;
+
+    /* Denormalise the latent before dec_in_proj (see H3A_MEAN/H3A_STD above). */
+    float *z = (float *)malloc((size_t)32 * T * sizeof(float));
+    if (!z) return 0;
+    {
+        const int denorm = getenv("H3_AUDIO_NO_DENORM") ? 0 : 1;
+        for (int t = 0; t < T; t++) {
+            for (int c = 0; c < 32; c++) {
+                const float v = latent[(size_t)t * 32 + c];
+                z[(size_t)t * 32 + c] = denorm ? v * H3A_STD[c] + H3A_MEAN[c] : v;
+            }
+        }
+    }
+
     float *x = (float *)malloc((size_t)2048 * T * 128 * sizeof(float)); /* workspace */
     float *tmp1 = (float *)malloc((size_t)2048 * T * 128 * sizeof(float));
     float *tmp2 = (float *)malloc((size_t)2048 * T * 128 * sizeof(float));
-    if (!x || !tmp1 || !tmp2) { free(x); free(tmp1); free(tmp2); return 0; }
+    if (!x || !tmp1 || !tmp2) { free(z); free(x); free(tmp1); free(tmp2); return 0; }
 
     /* dec_in_proj: 32 -> 2048 */
-    h3_conv1d_forward(latent, dec->dec_in_w, dec->dec_in_b, x, 32, 2048, 1, 1, 0, 1, T);
+    h3_conv1d_forward(z, dec->dec_in_w, dec->dec_in_b, x, 32, 2048, 1, 1, 0, 1, T);
+    free(z);
 
     /* conv_pre: 2048 -> 1024, k=7 */
     int T_pre = T;
