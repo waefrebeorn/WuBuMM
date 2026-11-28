@@ -1688,6 +1688,16 @@ int main(int argc, char **argv) {
                   fg16->offset  = (uint32_t)(g_hive_off_fc1g * sizeof(uint16_t)); fg16->size  = s1;
                   f1_16->offset = (uint32_t)(g_hive_off_fc1u * sizeof(uint16_t)); f1_16->size = s1;
                   f2_16->offset = (uint32_t)(g_hive_off_fc2  * sizeof(uint16_t)); f2_16->size = s2;
+                  /* Bisect: share ONLY scratch_f16, keep the three FFN buffers separate. If this
+                   * reproduces 4a18d01e then the divergence comes from the FFN tensors aliasing
+                   * one handle, not from the scratch view. */
+                  if (getenv("H3_HIVE_SEP_FFN")) {
+                      free(fg16); free(f1_16); free(f2_16);
+                      fg16  = wubumm_vk_buf_create(vk, s1, 0);
+                      f1_16 = wubumm_vk_buf_create(vk, s1, 0);
+                      f2_16 = wubumm_vk_buf_create(vk, s2, 0);
+                      fprintf(stderr, "HIVE: FFN buffers kept separate (bisect)\n");
+                  }
                   fprintf(stderr, "HIVE: %d slot(s) x %.1f MB = %.1f MB\n", g_hive_slots,
                           g_hive_slot_elems * sizeof(uint16_t) / 1048576.0, hb_bytes / 1048576.0);
               }
