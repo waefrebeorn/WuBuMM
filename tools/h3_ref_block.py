@@ -381,6 +381,10 @@ def rope_apply(qk):
     c = cos[:, None, :half]; s = sin[:, None, :half]
     rot = np.concatenate([lo*c - hi*s, hi*c + lo*s, tail], axis=-1)
     return rot
+q.astype(np.float32).tofile(os.path.join(OUT, "q_pre_rope.bin"))   # after qk-norm, before rotation
+k.astype(np.float32).tofile(os.path.join(OUT, "k_pre_rope.bin"))
+print(f"  dumped q/k PRE-rope: {q.shape} (post-norm head-norm "
+      f"{float(np.linalg.norm(q[0].reshape(HEADS, HD), axis=1).mean()):.3f})")
 q = rope_apply(q); k = rope_apply(k)
 q.astype(np.float32).tofile(os.path.join(OUT, "q_after_rope.bin"))
 k.astype(np.float32).tofile(os.path.join(OUT, "k_after_rope.bin"))
