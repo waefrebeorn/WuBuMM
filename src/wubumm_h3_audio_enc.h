@@ -111,4 +111,17 @@ size_t h3_enc_block_scratch(const h3_enc_block_t *blk, int T);
 int h3_audio_encode_trunk(const h3_audio_encoder_t *enc, const float *wave, int T,
                           float **out, int *out_ch, int *out_frames);
 
+/* End-to-end encode of one or more mono channels, matching MiniMaxH3AudioVAE.encode:
+ * right-pad to a multiple of H3_ENC_HOP, run the trunk and pre_block, take the posterior MEAN,
+ * then normalise per latent channel with the shipped constants (the decoder multiplies them back
+ * by std and adds mean, so this is that inverse).
+ *
+ * `channels` holds n_ch mono buffers of T samples each; `out` receives [32*n_ch, frames] with row
+ * c*n_ch + ch so it matches the reference's flat [32, n_ch, T] layout. Caller frees `out`.
+ * Returns 0 on success. */
+int h3_audio_encode(const h3_audio_encoder_t *enc, const h3_enc_pre_t *pre,
+                    const float *const *channels, int n_ch, int T,
+                    const float *lat_mean, const float *lat_std,
+                    float **out, int *out_frames);
+
 #endif /* WUBUMM_H3_AUDIO_ENC_H */

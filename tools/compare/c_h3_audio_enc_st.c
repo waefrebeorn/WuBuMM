@@ -91,6 +91,31 @@ static int cmp(const char *tag, const float *c, int ch, int T, const char *refdi
     return (cos < 0.999) ? 1 : 0;
 }
 
+
+/* Latent normalisation constants shipped in models/minimax_h3/audio_vae.py (LATENTS_MEAN/STD).
+ * They are NOT in the checkpoint: the decoder multiplies by std and adds mean, so the encoder has
+ * to invert exactly these numbers or every latent is quietly wrong. */
+static const float LAT_MEAN[32] = {
+    -0.020211687488382354f, 0.3876466479950502f, -0.04398279799186767f, -0.28591514936373f,
+     0.08179686214561671f, -0.35782641352446604f, 0.040623809960919084f, -0.01552534501956604f,
+    -0.223362481667332f, 0.1821006842509091f, 0.2941778783780663f, -0.07901167601970885f,
+    -0.056815072777201f, -0.3699028221860095f, -0.31616315591624855f, 0.5905951377425391f,
+    -0.052139568068853864f, 0.013673160263486295f, -0.03691647864630577f, 0.09732660653298163f,
+    -0.3394662328788498f, -0.30685677538541667f, -0.24504598907458763f, -0.034698524462007344f,
+     0.02868032184767538f, -0.21217779266454084f, -0.1678263169941987f, 0.3221287889040614f,
+    -0.1223055851554907f, 0.4356604928128464f, -0.0502599202236253f, 0.3979258376211797f,
+};
+static const float LAT_STD[32] = {
+    1.6895524230479284f, 2.76263727217653f, 1.7945344281264435f, 1.6801681847309828f,
+    1.6390226546605453f, 2.7788298348882177f, 1.7659090095747236f, 1.6199757612137327f,
+    2.6336525640336896f, 1.8539356672817833f, 2.5056497896915633f, 1.811019237886178f,
+    1.9579657790720237f, 1.6685498243529284f, 1.4922469314453364f, 3.298670198067373f,
+    1.9491804496832168f, 1.8720003270431442f, 1.8334080103291832f, 1.6488070416529093f,
+    1.6176957696319716f, 1.9131449234774398f, 1.5695245398428617f, 1.6943659940418612f,
+    1.8318420762504692f, 1.5540637421583379f, 1.9344930328968526f, 1.599198216109855f,
+    1.718045989838149f, 1.6307219190837705f, 1.8661226051202384f, 1.5613768203168363f,
+};
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <ckpt.safetensors> <refdir> <outdir>\n", argv[0]);
@@ -235,6 +260,21 @@ int main(int argc, char **argv) {
         dump(outdir, "logs", lg, C, TT);
         fails += cmp("logs", lg, C, TT, refdir);
         free(lat); free(mn); free(lg);
+    }
+
+    /* ---- full end-to-end encode(): right_pad -> trunk -> pre_block -> mean -> normalise ---- */
+    {
+        const float *chans[1] = { in.d };
+        float *lat = NULL;
+        int lf = 0;
+        if (h3_audio_encode(&enc, &pre, chans, 1, T, LAT_MEAN, LAT_STD, &lat, &lf) == 0) {
+            dump(outdir, "latents1", lat, 32, lf);
+            fprintf(stderr, "[enc] full encode -> [32, %d] normalised latents\n", lf);
+            free(lat);
+        } else {
+            fprintf(stderr, "[enc] encode failed\n");
+            fails++;
+        }
     }
 
     printf("\n%s  (%d stage(s) below cos 0.999)\n", fails ? "ENCODER: FAIL" : "ENCODER: 1:1", fails);

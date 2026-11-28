@@ -131,3 +131,54 @@ int h3_audio_encode_trunk(const h3_audio_encoder_t *enc, const float *wave, int 
     *out_frames = cur_T;
     return 0;
 }
+
+int h3_audio_encode(const h3_audio_encoder_t *enc, const h3_enc_pre_t *pre,
+                    const float *const *channels, int n_ch, int T,
+                    const float *lat_mean, const float *lat_std,
+                    float **out, int *out_frames) {
+    if (!enc || !pre || !channels || n_ch <= 0 || T <= 0 || !out || !out_frames) return 1;
+
+    /* right-pad to a whole number of hops, exactly as the reference does before encoding */
+    int padded = ((T + H3_ENC_HOP - 1) / H3_ENC_HOP) * H3_ENC_HOP;
+    float *buf = (float *)calloc((size_t)padded, sizeof(float));
+    if (!buf) return 2;
+
+    int frames = 0;
+    float *lat = NULL;
+    for (int ch = 0; ch < n_ch; ch++) {
+        memset(buf, 0, (size_t)padded * sizeof(float));
+        memcpy(buf, channels[ch], (size_t)T * sizeof(float));
+
+        float *trunk = NULL;
+        int tch = 0, tT = 0;
+        int rc = h3_audio_encode_trunk(enc, buf, padded, &trunk, &tch, &tT);
+        if (rc != 0) { free(buf); free(lat); return 3; }
+
+        /* y and mean must not alias: the head reads y after writing it */
+        float *y = (float *)malloc((size_t)32 * tT * sizeof(float));
+        float *mean = (float *)malloc((size_t)32 * tT * sizeof(float));
+        if (!y || !mean) { free(y); free(mean); free(trunk); free(buf); free(lat); return 4; }
+        h3_enc_pre_block_forward(pre, trunk, y, mean, NULL, tT);
+        free(y); free(trunk);
+
+        if (!lat) {
+            frames = tT;
+            lat = (float *)malloc((size_t)32 * n_ch * tT * sizeof(float));
+            if (!lat) { free(mean); free(buf); return 5; }
+        }
+        if (tT != frames) { free(mean); free(lat); free(buf); return 6; }
+
+        for (int c = 0; c < 32; c++) {
+            const float mu = lat_mean ? lat_mean[c] : 0.0f;
+            const float sd = lat_std ? lat_std[c] : 1.0f;
+            float *dst = lat + (size_t)(c * n_ch + ch) * frames;
+            const float *src = mean + (size_t)c * frames;
+            for (int t = 0; t < frames; t++) dst[t] = (src[t] - mu) / sd;
+        }
+        free(mean);
+    }
+    free(buf);
+    *out = lat;
+    *out_frames = frames;
+    return 0;
+}
