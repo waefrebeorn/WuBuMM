@@ -3341,6 +3341,17 @@ int main(int argc, char **argv) {
             }
 
             double ff0 = h3_now_s();
+            /* H3_XH2=1: dump the modulated FFN input. The MLP branch normalises into gpu_x and then does
+             * MUL by gpu_s_mlp followed by ADD of gpu_sc_mlp - that is h2 = norm*shift + scale, whereas the
+             * reference computes h2 = norm*(1+scale) + shift. If the engine's h2 is ~3.6x the reference's
+             * 0.0779 for block 0, the modulation operand order is the defect. */
+            if (getenv("H3_XH2") && bl_logical == start_bl) {
+                size_t _n = (size_t)total_tokens * (size_t)H;
+                float *_h = malloc(_n * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_x, _h, _n * sizeof(float));
+                { FILE *fh = fopen("build/xh2.bin", "wb"); fwrite(_h, 1, _n * sizeof(float), fh); fclose(fh); }
+                free(_h);
+            }
             /* 7. FFN gate + up */
             if (bw.fc1_f16 && h3_f16) {
                 /* tensor-core f16: one activation cast serves both gate and up.
@@ -3446,6 +3457,24 @@ int main(int argc, char **argv) {
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_g_mlp, gpu_o, gpu_temp};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            /* H3_XDL=1: dump the stage-10 multiply's inputs and output so the gate's INDEXING can be
+             * settled by arithmetic instead of inference. The gated residual is x = res + gate*o, and
+             * the measured effective gate is ~1 for text rows and ~2e-3 for video rows in one dispatch,
+             * which is only possible if the shader reads the gate with a per-token stride. Comparing
+             * temp[i] against gate[i%H]*o[i] versus gate[i]*o[i] distinguishes those two directly. */
+            if (getenv("H3_XDL") && bl_logical == start_bl) {
+                size_t _n = (size_t)total_tokens * (size_t)H;
+                float *_g = malloc((size_t)H * sizeof(float));
+                float *_o = malloc(_n * sizeof(float));
+                float *_t = malloc(_n * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_g_mlp, _g, (size_t)H * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_o, _o, _n * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_temp, _t, _n * sizeof(float));
+                { FILE *f1 = fopen("build/xdl_g.bin", "wb"); fwrite(_g, 1, (size_t)H * sizeof(float), f1); fclose(f1);
+                  FILE *f2 = fopen("build/xdl_o.bin", "wb"); fwrite(_o, 1, _n * sizeof(float), f2); fclose(f2);
+                  FILE *f3 = fopen("build/xdl_t.bin", "wb"); fwrite(_t, 1, _n * sizeof(float), f3); fclose(f3); }
+                free(_g); free(_o); free(_t);
+            }
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
