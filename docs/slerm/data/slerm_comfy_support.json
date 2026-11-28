@@ -1,0 +1,344 @@
+{
+ "source": "docs/comfyui/data/comfy_changelog.json (ComfyUI releases v0.36-v0.46, Sep-Nov 2026)",
+ "evidence": "LOCAL_CORPUS",
+ "open_weights": [
+  {
+   "version": "v0.46.0",
+   "date": "November 18, 2026",
+   "name": "PAN 2",
+   "desc": "Video generation model support in core",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17755",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.45.0",
+   "date": "November 10, 2026",
+   "name": "MiniMax-H3-Image",
+   "desc": "MiniMax image model with text to image and image edit templates",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17655",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.45.0",
+   "date": "November 10, 2026",
+   "name": "WeVisOne-VL",
+   "desc": "Vision-language model support",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17632",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.45.0",
+   "date": "November 10, 2026",
+   "name": "UltraTex texture rebaking",
+   "desc": "Re-bake texture maps for 3D assets",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17636",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.45.0",
+   "date": "November 10, 2026",
+   "name": "RelayVSR",
+   "desc": "Video super-resolution model",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17511",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.45.0",
+   "date": "November 10, 2026",
+   "name": "Qwen 3.x video input",
+   "desc": "Video inputs on the Qwen 3.x nodes",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17582",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.44.0",
+   "date": "November 4, 2026",
+   "name": "P-H3-Image",
+   "desc": "Pruna AI\u2019s few-step image model built on MiniMax H3, with text to image and image edit templates",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17506",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.44.0",
+   "date": "November 4, 2026",
+   "name": "MiniMax H3 latent upscaler",
+   "desc": "Upscale H3 latents with the dedicated upscaler model",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17412",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.44.0",
+   "date": "November 4, 2026",
+   "name": "MiniMax Sol-H3-VAE",
+   "desc": "Load the Sol-H3-VAE alongside the standard H3 VAEs",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17411",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.44.0",
+   "date": "November 4, 2026",
+   "name": "MiniMax H3 context windows",
+   "desc": "Context window support for MiniMax H3",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17425",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.43.0",
+   "date": "October 27, 2026",
+   "name": "Fibo 2.0",
+   "desc": "Text to image and image editing support for the open Fibo 2.0 weights",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17240",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.43.0",
+   "date": "October 27, 2026",
+   "name": "MOSS-Image edit LoRAs",
+   "desc": "LoRA loaders apply to MOSS-Image edit",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17296",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.43.0",
+   "date": "October 27, 2026",
+   "name": "MOSS-Image attention bias and image strength",
+   "desc": "Conditioning for the edit model, with a control for how strongly the source image carries over",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17320",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.43.0",
+   "date": "October 27, 2026",
+   "name": "MOSS-Image rope scaling",
+   "desc": "Rope scaling support for larger MOSS-Image resolutions",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17172",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.42.2",
+   "date": "October 20, 2026",
+   "name": "MOSS-Image Color and Depth Control",
+   "desc": "Compose with a flat color map and a depth map, with the depth map generated in a subgraph",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17206",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.42.0",
+   "date": "October 18, 2026",
+   "name": "MOSS-Image",
+   "desc": "Native support for text to image and layout-guided generation, with strong bilingual text rendering",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17095",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.42.0",
+   "date": "October 18, 2026",
+   "name": "MOSS-Image layout prompts",
+   "desc": "Fused situ attention for MOSS-Image, plus layout prompts driven by bounding boxes",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17099",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.41.0",
+   "date": "October 15, 2026",
+   "name": "FLUX.3 Image Klein",
+   "desc": "Native support for the base and step-distilled checkpoints, with the Qwen3-VL-4B text encoder and the existing Flux2 VAE",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/17064",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "Qwen-Image 2.1 Turbo",
+   "desc": "The 8-step accelerated Qwen-Image 2.1 checkpoint, with new text-to-image and image edit templates",
+   "url": "https://github.com/Comfy-Org/workflow_templates/pull/1328",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.38.0",
+   "date": "September 29, 2026",
+   "name": "Ming Image 0.1 Design",
+   "desc": "A 6B text-to-image model for text-heavy design layouts, with transparent RGBA output",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16482",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.38.0",
+   "date": "September 29, 2026",
+   "name": "MiniMax-H3 Fun ControlNet Union 2.0",
+   "desc": "Combine multiple control conditions in one H3 generation",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16471",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.38.0",
+   "date": "September 29, 2026",
+   "name": "ID-V2V",
+   "desc": "Identity-preserving video-to-video on Wan 2.1 and VACE based models",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/15139",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.38.0",
+   "date": "September 29, 2026",
+   "name": "Qwen-Image 2.1 ControlNet",
+   "desc": "Union Fun ControlNet support for Qwen-Image 2.1 editing",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16519",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.38.0",
+   "date": "September 29, 2026",
+   "name": "Qwen-Image 2.1 tiny VAE",
+   "desc": "A tiny VAE for faster previews and lower memory use",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16552",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.37.0",
+   "date": "September 21, 2026",
+   "name": "Qwen-Image-2.1",
+   "desc": "Native 2K generation and editing with an alpha channel and multi-image references",
+   "url": "https://blog.comfy.org/p/qwen-image-21-in-comfyui-open-weight",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.37.0",
+   "date": "September 21, 2026",
+   "name": "MoGe 3",
+   "desc": "Fine-detail geometry estimation from a single image, with ViT-L and ViT-g checkpoints",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16381",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.36.0",
+   "date": "September 15, 2026",
+   "name": "FastVideo FastH3",
+   "desc": "FastVideo 8-step distilled MiniMax H3 for text-to-video and image-to-video with native audio",
+   "url": "https://cloud.comfy.org/?template=video_fastvideo_fasth3_i2v",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.36.0",
+   "date": "September 15, 2026",
+   "name": "Marigold V2",
+   "desc": "Depth, surface normal, and albedo estimation from a single image",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16232",
+   "kind": "open_weights"
+  },
+  {
+   "version": "v0.36.0",
+   "date": "September 15, 2026",
+   "name": "YuE2",
+   "desc": "Music generation from style prompts and lyrics",
+   "url": "https://github.com/Comfy-Org/ComfyUI/pull/16250",
+   "kind": "open_weights"
+  }
+ ],
+ "templates": [
+  {
+   "version": "v0.41.1",
+   "date": "October 15, 2026",
+   "name": "Krea 3: Text to Image",
+   "desc": "Generate one image from a text prompt",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_krea3_t2i.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.41.1",
+   "date": "October 15, 2026",
+   "name": "Krea 3: Image Edit",
+   "desc": "Change only the areas you describe while the rest of the image stays untouched",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_krea3_image_edit.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.41.0",
+   "date": "October 15, 2026",
+   "name": "Flux.3 Image Klein: Text to Image",
+   "desc": "Generate an image from a text prompt with the base checkpoint",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_t2i.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.41.0",
+   "date": "October 15, 2026",
+   "name": "Flux.3 Image Klein: Image Edit",
+   "desc": "Edit one input image with two text prompts",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_image_edit.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.41.0",
+   "date": "October 15, 2026",
+   "name": "Flux.3 Image Klein Distilled: Text to Image",
+   "desc": "15 sampling steps with no classifier-free guidance",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_distilled_t2i.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.41.0",
+   "date": "October 15, 2026",
+   "name": "Flux.3 Image Klein Distilled: Image Edit",
+   "desc": "Edit one input image with a single text prompt",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_distilled_image_edit.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "Qwen Image 2.1 Turbo: Text to Image",
+   "desc": "1024\u00d71024 images in 8 sampling steps, with an optional Qwen 3.5 prompt enhancer",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_qwen_image_2_1_turbo_t2i.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "Qwen Image 2.1 Turbo: Image Edit",
+   "desc": "Edit an image from two reference images with the Turbo checkpoint",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_qwen_image_2_1_turbo_image_edit.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "LTX-2.5 DFR: Image to Video",
+   "desc": "Three-stage image-to-video with spatial and optional temporal upscaling, plus audio generated in the same pass",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_ltx2_5_dfr_i2v.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "Higgsfield Genjutsu: Motion Transfer",
+   "desc": "Recast a video from 1 to 8 reference images while keeping its motion, camera movement, timing, and audio",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_higgsfield_genjutsu_motion_transfer.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "Fish Audio Drama 3: Two-Speaker Dialogue",
+   "desc": "A dialogue scene between two voices in one script",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_fishaudio_drama3_dialogue.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "Fish Audio Drama 3: Directed Performance",
+   "desc": "A single voice directed with plain-language directions and word tags",
+   "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_fishaudio_drama3_directed.json",
+   "kind": "template"
+  },
+  {
+   "version": "v0.40.0",
+   "date": "October 13, 2026",
+   "name": "The Luma Ray 2 image-to-video and text-to-video templates are deprecated, following the [R",
+   "desc": "",
+   "url": "",
+   "kind": "template"
+  }
+ ]
+}

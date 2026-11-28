@@ -1,0 +1,588 @@
+{
+ "templates": [
+  {
+   "title": "MiniMax H3: Text to Image",
+   "date": "2026-10-27",
+   "id": "image_minimax_h3_t2i",
+   "models": [
+    "MiniMax H3"
+   ]
+  },
+  {
+   "title": "Kling 4.0: Image to Video",
+   "date": "2026-10-27",
+   "id": "api_kling4_i2v",
+   "models": [
+    "Kling 4.0"
+   ]
+  },
+  {
+   "title": "Kling 4.0: Text to Video",
+   "date": "2026-10-27",
+   "id": "api_kling4_t2v",
+   "models": [
+    "Kling 4.0"
+   ]
+  },
+  {
+   "title": "Kling 4.0: Video Edit",
+   "date": "2026-10-27",
+   "id": "api_kling4_video_edit",
+   "models": [
+    "Kling 4.0"
+   ]
+  },
+  {
+   "title": "Kling 4.0: Reference to Video",
+   "date": "2026-10-27",
+   "id": "api_kling4_r2v",
+   "models": [
+    "Kling 4.0"
+   ]
+  },
+  {
+   "title": "MOSS-Image: Image Edit LoRA",
+   "date": "2026-10-26",
+   "id": "image_moss_image_edit",
+   "models": []
+  },
+  {
+   "title": "MOSS-Image: Color & Depth Control",
+   "date": "2026-10-26",
+   "id": "image_moss_image_color_depth_control",
+   "models": []
+  },
+  {
+   "title": "Fibo 2.0 Turbo: Image Edit",
+   "date": "2026-10-26",
+   "id": "image_fibo2_edit_turbo_pe",
+   "models": [
+    "Fibo"
+   ]
+  },
+  {
+   "title": "Fibo 2.0 Dev: Image Edit",
+   "date": "2026-10-26",
+   "id": "image_fibo2_edit_dev_pe",
+   "models": [
+    "Fibo"
+   ]
+  },
+  {
+   "title": "Bria: Guided Background Removal",
+   "date": "2026-10-23",
+   "id": "api_bria_guided_remove_background",
+   "models": []
+  },
+  {
+   "title": "Bria: Product Holding",
+   "date": "2026-10-23",
+   "id": "api_bria_product_holding",
+   "models": []
+  },
+  {
+   "title": "Bria: Virtual Try-On",
+   "date": "2026-10-23",
+   "id": "api_bria_virtual_try_on",
+   "models": []
+  },
+  {
+   "title": "PixVerse V6 Max: Text to Video",
+   "date": "2026-10-23",
+   "id": "api_pixverse_v6_max_t2v",
+   "models": []
+  },
+  {
+   "title": "PixVerse V6 Max: Image to Video",
+   "date": "2026-10-23",
+   "id": "api_pixverse_v6_max_i2v",
+   "models": []
+  },
+  {
+   "title": "Meshy T2.5: Text to Model (Smart Topology)",
+   "date": "2026-10-23",
+   "id": "api_meshy_t2_5_smart_topology_t2m",
+   "models": []
+  },
+  {
+   "title": "Meshy T2.5: Image to Model (Smart Topology)",
+   "date": "2026-10-23",
+   "id": "api_meshy_t2_5_smart_topology_i2m",
+   "models": []
+  },
+  {
+   "title": "VEED Fabric 1.0: Talking Photo",
+   "date": "2026-10-22",
+   "id": "api_veed_fabric_1_0",
+   "models": []
+  },
+  {
+   "title": "VEED Lipsync 2.0: Lip Sync",
+   "date": "2026-10-22",
+   "id": "api_veed_lipsync_2_0",
+   "models": []
+  },
+  {
+   "title": "VEED Remove Video Background: Matte Export",
+   "date": "2026-10-22",
+   "id": "api_veed_remove_video_background",
+   "models": []
+  },
+  {
+   "title": "VEED Clean Audio: Video Speech Cleanup",
+   "date": "2026-10-22",
+   "id": "api_veed_clean_audio_video",
+   "models": []
+  },
+  {
+   "title": "Mirelo SFX 2.0: Video to SFX",
+   "date": "2026-10-22",
+   "id": "api_mirelo_video_to_sfx",
+   "models": []
+  },
+  {
+   "title": "Mirelo SFX 2.0: Text to SFX",
+   "date": "2026-10-22",
+   "id": "api_mirelo_text_to_sfx",
+   "models": []
+  },
+  {
+   "title": "VEED Clean Audio: Speech Cleanup",
+   "date": "2026-10-22",
+   "id": "api_veed_clean_audio",
+   "models": []
+  },
+  {
+   "title": "HeyGen Voice 1.0 Turbo: Voice Clone to Speech",
+   "date": "2026-10-22",
+   "id": "api_heygen_voice_1_turbo",
+   "models": []
+  },
+  {
+   "title": "Ideogram Vector 1: Text to SVG",
+   "date": "2026-10-22",
+   "id": "api_ideogram_vector_1_text_to_svg",
+   "models": []
+  },
+  {
+   "title": "Ideogram Vector 1: Image to SVG",
+   "date": "2026-10-22",
+   "id": "api_ideogram_vector_1_image_to_svg",
+   "models": []
+  },
+  {
+   "title": "Bria: FIBO 2.0 Text to Image",
+   "date": "2026-10-21",
+   "id": "api_bria_fibo2_t2i",
+   "models": []
+  },
+  {
+   "title": "Bria: FIBO 2.0 Image Edit",
+   "date": "2026-10-21",
+   "id": "api_bria_image_edit",
+   "models": []
+  },
+  {
+   "title": "FastH3 OmniRef: Reference to Video",
+   "date": "2026-10-20",
+   "id": "video_fasth3_ominiref_r2v",
+   "models": [
+    "MiniMax H3"
+   ]
+  },
+  {
+   "title": "FLUX 3 Max: Text to Video",
+   "date": "2026-10-20",
+   "id": "api_flux3_max_t2v",
+   "models": [
+    "FLUX 3 Video"
+   ]
+  },
+  {
+   "title": "FLUX 3 Max: Image to Video",
+   "date": "2026-10-19",
+   "id": "api_flux3_max_i2v",
+   "models": [
+    "FLUX 3 Video"
+   ]
+  },
+  {
+   "title": "Clarity AI: Crystal Video Upscaler",
+   "date": "2026-10-19",
+   "id": "api_clarity_ai_crystal_video_upscale",
+   "models": [
+    "Crystal Upscaler",
+    "Crystal Video Upscaler"
+   ]
+  },
+  {
+   "title": "HeyGen Voice 1.0: Voice Clone to Speech",
+   "date": "2026-10-19",
+   "id": "api_heygen_voice_1",
+   "models": []
+  },
+  {
+   "title": "MOSS-Image: Text to Image",
+   "date": "2026-10-17",
+   "id": "image_moss_image_t2i",
+   "models": []
+  },
+  {
+   "title": "MOSS-Image Base: Text to Image",
+   "date": "2026-10-17",
+   "id": "image_moss_image_base_t2i",
+   "models": []
+  },
+  {
+   "title": "MOSS-Image: Layout-Guided Text to Image",
+   "date": "2026-10-17",
+   "id": "image_moss_image_t2i_bboxes",
+   "models": []
+  },
+  {
+   "title": "MOSS-Image Base: Layout-Guided Text to Image",
+   "date": "2026-10-17",
+   "id": "image_moss_image_base_t2i_bboxes",
+   "models": []
+  },
+  {
+   "title": "FLUX 3 Image Klein: Image Edit",
+   "date": "2026-10-15",
+   "id": "image_flux3_klein_image_edit",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "FLUX 3 Image Klein Distilled: Image Edit",
+   "date": "2026-10-15",
+   "id": "image_flux3_klein_distilled_image_edit",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "FLUX 3 Image Klein: Text to Image",
+   "date": "2026-10-15",
+   "id": "image_flux3_klein_t2i",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "FLUX 3 Image Klein Distilled: Text to Image",
+   "date": "2026-10-15",
+   "id": "image_flux3_klein_distilled_t2i",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "Krea 3: Image Edit",
+   "date": "2026-10-15",
+   "id": "api_krea3_image_edit",
+   "models": [
+    "Krea 3"
+   ]
+  },
+  {
+   "title": "Krea 3: Text to Image",
+   "date": "2026-10-15",
+   "id": "api_krea3_t2i",
+   "models": [
+    "Krea 3"
+   ]
+  },
+  {
+   "title": "Qwen Image 2.1 Turbo: Image edit",
+   "date": "2026-10-13",
+   "id": "image_qwen_image_2_1_turbo_image_edit",
+   "models": [
+    "Qwen Image 2.1"
+   ]
+  },
+  {
+   "title": "Qwen Image 2.1 Turbo: Text to Image",
+   "date": "2026-10-13",
+   "id": "image_qwen_image_2_1_turbo_t2i",
+   "models": [
+    "Qwen Image 2.1"
+   ]
+  },
+  {
+   "title": "Generate Multiple Angles with 3D Camera Node",
+   "date": "2026-10-13",
+   "id": "template_qwen_multiangle.app",
+   "models": [
+    "Qwen-Image-Edit"
+   ]
+  },
+  {
+   "title": "RTX Video Enhance: HDR",
+   "date": "2026-10-13",
+   "id": "utility_nvidia_rtx_video_enhance",
+   "models": []
+  },
+  {
+   "title": "Fish Audio Drama 3: Two-Speaker Dialogue",
+   "date": "2026-10-13",
+   "id": "api_fishaudio_drama3_dialogue",
+   "models": []
+  },
+  {
+   "title": "Fish Audio Drama 3: Directed Performance",
+   "date": "2026-10-13",
+   "id": "api_fishaudio_drama3_directed",
+   "models": []
+  },
+  {
+   "title": "Higgsfield Genjutsu: Motion Transfer",
+   "date": "2026-10-12",
+   "id": "api_higgsfield_genjutsu_motion_transfer",
+   "models": [
+    "Higgsfield Genjutsu Motion Transfer V1.0"
+   ]
+  },
+  {
+   "title": "Kling: Virtual Try On",
+   "date": "2026-10-07",
+   "id": "api_kling_vto",
+   "models": []
+  },
+  {
+   "title": "Clarity AI: Crystal Upscaler",
+   "date": "2026-10-07",
+   "id": "api_clarity_ai_crystal_upscale",
+   "models": [
+    "Crystal Upscaler",
+    "Crystal Video Upscaler"
+   ]
+  },
+  {
+   "title": "Vidu Q4 Preview: Reference to Video",
+   "date": "2026-10-07",
+   "id": "api_vidu_q4_preview_r2v",
+   "models": []
+  },
+  {
+   "title": "Vidu Q4 Preview: Image to Video",
+   "date": "2026-10-07",
+   "id": "api_vidu_q4_preview_i2v",
+   "models": []
+  },
+  {
+   "title": "Nano Banana 2.1: Text to Image",
+   "date": "2026-10-06",
+   "id": "api_nano_banana_2_1_t2i",
+   "models": [
+    "Gemini 2.5 Flash Image"
+   ]
+  },
+  {
+   "title": "Nano Banana 2.1: Image Edit",
+   "date": "2026-10-06",
+   "id": "api_nano_banana_2_1_image_edit",
+   "models": [
+    "Gemini 2.5 Flash Image"
+   ]
+  },
+  {
+   "title": "Eleven v4: Text to Speech",
+   "date": "2026-10-02",
+   "id": "api_elevenlabs_v4_text_to_speech",
+   "models": []
+  },
+  {
+   "title": "Eleven v4: Text to Dialogue",
+   "date": "2026-10-02",
+   "id": "api_elevenlabs_v4_text_to_dialogue",
+   "models": []
+  },
+  {
+   "title": "FLUX 3 Image: Image Edit",
+   "date": "2026-10-01",
+   "id": "api_bfl_flux3_image_edit",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "FLUX 3 Image: Text to Image",
+   "date": "2026-10-01",
+   "id": "api_bfl_flux3_t2i",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "FLUX 3 Image: Bounding Box Edit",
+   "date": "2026-10-01",
+   "id": "api_bfl_flux3_image_bboxes",
+   "models": [
+    "FLUX 3 Image"
+   ]
+  },
+  {
+   "title": "Grok Imagine Video 1.5 Lite: Image to Video",
+   "date": "2026-10-01",
+   "id": "api_grok_imagine_video_1_5_lite_i2v",
+   "models": [
+    "Grok Imagine Video"
+   ]
+  },
+  {
+   "title": "Grok Imagine Video 1.5 Lite: Text to Video",
+   "date": "2026-10-01",
+   "id": "api_grok_imagine_video_1_5_lite_t2v",
+   "models": [
+    "Grok Imagine Video"
+   ]
+  },
+  {
+   "title": "Ideogram 4.5 Precise Edit",
+   "date": "2026-09-30",
+   "id": "api_ideogram_v4_5_precise_image_edit",
+   "models": []
+  },
+  {
+   "title": "Ideogram 4.5: Image Edit",
+   "date": "2026-09-30",
+   "id": "api_ideogram_v4_5_image_edit",
+   "models": []
+  },
+  {
+   "title": "Ideogram 4.5: Text to Image",
+   "date": "2026-09-30",
+   "id": "api_ideogram_v4_5_t2i",
+   "models": []
+  },
+  {
+   "title": "HeyGen Video 1.0: Image to Video",
+   "date": "2026-09-30",
+   "id": "api_heygen_video_1_i2v",
+   "models": []
+  },
+  {
+   "title": "HeyGen Video 1.0: Reference to Video",
+   "date": "2026-09-30",
+   "id": "api_heygen_video_1_r2v",
+   "models": []
+  },
+  {
+   "title": "HeyGen Video 1.0: Text to Video",
+   "date": "2026-09-30",
+   "id": "api_heygen_video_1_t2v",
+   "models": []
+  },
+  {
+   "title": "Ming Image 0.1 Design: Image Edit",
+   "date": "2026-09-29",
+   "id": "image_ming_image_01_design_image_edit",
+   "models": []
+  },
+  {
+   "title": "Ming Image 0.1 Design: Text to Image",
+   "date": "2026-09-25",
+   "id": "image_ming_image_01_design_t2i",
+   "models": []
+  },
+  {
+   "title": "Seedance2.5 Draft: Reference to Video",
+   "date": "2026-09-25",
+   "id": "api_seedance2_5_draft_r2v",
+   "models": [
+    "Dreamina Seedance 2.5 260628"
+   ]
+  },
+  {
+   "title": "Seedance2.5 Draft: Image to Video",
+   "date": "2026-09-25",
+   "id": "api_seedance2_5_draft_i2v",
+   "models": [
+    "Dreamina Seedance 2.5 260628"
+   ]
+  },
+  {
+   "title": "Seedance2.5 Draft: Text to Video",
+   "date": "2026-09-25",
+   "id": "api_seedance2_5_draft_t2v",
+   "models": [
+    "Dreamina Seedance 2.5 260628"
+   ]
+  },
+  {
+   "title": "Seedream 5.0 Flash: Image Edit",
+   "date": "2026-09-24",
+   "id": "api_bytedance_seedream_5_0_flash_image_edit",
+   "models": [
+    "Seedream 5.0 260128"
+   ]
+  },
+  {
+   "title": "Seedream 5.0 Flash: Text to Image",
+   "date": "2026-09-24",
+   "id": "api_bytedance_seedream_5_0_flash_t2i",
+   "models": [
+    "Seedream 5.0 260128"
+   ]
+  },
+  {
+   "title": "Recraft 4.1 flash: Text to Image",
+   "date": "2026-09-23",
+   "id": "api_recraft_v4_1_flash_t2i",
+   "models": []
+  },
+  {
+   "title": "Meshy 7.1: Text to Model",
+   "date": "2026-09-23",
+   "id": "api_meshy7_1_text_to_model",
+   "models": []
+  },
+  {
+   "title": "Meshy 7.1: Image to 3D",
+   "date": "2026-09-23",
+   "id": "api_meshy7_1_image_to_model",
+   "models": []
+  },
+  {
+   "title": "Arrow2: Image to SVG",
+   "date": "2026-09-23",
+   "id": "api_quiver_arrow2_image_to_svg",
+   "models": []
+  }
+ ],
+ "model_counts": {
+  "MiniMax H3": 2,
+  "Kling 4.0": 4,
+  "Fibo": 2,
+  "FLUX 3 Video": 2,
+  "Crystal Upscaler": 2,
+  "Crystal Video Upscaler": 2,
+  "FLUX 3 Image": 7,
+  "Krea 3": 2,
+  "Qwen Image 2.1": 2,
+  "Qwen-Image-Edit": 1,
+  "Higgsfield Genjutsu Motion Transfer V1.0": 1,
+  "Gemini 2.5 Flash Image": 2,
+  "Grok Imagine Video": 2,
+  "Dreamina Seedance 2.5 260628": 3,
+  "Seedream 5.0 260128": 2
+ },
+ "model_urls": {
+  "MiniMax H3": "https://docs.comfy.org/catalog/models/minimax/minimax-h3",
+  "Kling 4.0": "https://docs.comfy.org/catalog/models/kling/kling-4-0",
+  "Fibo": "https://docs.comfy.org/catalog/models/bria/fibo",
+  "FLUX 3 Video": "https://docs.comfy.org/catalog/models/bfl/flux-3-video",
+  "Crystal Upscaler": "https://docs.comfy.org/catalog/models/fal/crystal-upscaler",
+  "Crystal Video Upscaler": "https://docs.comfy.org/catalog/models/fal/crystal-video-upscaler",
+  "FLUX 3 Image": "https://docs.comfy.org/catalog/models/bfl/flux-3-image-klein",
+  "Krea 3": "https://docs.comfy.org/catalog/models/krea/krea-3",
+  "Qwen Image 2.1": "https://docs.comfy.org/catalog/models/qwen/qwen-image-2-1",
+  "Qwen-Image-Edit": "https://docs.comfy.org/catalog/models/qwen/qwen-image-edit",
+  "Higgsfield Genjutsu Motion Transfer V1.0": "https://docs.comfy.org/catalog/models/higgsfield/higgsfield-genjutsu-motion-transfer-v1-0",
+  "Gemini 2.5 Flash Image": "https://docs.comfy.org/catalog/models/gemini/gemini-2-5-flash-image",
+  "Grok Imagine Video": "https://docs.comfy.org/catalog/models/xai/grok-imagine-video",
+  "Dreamina Seedance 2.5 260628": "https://docs.comfy.org/catalog/models/bytedance/dreamina-seedance-2-5-260628",
+  "Seedream 5.0 260128": "https://docs.comfy.org/catalog/models/bytedance/seedream-5-0-260128"
+ }
+}
