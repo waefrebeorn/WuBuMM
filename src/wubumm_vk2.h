@@ -161,6 +161,9 @@ int  wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *d
 void wubumm_vk_r2x_stage_end(int parity);
 int  wubumm_vk_r2x_stage_ready(int parity);
 int  wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity);
+/* Which slot the write side filled for a parity - the read side must use this, not its own guess. */
+void wubumm_vk_r2x_set_slot(int slot);
+int  wubumm_vk_r2x_get_slot(int parity);
 int  wubumm_vk_dispatch_count(void);
 void wubumm_vk_dispatch_count_reset(void);
 double wubumm_vk_dp_desc(void);

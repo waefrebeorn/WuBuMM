@@ -746,6 +746,7 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
     if (c->r2x) {
         double ts0 = h3_now_s();
         g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)c->blg) : 0;
+        wubumm_vk_r2x_set_slot(g_par_slot);   /* the read side will use exactly this */
         wubumm_vk_r2x_mode = 1;
         wubumm_vk_r2x_stage_begin(c->bi & 1);
         prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
@@ -2604,7 +2605,9 @@ int main(int argc, char **argv) {
                  * replay records the DMA only, so no mmap->staging memcpy happens here. */
                 wubumm_vk_r2x_mode = 2;
                 wubumm_vk_r2x_set_parity(bl & 1);
-                g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)bl) : 0;
+                /* Single source of truth: take the slot the write side actually filled for this
+                 * parity, instead of deriving a second opinion from this thread's block index. */
+                g_par_slot = g_hive ? wubumm_vk_r2x_get_slot(bl & 1) : 0;
                 prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
                 wubumm_vk_r2x_mode = 0;
             } else {

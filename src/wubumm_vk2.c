@@ -563,6 +563,14 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
     r2x_used += size;
     return 0;
 }
+/* The slot that the WRITE side filled for this parity. The read side must use this exact value
+ * rather than recomputing it from its own block index: the prefetch thread stages block n+1 (and
+ * decides a slot from that block) while the main thread computes block n, so two independent
+ * derivations of "the slot for this parity" disagree as soon as there is more than one slot. At one
+ * slot both derivations are 0, which is why slots=1 was bit-identical and slots>=2 were not. */
+static int r2x_slot[2] = {0, 0};
+void wubumm_vk_r2x_set_slot(int slot) { r2x_slot[r2x_parity & 1] = slot; }
+int  wubumm_vk_r2x_get_slot(int parity) { return r2x_slot[parity & 1]; }
 void wubumm_vk_r2x_stage_end(int parity) { r2x_ready[parity & 1] = 1; }
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
 
