@@ -996,6 +996,11 @@ static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 t
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
 static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register */
 static int s_gemm_v9_id = -1;      /* 8 warps, 128x64 tile: more work in flight */
+/* Bench support: 0 = choose from the environment as usual, 1 = force v6, 2 = force v9.
+ * Without this the v9 selection is cached on first call, so a single process can only ever
+ * exercise one implementation and a numeric A/B is impossible. */
+static int g_gemm_force = 0;
+void wubumm_vk_gemm_force(int v) { g_gemm_force = v; }
 static int s_gemm_cm_nv_id = -1;   /* cooperative-matrix GEMM, NV flavour */
 
 int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
@@ -1468,11 +1473,15 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
      * SAME time, so nothing is saturated and the limiter is work-in-flight; doubling the tile in M
      * halves the weight re-reads (M/128 instead of M/64) and doubling the warps doubles the
      * arithmetic the same staging feeds. Opt-in until the bench and the latent both agree. */
-    const char *v9env = getenv("H3_CMAT_V9");
+    /* DEFAULT ON since it was proven bit-identical to v6 and 2.23 s faster end to end
+     * (28.35 s vs 30.58 s, both 4a18d01e8eae9919c0685c45). H3_NO_CMAT_V9=1 restores v6, and any
+     * shape v9 cannot tile (M % 128 != 0) falls through to v6 automatically. */
+    const char *v9off = getenv("H3_NO_CMAT_V9");
     static int use_v9 = -1;
     if (use_v9 < 0)
-        use_v9 = (v9env && v9env[0] && !(v9env[0] == '0' && v9env[1] == '\0')) ? 1 : 0;
-    if (use_v9 && s_gemm_v9_id >= 0 && !(M % 128u) && !(N % 64u) && !(K % 32u)) {
+        use_v9 = (v9off && v9off[0] && !(v9off[0] == '0' && v9off[1] == '\0')) ? 0 : 1;
+    const int want_v9 = (g_gemm_force == 2) ? 1 : ((g_gemm_force == 1) ? 0 : use_v9);
+    if (want_v9 && s_gemm_v9_id >= 0 && !(M % 128u) && !(N % 64u) && !(K % 32u)) {
         uint32_t p9[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b9[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
         return wubumm_vk_dispatch(ctx, s_gemm_v9_id, b9, 5, p9, 4, N / 64u, M / 128u, 1);

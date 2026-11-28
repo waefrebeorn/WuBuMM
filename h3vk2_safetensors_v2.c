@@ -2075,6 +2075,27 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_t *bw2 = wubumm_vk_buf_create(vk, (size_t)N * K * sizeof(uint16_t), 0);
             wubumm_vk_buf_t *bc = wubumm_vk_buf_create(vk, (size_t)M * N * sizeof(float), 0);
             if (!ba || !bw2 || !bc) { fprintf(stderr, "GEMM_BENCH: alloc failed\n"); break; }
+            /* Populate the operands. Fresh device buffers read back as ZERO, so a numeric A/B on
+             * them compares 0 against 0 and "passes" - which is exactly what the first version of
+             * this check did. Deterministic pseudo-random halves in [-1,1) make the comparison (and
+             * the timings) represent real data. */
+            {
+                size_t an = (size_t)M * K, wn = (size_t)N * K;
+                uint16_t *ha = (uint16_t *)malloc(an * sizeof(uint16_t));
+                uint16_t *hw = (uint16_t *)malloc(wn * sizeof(uint16_t));
+                if (!ha || !hw) { fprintf(stderr, "GEMM_BENCH: host alloc failed\n"); break; }
+                for (size_t i = 0; i < an; i++) {
+                    uint32_t r = (uint32_t)((i * 2654435761u) >> 8);
+                    ha[i] = f2h((float)((int32_t)(r & 0xFFFFu) - 32768) / 32768.0f);
+                }
+                for (size_t i = 0; i < wn; i++) {
+                    uint32_t r = (uint32_t)((i * 40503u + 12345u) >> 7);
+                    hw[i] = f2h((float)((int32_t)(r & 0xFFFFu) - 32768) / 32768.0f);
+                }
+                wubumm_vk_buf_upload(vk, ba, ha, an * sizeof(uint16_t));
+                wubumm_vk_buf_upload(vk, bw2, hw, wn * sizeof(uint16_t));
+                free(ha); free(hw);
+            }
             /* Warm the shape first: the very first cooperative-matrix dispatch in a process pays a
              * large one-time cost (the first shape read 61 ms against 10.4 ms in-engine, which is
              * pipeline/cache warm-up, not the kernel). Time the second call only. */
@@ -2091,6 +2112,36 @@ int main(int argc, char **argv) {
             double gf = 2.0*M*N*K/1e9;
             fprintf(stderr, "GEMM_BENCH M=%u N=%u K=%u rc=%d %.2f ms  %.2f TFLOPS  %.0f GB/s eff\n",
                     M, N, K, rr, dt*1000.0, gf/dt/1000.0, gb/dt);
+            /* H3_GEMM_CHECK=1: run the SAME buffers through v6 and v9 and compare the results.
+             * Without this the bench measures throughput and never correctness, so a kernel that
+             * computed garbage in 7.46 ms scored a fine 9.26 TFLOPS and was reported as progress.
+             * The inputs are whatever the freshly created buffers contain, which is fine for an
+             * A/B: both implementations see identical bytes. */
+            if (getenv("H3_GEMM_CHECK") && !(M % 128u) && !(N % 64u) && !(K % 32u)) {
+                size_t cn = (size_t)M * N;
+                float *h6 = (float *)malloc(cn * sizeof(float));
+                float *h9 = (float *)malloc(cn * sizeof(float));
+                wubumm_vk_gemm_force(1);
+                int r6 = wubumm_vk_gemm_coopmat_v6(vk, bc, ba, bw2, M, N, K);
+                wubumm_vk_wait(vk);
+                wubumm_vk_buf_download(vk, bc, h6, cn * sizeof(float));
+                wubumm_vk_gemm_force(2);
+                int r9 = wubumm_vk_gemm_coopmat_v6(vk, bc, ba, bw2, M, N, K);
+                wubumm_vk_wait(vk);
+                wubumm_vk_buf_download(vk, bc, h9, cn * sizeof(float));
+                wubumm_vk_gemm_force(0);
+                double mx = 0.0, n6 = 0.0, n9 = 0.0, dot = 0.0;
+                for (size_t i = 0; i < cn; i++) {
+                    double a = h6[i], b = h9[i], d = fabs(a - b);
+                    if (d > mx) mx = d;
+                    n6 += a * a; n9 += b * b; dot += a * b;
+                }
+                double cs = (n6 > 0 && n9 > 0) ? dot / (sqrt(n6) * sqrt(n9)) : 0.0;
+                fprintf(stderr, "GEMM_CHECK M=%u N=%u K=%u v6rc=%d v9rc=%d max_abs=%.6e cos=%.9f %s\n",
+                        M, N, K, r6, r9, mx, cs,
+                        (r9 == 0 && mx == 0.0) ? "IDENTICAL" : (cs > 0.999999 ? "close" : "MISMATCH"));
+                free(h6); free(h9);
+            }
             wubumm_vk_buf_destroy(vk, ba); wubumm_vk_buf_destroy(vk, bw2); wubumm_vk_buf_destroy(vk, bc);
         }
     }
