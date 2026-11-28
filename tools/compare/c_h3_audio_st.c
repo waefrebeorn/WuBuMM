@@ -153,6 +153,25 @@ int main(int argc, char **argv) {
     if (bad) { fprintf(stderr, "ABORT: weight map incomplete\n"); return 1; }
     printf("weights mapped: 7 stages x 3 blocks (21 resblocks), conv_pre %d->%d, conv_post 8->1\n",
            HID_IN, HID_PRE);
+    {
+        h3_amp_block_t *b0 = &dec.stages[0].blocks[0];
+        const int C0 = b0->channels;
+        float amn=1e30f, amx=-1e30f, bmn=1e30f, bmx=-1e30f, wmn=1e30f, wmx=-1e30f, gmn=1e30f, gmx=-1e30f;
+        for (int i = 0; i < C0; i++) {
+            if (b0->act_alpha[0][i] < amn) amn = b0->act_alpha[0][i];
+            if (b0->act_alpha[0][i] > amx) amx = b0->act_alpha[0][i];
+            if (b0->act_beta[0][i] < bmn) bmn = b0->act_beta[0][i];
+            if (b0->act_beta[0][i] > bmx) bmx = b0->act_beta[0][i];
+            if (b0->c1_wg[0][i] < gmn) gmn = b0->c1_wg[0][i];
+            if (b0->c1_wg[0][i] > gmx) gmx = b0->c1_wg[0][i];
+        }
+        for (int i = 0; i < C0 * C0 * 3; i++) {
+            if (b0->c1_w[0][i] < wmn) wmn = b0->c1_w[0][i];
+            if (b0->c1_w[0][i] > wmx) wmx = b0->c1_w[0][i];
+        }
+        printf("blk0 ch=%d k=%d dil=%d | alpha[%.3f,%.3f] beta[%.3f,%.3f] | w_g[%.4f,%.4f] w_v[%.4f,%.4f]\n",
+               C0, b0->kernels[0], b0->dilations[0], amn, amx, bmn, bmx, gmn, gmx, wmn, wmx);
+    }
 
     /* ---- latent fixture: [rows, cols] header, channel-major ---- */
     FILE *fp = fopen(argv[2], "rb");

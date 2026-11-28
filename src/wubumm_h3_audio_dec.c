@@ -40,6 +40,16 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
                                   float *tmp1, float *tmp2, int T);
 static void h3_resunit_forward(h3_resunit_t *ru, const float *x, float *y, int T);
 
+
+/* env-gated rms probe: where does the signal explode? */
+static void h3a_probe(const char *tag, const float *v, int n) {
+    if (!getenv("H3_AUDIO_TRACE")) return;
+    double ss = 0; float mn = 1e30f, mx = -1e30f;
+    for (int i = 0; i < n; i++) { ss += (double)v[i]*v[i]; if (v[i]<mn) mn=v[i]; if (v[i]>mx) mx=v[i]; }
+    fprintf(stderr, "    [rms] %-16s n=%-8d rms %-10.4f range [%.3f, %.3f]\n",
+            tag, n, sqrt(ss / (n ? n : 1)), mn, mx);
+}
+
 /* ---- AMP Block forward ---- */
 static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
                                   float *tmp1, float *tmp2, int T) {
@@ -59,7 +69,10 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
         h3_alias_free_activation(x, tmp1, C, T,
                                   blk->act_alpha[act_idx], blk->act_beta[act_idx],
                                   2, 12);
-        int T_up = T * 2;
+        /* An anti-aliased activation is LENGTH-PRESERVING: it upsamples internally and
+         * downsamples back. The old code then ran the convs at T*2, reading past the valid
+         * samples of the buffer (uninitialised memory -> 1e35). Everything in the block is at T. */
+        int T_up = T;
         if (getenv("H3_AUDIO_TRACE"))
             fprintf(stderr, "      [blk] k=%d ksize=%d dil=%d pad=%d act=%p alpha=%p beta=%p\n",
                     k, ksize, dil, pad, (void*)x, (void*)blk->act_alpha[act_idx],
@@ -83,13 +96,12 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
                                        blk->c2_b[k], tmp2, C, C, ksize, 1,
                                        pad2, 1, T_up);
 
-        /* Downsample back and add to output */
-        h3_downsample(tmp2, tmp1, C, T_up, 2, 12);
-        for (int i = 0; i < C * T; i++) y[i] += tmp1[i];
+        /* conv2 output is already at length T (the anti-aliasing lives inside the
+         * activation), and BigVGAN SUMS the three dilated paths - it does not average them.
+         * The old trailing h3_downsample halved the length and then y[i] was read as if it had
+         * not, which is another out-of-bounds read. */
+        for (int i = 0; i < C * T; i++) y[i] += tmp2[i];
     }
-
-    /* Average the kernel paths */
-    for (int i = 0; i < C * T; i++) y[i] /= num_kernels;
 
     /* Residual add */
     for (int i = 0; i < C * T; i++) y[i] += x[i];
@@ -164,6 +176,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     h3_conv1d_forward(z, dec->dec_in_w, dec->dec_in_b, x, 32, 2048, 1, 1, 0, 1, T);
     free(z);
 
+    h3a_probe("dec_in_proj", x, 2048 * T);
     /* conv_pre: 2048 -> 1024, k=7 */
     int T_pre = T;
     float *buf = tmp1;
@@ -189,14 +202,19 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
                                      next, (s == 0) ? 1024 : dec->stages[s-1].channels,
                                      C, ksize, rate, (ksize - rate) / 2, T_in);
 
+        h3a_probe("upsampled", next, C * T_out);
         /* 3 AMP blocks */
         for (int b = 0; b < 3; b++) {
             if (getenv("H3_AUDIO_TRACE"))
                 fprintf(stderr, "    [dec] block %d (k=%d) out=%p scratch=%p C=%d T=%d\n",
                         b, dec->stages[s].blocks[b].kernels[0], (void*)cur, (void*)x,
                         dec->stages[s].blocks[b].channels, T_out);
-            h3_amp_block_forward(&dec->stages[s].blocks[b], next, cur, x, tmp3, T_out);
+            /* in = cur, out = next, THEN swap: the old order wrote into cur and then swapped
+             * cur onto next, so cur ended up pointing at the block's INPUT and every block's
+             * output was discarded (the probe showed "after block" identical to "upsampled"). */
+            h3_amp_block_forward(&dec->stages[s].blocks[b], cur, next, x, tmp3, T_out);
             float *swap = cur; cur = next; next = swap;
+            h3a_probe("  after block", cur, C * T_out);
         }
 
         T_pre = T_out;
