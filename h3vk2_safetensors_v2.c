@@ -1276,6 +1276,7 @@ static void h3_phase_dump(void) {
 }
 
 int main(int argc, char **argv) {
+    phase_mark("start");   /* so text/weights show a split instead of the first mark reading 0.0 */
     /* Diagnostic for the periodic stall: the loop shows a ~535 ms gap at blocks 11, 21, 31, 41
      * - every ~3.5 s - with nothing in the code between blocks. That cadence looks like the
      * Windows balance-set manager trimming the working set of a process holding a 40 GB mapping.
