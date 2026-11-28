@@ -244,10 +244,30 @@ for _n in range(_N):
         _p = (float(_n), 0.0, 0.0)
     else:
         _vn = _n - TEXT_LEN
-        _k = _vn // _per_frame
-        if _k >= LATENT_T: _k = LATENT_T - 1
-        _rem = _vn % _per_frame
-        _p = (_tpos[_k], _hpos[_rem // _nw], _wpos[_rem % _nw])
+        # H3_REF_VIDEO_ORDER selects how a video sequence index maps to (t,h,w). The engine's own packing is
+        # not written down in the C beyond the per-frame stride, so the three plausible layouts are measured
+        # rather than assumed. Only positions change - the token ORDER in the array is fixed by the dump.
+        _ord = os.environ.get("H3_REF_VIDEO_ORDER", "fchw")
+        if _ord == "hwfc":            # rows/cols major, frame fastest
+            _k = _vn % LATENT_T
+            _rem = _vn // LATENT_T
+            _p = (_tpos[_k], _hpos[_rem // _nw], _wpos[_rem % _nw])
+        elif _ord == "fcw h":         # frame major, column-major spatial
+            _k = _vn // _per_frame
+            if _k >= LATENT_T: _k = LATENT_T - 1
+            _rem = _vn % _per_frame
+            _p = (_tpos[_k], _hpos[_rem % _nh], _wpos[_rem // _nh])
+        elif _ord == "tlast":         # spatial major, frame last within each pixel
+            _per = _nh * _nw
+            _sp = _vn % _per
+            _k = _vn // _per
+            if _k >= LATENT_T: _k = LATENT_T - 1
+            _p = (_tpos[_k], _hpos[_sp // _nw], _wpos[_sp % _nw])
+        else:                          # fchw: frame major, row-major spatial (current default)
+            _k = _vn // _per_frame
+            if _k >= LATENT_T: _k = LATENT_T - 1
+            _rem = _vn % _per_frame
+            _p = (_tpos[_k], _hpos[_rem // _nw], _wpos[_rem % _nw])
     for _ax in range(3):
         _ang48[_n, _ax * 16:_ax * 16 + 16] = _p[_ax] * _invf
 ang = _ang48
@@ -300,6 +320,20 @@ def _per(group):
 
 smsa = _per(0); sca_a = _per(1); gmsa = _per(2)
 smlp = _per(3); sca_m = _per(4); gmlp = _per(5)
+# The engine's own FFN gate buffer measures absmax 3.086169 / rms 0.262681, and NO row of adaln_t_table
+# reproduces it (closest is row 1024 at 2.165). Since the engine applies that buffer broadcast to every
+# token while this harness applies per-modality gates, feeding the engine's dumped gate straight in is the
+# only way to tell whether the gate explains the remaining video gap - it removes the gate from the
+# unknown list by construction instead of arguing about it.
+_gf = os.environ.get("H3_REF_GATE_FILE")
+if _gf and os.path.exists(_gf):
+    _ge = np.fromfile(_gf, dtype=np.float32)
+    if _ge.size == H:
+        gmlp = np.broadcast_to(_ge[None, :], (_nrows, H)).astype(np.float32)
+        print(f"  GATE from engine dump {_gf}: absmax {float(np.abs(_ge).max()):.6f} "
+              f"rms {float(np.sqrt((_ge**2).mean())):.6f} (broadcast to all tokens)")
+    else:
+        raise SystemExit(f"{_gf} has {_ge.size} floats, expected H={H}")
 print(f"  PER-MODALITY: text rows -> adaln row 1, video rows -> adaln row 0 "
       f"(text {int((_tok_row==1).sum())}, video {int((_tok_row==0).sum())})")
 
@@ -355,6 +389,18 @@ out = np.zeros((SEQ, HEADS, HD), dtype=np.float32)
 for hh in range(HEADS):
     qq = q[:, hh, :]; kk = k[:, hh, :]; vv = v[:, hh, :]
     scores = (qq @ kk.T) * scale            # [S,S]
+    # H3_REF_ATTN_MASK selects the query/key visibility rule. "none" is full bidirectional attention;
+    # "textself" lets text queries see only text keys while video queries see everything - the only
+    # masking pattern that could leave the 76 text rows intact and damage the 784 video rows, which is
+    # exactly the residual gap (text 0.9986, video 0.7686).
+    _mask = os.environ.get("H3_REF_ATTN_MASK", "none")
+    if _mask == "textself":
+        _S = scores.shape[0]
+        if not hasattr(head_rms, "_m"):
+            _m = np.ones((_S, _S), dtype=np.float32)
+            _m[:TEXT_LEN, TEXT_LEN:] = 0.0        # text queries cannot see video keys
+            head_rms._m = _m
+        scores = np.where(head_rms._m > 0, scores, -1e30)
     scores -= scores.max(axis=-1, keepdims=True)
     w = np.exp(scores); w /= w.sum(axis=-1, keepdims=True)
     out[:, hh, :] = w @ vv
