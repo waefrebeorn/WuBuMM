@@ -87,7 +87,36 @@ if REAL_ADALN:
     _temb_real = _tab[_tidx % _tab.shape[0]].copy()
     print(f"  REAL adaln from blocks.{_blk}: w={adaln_w.shape} b={adaln_b.shape} "
           f"temb=adaln_t_table[{_tidx % _tab.shape[0]}] {_temb_real.shape}")
-norm1 = rnd(H); norm2 = rnd(H)
+if os.environ.get("H3_REF_REAL_WEIGHTS"):
+    # Until now every block tensor above came from rnd() (randn*0.03) and only adaln was real, so the
+    # "reference" was a synthetic random block - which is why its output was near-identity and why the
+    # engine looked like it was amplifying by 100x+ (L237). Load the model's ACTUAL parameters:
+    #   qkv_proj [3*INNER, H] -> q, k, v slices;  out_proj [H, INNER]
+    #   fc1 [2*FFN, H]        -> gate, up;        fc2 [H, FFN]
+    #   q_norm/k_norm [HD] (BF16), norm1/norm2 [H] (BF16)
+    from safetensors import safe_open
+    _ck = os.environ.get("H3_CKPT", "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
+    _b = int(os.environ.get("H3_REF_BLK", "0"))
+    def _g(name):
+        with safe_open(_ck, framework="np") as f:
+            return np.asarray(f.get_tensor(f"blocks.{_b}.{name}"), dtype=np.float32)
+    _qkv = _g("attn.qkv_proj.weight")
+    assert _qkv.shape == (3 * INNER, H), f"qkv {_qkv.shape} != {(3*INNER, H)}"
+    to_q, to_k, to_v = _qkv[0:INNER].copy(), _qkv[INNER:2*INNER].copy(), _qkv[2*INNER:3*INNER].copy()
+    to_out = _g("attn.out_proj.weight"); assert to_out.shape == (H, INNER), to_out.shape
+    _fc1 = _g("mlp.fc1.weight"); assert _fc1.shape == (2 * FFN, H), _fc1.shape
+    ffg, ff1 = _fc1[0:FFN].copy(), _fc1[FFN:2*FFN].copy()   # gate then up
+    fc2_ = _g("mlp.fc2.weight"); assert fc2_.shape == (H, FFN), fc2_.shape
+    fc2 = fc2_.copy()
+    nq = _g("attn.q_norm.weight"); nk = _g("attn.k_norm.weight")
+    norm1_ = _g("norm1.weight"); norm2_ = _g("norm2.weight")
+    print(f"  REAL WEIGHTS from blocks.{_b}: qkv{_qkv.shape} out{to_out.shape} fc1{_fc1.shape} "
+          f"fc2{fc2.shape} fc2_rms={float(np.sqrt((fc2**2).mean())):.6f}")
+else:
+    norm1_ = None; norm2_ = None
+
+norm1 = rnd(H) if norm1_ is None else norm1_
+norm2 = rnd(H) if norm2_ is None else norm2_
 
 print("synthetic weights generated:")
 dump("to_q", to_q); dump("to_k", to_k); dump("to_v", to_v); dump("to_out", to_out)
@@ -203,6 +232,15 @@ gmsa = np.broadcast_to(gate_a, (SEQ, H))
 gmlp = np.broadcast_to(gate_m, (SEQ, H))
 sca_a = np.broadcast_to(scale_a, (SEQ, H))
 sca_m = np.broadcast_to(scale_m, (SEQ, H))
+
+# The gates were tiny (L232) but gates are only half the modulation: modulate() returns
+# rmsnorm(x)*(1+scale)+shift, so a LARGE scale amplifies every token regardless of the gate. Printing
+# the actual shift/scale/max(1+scale) separates "the engine amplifies" from "the harness modulates".
+print(f"  MODULATION: shift_a absmax={float(np.abs(shift_a).max()):.4f} "
+      f"scale_a absmax={float(np.abs(scale_a).max()):.4f} max(1+scale_a)={float(np.abs(1.0+scale_a).max()):.4f}")
+print(f"              shift_m absmax={float(np.abs(shift_m).max()):.4f} "
+      f"scale_m absmax={float(np.abs(scale_m).max()):.4f} max(1+scale_m)={float(np.abs(1.0+scale_m).max()):.4f}")
+print(f"  norm1_w absmax={float(np.abs(norm1).max()):.4f}  x rms in={float(np.sqrt(np.mean(x**2))):.4f}")
 
 h1 = modulate(x, norm1, smsa, sca_a, adaln_indices)   # [SEQ,H]
 q = h1 @ to_q.T
