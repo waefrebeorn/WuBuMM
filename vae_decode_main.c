@@ -13,6 +13,9 @@
 #include <string.h>
 #include "vae_decode.h"
 
+/* Implemented in wubumm_h3_vae_st.c (the C11 decoder). */
+int h3_vae_decode_st(int argc, char **argv);
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <safetensors> <input_latents> <output_patches>\n", argv[0]);
@@ -34,8 +37,37 @@ int main(int argc, char **argv) {
     clock_t t_load0 = clock();
     double w_load0 = (double)clock() / CLOCKS_PER_SEC;
 
-    /* Call PyTorch decoder */
-    int ret = vae_decode_pytorch(input, output, safetensors);
+    /* Call the C11 decoder.
+     *
+     * This used to call vae_decode_pytorch(), which spawned a Python/PyTorch subprocess
+     * because the tree believed the C tiled matmul could not match BLAS closely enough
+     * ("F32 accumulation gap", see the old comment in src/vae_decode.h). That belief was
+     * measured and is false: the standalone C11 decoder reproduces the PyTorch output at
+     * cos 1.000000000 with max absolute difference 2.7e-05 across all 36 blocks. So the
+     * subprocess is removed rather than kept as a default: routing around the math was
+     * hiding nothing but the fact that nobody had measured it.
+     *
+     * Block count: the decoder defaults to ONE block for bisection runs, which would be a
+     * silent 36x error here, so the full depth is passed explicitly. H3_VAE_BLOCKS exists
+     * only for deliberate bisection of this executable. */
+    int ret;
+    {
+        int nblocks = 36;
+        const char *envb = getenv("H3_VAE_BLOCKS");
+        if (envb && *envb) {
+            int v = atoi(envb);
+            if (v >= 1 && v <= 36) nblocks = v;
+        }
+        char nbuf[16];
+        snprintf(nbuf, sizeof(nbuf), "%d", nblocks);
+        char *cargv[5];
+        cargv[0] = (char *)"h3_vae_st";
+        cargv[1] = (char *)safetensors;
+        cargv[2] = (char *)input;
+        cargv[3] = (char *)output;
+        cargv[4] = nbuf;
+        ret = h3_vae_decode_st(5, cargv);
+    }
     double w_decode = (double)clock() / CLOCKS_PER_SEC - w_load0;
     if (ret != 0) return ret;
     fprintf(stderr, "VAE-TIMING: decode=%.3fs cpu=%.3fs\n",

@@ -389,7 +389,10 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
 
 
 
-int main(int argc, char **argv) {
+/* Callable entry so the release executable can BE the C11 decoder instead of shelling out to
+ * PyTorch. The standalone binary keeps a main() behind H3_VAE_ST_STANDALONE; the unified
+ * vae_decode.exe links this file and calls it directly. */
+int h3_vae_decode_st(int argc, char **argv) {
     fprintf(stderr, "VAE-ST: starting, argc=%d\n", argc);
     fflush(stderr);
     if (argc < 4) {
@@ -569,3 +572,7 @@ int main(int argc, char **argv) {
     free(v);
     return 0;
 }
+
+#ifdef H3_VAE_ST_STANDALONE
+int main(int argc, char **argv) { return h3_vae_decode_st(argc, argv); }
+#endif
