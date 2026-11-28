@@ -384,6 +384,41 @@ const st_tensor_info_t *wubumm_st_find(wubumm_st_t *st, const char *name) {
     return NULL;
 }
 
+/* See the declaration for why this exists. The blob is small (72 bytes in practice) and is not
+ * NUL-terminated, so a bounded copy is made before any string search. */
+int wubumm_st_comfy_quant_flag(wubumm_st_t *st, const char *layer, const char *key) {
+    if (!st || !layer || !key) return 0;
+    char name[320];
+    snprintf(name, sizeof(name), "%s.comfy_quant", layer);
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) return 0;
+    const uint8_t *blob = (const uint8_t *)wubumm_st_get_raw(st, name, ST_DTYPE_ERROR);
+    if (!blob) return 0;
+
+    char buf[512];
+    int64_t n = ti->size;
+    if (n <= 0) return 0;
+    if (n > (int64_t)sizeof(buf) - 1) n = (int64_t)sizeof(buf) - 1;
+    memcpy(buf, blob, (size_t)n);
+    buf[n] = '\0';
+
+    /* A JSON object starts with '{'. Anything else is not a config and must not enable an
+     * option: that is exactly the corrupt-marker case that produced the false ConvRot. */
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{') return 0;
+
+    char needle[96];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char *k = strstr(p, needle);
+    if (!k) return 0;
+    const char *colon = strchr(k + strlen(needle), ':');
+    if (!colon) return 0;
+    const char *v = colon + 1;
+    while (*v == ' ' || *v == '\t') v++;
+    return (strncmp(v, "true", 4) == 0) ? 1 : 0;
+}
+
 const void *wubumm_st_get_raw(wubumm_st_t *st, const char *name, st_dtype_t expected) {
     const st_tensor_info_t *ti = wubumm_st_find(st, name);
     if (!ti) return NULL;

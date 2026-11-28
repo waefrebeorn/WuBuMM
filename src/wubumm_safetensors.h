@@ -65,6 +65,20 @@ const void *wubumm_st_get_raw(wubumm_st_t *st, const char *name, st_dtype_t expe
 /* Get tensor info */
 const st_tensor_info_t *wubumm_st_find(wubumm_st_t *st, const char *name);
 
+/* Read a `<layer>.comfy_quant` JSON blob and return 1 only if it sets `key` to true.
+ *
+ * WHY THIS EXISTS: ComfyUI stores per-module quantisation options as a UTF-8 JSON blob in a
+ * uint8 tensor (`<module>.comfy_quant`). The H3 loader used to infer ConvRot from that tensor's
+ * mere EXISTENCE - but the marker travels with the weights, so a checkpoint quantised from plain
+ * F16 linears still carries one. Measured on minimax_h3_pi2step_i8.safetensors: all 200 markers
+ * are 72 bytes of non-JSON binary, its int8 weights are NOT rotated (dequantised they match the
+ * F16 checkpoint at cos 0.999896275), and un-rotating them anyway drove the model to cos 0.0615
+ * on that layer. Reading the option instead of assuming it is the difference between those two.
+ *
+ * Returns 0 when the tensor is missing, unreadable, or not valid JSON - the safe default, because
+ * a wrong un-rotation is catastrophic while a missing one is merely a no-op on some checkpoints. */
+int wubumm_st_comfy_quant_flag(wubumm_st_t *st, const char *layer, const char *key);
+
 /* Convenience: get as float32 (converts from f16/bf16/i8/f32) */
 /* Exact bf16->f32 widening (bit shift). Bit-identical to a scalar loop for all 65536 inputs. */
 /* Zero-copy BF16 tensor view (points into the mapping; do not free). NULL if absent/not BF16. */

@@ -1353,7 +1353,20 @@ int main(int argc, char **argv) {
     }
     gpu_dequant = !getenv("H3_NO_GPU_DEQUANT") && !pi3_adapter;
     gpu_widen = !getenv("H3_NO_GPU_WIDEN") && !pi3_adapter;
-    convrot = wubumm_st_find(st, "blocks.0.attn.qkv_proj.comfy_quant") ? 1 : 0;
+    /* Read the option, do not infer it from the marker's existence.
+     *
+     * This line used to be `convrot = wubumm_st_find(st, "...comfy_quant") ? 1 : 0;` and that
+     * single inference is why the INT8 path measured cos 0.59 while its weights were fine.
+     * Measured on minimax_h3_pi2step_i8.safetensors: its 200 comfy_quant markers are 72 bytes of
+     * non-JSON binary, and its int8 linears are NOT Hadamard-rotated - dequantised with their
+     * per-row scales they match the F16 checkpoint at cos 0.999896275, while un-rotating them (as
+     * the existence check forced) collapses that layer to 0.06155. The weights were never wrong;
+     * the loader un-rotated them because a tensor was present.
+     *
+     * wubumm_st_comfy_quant_flag() parses the blob and requires "convrot": true, returning 0 for a
+     * missing, unreadable or non-JSON blob - the safe direction, since a spurious un-rotation
+     * destroys the tensor while a skipped one is a no-op on unrotated checkpoints. */
+    convrot = wubumm_st_comfy_quant_flag(st, "blocks.0.attn.qkv_proj", "convrot");
     /* The comfy_quant marker travels with the weights, so a checkpoint whose INT8 linears were
      * quantised from plain (unrotated) F16 tensors still carries it and would be un-rotated into
      * nonsense - and segfault. H3_NO_CONVROT=1 forces the plain reading. Gate for the
@@ -3727,6 +3740,18 @@ int main(int argc, char **argv) {
              * The correct math runs in the CPU final-layer block below, which
              * already has to read gpu_x back for the audio head.
              */
+        }
+        /* H3_XFINAL=1: dump the residual stream after the LAST block and before the final norm.
+         * Block 48's output never otherwise exists as a [tokens,H] tensor - the pipeline goes straight into
+         * rmsnorm -> AdaLN -> video_out and writes the packed latent - so this is the only point where the
+         * last block can be compared against a block-level reference (L265). */
+        if (getenv("H3_XFINAL")) {
+            size_t _nf = (size_t)total_tokens * (size_t)H;
+            float *_xf = malloc(_nf * sizeof(float));
+            wubumm_vk_buf_download(vk, gpu_x, _xf, _nf * sizeof(float));
+            { FILE *ff = fopen("build/x_final.bin", "wb"); fwrite(_xf, 1, _nf * sizeof(float), ff); fclose(ff); }
+            fprintf(stderr, "XFINAL: dumped post-block residual -> build/x_final.bin (%zu floats)\n", _nf);
+            free(_xf);
         }
         /* CPU spec-exact audio head: RMSNorm -> AdaLN(video row) -> audio_out[32] */
         if (fl_norm_w && fl_adaln_w && fl_adaln_b && audio_out_w && audio_out_b) {
