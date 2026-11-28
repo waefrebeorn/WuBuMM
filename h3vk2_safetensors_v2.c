@@ -696,13 +696,22 @@ static wubu_hive_t *g_hive = NULL;
 static size_t g_hive_slot_elems = 0;
 static int    g_hive_slots = 0;
 static size_t g_hive_off_qkv = 0, g_hive_off_fc1g = 0, g_hive_off_fc1u = 0, g_hive_off_fc2 = 0;
-#define HIVE_BY() ((size_t)g_par_slot * g_hive_slot_elems * sizeof(uint16_t))
-#define HIVE_EL() ((size_t)g_par_slot * g_hive_slot_elems)
-#define PAR_BY(bl) HIVE_BY()
-#define PAR_EL(bl) HIVE_EL()
-#define FG_BY(bl)  HIVE_BY()
-#define F1_BY(bl)  HIVE_BY()
-#define F2_BY(bl)  HIVE_BY()
+/* The slot is a PURE FUNCTION of the block index. It used to come from the mutable global
+ * g_par_slot, and H3_DUMP_DESC/H3_DUMP_PLAN_ITEMS proved the two sides disagreed: the replay wrote
+ * fg at base 308,281,344 + 770,703,360 = 1,078,984,704 (slot 1) while the GEMM descriptor for the
+ * same block read offset 308,281,344 (slot 0). Deriving it from `bl` at every use site means the
+ * writer and the reader cannot disagree, because neither consults shared state. */
+static size_t slot_of(unsigned long long bl) {
+    return (g_hive && g_hive_slot_elems)
+        ? (size_t)wubu_hive_slot_for(g_hive, bl) * g_hive_slot_elems : 0;
+}
+#define HIVE_BY() (slot_of(0) * sizeof(uint16_t))
+#define HIVE_EL() slot_of(0)
+#define PAR_BY(bl) (slot_of((unsigned long long)(bl)) * sizeof(uint16_t))
+#define PAR_EL(bl) slot_of((unsigned long long)(bl))
+#define FG_BY(bl)  PAR_BY(bl)
+#define F1_BY(bl)  PAR_BY(bl)
+#define F2_BY(bl)  PAR_BY(bl)
 
 /* Device weight slot (block parity) that the next prepare/read uses. Declared up here because
  * prefetch_thread stages block N+1 through prepare_block_weights, long before the block loop. */
