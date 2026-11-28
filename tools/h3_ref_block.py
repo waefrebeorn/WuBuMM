@@ -41,6 +41,38 @@ REF = os.path.join(os.path.dirname(__file__), "..", "reference", "MiniMax-H3",
 OUT = os.path.join(os.path.dirname(__file__), "..", "build", "h3ref")
 os.makedirs(OUT, exist_ok=True)
 
+# --- raw safetensors reader (no torch, no safetensors framework) -------------------------------
+# bf16 tensors break numpy ("data type 'bfloat16' not understood") and pulling torch in to work around
+# that SEGFAULTED this script (exit 139). bf16 -> f32 is a 16-bit left shift, so read the container
+# directly and support F16/F32/BF16 explicitly.
+import json as _json, struct as _struct
+_CKPT = os.environ.get("H3_CKPT", "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
+with open(_CKPT, "rb") as _fh:
+    _HDR_N = _struct.unpack("<Q", _fh.read(8))[0]
+    _HDR = _json.loads(_fh.read(_HDR_N))
+_HDR_BASE = 8 + _HDR_N
+
+def raw_tensor(full):
+    m = _HDR[full]; o = m["data_offsets"]
+    with open(_CKPT, "rb") as fh:
+        fh.seek(_HDR_BASE + o[0]); buf = fh.read(o[1] - o[0])
+    dt = m["dtype"]
+    if dt == "F16":   a = np.frombuffer(buf, dtype=np.float16).astype(np.float32)
+    elif dt == "BF16": a = (np.frombuffer(buf, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+    elif dt == "F32": a = np.frombuffer(buf, dtype=np.float32)
+    else: raise SystemExit(f"{full}: unsupported dtype {dt}")
+    return a.reshape(m["shape"]).copy()
+
+
+# Every run must PROVE it produced an output. A crashed run leaves the previous y_py.bin on disk, and a
+# reader that then compares against it is comparing against a different input entirely - which produced a
+# bogus 0.99999 at L238/L239. Delete it up front and assert it exists at the end.
+_ypy_path = os.path.join(OUT, "y_py.bin")
+try:
+    os.remove(_ypy_path)
+except OSError:
+    pass
+
 import torch  # available in the wubumm venv
 
 def load_shard(prefix, name):
@@ -75,13 +107,10 @@ adaln_w = rnd(6*MOD*H, TE_DIM); adaln_b = rnd(6*MOD*H)
 if REAL_ADALN:
     # Load the checkpoint's OWN modulation tensors so this is a test of the engine's real AdaLN
     # parameterisation rather than of a synthetic one.
-    from safetensors import safe_open
-    _ck = os.environ.get("H3_CKPT", "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
     _blk = int(os.environ.get("H3_REF_BLK", "0"))
-    with safe_open(_ck, framework="np") as _f:
-        adaln_w = np.asarray(_f.get_tensor(f"blocks.{_blk}.adaln_proj.linear.weight"), dtype=np.float32)
-        adaln_b = np.asarray(_f.get_tensor(f"blocks.{_blk}.adaln_proj.linear.bias"), dtype=np.float32)
-        _tab = np.asarray(_f.get_tensor("adaln_t_table"), dtype=np.float32)
+    adaln_w = raw_tensor(f"blocks.{_blk}.adaln_proj.linear.weight")
+    adaln_b = raw_tensor(f"blocks.{_blk}.adaln_proj.linear.bias")
+    _tab = raw_tensor("adaln_t_table")
     assert adaln_w.shape == (6*MOD*H, TE_DIM), f"adaln_w {adaln_w.shape} != {(6*MOD*H, TE_DIM)}"
     _tidx = int(os.environ.get("H3_REF_TIDX", "512"))
     _temb_real = _tab[_tidx % _tab.shape[0]].copy()
@@ -94,22 +123,25 @@ if os.environ.get("H3_REF_REAL_WEIGHTS"):
     #   qkv_proj [3*INNER, H] -> q, k, v slices;  out_proj [H, INNER]
     #   fc1 [2*FFN, H]        -> gate, up;        fc2 [H, FFN]
     #   q_norm/k_norm [HD] (BF16), norm1/norm2 [H] (BF16)
-    from safetensors import safe_open
-    _ck = os.environ.get("H3_CKPT", "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
+    # BF16 tensors (q_norm, k_norm, norm1, norm2) break the numpy framework - numpy has no bfloat16
+    # dtype, so np.asarray(..., dtype=float32) raises "data type 'bfloat16' not understood". Using torch
+    # to work around it SEGFAULTED this process (exit 139), so read the raw bytes out of the safetensors
+    # container instead: bf16 -> f32 is just a 16-bit left shift. No torch, no crash, and the reader
+    # understands F16/F32/BF16 so the dtype can never silently mismatch again.
     _b = int(os.environ.get("H3_REF_BLK", "0"))
     def _g(name):
-        with safe_open(_ck, framework="np") as f:
-            return np.asarray(f.get_tensor(f"blocks.{_b}.{name}"), dtype=np.float32)
+        return raw_tensor(f"blocks.{_b}.{name}")
     _qkv = _g("attn.qkv_proj.weight")
     assert _qkv.shape == (3 * INNER, H), f"qkv {_qkv.shape} != {(3*INNER, H)}"
     to_q, to_k, to_v = _qkv[0:INNER].copy(), _qkv[INNER:2*INNER].copy(), _qkv[2*INNER:3*INNER].copy()
     to_out = _g("attn.out_proj.weight"); assert to_out.shape == (H, INNER), to_out.shape
     _fc1 = _g("mlp.fc1.weight"); assert _fc1.shape == (2 * FFN, H), _fc1.shape
-    ffg, ff1 = _fc1[0:FFN].copy(), _fc1[FFN:2*FFN].copy()   # gate then up
-    fc2_ = _g("mlp.fc2.weight"); assert fc2_.shape == (H, FFN), fc2_.shape
-    fc2 = fc2_.copy()
+    ffg, ff1 = _fc1[0:FFN].copy(), _fc1[FFN:2*FFN].copy()     # gate then up
+    fc2 = _g("mlp.fc2.weight"); assert fc2.shape == (H, FFN), fc2.shape
     nq = _g("attn.q_norm.weight"); nk = _g("attn.k_norm.weight")
+    assert nq.shape == (HD,) and nk.shape == (HD,), (nq.shape, nk.shape)
     norm1_ = _g("norm1.weight"); norm2_ = _g("norm2.weight")
+    assert norm1_.shape == (H,) and norm2_.shape == (H,), (norm1_.shape, norm2_.shape)
     print(f"  REAL WEIGHTS from blocks.{_b}: qkv{_qkv.shape} out{to_out.shape} fc1{_fc1.shape} "
           f"fc2{fc2.shape} fc2_rms={float(np.sqrt((fc2**2).mean())):.6f}")
 else:
@@ -298,4 +330,5 @@ y_py = x.astype(np.float32)
 dump("y_py", y_py)
 print(f"REFERENCE OUTPUT stats: rms={np.sqrt(np.mean(y_py**2)):.5f} "
       f"min={y_py.min():.4f} max={y_py.max():.4f}")
+assert os.path.exists(_ypy_path), "y_py.bin was not written - the run failed and must not be read as parity"
 print("OK -> C side: tools/h3_c_block.c")
