@@ -548,7 +548,8 @@ static int     r2x_nf[2];
 static int     r2x_sent[2];
 static size_t  r2x_sentb[2];
 static wubumm_vk_ctx_t *r2x_ctx = NULL;
-static int r2x_chunked[2];   /* was this parity staged in chunks? */
+static int r2x_chunked[2];
+static VkSemaphore r2x_sem[2];   /* copy-queue -> compute-queue handoff (L197) */   /* was this parity staged in chunks? */
 
 int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     r2x_ctx = ctx;
@@ -636,7 +637,7 @@ void wubumm_vk_r2x_stage_begin(int parity) {
 }
 /* Submit items [from,to) of parity p to the copy queue, asynchronously, and remember the fence.
  * Identical clamping rules to wubumm_vk_r2x_replay, which must stay in step with this. */
-static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
+static int r2x_submit_chunk_sig(wubumm_vk_ctx_t *ctx, int p, int from, int to, VkSemaphore sig) {
     if (to <= from || !r2x_buf) return 0;
     if (r2x_nf[p] >= 64) return -1;
     VkCommandBufferAllocateInfo cai = {0};
@@ -676,12 +677,17 @@ static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
+    if (sig != VK_NULL_HANDLE) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &sig; }
     vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
     r2x_dev = ctx->device;
     r2x_lock_acq();
     if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
     r2x_unlock_acq();
     return 0;
+}
+
+static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
+    return r2x_submit_chunk_sig(ctx, p, from, to, VK_NULL_HANDLE);
 }
 
 /* The single dependency for the whole chunked block: an empty submit that publishes every chunk's
@@ -821,11 +827,19 @@ int  wubumm_vk_r2x_wait(int parity) {
 void wubumm_vk_r2x_stage_end(int parity) {
     const int p = parity & 1;
     r2x_chunked[p] = r2x_chunk_ok(p);
-    if (r2x_chunked[p] && r2x_sent[p] < r2x_n[p]) {
-        r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
-        r2x_sent[p] = r2x_n[p];
+    if (r2x_chunked[p]) {
+        if (r2x_sem[p] == VK_NULL_HANDLE && r2x_ctx) {
+            VkSemaphoreCreateInfo sci = {0};
+            sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            vkCreateSemaphore(r2x_ctx->device, &sci, NULL, &r2x_sem[p]);
+        }
+        if (r2x_sent[p] < r2x_n[p]) {
+            /* the LAST chunk signals; same-queue ordering means its completion implies the rest */
+            r2x_submit_chunk_sig(r2x_ctx, p, r2x_sent[p], r2x_n[p], r2x_sem[p]);
+            r2x_sent[p] = r2x_n[p];
+        }
+        r2x_submit_barrier(r2x_ctx, p);
     }
-    if (r2x_chunked[p]) r2x_submit_barrier(r2x_ctx, p);
     r2x_ready[p] = 1;
 }
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
