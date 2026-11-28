@@ -30,6 +30,19 @@ static double h3_now_s(void) {
 }
 #endif
 
+/* Phase attribution (L218): per-block numbers cannot explain a 21.4 s request, so mark the major
+ * boundaries once and print elapsed + cumulative. Instrumentation must not affect results, so
+ * nothing here touches compute state. */
+static double g_ph_t0, g_ph_start;
+static void phase_mark(const char *label) {
+    double now = h3_now_s();
+    if (g_ph_start == 0.0) { g_ph_start = now; g_ph_t0 = now; }
+    fprintf(stderr, "PHASE %-10s %8.1f ms   cum %8.1f ms\n",
+            label, (now - g_ph_t0) * 1000.0, (now - g_ph_start) * 1000.0);
+    g_ph_t0 = now;
+}
+
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -1527,6 +1540,7 @@ int main(int argc, char **argv) {
                     free(tw); free(tb);
                 }
                 fprintf(stderr, "Computed text embedding: %d tokens from raw embedding\n", text_len);
+                phase_mark("text");
                 { char fp[17]; wubu_sha256_fp(text_emb, (size_t)text_len * H * sizeof(float), fp);
                   fprintf(stderr, "PROV text_embedding src=build/text_embeds_raw.bin tokens=%d fp=%s\n",
                           text_len, fp); }
@@ -2603,6 +2617,7 @@ int main(int argc, char **argv) {
             if (bl_end > n_layers) bl_end = n_layers;
             fprintf(stderr, "  === Pass %d: logical blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl_logical = bl_start; bl_logical < bl_end; bl_logical++) {
+            phase_mark("weights");
             int bl = phys[bl_logical];
             /* Where does the mystery 9 s go? Split it: this stamp is the first statement of the
              * iteration, so (head - previous tail) is pure inter-iteration time and (t_load0 - head)
@@ -3789,7 +3804,8 @@ int main(int argc, char **argv) {
     /* patches_cpu contains the final denormalized latents updated by Euler steps */
     /* Unpatchify: [784, 96] -> [3136, 24] */
     int seq = LATENT_T * LATENT_H * LATENT_W;  /* 3136 */
-    float *vae_input = malloc((size_t)seq * LATENT_C * sizeof(float));
+    float *vae_input = malloc((size_t)seq * LATENT_C * sizeof(float));    phase_mark("blocks");
+
 
     pidx = 0;
     for (int t = 0; t < LATENT_T; t++)
@@ -3822,7 +3838,8 @@ int main(int argc, char **argv) {
         fwrite(od, sizeof(int), 2, f);
         fwrite(vae_input, sizeof(float), (size_t)seq * LATENT_C, f);
         fclose(f);
-        printf("Saved: %s\n", out_file);
+        printf("Saved: %s\n", out_file);        phase_mark("vae+save");
+
     }
 
     /* Cleanup */
