@@ -687,6 +687,9 @@ static void free_block_weights(BlockWeights *bw) {
     free(bw->qkv_i8); free(bw->out_i8); free(bw->fc1_i8); free(bw->fc2_i8);
 }
 
+/* Device weight slot (block parity) that the next prepare/read uses. Declared up here because
+ * prefetch_thread stages block N+1 through prepare_block_weights, long before the block loop. */
+static int g_par_slot = 0;
 /* Background weight prefetch: mmap'd safetensors is read-only/thread-safe. */
 typedef struct {
     wubumm_st_t *st;
@@ -696,6 +699,7 @@ typedef struct {
     const int *phys;
     int h3_f16;
     int r2x;
+    int blg;                 /* LOGICAL block index: its parity selects the device slot */
     double t_start;
 } PrefetchCtx;
 /* Defined below, before main, so prefetch_thread can stage through it. */
@@ -714,6 +718,7 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
      * no Vulkan calls at all -- it fills the host staging region and records a plan. */
     if (c->r2x) {
         double ts0 = h3_now_s();
+        g_par_slot = c->blg & 1;     /* LOGICAL parity: what the block loop will read */
         wubumm_vk_r2x_mode = 1;
         wubumm_vk_r2x_stage_begin(c->bi & 1);
         prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
@@ -903,13 +908,21 @@ uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
  * allocation and only read afterwards. */
 static size_t g_par_elems = 0;                                   /* per-slot element count */
 static int    g_parity_on = 0;
+/* Which slot the CURRENT prepare/read uses. It must be passed in, not derived from the block
+ * argument: the prefetch thread prepares with the PHYSICAL index (c->bi = phys[logical+1]) while
+ * the block loop prepares and reads with the LOGICAL index, so deriving the slot from "bl & 1"
+ * inside prepare picks a different half for staging than for replay - the DMA lands in one slot
+ * and the GEMM reads the other. Measured symptom: hash 00efeb5b instead of 4a18d01e plus a 50 s
+ * run from computing on uninitialised (denormal) weights. Calls never overlap in time - the loop
+ * joins the prefetch thread before preparing its own block - so one file-scope value is safe. */
 /* f1_16/f2_16 are per-block f16 FFN weights staged by the SAME replay as the f16 scratch, so they
  * carry the same cross-block hazard: without their own slots, submitting block N+1's DMA while
  * block N still computes overwrites the FFN weights block N is reading. Measured consequence of
  * skipping this: full-run hash 6db5f027 instead of 4a18d01e, silent wrong output, no crash (L163). */
-#define F1_BY(bl) (g_parity_on ? ((size_t)((bl) & 1) * ((size_t)FD * H * sizeof(uint16_t))) : (size_t)0)
-#define F2_BY(bl) (g_parity_on ? ((size_t)((bl) & 1) * ((size_t)H  * FD * sizeof(uint16_t))) : (size_t)0)
-#define PAR_EL(bl) ((size_t)((bl) & 1) * g_par_elems)            /* element offset of the slot */
+#define FG_BY(bl) (g_parity_on ? ((size_t)g_par_slot * ((size_t)FD * H * sizeof(uint16_t))) : (size_t)0)
+#define F1_BY(bl) (g_parity_on ? ((size_t)g_par_slot * ((size_t)FD * H * sizeof(uint16_t))) : (size_t)0)
+#define F2_BY(bl) (g_parity_on ? ((size_t)g_par_slot * ((size_t)H  * FD * sizeof(uint16_t))) : (size_t)0)
+#define PAR_EL(bl) ((size_t)g_par_slot * g_par_elems)            /* element offset of the slot */
 #define PAR_BY(bl) (PAR_EL(bl) * sizeof(uint16_t))               /* byte offset of the slot */
 int g_f16_weights_ready = 0;
 /* End-of-compute timestamp of the previous block, for the inter-block gap probe. */
@@ -1026,7 +1039,7 @@ uint32_t sc_elem = 0;
  * H3_VK_F16 is on (no f32 widening, half the link traffic). */
 {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
     if (bw->fc1_f16 && h3_f16) {
-        ub_add(vk, fg16,  bw->fc1_f16, (size_t)FD * H * sizeof(uint16_t));
+        ub_add_off(vk, fg16, FG_BY(bl), bw->fc1_f16, (size_t)FD * H * sizeof(uint16_t));
         ub_add_off(vk, f1_16, F1_BY(bl), bw->fc1_f16 + (size_t)FD * H,
                (size_t)FD * H * sizeof(uint16_t));
     } else if (bw->fc1_f16) {
@@ -1654,7 +1667,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
     wubumm_vk_buf_t *gpu_gate_p = NULL, *gpu_up_p = NULL, *gpu_o_p = NULL;
     if (h3_f16) {
-        fg16  = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+        fg16  = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)FD * H * sizeof(uint16_t), 0);
         f1_16 = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)FD * H * sizeof(uint16_t), 0);
         f2_16 = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)H  * FD * sizeof(uint16_t), 0);
         x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(uint16_t), 0);
@@ -2481,9 +2494,11 @@ int main(int argc, char **argv) {
                  * replay records the DMA only, so no mmap->staging memcpy happens here. */
                 wubumm_vk_r2x_mode = 2;
                 wubumm_vk_r2x_set_parity(bl & 1);
+                g_par_slot = bl & 1;
                 prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
                 wubumm_vk_r2x_mode = 0;
             } else {
+                g_par_slot = bl & 1;
                 prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
             }
             double t_upload_done = h3_now_s();
@@ -2491,7 +2506,7 @@ int main(int argc, char **argv) {
              * without this, every pass's first block has no staged plan and falls back. */
             if (use_prefetch && bl_logical + 1 < n_layers && !hPrefetch) {
                 PrefetchCtx *pc = (PrefetchCtx *)malloc(sizeof(*pc));
-                pc->st = st; pc->bi = phys[bl_logical + 1]; pc->bw = &prefetch_bw;
+                pc->st = st; pc->bi = phys[bl_logical + 1]; pc->bw = &prefetch_bw; pc->blg = bl_logical + 1;
                 pc->vk = vk; pc->phys = phys; pc->h3_f16 = h3_f16; pc->r2x = r2x_on;
                 prefetch_bi = pc->bi;
                 fprintf(stderr, "PREFETCH start physical %d\n", pc->bi + 1);
@@ -3084,7 +3099,8 @@ int main(int argc, char **argv) {
                 wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                 gpu_gate = gpu_gate_p;
                 gpu_up   = gpu_up_p;
-                wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, fg16, (uint32_t)pad_rows, FD, H);
+                { wubumm_vk_buf_t fg_par = *fg16; fg_par.offset += (uint32_t)FG_BY(bl);
+                  wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H); }
                 { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);
                 wubumm_vk_gemm_coopmat_v6(vk, gpu_up,   x16, &f1_par, (uint32_t)pad_rows, FD, H); }
             } else {
