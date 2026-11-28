@@ -1083,6 +1083,21 @@ if (bw->fc1_f16 && !h3_f16) {
 if (bw->fc2_f16 && !h3_f16)
     wubumm_vk_widen_f16(vk, scratch_f16, bf2, (uint32_t)((size_t)H * FD), PAR_EL(bl) + fc2_src, 0);
 
+/* Content probe: descriptors proved identical between configs, so compare the BYTES the FFN
+ * buffers actually received. Downloads the first 6 halves of each region through its own offset. */
+if (getenv("H3_DUMP_W8") && bl == 0) {
+    static const struct { const char *nm; wubumm_vk_buf_t *b; } t[4] = {
+        {"scratch", NULL}, {"fg", NULL}, {"f1", NULL}, {"f2", NULL} };
+    wubumm_vk_buf_t *vb[4] = { scratch_f16, fg16, f1_16, f2_16 };
+    for (int ti = 0; ti < 4; ti++) {
+        if (!vb[ti]) continue;
+        uint16_t hv[6] = {0};
+        wubumm_vk_buf_t v = *vb[ti];
+        wubumm_vk_buf_download(vk, &v, hv, sizeof(hv));
+        fprintf(stderr, "W8 %s off=%u: %04x %04x %04x %04x %04x %04x\n", t[ti].nm,
+                (unsigned)vb[ti]->offset, hv[0], hv[1], hv[2], hv[3], hv[4], hv[5]);
+    }
+}
 if (getenv("H3_DUMP_ADDR") && bl <= 1) {
     fprintf(stderr,
         "ADDR bl=%d slot=%d | scratch=%llx off=%u sz=%zu | fg=%llx off=%u sz=%zu"
@@ -2786,6 +2801,12 @@ int main(int argc, char **argv) {
                     wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                     wubumm_vk_buf_t wq = *scratch_f16, wk = *scratch_f16, wv = *scratch_f16;
                     const uint32_t par = (uint32_t)PAR_BY(bl);
+                    /* VUID-VkDescriptorBufferInfo-range-00342: range must be <= size - offset.
+                     * These views kept the WHOLE-buffer range while advancing the offset, so
+                     * offset+range ran past the end of the allocation - invalid usage, undefined
+                     * behaviour, and the reason identical code behaved differently once the
+                     * tensors shared one buffer. Each slice gets its own length. */
+                    const size_t slice_bytes = (size_t)IH * H * sizeof(uint16_t);
                     if (getenv("H3_DUMP_ADDR") && bl <= 1)
                         fprintf(stderr, "ADDRVIEW bl=%d par=%u qkv_src=%u wq_off=%u wk_off=%u wv_off=%u\n",
                                 bl, par, g_qkv_src,
@@ -2795,6 +2816,7 @@ int main(int argc, char **argv) {
                     wq.offset += par + (uint32_t)((size_t)g_qkv_src * sizeof(uint16_t));
                     wk.offset += par + (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t));
                     wv.offset += par + (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t));
+                    wq.size = slice_bytes; wk.size = slice_bytes; wv.size = slice_bytes;
                     const int r1 = wubumm_vk_gemm_coopmat_v6(vk, gpu_q, x16, &wq,
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
                     const int r2 = wubumm_vk_gemm_coopmat_v6(vk, gpu_k, x16, &wk,
@@ -3078,6 +3100,7 @@ int main(int argc, char **argv) {
                 const size_t o_slice = (size_t)H * IH;
                 wubumm_vk_buf_t wo = *scratch_f16;
                 wo.offset += (uint32_t)PAR_BY(bl) + (uint32_t)((size_t)g_out_src * sizeof(uint16_t));
+                wo.size = (size_t)H * IH * sizeof(uint16_t);   /* VUID-00342 */
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_attn_buf, (uint32_t)((size_t)total_tokens * IH));
                 const int ro = wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &wo,
                                                          (uint32_t)pad_rows, (uint32_t)H, (uint32_t)IH);
