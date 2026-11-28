@@ -45,9 +45,12 @@ def main():
     mdt = next(vae.first_stage_model.parameters()).dtype
     z = z.to(mdt)
 
+    fsm = vae.first_stage_model
     with torch.no_grad():
-        # Bypass process_output entirely: this is the decoder's own tensor.
-        raw = vae.first_stage_model.decode(z)
+        # decode() is NOT the bare decoder here: it returns [0,1] already (measured: range 0.0..1.0),
+        # so the output scaling lives inside it. Call the two submodules directly to get the tensor
+        # the decoder actually produces, which is what the C11 decoder writes.
+        raw = fsm.decoder(fsm.post_quant_conv(z))
     print('raw decoder output:', tuple(raw.shape), float(raw.min()), float(raw.max()))
     x = raw[0].float().cpu().numpy()          # [C, T, H, W]
     x = x.transpose(1, 2, 3, 0)               # [T, H, W, C]

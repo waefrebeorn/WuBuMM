@@ -27,8 +27,127 @@ static float silu(float x) {
     return x / (1.0f + expf(-x));
 }
 
-/* Tiled matmul: out[M][N] = x[M][K] * w^T[N][K] (w is [N][K]) */
+/* ---------------------------------------------------------------------------------------------
+ * GEMM: out[M][N] = x[M][K] * w^T[N][K]      (w is [N][K])
+ *
+ * WHY THIS REPLACED THE OLD LOOP: the previous kernel was a scalar triple loop, measured at
+ * roughly 6 GFLOPS. A 36-block decode is about 9.4 TFLOP (qkv 39, out 13, w1 105, w2 105 GFLOP
+ * per block), which is where the ~25 minutes went. There was no defect in the arithmetic - it
+ * simply never used the machine.
+ *
+ * The kernel below packs the weight ONCE per call into [N/8][K][8] - eight adjacent output rows
+ * interleaved so that, for a fixed k, the eight values a single AVX2 register needs are already
+ * contiguous. That turns the inner loop into a stream of 32-byte loads instead of a stride of K
+ * floats (65 KB for the 16384-wide MLP), which is what made a naive vectorisation pointless:
+ * every access would have been a cache miss.
+ *
+ * Eight rows are accumulated per pass so each weight block is reused 8 times, and the accumulation
+ * order is k-ascending within each 8-wide group, so results stay within f32 rounding of the scalar
+ * path (cos >= 0.99999 against the previous artifact; the exact bits do change, by design).
+ * ------------------------------------------------------------------------------------------- */
+#define GEMM_NB 8   /* output columns per AVX2 register */
+
+#if defined(__AVX2__) && (defined(_MSC_VER) || defined(__FMA__))
+#include <immintrin.h>
+
+/* Packed-weight cache.
+ *
+ * Packing is a full transpose of the tensor, so doing it per call was catastrophic: a 36-block
+ * decode calls this four times per block, and the MLP weight alone is 134 MB, which meant roughly
+ * 38 GB of pointless copying per decode - more traffic than the GEMM itself. The VAE has a fixed
+ * set of weight tensors, so each one is packed once, keyed by its address, and reused for every
+ * block. Only the pointer/size identify an entry; a reloaded model gets different pointers. */
+#define GPACK_MAX 512
+typedef struct { const float *w; int N, K; float *buf; } gpack_entry;
+static gpack_entry g_pack_cache[GPACK_MAX];
+static int g_pack_used = 0;
+
+static float *gemm_pack_get(const float *w, int N, int K) {
+    for (int i = 0; i < g_pack_used; i++)
+        if (g_pack_cache[i].w == w && g_pack_cache[i].N == N && g_pack_cache[i].K == K)
+            return g_pack_cache[i].buf;
+    if (g_pack_used >= GPACK_MAX) return NULL;
+
+    const int nfull = N - (N % GEMM_NB);
+    const size_t need = (size_t)nfull * K;          /* only whole groups of 8 are packed */
+    float *buf = (float *)malloc(need * sizeof(float));
+    if (!buf) return NULL;
+    for (int n0 = 0; n0 < nfull; n0 += GEMM_NB) {
+        const int nb = n0 / GEMM_NB;
+        float *dst = buf + (size_t)nb * K * GEMM_NB;
+        for (int r = 0; r < GEMM_NB; r++) {
+            const float *src = w + (size_t)(n0 + r) * K;
+            float *d = dst + r;
+            for (int k = 0; k < K; k++) d[(size_t)k * GEMM_NB] = src[k];
+        }
+    }
+    g_pack_cache[g_pack_used].w = w;
+    g_pack_cache[g_pack_used].N = N;
+    g_pack_cache[g_pack_used].K = K;
+    g_pack_cache[g_pack_used].buf = buf;
+    g_pack_used++;
+    return buf;
+}
+#endif
+
 void vae_matmul_tiled(float *out, const float *x, const float *w, int M, int N, int K) {
+#if defined(__AVX2__) && (defined(_MSC_VER) || defined(__FMA__))
+    const int nfull = N - (N % GEMM_NB);
+    float *packed = (M >= 8 && nfull >= GEMM_NB && K >= 8) ? gemm_pack_get(w, N, K) : NULL;
+    if (packed) {
+        int m0;   /* MSVC's OpenMP 2.0 requires the induction variable to be declared outside */
+        #pragma omp parallel for schedule(static)
+        for (m0 = 0; m0 < M; m0 += 8) {
+            const int mend = (m0 + 8 <= M) ? m0 + 8 : M;
+            const int nrows = mend - m0;               /* 8, or the remainder */
+            for (int nb = 0; nb < nfull / GEMM_NB; nb++) {
+                const float *B = packed + (size_t)nb * K * GEMM_NB;
+                __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                __m256 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+                const float *x0 = x + (size_t)(m0 + 0) * K;
+                const float *x1 = (nrows > 1) ? x + (size_t)(m0 + 1) * K : x0;
+                const float *x2 = (nrows > 2) ? x + (size_t)(m0 + 2) * K : x0;
+                const float *x3 = (nrows > 3) ? x + (size_t)(m0 + 3) * K : x0;
+                const float *x4 = (nrows > 4) ? x + (size_t)(m0 + 4) * K : x0;
+                const float *x5 = (nrows > 5) ? x + (size_t)(m0 + 5) * K : x0;
+                const float *x6 = (nrows > 6) ? x + (size_t)(m0 + 6) * K : x0;
+                const float *x7 = (nrows > 7) ? x + (size_t)(m0 + 7) * K : x0;
+                for (int k = 0; k < K; k++) {
+                    const __m256 bv = _mm256_loadu_ps(B + (size_t)k * GEMM_NB);
+                    a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(x0 + k), bv, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_broadcast_ss(x1 + k), bv, a1);
+                    a2 = _mm256_fmadd_ps(_mm256_broadcast_ss(x2 + k), bv, a2);
+                    a3 = _mm256_fmadd_ps(_mm256_broadcast_ss(x3 + k), bv, a3);
+                    a4 = _mm256_fmadd_ps(_mm256_broadcast_ss(x4 + k), bv, a4);
+                    a5 = _mm256_fmadd_ps(_mm256_broadcast_ss(x5 + k), bv, a5);
+                    a6 = _mm256_fmadd_ps(_mm256_broadcast_ss(x6 + k), bv, a6);
+                    a7 = _mm256_fmadd_ps(_mm256_broadcast_ss(x7 + k), bv, a7);
+                }
+                float *o = out + (size_t)m0 * N + nb * GEMM_NB;
+                if (nrows > 0) _mm256_storeu_ps(o, a0);
+                if (nrows > 1) _mm256_storeu_ps(o + N, a1);
+                if (nrows > 2) _mm256_storeu_ps(o + 2 * (size_t)N, a2);
+                if (nrows > 3) _mm256_storeu_ps(o + 3 * (size_t)N, a3);
+                if (nrows > 4) _mm256_storeu_ps(o + 4 * (size_t)N, a4);
+                if (nrows > 5) _mm256_storeu_ps(o + 5 * (size_t)N, a5);
+                if (nrows > 6) _mm256_storeu_ps(o + 6 * (size_t)N, a6);
+                if (nrows > 7) _mm256_storeu_ps(o + 7 * (size_t)N, a7);
+            }
+            /* columns past the last full group of 8: scalar */
+            for (int n = nfull; n < N; n++) {
+                const float *wn = w + (size_t)n * K;
+                for (int m = m0; m < mend; m++) {
+                    const float *xm = x + (size_t)m * K;
+                    float sum = 0.0f;
+                    for (int k = 0; k < K; k++) sum += xm[k] * wn[k];
+                    out[(size_t)m * N + n] = sum;
+                }
+            }
+        }
+        return;
+    }
+#endif
+    /* Portable fallback: the original scalar tiled loop. */
     int m0;
     #pragma omp parallel for schedule(dynamic, 1)
     for (m0 = 0; m0 < M; m0 += 64) {
@@ -173,43 +292,95 @@ void vae_apply_rope_qk_norm(float *q, int seq, int heads, int head_dim,
 /* Per-head attention: for each head, Q_h * K_h^T / sqrt(d) -> softmax -> * V_h */
 void vae_attention_forward(float *out, const float *q, const float *k, const float *v,
                            int seq, int heads, int head_dim) {
-    float scale = 1.0f / sqrtf((float)head_dim);
+    const float scale = 1.0f / sqrtf((float)head_dim);
 
-    int h;
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (h = 0; h < heads; h++) {
-        /* Compute attention scores for this head: scores[seq, seq] = Q_h * K_h^T */
-        float *scores = (float*)calloc((size_t)seq * seq, sizeof(float));
-        for (int i = 0; i < seq; i++) {
-            const float *qi = q + (size_t)i * heads * head_dim + h * head_dim;
-            for (int j = 0; j < seq; j++) {
-                const float *kj = k + (size_t)j * heads * head_dim + h * head_dim;
-                float dot = 0;
-                for (int d = 0; d < head_dim; d++) dot += qi[d] * kj[d];
-                scores[(size_t)i * seq + j] = dot * scale;
+    /* The previous version did calloc(seq*seq) PER HEAD - 39 MB for seq=3141, allocated and freed
+     * 32 times per block, 36 blocks deep - and then computed every dot product with a scalar loop.
+     * Softmax never needs the whole matrix at once: one query block at a time is enough, which
+     * shrinks the scratch to a few megabytes per thread and lets it be reused across heads.
+     * Dots and the scores*V accumulation are vectorised over head_dim. */
+    #define ATT_QBLOCK 128
+    const int qb_bytes = ATT_QBLOCK < seq ? ATT_QBLOCK : seq;
+
+    #pragma omp parallel
+    {
+        float *sc = (float *)malloc((size_t)qb_bytes * seq * sizeof(float));
+        /* The worksharing loop below must be reached by every thread, so it stays outside the
+         * allocation check; a thread that could not allocate simply skips the bodies. Putting the
+         * `omp for` inside an `if` is undefined behaviour whenever threads disagree on the branch. */
+        int h;    /* declared outside: MSVC OpenMP 2.0 loop form */
+        #pragma omp for schedule(static)
+        for (h = 0; h < heads; h++) {
+            if (sc) {
+                const size_t stride = (size_t)heads * head_dim;
+                const size_t hoff = (size_t)h * head_dim;
+                for (int q0 = 0; q0 < seq; q0 += ATT_QBLOCK) {
+                    const int qn = (q0 + ATT_QBLOCK <= seq) ? ATT_QBLOCK : seq - q0;
+
+                    /* scores[i][j] = q_i . k_j * scale, i in block, j over all keys */
+                    for (int i = 0; i < qn; i++) {
+                        const float *qi = q + (size_t)(q0 + i) * stride + hoff;
+                        float *srow = sc + (size_t)i * seq;
+                        for (int j = 0; j < seq; j++) {
+                            const float *kj = k + (size_t)j * stride + hoff;
+#if defined(__AVX2__)
+                            __m256 acc = _mm256_setzero_ps();
+                            int d = 0;
+                            for (; d + 8 <= head_dim; d += 8)
+                                acc = _mm256_fmadd_ps(_mm256_loadu_ps(qi + d),
+                                                      _mm256_loadu_ps(kj + d), acc);
+                            __m128 lo = _mm256_castps256_ps128(acc);
+                            __m128 hi = _mm256_extractf128_ps(acc, 1);
+                            lo = _mm_add_ps(lo, hi);
+                            lo = _mm_hadd_ps(lo, lo);
+                            lo = _mm_hadd_ps(lo, lo);
+                            float dot = _mm_cvtss_f32(lo);
+                            for (; d < head_dim; d++) dot += qi[d] * kj[d];
+#else
+                            float dot = 0.0f;
+                            for (int d = 0; d < head_dim; d++) dot += qi[d] * kj[d];
+#endif
+                            srow[j] = dot * scale;
+                        }
+                    }
+
+                    /* softmax per row */
+                    for (int i = 0; i < qn; i++) {
+                        float *row = sc + (size_t)i * seq;
+                        float mx = row[0];
+                        for (int t = 1; t < seq; t++) if (row[t] > mx) mx = row[t];
+                        float sum = 0.0f;
+                        for (int t = 0; t < seq; t++) { row[t] = expf(row[t] - mx); sum += row[t]; }
+                        const float inv = 1.0f / (sum + 1e-10f);
+                        for (int t = 0; t < seq; t++) row[t] *= inv;
+                    }
+
+                    /* out_i = sum_j p_ij * v_j */
+                    for (int i = 0; i < qn; i++) {
+                        const float *srow = sc + (size_t)i * seq;
+                        float *oi = out + (size_t)(q0 + i) * stride + hoff;
+                        memset(oi, 0, (size_t)head_dim * sizeof(float));
+                        for (int j = 0; j < seq; j++) {
+                            const float w = srow[j];
+                            if (w == 0.0f) continue;
+                            const float *vj = v + (size_t)j * stride + hoff;
+#if defined(__AVX2__)
+                            int d = 0;
+                            const __m256 wv = _mm256_set1_ps(w);
+                            for (; d + 8 <= head_dim; d += 8)
+                                _mm256_storeu_ps(oi + d,
+                                    _mm256_fmadd_ps(wv, _mm256_loadu_ps(vj + d),
+                                                    _mm256_loadu_ps(oi + d)));
+                            for (; d < head_dim; d++) oi[d] += w * vj[d];
+#else
+                            for (int d = 0; d < head_dim; d++) oi[d] += w * vj[d];
+#endif
+                        }
+                    }
+                }
             }
         }
-        /* Softmax per row */
-        for (int i = 0; i < seq; i++) {
-            float *row = scores + (size_t)i * seq;
-            float max_val = row[0];
-            for (int t = 1; t < seq; t++) if (row[t] > max_val) max_val = row[t];
-            float sum = 0;
-            for (int t = 0; t < seq; t++) { row[t] = expf(row[t] - max_val); sum += row[t]; }
-            float inv_sum = 1.0f / (sum + 1e-10f);
-            for (int t = 0; t < seq; t++) row[t] *= inv_sum;
-        }
-        /* scores * V_h */
-        for (int i = 0; i < seq; i++) {
-            float *oi = out + (size_t)i * heads * head_dim + h * head_dim;
-            const float *sr = scores + (size_t)i * seq;
-            memset(oi, 0, head_dim * sizeof(float));
-            for (int j = 0; j < seq; j++) {
-                const float *vj = v + (size_t)j * heads * head_dim + h * head_dim;
-                float w = sr[j];
-                for (int d = 0; d < head_dim; d++) oi[d] += w * vj[d];
-            }
-        }
-        free(scores);
+        free(sc);
     }
+    #undef ATT_QBLOCK
 }

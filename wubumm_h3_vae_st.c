@@ -402,6 +402,48 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
 /* Callable entry so the release executable can BE the C11 decoder instead of shelling out to
  * PyTorch. The standalone binary keeps a main() behind H3_VAE_ST_STANDALONE; the unified
  * vae_decode.exe links this file and calls it directly. */
+
+/* ---------------------------------------------------------------------------------------------
+ * LATENT DENORMALISATION - the plumbing stage that was missing entirely.
+ *
+ * ComfyUI's MiniMaxH3VideoVAE.decode() opens with:
+ *     # z: [B, 24, T_lat, H_lat, W_lat] normalized latents -> float32 pixels [B, 3, T, H, W] in [0, 1]
+ *     latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(z)
+ *     latents_std  = self.latents_std.view(1, -1, 1, 1, 1).to(z)
+ *     z = z * latents_std + latents_mean
+ * so the DiT's latents are NORMALISED and the VAE must undo that before post_quant_conv.
+ *
+ * This decoder fed the raw latents straight into post_quant_conv, and tools/vae_decode_pytorch.py -
+ * the hand-written replica used as the "PyTorch reference" - made the same omission. The two therefore
+ * agreed at cos 1.000000000 while both decoded the wrong input, and the visible symptom was a final
+ * frame cosine of only 0.93 against ComfyUI. Agreement with a replica is not agreement with the
+ * reference. These are ComfyUI's LATENTS_MEAN / LATENTS_STD, verbatim.
+ * ------------------------------------------------------------------------------------------- */
+static const float H3_LATENTS_MEAN[24] = {
+    0.858090341f, -0.960659146f, 1.066164017f, -0.509032547f, -0.272758186f, -1.367541432f,
+    -0.255325496f, -0.269075543f, -0.537684083f, -0.046409730f, 0.665737033f, 0.196901277f,
+    -0.546060801f, -0.403534204f, -0.236830249f, 0.259284526f, -0.301339447f, 0.211341992f,
+    -1.120684862f, 0.358193338f, -0.042251438f, 0.260482997f, 0.228640929f, 0.705603182f,
+};
+static const float H3_LATENTS_STD[24] = {
+    1.222377419f, 1.276726365f, 1.683177471f, 1.754945517f, 1.563621640f, 2.194143534f,
+    0.965313792f, 1.056988597f, 0.841948926f, 0.772995293f, 1.895593762f, 0.946841836f,
+    0.799680948f, 0.449889004f, 0.719739974f, 0.693629324f, 2.961095095f, 2.769419909f,
+    3.049618483f, 2.108805418f, 3.276226282f, 3.162735701f, 2.281681299f, 2.612784386f,
+};
+
+/* z must be denormalised once, on the input, before post_quant_conv. */
+static void h3_denormalise_latents(float *z, int seq, int ch, int enable) {
+    if (!enable || ch != 24) return;
+    int s;    /* declared outside: MSVC OpenMP 2.0 loop form */
+    #pragma omp parallel for schedule(static)
+    for (s = 0; s < seq; s++) {
+        float *row = z + (size_t)s * ch;
+        for (int c = 0; c < ch; c++)
+            row[c] = row[c] * H3_LATENTS_STD[c] + H3_LATENTS_MEAN[c];
+    }
+}
+
 int h3_vae_decode_st(int argc, char **argv) {
     fprintf(stderr, "VAE-ST: starting, argc=%d\n", argc);
     fflush(stderr);
@@ -436,6 +478,15 @@ int h3_vae_decode_st(int argc, char **argv) {
     float *latents = malloc(seq_lat * latent_ch * sizeof(float));
     fread(latents, sizeof(float), seq_lat * latent_ch, f);
     fclose(f);
+
+    /* Undo the DiT's latent normalisation (ComfyUI decode() line 702). On by default:
+     * H3_VAE_NO_DENORM=1 exists only to reproduce the old, wrong decoding for comparison. */
+    {
+        int denorm = getenv("H3_VAE_NO_DENORM") ? 0 : 1;
+        h3_denormalise_latents(latents, seq_lat, latent_ch, denorm);
+        fprintf(stderr, "VAE: latent denormalisation %s (z = z*LATENTS_STD + LATENTS_MEAN)\n",
+                denorm ? "ON" : "OFF (H3_VAE_NO_DENORM)");
+    }
 
     /* Apply post_quant_conv (1x1x1 conv on channel dim) */
     /* post_quant_w is [24, 24], post_quant_b is [24] */
