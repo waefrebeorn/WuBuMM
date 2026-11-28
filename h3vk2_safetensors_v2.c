@@ -2832,6 +2832,22 @@ int main(int argc, char **argv) {
             }
             free(params);
 
+            
+/* XSTAT: print the residual stream's rms split by modality at a named point inside block 0. This exists
+ * because the engine's block 0 turns text rows from rms 2.15 into 289.58 (134x) while a faithful block
+ * with the engine's own gates (~5e-4) is near-identity - so the question is WHICH stage does it, and the
+ * only way to answer it is to measure at the boundaries instead of reasoning about the sum. */
+#define XSTAT(tag) do { if (getenv("H3_XSTAT") && bl_logical == start_bl) { \
+    size_t _n = (size_t)total_tokens * (size_t)H; float *_t = malloc(_n * sizeof(float)); \
+    wubumm_vk_buf_download(vk, gpu_x, _t, _n * sizeof(float)); \
+    double _a = 0.0, _b = 0.0; \
+    for (size_t _i = 0; _i < (size_t)text_len * (size_t)H; _i++) _a += (double)_t[_i] * _t[_i]; \
+    for (size_t _i = (size_t)text_len * (size_t)H; _i < _n; _i++) _b += (double)_t[_i] * _t[_i]; \
+    fprintf(stderr, "XSTAT %-14s text %10.4f  video %10.4f\n", tag, \
+            sqrt(_a / ((double)text_len * H)), \
+            sqrt(_b / (((double)total_tokens - text_len) * H))); \
+    free(_t); } } while (0)
+            XSTAT("entry");
             /* === ATTENTION BRANCH === */
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double p_ada = h3_now_s();
@@ -3298,6 +3314,7 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+                        XSTAT("after-attn");
             /* === MLP BRANCH === */
             /* 6a. RMSNorm (norm2) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
             wubumm_vk_rmsnorm(vk, gpu_x, norm2_w, gpu_rms_out, (uint32_t)total_tokens, H);
@@ -3432,6 +3449,7 @@ int main(int argc, char **argv) {
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            XSTAT("after-ffn");
 
             /* Debug: after mlp residual */
             if (do_debug) {
