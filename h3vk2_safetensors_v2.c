@@ -2561,6 +2561,15 @@ int main(int argc, char **argv) {
                         sigma, (double)t_idx / 1024.0, (double)ta, ia);
         }
         wubumm_vk_buf_upload(vk, gpu_temb, emb, TE * sizeof(float));
+        /* H3_DUMP_TEMB=1: dump the REAL time embedding so the torch block reference can be run on
+         * the engine's actual inputs rather than a synthetic temb. AdaLN modulation could not be
+         * verified externally without this (L210 remaining items: RoPE, AdaLN, real temb). */
+        if (getenv("H3_DUMP_TEMB")) {
+            char fn[128]; snprintf(fn, sizeof(fn), "build/temb_real.bin");
+            FILE *ft = fopen(fn, "wb");
+            if (ft) { size_t wr = fwrite(emb, sizeof(float), TE, ft); fclose(ft);
+                      fprintf(stderr, "DUMP temb_real %zu floats -> %s\n", wr, fn); }
+        }
 
         /* ===== Inner loop: over blocks (50) ===== */
         /* Two-pass split: readback after CHECKPOINT_BLOCK avoids Turing L2 cache issue.

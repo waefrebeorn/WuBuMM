@@ -82,6 +82,29 @@ rng = np.random.RandomState(20260818)
 x = rng.randn(SEQ, H).astype(np.float32) * 0.02
 # deterministic temb (block consumes it directly; time-embedder verified separately)
 temb = rng.randn(TE_DIM).astype(np.float32) * 0.05
+
+# ---- REAL-INPUT MODE (L210): verify the engine's actual block on its own inputs ----
+# Synthetic x/temb can only prove the block math, not the wiring (RoPE on the real sequence,
+# AdaLN with the real temb). With these two env vars the harness runs on the engine's dumped
+# tensors instead, so the reference and the engine process identical bytes.
+_xin = os.environ.get("H3_REF_XIN")
+if _xin:
+    _x = np.fromfile(_xin, dtype=np.float32)
+    if _x.size % H:
+        raise SystemExit(f"H3_REF_XIN size {_x.size} is not a multiple of H={H}")
+    _n = _x.size // H
+    if _n != SEQ:
+        print(f"  real x_in: {_n} tokens (harness default SEQ={SEQ}) -> overriding SEQ")
+        SEQ = _n
+    x = _x.reshape(SEQ, H).copy()
+    print(f"  loaded real x_in {x.shape} from {_xin}")
+_t = os.environ.get("H3_REF_TEMB")
+if _t:
+    _tt = np.fromfile(_t, dtype=np.float32)
+    if _tt.size != TE_DIM:
+        raise SystemExit(f"H3_REF_TEMB has {_tt.size} floats, expected TE_DIM={TE_DIM}")
+    temb = _tt.copy()
+    print(f"  loaded real temb {temb.shape} from {_t}")
 # single timestep, single modality (text tag=1) -> row = 0*MOD + 1 = 1
 adaln_indices = np.full(SEQ, 1, dtype=np.int32)
 
