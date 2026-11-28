@@ -381,11 +381,21 @@ def rope_apply(qk):
     c = cos[:, None, :half]; s = sin[:, None, :half]
     rot = np.concatenate([lo*c - hi*s, hi*c + lo*s, tail], axis=-1)
     return rot
+q_pre_live = q.copy()
 q.astype(np.float32).tofile(os.path.join(OUT, "q_pre_rope.bin"))   # after qk-norm, before rotation
 k.astype(np.float32).tofile(os.path.join(OUT, "k_pre_rope.bin"))
 print(f"  dumped q/k PRE-rope: {q.shape} (post-norm head-norm "
       f"{float(np.linalg.norm(q[0].reshape(HEADS, HD), axis=1).mean()):.3f})")
 q = rope_apply(q); k = rope_apply(k)
+# Self-check, inside the script, on the ACTUAL arrays: re-apply rope_apply to the file just written and
+# compare against the live post-rope q. A post-hoc reconstruction in a separate process disagreed by 13.24
+# (L256), which is either my slicing convention or a file-write problem - this distinguishes them without
+# leaving the harness.
+if os.environ.get("H3_REF_ROPE_CHECK"):
+    _pref = np.fromfile(os.path.join(OUT, "q_pre_rope.bin"), dtype=np.float32).reshape(q.shape)
+    _d = float(np.abs(rope_apply(_pref.astype(np.float32)) - q).max())
+    _live = float(np.abs(rope_apply(q_pre_live) - q).max()) if "q_pre_live" in dir() else -1.0
+    print(f"  ROPE SELF-CHECK: max|rope(file_pre) - post| = {_d:.3e}   (live array check: {_live:.3e})")
 q.astype(np.float32).tofile(os.path.join(OUT, "q_after_rope.bin"))
 k.astype(np.float32).tofile(os.path.join(OUT, "k_after_rope.bin"))
 print(f"  dumped q/k after rope: q{q.shape} k{k.shape}")
