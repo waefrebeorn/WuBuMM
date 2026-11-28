@@ -129,7 +129,23 @@ adaln_indices = np.full(SEQ, 1, dtype=np.int32)
 
 # 1D RoPE table (rot_dim=96): pairs (d, d+48) for d in 0..48
 # angles[s,d] = s * theta^(-2d/ROT_DIM); cos/sin over [S, ROT_DIM]
+# The engine reproduces the reference for TEXT tokens (cos 0.998) and fails for VIDEO tokens (0.266) at
+# block 1 (L230). Text occupies positions 0..75 and video 76..859, so the prime suspect is how the video
+# region is positioned. H3_REF_VIDEO_POS selects the scheme so the hypothesis can be tested rather than
+# argued: "linear" (default, 0..859), "restart" (video restarts at 0), "zero" (all video at position 0),
+# or "offset:N" (video position = index + N).
+_pos_mode = os.environ.get("H3_REF_VIDEO_POS", "linear")
+TEXT_LEN = int(os.environ.get("H3_REF_TEXT_LEN", "76"))
 pos = np.arange(SEQ, dtype=np.float32)
+if _pos_mode != "linear" and SEQ > TEXT_LEN:
+    _vid = np.arange(SEQ - TEXT_LEN, dtype=np.float32)
+    if _pos_mode == "restart":
+        pos[TEXT_LEN:] = _vid
+    elif _pos_mode == "zero":
+        pos[TEXT_LEN:] = 0.0
+    elif _pos_mode.startswith("offset:"):
+        pos[TEXT_LEN:] = _vid + float(_pos_mode.split(":", 1)[1])
+    print(f"  VIDEO_POS mode={_pos_mode} -> video positions {pos[TEXT_LEN]:.0f}..{pos[-1]:.0f}")
 half = ROT_DIM // 2  # 48
 freqs = (ROPE_THETA ** (-2.0 * np.arange(half, dtype=np.float32) / ROT_DIM))  # [48]
 ang = pos[:, None] * freqs[None, :]  # [S, 48]
@@ -210,7 +226,14 @@ for hh in range(HEADS):
     out[:, hh, :] = w @ vv
 attn_out = out.reshape(SEQ, INNER)
 proj = attn_out @ to_out.T                  # [SEQ,H]
+# If gmsa is ~0 the attention branch is gated off, which would make the output independent of RoPE -
+# exactly what three different position schemes produced (byte-identical y_py, L231). Print the gates and
+# each branch's actual contribution so the reference can be reasoned about instead of assumed.
+_before = x.copy()
 x = x + gmsa * proj
+print(f"  GATES: gmsa={float(np.mean(gmsa)):.6e} gmlp={float(np.mean(gmlp)):.6e}")
+print(f"  ATTENTION branch delta rms={float(np.sqrt(np.mean((x-_before)**2))):.6e} "
+      f"(proj rms={float(np.sqrt(np.mean(proj**2))):.4f})")
 
 # ffn branch
 h2 = modulate(x, norm2, smlp, sca_m, adaln_indices)
@@ -219,7 +242,10 @@ gate_v = h2 @ ffg.T
 act = gate_v * (1.0 / (1.0 + np.exp(-gate_v)))
 ff = act * up
 ff = ff @ fc2.T
+_before2 = x.copy()
 x = x + gmlp * ff
+print(f"  FFN branch delta rms={float(np.sqrt(np.mean((x-_before2)**2))):.6e} "
+      f"(ff rms={float(np.sqrt(np.mean(ff**2))):.4f})")
 
 y_py = x.astype(np.float32)
 dump("y_py", y_py)
