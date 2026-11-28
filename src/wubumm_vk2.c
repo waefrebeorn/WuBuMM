@@ -487,7 +487,16 @@ static VkBuffer r2x_buf = VK_NULL_HANDLE;
 static VkDeviceMemory r2x_mem = VK_NULL_HANDLE;
 static void *r2x_map = NULL;
 static size_t r2x_cap = 0, r2x_used = 0;
-static int   r2x_parity = 0;
+/* THREAD-LOCAL. The prefetch thread stages block n+1 into parity (n+1)&1 while the main thread
+ * replays block n from parity n&1. With one shared variable, whichever thread wrote it last decided
+ * which parity's PLAN the other thread appended to or replayed from - the plan items could land in
+ * the wrong parity and be replayed against the wrong block. Each thread owns its parity; only the
+ * ready flags and the host staging buffer are genuinely shared, and they are indexed by argument. */
+#if defined(_MSC_VER)
+static __declspec(thread) int r2x_parity = 0;
+#else
+static _Thread_local int r2x_parity = 0;
+#endif
 int wubumm_vk_r2x_mode = 0;
 
 int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
@@ -545,7 +554,12 @@ void wubumm_vk_r2x_set_parity(int parity) { r2x_parity = parity & 1; }
 void wubumm_vk_r2x_stage_begin(int parity) {
     r2x_parity = parity & 1;
     r2x_n[r2x_parity] = 0;
-    r2x_used = 0;
+    /* Each parity stages into ITS OWN half of the double-sized buffer. Resetting to 0 meant both
+     * parities wrote the same region starting at r2x_map+0, so the two in-flight blocks aliased in
+     * staging and the plan for a parity pointed at bytes another block had already overwritten.
+     * Invisible while only one block was ever in flight, fatal as soon as slot rotation let the
+     * prefetch run ahead - exactly the slots>=2 divergence. */
+    r2x_used = (size_t)r2x_parity * (r2x_cap / 2);
     r2x_ready[r2x_parity] = 0;
 }
 int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size) {

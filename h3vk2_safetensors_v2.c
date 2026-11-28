@@ -702,6 +702,10 @@ static size_t g_hive_off_qkv = 0, g_hive_off_fc1g = 0, g_hive_off_fc1u = 0, g_hi
  * same block read offset 308,281,344 (slot 0). Deriving it from `bl` at every use site means the
  * writer and the reader cannot disagree, because neither consults shared state. */
 static size_t slot_of(unsigned long long bl) {
+    /* H3_HIVE_FORCE_SLOT0 keeps the multi-slot ALLOCATION but pins every base to slot 0. If that is
+     * bit-identical while the real slot rotation is not, the slot base term is the entire fault and
+     * nothing else about N>1 (buffer size, allocation, descriptor ranges) is implicated. */
+    if (getenv("H3_HIVE_FORCE_SLOT0")) return 0;
     return (g_hive && g_hive_slot_elems)
         ? (size_t)wubu_hive_slot_for(g_hive, bl) * g_hive_slot_elems : 0;
 }
@@ -756,6 +760,8 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
         double ts0 = h3_now_s();
         g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)c->blg) : 0;
         wubumm_vk_r2x_set_slot(g_par_slot);   /* the read side will use exactly this */
+        if (getenv("H3_DUMP_RT"))
+            fprintf(stderr, "PF bi=%d parity=%d slot=%d\n", c->bi, c->bi & 1, g_par_slot);
         wubumm_vk_r2x_mode = 1;
         wubumm_vk_r2x_stage_begin(c->bi & 1);
         prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
@@ -1721,7 +1727,11 @@ int main(int argc, char **argv) {
     { const char *r2 = getenv("H3_R2X");
       if (r2 && atoi(r2) != 0) {
           if (gpu_dequant) fprintf(stderr, "R2X: disabled (INT8 dequant path needs its own dispatches)\n");
-          else if (wubumm_vk_r2x_reserve(vk, (size_t)820 << 20) == 0) r2x_on = 1;
+          /* TWO blocks of staging, not one: parity 0 and parity 1 each own a half (see
+           * wubumm_vk_r2x_stage_begin). Reserving one block and resetting the cursor to 0 for both
+           * parities made the two in-flight blocks alias in staging. Host memory only - the reserve
+           * is HOST_VISIBLE|COHERENT|CACHED, no DEVICE_LOCAL, so VRAM is unaffected. */
+          else if (wubumm_vk_r2x_reserve(vk, (size_t)820 * 2 << 20) == 0) r2x_on = 1;
           else fprintf(stderr, "R2X: staging reserve failed, staying immediate\n");
       } }
     int pad_rows = ((total_tokens + 63) / 64) * 64;
@@ -2617,6 +2627,9 @@ int main(int argc, char **argv) {
                 /* Single source of truth: take the slot the write side actually filled for this
                  * parity, instead of deriving a second opinion from this thread's block index. */
                 g_par_slot = g_hive ? wubumm_vk_r2x_get_slot(bl & 1) : 0;
+                if (getenv("H3_DUMP_RT"))
+                    fprintf(stderr, "RP bl=%d parity=%d slot=%d staged_slot=%d\n", bl, bl & 1,
+                            g_par_slot, wubumm_vk_r2x_get_slot(bl & 1));
                 prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
                 wubumm_vk_r2x_mode = 0;
             } else {
