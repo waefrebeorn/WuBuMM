@@ -1085,7 +1085,7 @@ if (bw->fc2_f16 && !h3_f16)
 
 /* Content probe: descriptors proved identical between configs, so compare the BYTES the FFN
  * buffers actually received. Downloads the first 6 halves of each region through its own offset. */
-if (getenv("H3_DUMP_W8") && bl == 0) {
+if (getenv("H3_DUMP_W8") && bl == 5) {
     static const struct { const char *nm; wubumm_vk_buf_t *b; } t[4] = {
         {"scratch", NULL}, {"fg", NULL}, {"f1", NULL}, {"f2", NULL} };
     wubumm_vk_buf_t *vb[4] = { scratch_f16, fg16, f1_16, f2_16 };
@@ -1096,6 +1096,25 @@ if (getenv("H3_DUMP_W8") && bl == 0) {
         wubumm_vk_buf_download(vk, &v, hv, sizeof(hv));
         fprintf(stderr, "W8 %s off=%u: %04x %04x %04x %04x %04x %04x\n", t[ti].nm,
                 (unsigned)vb[ti]->offset, hv[0], hv[1], hv[2], hv[3], hv[4], hv[5]);
+        /* Head-only comparison proved nothing: sample three windows across the whole tensor so a
+         * difference anywhere in the region shows up as a different sum. */
+        {   const size_t win = 8192;                       /* halves */
+            const size_t len = vb[ti]->size / sizeof(uint16_t);
+            uint16_t *w = (uint16_t *)malloc(win * sizeof(uint16_t));
+            if (w && len >= win) {
+                const size_t offs[3] = { 0, (len / 2) & ~(size_t)7, len - win };
+                unsigned long long sums[3] = {0,0,0};
+                for (int k = 0; k < 3; k++) {
+                    wubumm_vk_buf_t vv = *vb[ti];
+                    vv.offset = vb[ti]->offset + (uint32_t)(offs[k] * sizeof(uint16_t));
+                    vv.size = win * sizeof(uint16_t);
+                    wubumm_vk_buf_download(vk, &vv, w, win * sizeof(uint16_t));
+                    for (size_t j = 0; j < win; j++) sums[k] += w[j];
+                }
+                fprintf(stderr, "W8SUM %s: %llu %llu %llu\n", t[ti].nm, sums[0], sums[1], sums[2]);
+                free(w);
+            }
+        }
     }
 }
 if (getenv("H3_DUMP_ADDR") && bl <= 1) {
