@@ -614,6 +614,10 @@ int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
 }
 
 void wubumm_vk_r2x_set_parity(int parity) { r2x_parity = parity & 1; }
+static volatile LONG r2x_lock = 0;
+static void r2x_lock_acq(void) { while (InterlockedCompareExchange(&r2x_lock, 1, 0)) Sleep(0); }
+static void r2x_unlock_acq(void) { InterlockedExchange(&r2x_lock, 0); }
+
 void wubumm_vk_r2x_stage_begin(int parity) {
     r2x_parity = parity & 1;
     r2x_n[r2x_parity] = 0;
@@ -624,9 +628,10 @@ void wubumm_vk_r2x_stage_begin(int parity) {
      * prefetch run ahead - exactly the slots>=2 divergence. */
     r2x_used[r2x_parity] = (size_t)r2x_parity * (r2x_cap / 2);
     r2x_ready[r2x_parity] = 0;
+    /* Never clear a parity whose copies are still outstanding: wait for them first. */
+    wubumm_vk_r2x_wait(r2x_parity);
     r2x_sent[r2x_parity] = 0;
     r2x_sentb[r2x_parity] = 0;
-    r2x_nf[r2x_parity] = 0;
 }
 /* Submit items [from,to) of parity p to the copy queue, asynchronously, and remember the fence.
  * Identical clamping rules to wubumm_vk_r2x_replay, which must stay in step with this. */
@@ -674,7 +679,9 @@ static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
     si.pCommandBuffers = &cmd;
     vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
     r2x_dev = ctx->device;
-    r2x_f[p][r2x_nf[p]++] = fence;
+    r2x_lock_acq();
+    if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
+    r2x_unlock_acq();
     return 0;
 }
 
@@ -736,21 +743,31 @@ _Thread_local int    wubumm_audit_on = 0;
 void wubumm_vk_r2x_set_slot(int slot) { r2x_slot[r2x_parity & 1] = slot; }
 int  wubumm_vk_r2x_get_slot(int parity) { return r2x_slot[parity & 1]; }
 int  wubumm_vk_r2x_wait(int parity) {
-    {   const int q = parity & 1;
-        if (r2x_dev == VK_NULL_HANDLE) return 0;
-        for (int i = 0; i < r2x_nf[q]; i++) {
-            if (r2x_f[q][i] == VK_NULL_HANDLE) continue;
-            vkWaitForFences(r2x_dev, 1, &r2x_f[q][i], VK_TRUE, 300000000000ULL);
-            vkDestroyFence(r2x_dev, r2x_f[q][i], NULL);
-            r2x_f[q][i] = VK_NULL_HANDLE;
-        }
-        r2x_nf[q] = 0;
+    /* Drains EVERY fence recorded for this parity and is idempotent, so it is safe for both the
+     * consumer (about to use the data) and for stage_begin (about to reuse the staging region).
+     * L193: the list used to be reset by stage_begin without waiting, which either discarded
+     * fences that had never been waited (unsynchronised copy -> a8880b40) or destroyed them twice
+     * (segfault). Ownership now lives in the list itself, and every access is under the lock
+     * because the prefetch thread stages block n+1 while the main thread computes block n. */
+    const int q = parity & 1;
+    r2x_lock_acq();
+    VkFence f[64];
+    int n = r2x_nf[q];
+    for (int i = 0; i < n; i++) { f[i] = r2x_f[q][i]; r2x_f[q][i] = VK_NULL_HANDLE; }
+    r2x_nf[q] = 0;
+    VkFence legacy = r2x_fence[q];
+    r2x_fence[q] = VK_NULL_HANDLE;
+    r2x_unlock_acq();
+    if (r2x_dev == VK_NULL_HANDLE) return 0;
+    for (int i = 0; i < n; i++) {
+        if (f[i] == VK_NULL_HANDLE) continue;
+        vkWaitForFences(r2x_dev, 1, &f[i], VK_TRUE, 300000000000ULL);
+        vkDestroyFence(r2x_dev, f[i], NULL);
     }
-    VkFence f = r2x_fence[parity & 1];
-    if (f == VK_NULL_HANDLE || r2x_dev == VK_NULL_HANDLE) return 0;
-    vkWaitForFences(r2x_dev, 1, &f, VK_TRUE, 300000000000ULL);
-    vkDestroyFence(r2x_dev, f, NULL);
-    r2x_fence[parity & 1] = VK_NULL_HANDLE;
+    if (legacy != VK_NULL_HANDLE) {
+        vkWaitForFences(r2x_dev, 1, &legacy, VK_TRUE, 300000000000ULL);
+        vkDestroyFence(r2x_dev, legacy, NULL);
+    }
     return 0;
 }
 void wubumm_vk_r2x_stage_end(int parity) {
