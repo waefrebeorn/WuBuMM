@@ -97,6 +97,19 @@ def main():
 
         bert_dur = m.bert(input_ids, attention_mask=(~text_mask).int())
         dump("bert", bert_dur[0].T)                       # [768, T]
+        # per-stage dumps for localising a mismatch (embeddings, then each of the 12 layers)
+        emb = m.bert.embeddings(input_ids)
+        dump("emb", emb[0])                               # token-major [T, 768]
+        enc_out = m.bert.encoder(emb, attention_mask=(~text_mask).int().float(),
+                                 output_hidden_states=True)
+        hidden_states = getattr(enc_out, "hidden_states", None)   # BaseModelOutput, not a tuple
+        if hidden_states is None:
+            print("  ! encoder did not return hidden_states")
+        else:
+            dump("pemb", hidden_states[0][0])          # projected embedding (== what C calls emb)
+            for i, h in enumerate(hidden_states[1:], start=0):
+                dump(f"l{i}", h[0])
+            print(f"  layer hidden states: {len(hidden_states)-1}")
 
         d_en = m.bert_encoder(bert_dur).transpose(-1, -2)
         dump("denc", d_en[0])                             # [512, T]

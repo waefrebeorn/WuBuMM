@@ -63,6 +63,7 @@ def main():
     ap.add_argument("target", nargs="?", default=None)
     ap.add_argument("--file", default=None)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--manifest", default=MANIFEST, help="manifest JSON to read")
     a = ap.parse_args()
 
     token, key = load_token()
@@ -127,7 +128,7 @@ def main():
         return 0
 
     # ---- get ----
-    man = json.load(open(MANIFEST, encoding="utf-8"))
+    man = json.load(open(a.manifest, encoding="utf-8"))
     items = man["items"]
     if a.target and a.target.startswith(("tier", "all")):
         if a.target == "all":

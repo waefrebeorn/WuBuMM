@@ -1,0 +1,95 @@
+{
+ "note": "fast / step-distilled weights that actually apply to models we own or have registered; sizes measured from the Hub 2026-11-28",
+ "items": [
+  {
+   "repo_id": "lightx2v/Minimax-h3-Turbo",
+   "filename": "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors",
+   "size_gb": 1.82,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "H3 4-step turbo, latest"
+  },
+  {
+   "repo_id": "lightx2v/Minimax-h3-Turbo",
+   "filename": "minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors",
+   "size_gb": 1.97,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "H3 8-step turbo, higher quality"
+  },
+  {
+   "repo_id": "drbaph/MiniMax-H3-Turbo-Lora-ComfyUI",
+   "filename": "experimental/minimax_h3_taomate_fl2va_3step_ema_comfyui.safetensors",
+   "size_gb": 2.311,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "H3 3-step (fastest)"
+  },
+  {
+   "repo_id": "drbaph/MiniMax-H3-Turbo-Lora-ComfyUI",
+   "filename": "experimental/minimax_h3_dmd_fl2va_8step_turbo_pruned.safetensors",
+   "size_gb": 2.129,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "H3 DMD 8-step pruned"
+  },
+  {
+   "repo_id": "thedeoxen/MOSS-Image-pose-control-lora",
+   "filename": "moss_image_sft_pose_control_lora.safetensors",
+   "size_gb": 0.27,
+   "dest": "loras",
+   "tier": 2,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "MOSS pose control, apache-2.0"
+  },
+  {
+   "repo_id": "thedeoxen/MOSS-Image-depth-control-lora",
+   "filename": "moss_image_sft_depth_control_lora.safetensors",
+   "size_gb": 0.27,
+   "dest": "loras",
+   "tier": 2,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "MOSS depth control, apache-2.0"
+  },
+  {
+   "repo_id": "thedeoxen/MOSS-Image-scribble-control-lora",
+   "filename": "moss_image_sft_scribble_control_lora.safetensors",
+   "size_gb": 0.27,
+   "dest": "loras",
+   "tier": 2,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "MOSS scribble control, apache-2.0"
+  },
+  {
+   "repo_id": "NoiseToNova/Flux-3-Klein-turbo-pdd-4_8-steps",
+   "filename": "Flux-3-Klein-turbo-pdd-4_8-steps-comfy.safetensors",
+   "size_gb": 0.656,
+   "dest": "loras",
+   "tier": 2,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "FLUX.3 Klein 4-8 step turbo"
+  },
+  {
+   "repo_id": "lightx2v/Qwen-Image-2.1-Lightning",
+   "filename": "pytorch_lora_weights.safetensors",
+   "size_gb": 0.06,
+   "dest": "loras",
+   "tier": 2,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "Qwen-Image 2.1 lightning LoRA"
+  }
+ ]
+}
