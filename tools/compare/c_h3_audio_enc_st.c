@@ -1,0 +1,199 @@
+/*
+ * c_h3_audio_enc_st.c - parity harness for the H3 audio VAE ENCODER trunk.
+ *
+ * Drives src/wubumm_h3_audio_enc.c one stage at a time and diffs against the reference dumps
+ * produced by tools/h3_audio_enc_ref.py (build/enc/ref_enc_<tag>.bin), which carry the same
+ * {int32 C, int32 T, float32[]} header the decoder harness already uses.
+ *
+ * "It compiles" is not evidence: every stage prints rms and cosine against the reference, and
+ * the exit code is non-zero if any stage is below 0.999 cosine.
+ *
+ * Usage: c_h3_audio_enc_st.exe <ckpt.safetensors> <refdir> <outdir>
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wubumm_h3_audio_enc.h"
+#include "wubumm_h3_conv.h"
+#include "wubumm_h3_snake.h"
+#include "wubumm_safetensors.h"
+
+static h3_audio_encoder_t enc;
+static const int DIL[3] = {1, 3, 9};
+
+static float *take(wubumm_st_t *st, const char *name, int64_t expect, int *bad) {
+    int64_t n = 0;
+    float *p = wubumm_st_get_f32(st, name, &n);
+    if (!p) {
+        fprintf(stderr, "MISSING %s\n", name);
+        *bad = 1;
+        return NULL;
+    }
+    if (expect > 0 && n != expect) {
+        fprintf(stderr, "SIZE %s: got %lld want %lld\n", name, (long long)n, (long long)expect);
+        *bad = 1;
+    }
+    return p;
+}
+
+/* ---- reference dump I/O: {int32 C, int32 T, float32[C*T]} ---- */
+typedef struct { int ch, T; float *d; } ref_t;
+
+static ref_t ref_load(const char *dir, const char *tag) {
+    ref_t r = {0, 0, NULL};
+    char path[512];
+    snprintf(path, sizeof(path), "%s/ref_enc_%s.bin", dir, tag);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "no ref %s\n", path); return r; }
+    if (fread(&r.ch, 4, 1, f) != 1 || fread(&r.T, 4, 1, f) != 1) { fclose(f); return r; }
+    size_t n = (size_t)r.ch * r.T;
+    r.d = (float *)malloc(n * sizeof(float));
+    if (r.d && fread(r.d, sizeof(float), n, f) != n) { free(r.d); r.d = NULL; }
+    fclose(f);
+    return r;
+}
+
+static void dump(const char *dir, const char *tag, const float *v, int ch, int T) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/c_enc_%s.bin", dir, tag);
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "cannot write %s\n", path); return; }
+    fwrite(&ch, 4, 1, f);
+    fwrite(&T, 4, 1, f);
+    fwrite(v, sizeof(float), (size_t)ch * T, f);
+    fclose(f);
+}
+
+/* cosine + rms, computed in double so the comparison is not itself the error */
+static int cmp(const char *tag, const float *c, int ch, int T, const char *refdir) {
+    ref_t r = ref_load(refdir, tag);
+    if (!r.d) return 1;
+    if (r.ch != ch || r.T != T) {
+        printf("  %-10s SHAPE MISMATCH c[%d,%d] ref[%d,%d]\n", tag, ch, T, r.ch, r.T);
+        free(r.d);
+        return 1;
+    }
+    size_t n = (size_t)ch * T;
+    double dot = 0, nc = 0, nr = 0, md = 0, rc = 0, rr = 0;
+    for (size_t i = 0; i < n; i++) {
+        double a = c[i], b = r.d[i];
+        dot += a * b; nc += a * a; nr += b * b;
+        double d = fabs(a - b); if (d > md) md = d;
+        rc += a * a; rr += b * b;
+    }
+    double cos = (nc > 0 && nr > 0) ? dot / (sqrt(nc) * sqrt(nr)) : 0.0;
+    printf("  %-10s [%5d,%6d]  cos %.9f  rms C %.6f ref %.6f  max|d| %.3e\n",
+           tag, ch, T, cos, sqrt(rc / n), sqrt(rr / n), md);
+    free(r.d);
+    return (cos < 0.999) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <ckpt.safetensors> <refdir> <outdir>\n", argv[0]);
+        return 2;
+    }
+    const char *ckpt = argv[1], *refdir = argv[2], *outdir = argv[3];
+    wubumm_st_t *st = wubumm_st_open(ckpt);
+    if (!st) { fprintf(stderr, "cannot open %s\n", ckpt); return 1; }
+
+    memset(&enc, 0, sizeof(enc));
+    int bad = 0;
+    char nm[192];
+
+    enc.conv0_v = take(st, "encoder.block.0.weight_v", 64 * 1 * 7, &bad);
+    enc.conv0_g = take(st, "encoder.block.0.weight_g", 64, &bad);
+    enc.conv0_b = take(st, "encoder.block.0.bias", 64, &bad);
+
+    for (int s = 0; s < 5; s++) {
+        h3_enc_block_t *b = &enc.blk[s];
+        b->dim_out = 128 << s;              /* 128,256,512,1024,2048 */
+        b->dim_in = b->dim_out / 2;
+        b->stride = (s == 0) ? 2 : (s <= 2 ? 4 : 5);
+        const int ci = b->dim_in;
+        for (int r = 0; r < 3; r++) {
+            h3_enc_resunit_t *u = &b->ru[r];
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.0.alpha", s + 1, r);
+            u->a1 = take(st, nm, ci, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.1.weight_v", s + 1, r);
+            u->v1 = take(st, nm, (int64_t)ci * ci * 7, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.1.weight_g", s + 1, r);
+            u->g1 = take(st, nm, ci, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.1.bias", s + 1, r);
+            u->b1 = take(st, nm, ci, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.2.alpha", s + 1, r);
+            u->a2 = take(st, nm, ci, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.3.weight_v", s + 1, r);
+            u->v2 = take(st, nm, (int64_t)ci * ci, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.3.weight_g", s + 1, r);
+            u->g2 = take(st, nm, ci, &bad);
+            snprintf(nm, sizeof(nm), "encoder.block.%d.block.%d.block.3.bias", s + 1, r);
+            u->b2 = take(st, nm, ci, &bad);
+        }
+        snprintf(nm, sizeof(nm), "encoder.block.%d.block.3.alpha", s + 1);
+        b->a_out = take(st, nm, ci, &bad);
+        snprintf(nm, sizeof(nm), "encoder.block.%d.block.4.weight_v", s + 1);
+        b->v = take(st, nm, (int64_t)b->dim_out * ci * 2 * b->stride, &bad);
+        snprintf(nm, sizeof(nm), "encoder.block.%d.block.4.weight_g", s + 1);
+        b->g = take(st, nm, b->dim_out, &bad);
+        snprintf(nm, sizeof(nm), "encoder.block.%d.block.4.bias", s + 1);
+        b->b = take(st, nm, b->dim_out, &bad);
+        fprintf(stderr, "[map] block %d: %d -> %d stride %d\n", s, ci, b->dim_out, b->stride);
+    }
+    enc.a_final = take(st, "encoder.block.6.alpha", 2048, &bad);
+    enc.v_final = take(st, "encoder.block.7.weight_v", (int64_t)2048 * 2048 * 3, &bad);
+    enc.g_final = take(st, "encoder.block.7.weight_g", 2048, &bad);
+    enc.b_final = take(st, "encoder.block.7.bias", 2048, &bad);
+
+    if (bad) { fprintf(stderr, "ABORT: weight map incomplete\n"); wubumm_st_close(st); return 1; }
+    fprintf(stderr, "[map] all encoder weights mapped\n");
+
+    ref_t in = ref_load(refdir, "input");
+    if (!in.d) return 1;
+    const int T = in.T;
+
+    /* conv 1 -> 64, dumped as blk0 by the reference */
+    int ch = 64;
+    float *cur = (float *)malloc((size_t)ch * T * sizeof(float));
+    h3_conv1d_weight_norm_forward(in.d, enc.conv0_v, enc.conv0_g, enc.conv0_b, cur,
+                                  1, ch, 7, 1, 3, 1, T, 1);
+    dump(outdir, "blk0", cur, ch, T);
+    int fails = cmp("blk0", cur, ch, T, refdir);
+
+    /* the five downsampling blocks, dumped as blk1..blk5; the Snake is blk6, final conv blk7 */
+    int cur_T = T;
+    for (int s = 0; s < 5; s++) {
+        h3_enc_block_t *b = &enc.blk[s];
+        int out_T = 0;
+        size_t sc = h3_enc_block_scratch(b, cur_T);
+        float *scratch = (float *)malloc(sc * sizeof(float));
+        float *nxt = (float *)malloc((size_t)b->dim_out * (size_t)(cur_T + 8) * sizeof(float));
+        if (!scratch || !nxt) { fprintf(stderr, "alloc fail\n"); return 1; }
+        h3_enc_block_forward(b, cur, nxt, scratch, cur_T, &out_T);
+        free(scratch); free(cur);
+        cur = nxt; ch = b->dim_out; cur_T = out_T;
+        snprintf(nm, sizeof(nm), "blk%d", s + 1);
+        dump(outdir, nm, cur, ch, cur_T);
+        fails += cmp(nm, cur, ch, cur_T, refdir);
+    }
+
+    /* Snake1d(2048) -> blk6 */
+    float *sn = (float *)malloc((size_t)ch * cur_T * sizeof(float));
+    h3_snake_forward(cur, sn, enc.a_final, ch, cur_T);
+    dump(outdir, "blk6", sn, ch, cur_T);
+    fails += cmp("blk6", sn, ch, cur_T, refdir);
+
+    /* final conv 2048 -> 2048 k=3 pad=1 -> blk7 */
+    float *fin = (float *)malloc((size_t)2048 * cur_T * sizeof(float));
+    h3_conv1d_weight_norm_forward(sn, enc.v_final, enc.g_final, enc.b_final, fin,
+                                  2048, 2048, 3, 1, 1, 1, cur_T, 1);
+    dump(outdir, "blk7", fin, 2048, cur_T);
+    fails += cmp("blk7", fin, 2048, cur_T, refdir);
+
+    printf("\n%s  (%d stage(s) below cos 0.999)\n", fails ? "ENCODER TRUNK: FAIL" : "ENCODER TRUNK: 1:1", fails);
+    free(sn); free(fin); free(cur); free(in.d);
+    wubumm_st_close(st);
+    return fails ? 1 : 0;
+}
