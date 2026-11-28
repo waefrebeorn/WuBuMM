@@ -2287,6 +2287,15 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     VkQueueFamilyProperties qf[32];
     vkGetPhysicalDeviceQueueFamilyProperties(ctx->physical, &nqf, qf);
     ctx->queue_family = UINT32_MAX;
+    if (getenv("H3_QUEUES")) {
+        for (uint32_t i = 0; i < nqf; i++)
+            fprintf(stderr, "QF %u: n=%u flags=%s%s%s%s%s\n", i, qf[i].queueCount,
+                    (qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ? "GRAPHICS " : "",
+                    (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) ? "COMPUTE " : "",
+                    (qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) ? "TRANSFER " : "",
+                    (qf[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) ? "SPARSE " : "",
+                    (qf[i].queueFlags & VK_QUEUE_PROTECTED_BIT) ? "PROTECTED" : "");
+    }
     for (uint32_t i = 0; i < nqf; i++) {
         if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { ctx->queue_family = i; break; }
     }
