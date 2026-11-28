@@ -719,7 +719,18 @@ static int r2x_submit_barrier(wubumm_vk_ctx_t *ctx, int p) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    /* THE HANDOFF MUST BE ON THE COMPUTE QUEUE. Submitting this barrier on the copy queue - which is
+     * what the code did until now - cannot create a copy->compute dependency, and an earlier attempt
+     * to add a semaphore wait silently never applied (no waitSemaphoreCount existed in the file), so
+     * L198's elimination of this hypothesis was never actually tested. Waiting here, on ctx->queue,
+     * orders every later compute submission in that queue after the copy signal. */
+    VkPipelineStageFlags wstage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (r2x_sem[p] != VK_NULL_HANDLE) {
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &r2x_sem[p];
+        si.pWaitDstStageMask = &wstage;
+    }
+    vkQueueSubmit(ctx->queue, 1, &si, fence);
     r2x_dev = ctx->device;
     r2x_lock_acq();
     if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
@@ -762,7 +773,11 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
             chunk_bytes = (size_t)(mb > 0 ? mb : 96) << 20;
         }
         if (chunk_bytes && r2x_used[p] - r2x_sentb[p] >= chunk_bytes) {
-            r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
+            /* H3_R2X_CHUNK_FULL re-copies the whole prefix instead of only the new items. Recopying
+             * is idempotent, so if THIS makes the result correct while the incremental version does
+             * not, some items were never covered by any chunk - a coverage bug, not a sync one. */
+            const int from = getenv("H3_R2X_CHUNK_FULL") ? 0 : r2x_sent[p];
+            r2x_submit_chunk(r2x_ctx, p, from, r2x_n[p]);
             r2x_sent[p] = r2x_n[p];
             r2x_sentb[p] = r2x_used[p];
         }
