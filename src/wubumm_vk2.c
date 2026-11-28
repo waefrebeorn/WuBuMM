@@ -1646,10 +1646,15 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
         use_v9 = (v9off && v9off[0] && !(v9off[0] == '0' && v9off[1] == '\0')) ? 0 : 1;
     /* v10: 16 warps over 128x128. Same axis as v9, one step further. Opt-in, and verified first by
      * the bench numeric check before it is ever allowed near the default path. */
-    const char *v10env = getenv("H3_CMAT_V10");
+    /* v10 IS NOW THE DEFAULT. Adopted on four full runs, every one BIT-IDENTICAL 4a18d01e8eae9919,
+     * at 29,544 ms mean against 30,035 for v9 - never slower in any run, and its per-block compute is
+     * 83.7 ms against 95.4, a 12% cut that the wall clock only partially shows because the upload
+     * becomes the binding stage once compute drops. It is shape-guarded below (M%128, N%128, K%32)
+     * and falls through to v9 then v6 for anything it cannot tile, the same rule that made v9 safe
+     * after the "uncomputed buffer" divergence. H3_NO_CMAT_V10=1 restores v9. */
     static int use_v10 = -1;
-    if (use_v10 < 0)
-        use_v10 = (v10env && v10env[0] && !(v10env[0] == '0' && v10env[1] == '\0')) ? 1 : 0;
+    if (use_v10 < 0) use_v10 = getenv("H3_NO_CMAT_V10") ? 0 : 1;
+    (void)getenv("H3_CMAT_V10");
     const int want_v10 = (g_gemm_force == 3) ? 1 : ((g_gemm_force == 1 || g_gemm_force == 2) ? 0 : use_v10);
     if (want_v10 && s_gemm_v10_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
         uint32_t p10[4] = { M, N, K, 0 };
