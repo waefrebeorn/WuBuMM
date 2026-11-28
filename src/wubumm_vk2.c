@@ -549,8 +549,7 @@ static int     r2x_sent[2];
 static size_t  r2x_sentb[2];
 static wubumm_vk_ctx_t *r2x_ctx = NULL;
 static int r2x_chunked[2];
-static VkSemaphore r2x_sem[2];
-static int r2x_subcnt[2];   /* items handed to the copy queue this block */   /* copy-queue -> compute-queue handoff (L197) */   /* was this parity staged in chunks? */
+static VkSemaphore r2x_sem[2];   /* copy-queue -> compute-queue handoff (L197) */   /* was this parity staged in chunks? */
 
 int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     r2x_ctx = ctx;
@@ -633,7 +632,6 @@ void wubumm_vk_r2x_stage_begin(int parity) {
     r2x_ready[r2x_parity] = 0;
     /* Never clear a parity whose copies are still outstanding: wait for them first. */
     wubumm_vk_r2x_wait(r2x_parity);
-    r2x_subcnt[r2x_parity] = 0;
     r2x_sent[r2x_parity] = 0;
     r2x_sentb[r2x_parity] = 0;
 }
@@ -684,7 +682,6 @@ static int r2x_submit_chunk_sig(wubumm_vk_ctx_t *ctx, int p, int from, int to, V
     r2x_dev = ctx->device;
     r2x_lock_acq();
     if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
-    r2x_subcnt[p] += (to - from);
     r2x_unlock_acq();
     return 0;
 }
@@ -722,18 +719,7 @@ static int r2x_submit_barrier(wubumm_vk_ctx_t *ctx, int p) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    /* THE HANDOFF MUST BE ON THE COMPUTE QUEUE. Submitting this barrier on the copy queue - which is
-     * what the code did until now - cannot create a copy->compute dependency, and an earlier attempt
-     * to add a semaphore wait silently never applied (no waitSemaphoreCount existed in the file), so
-     * L198's elimination of this hypothesis was never actually tested. Waiting here, on ctx->queue,
-     * orders every later compute submission in that queue after the copy signal. */
-    VkPipelineStageFlags wstage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    if (r2x_sem[p] != VK_NULL_HANDLE) {
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &r2x_sem[p];
-        si.pWaitDstStageMask = &wstage;
-    }
-    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
     r2x_dev = ctx->device;
     r2x_lock_acq();
     if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
@@ -776,11 +762,7 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
             chunk_bytes = (size_t)(mb > 0 ? mb : 96) << 20;
         }
         if (chunk_bytes && r2x_used[p] - r2x_sentb[p] >= chunk_bytes) {
-            /* H3_R2X_CHUNK_FULL re-copies the whole prefix instead of only the new items. Recopying
-             * is idempotent, so if THIS makes the result correct while the incremental version does
-             * not, some items were never covered by any chunk - a coverage bug, not a sync one. */
-            const int from = getenv("H3_R2X_CHUNK_FULL") ? 0 : r2x_sent[p];
-            r2x_submit_chunk(r2x_ctx, p, from, r2x_n[p]);
+            r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
             r2x_sent[p] = r2x_n[p];
             r2x_sentb[p] = r2x_used[p];
         }
@@ -858,9 +840,6 @@ void wubumm_vk_r2x_stage_end(int parity) {
         }
         r2x_submit_barrier(r2x_ctx, p);
     }
-    if (getenv("H3_R2X_CHUNK_COV"))
-        fprintf(stderr, "CHUNKCOV p=%d items=%d submitted=%d %s\n", p, r2x_n[p], r2x_subcnt[p],
-                r2x_subcnt[p] < r2x_n[p] ? "SHORT" : "ok");
     r2x_ready[p] = 1;
 }
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }

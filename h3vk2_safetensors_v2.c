@@ -1105,6 +1105,13 @@ uint32_t sc_elem = 0;
 ub_end(vk);
 
 if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before widen/parity */
+    /* CHUNK MODE ONLY: the widens below read the region the chunk copies are filling, so drain
+     * every fence and quiesce the device before they run. In the non-chunk path the replay already
+     * waited inside upload_end, which is why only chunk mode can exhibit this race (L195). */
+    if (wubumm_vk_r2x_mode == 2 && getenv("H3_R2X_CHUNK")) {
+        wubumm_vk_r2x_wait(bl & 1);
+        wubumm_vk_queue_wait(vk);
+    }
 /* Widening runs after the copies land (ub_end waited on the fence). */
 if (bw->qkv_f16) {
     wubumm_vk_widen_f16(vk, scratch_f16, bq, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src, 0);
