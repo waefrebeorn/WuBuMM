@@ -225,8 +225,16 @@ int main(int argc, char **argv) {
           } }
 
         if (strncmp(req, "GET /health", 11) == 0) {
-            const char *b = "{\"ok\":true,\"engine\":\"h3-pi2step\",\"single_flight\":true}\n";
-            http_reply(c, 200, b, strlen(b));
+            /* Advertise the agreed hash, if one was configured, so a caller can discover the contract
+             * instead of hard-coding it from a doc that may be stale. */
+            const char *exp0 = getenv("H3_EXPECT_SHA256");
+            char hb[256];
+            int hk = snprintf(hb, sizeof hb,
+                              "{\"ok\":true,\"engine\":\"h3-pi2step\",\"single_flight\":true,"
+                              "\"expected_sha256\":\"%s\"}\n",
+                              (exp0 && *exp0) ? exp0 : "");
+            const char *b = hb;
+            http_reply(c, 200, b, (size_t)hk);
             closesocket(c); continue;
         }
         if (strncmp(req, "POST /generate", 14) != 0) {
@@ -239,11 +247,30 @@ int main(int argc, char **argv) {
         int rc = run_generation(sha, &ms, pt, pn, vel, sizeof vel);
         char body[512];
         if (rc == 0) {
-            int k = snprintf(body, sizeof body,
-                             "{\"ok\":true,\"ms\":%.0f,\"sha256\":\"%s\","
-                             "\"prov\":{\"text\":\"%s\",\"noise\":\"%s\"},\"velocity\":\"%s\"}\n",
-                             ms, sha, pt, pn, vel);
-            http_reply(c, 200, body, (size_t)k);
+            /* The correctness gate. Without this the endpoint can only tell a caller THAT a hash was
+             * produced; with it, the caller's agreed value is checked and a mismatch becomes an error
+             * rather than a plausible-looking 200. "no_reference" is reported explicitly so a caller
+             * cannot mistake "nobody configured a check" for "the check passed". */
+            const char *exp = getenv("H3_EXPECT_SHA256");
+            int have_exp = (exp && *exp);
+            int match = have_exp ? (_stricmp(exp, sha) == 0) : -1;   /* -1 = no reference */
+            if (match == 0) {
+                int k = snprintf(body, sizeof body,
+                                 "{\"ok\":false,\"error\":\"hash_mismatch\",\"ms\":%.0f,"
+                                 "\"sha256\":\"%s\",\"expected\":\"%s\","
+                                 "\"prov\":{\"text\":\"%s\",\"noise\":\"%s\"},\"velocity\":\"%s\"}\n",
+                                 ms, sha, exp, pt, pn, vel);
+                http_reply(c, 500, body, (size_t)k);
+            } else {
+                int k = snprintf(body, sizeof body,
+                                 "{\"ok\":true,\"ms\":%.0f,\"sha256\":\"%s\","
+                                 "\"expected_match\":%s,"
+                                 "\"prov\":{\"text\":\"%s\",\"noise\":\"%s\"},\"velocity\":\"%s\"}\n",
+                                 ms, sha,
+                                 match == 1 ? "true" : "\"no_reference\"",
+                                 pt, pn, vel);
+                http_reply(c, 200, body, (size_t)k);
+            }
         } else {
             const char *why = (rc == -5) ? "timeout" : (rc == -2 ? "engine_failed" : "generation failed");
             int k = snprintf(body, sizeof body,
