@@ -97,11 +97,24 @@ int main(int argc, char **argv) {
             for (int h = 0; h < H; h++) {
                 for (int w = 0; w < W; w++) {
                     const float *tok = pat + ((size_t)(t * H + h) * W + w) * VAE_OUT_CH;
-                    /* token layout: [s][c][ph][pw]  ->  sub-frame s, 3 channels, 16x16 patch */
-                    for (int c = 0; c < SUB_T; c++) {
+                    /* TOKEN LAYOUT IS [c][t][ph][pw] - CHANNEL-MAJOR, not [t][c][ph][pw].
+                     *
+                     * Authority: ComfyUI comfy/ldm/minimax/vae.py, ViT3DDecoder.forward:
+                     *     self.proj_out = ops.Linear(dim, out_channels * patch_size_t
+                     *                                    * patch_size * patch_size)
+                     *     output = output.view(B, latent_T, latent_H, latent_W,
+                     *                          out_channels, patch_size_t, patch_size, patch_size)
+                     *     output = output.permute(0, 4, 1, 5, 2, 6, 3, 7)   # -> C, T, H, W
+                     * so a token's 3072 values run channel-major: c (3) outer, then t (4), then 16x16.
+                     *
+                     * This assembler had the order transposed, and the earlier "verification" against an
+                     * independent numpy assembly repeated the same assumption, so both agreed while both
+                     * were wrong - a shared-assumption blind spot rather than a check. Caught by reading
+                     * the generator instead of re-deriving from the data. */
+                    for (int c = 0; c < 3; c++) {
                         for (int ph = 0; ph < 16; ph++) {
                             for (int pw = 0; pw < 16; pw++) {
-                                const int idx = ((s * SUB_T + c) * 16 + ph) * 16 + pw;
+                                const int idx = ((c * SUB_FRAMES + s) * 16 + ph) * 16 + pw;
                                 dst[((size_t)c * fh + (h * 16 + ph)) * fw + (w * 16 + pw)] = tok[idx];
                             }
                         }

@@ -25,6 +25,16 @@
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
 
+/* Debug dumps were UNCONDITIONAL: every decode wrote dbg_q_before_rope/k_before_rope/
+ * dbg_q_rope/dbg_k_rope/dbg_v/dbg_attn_out for block 0 - tens of megabytes of I/O and file
+ * churn on every production run, with no way to turn it off. They are now behind H3_VAE_DEBUG=1.
+ * The instrument has to be switchable off before you can trust a timing measurement. */
+static int vae_debug = -1;
+static int vae_debug_on(void) {
+    if (vae_debug < 0) vae_debug = getenv("H3_VAE_DEBUG") ? 1 : 0;
+    return vae_debug;
+}
+
 /* Shared core functions from vae_core.c */
 extern void vae_matmul_tiled(float *out, const float *x, const float *w, int M, int N, int K);
 extern void vae_linear_layer(float *out, const float *x, const float *w, const float *b, int M, int N, int K);
@@ -291,7 +301,7 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
     }
 
     /* Debug: dump Q, K BEFORE RoPE (after deinterleave) for block 0 */
-    if (blk == 0) {
+    if (blk == 0 && vae_debug_on()) {
         FILE *dbg = fopen("build/dbg_q_before_rope.bin", "wb");
         if (dbg) {
             int dims[2] = {seq, HD};
@@ -317,7 +327,7 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
     free(rope_work);
 
     /* Debug: dump Q, K after RoPE for block 0 */
-    if (blk == 0) {
+    if (blk == 0 && vae_debug_on()) {
         FILE *dbg = fopen("build/dbg_q_rope.bin", "wb");
         if (dbg) {
             int dims[2] = {seq, HD};
@@ -348,7 +358,7 @@ static void vae_decode_block(VAE *v, int blk, float *x, int seq,
     vae_attention_forward(ao, q_buf, k_buf, v_layout, seq, H, D);
 
     /* Debug: dump attention output for block 0 */
-    if (blk == 0) {
+    if (blk == 0 && vae_debug_on()) {
         FILE *dbg = fopen("build/dbg_attn_out.bin", "wb");
         if (dbg) {
             int dims[2] = {seq, HD};
