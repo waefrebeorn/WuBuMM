@@ -315,7 +315,20 @@ print(f"  ATTENTION branch delta rms={float(np.sqrt(np.mean((x-_before)**2))):.6
       f"(proj rms={float(np.sqrt(np.mean(proj**2))):.4f})")
 
 # ffn branch
+def _rm(a, lo, hi):
+    seg = a[lo:hi]
+    return float(np.sqrt(np.mean(seg.astype(np.float64)**2)))
+
 h2 = modulate(x, norm2, smlp, sca_m, adaln_indices)
+# Compare against the engine's dumps for block 0: ffn_up 3.152 / ffn_gate 3.344 / swiglu 11.141 (text).
+# If up and gate come out INVERTED here, the fc1 [2*FFN, H] gate/up convention is the defect.
+print(f"  H2      text {_rm(h2,0,TEXT_LEN*H):10.4f} video {_rm(h2,TEXT_LEN*H,SEQ*H):10.4f}")
+_g_up = h2 @ ff1.T
+_g_gate = h2 @ ffg.T
+print(f"  UP      text {_rm(_g_up,0,TEXT_LEN*FFN):10.4f} video {_rm(_g_up,TEXT_LEN*FFN,SEQ*FFN):10.4f}   (engine 3.152)")
+print(f"  GATEv   text {_rm(_g_gate,0,TEXT_LEN*FFN):10.4f} video {_rm(_g_gate,TEXT_LEN*FFN,SEQ*FFN):10.4f}   (engine 3.344)")
+_swi = (_g_gate * (1.0 / (1.0 + np.exp(-_g_gate)))) * _g_up
+print(f"  SWIGLU  text {_rm(_swi,0,TEXT_LEN*FFN):10.4f} video {_rm(_swi,TEXT_LEN*FFN,SEQ*FFN):10.4f}   (engine 11.141)")
 up = h2 @ ff1.T
 gate_v = h2 @ ffg.T
 act = gate_v * (1.0 / (1.0 + np.exp(-gate_v)))
