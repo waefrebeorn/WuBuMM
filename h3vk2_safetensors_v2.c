@@ -35,6 +35,7 @@ static double h3_now_s(void) {
 #endif
 
 #include "wubumm_vk2.h"
+#include "wubu_hive.h"
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
 /* --- chunked upload batching ----------------------------------------------
@@ -687,6 +688,22 @@ static void free_block_weights(BlockWeights *bw) {
     free(bw->qkv_i8); free(bw->out_i8); free(bw->fc1_i8); free(bw->fc2_i8);
 }
 
+/* HIVE: one arena, N slots, constant intra-slot offsets (docs/HIVE_RING_FIFO.md).
+ * One slot decision per block replaces the four per-buffer parity macros that each decided
+ * independently which half of VRAM they meant (L165). H3_HIVE_SLOTS=0 keeps the original
+ * separate buffers, which is the byte-identical reference path. */
+static wubu_hive_t *g_hive = NULL;
+static size_t g_hive_slot_elems = 0;
+static int    g_hive_slots = 0;
+static size_t g_hive_off_qkv = 0, g_hive_off_fc1g = 0, g_hive_off_fc1u = 0, g_hive_off_fc2 = 0;
+#define HIVE_BY() ((size_t)g_par_slot * g_hive_slot_elems * sizeof(uint16_t))
+#define HIVE_EL() ((size_t)g_par_slot * g_hive_slot_elems)
+#define PAR_BY(bl) HIVE_BY()
+#define PAR_EL(bl) HIVE_EL()
+#define FG_BY(bl)  HIVE_BY()
+#define F1_BY(bl)  HIVE_BY()
+#define F2_BY(bl)  HIVE_BY()
+
 /* Device weight slot (block parity) that the next prepare/read uses. Declared up here because
  * prefetch_thread stages block N+1 through prepare_block_weights, long before the block loop. */
 static int g_par_slot = 0;
@@ -718,7 +735,7 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
      * no Vulkan calls at all -- it fills the host staging region and records a plan. */
     if (c->r2x) {
         double ts0 = h3_now_s();
-        g_par_slot = c->blg & 1;     /* LOGICAL parity: what the block loop will read */
+        g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)c->blg) : 0;
         wubumm_vk_r2x_mode = 1;
         wubumm_vk_r2x_stage_begin(c->bi & 1);
         prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
@@ -906,24 +923,7 @@ uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
  * parity" would race and hand one thread the other's slot - the same class of silent
  * wrong-weights failure the g_*_src comment above documents. g_par_elems is written once at
  * allocation and only read afterwards. */
-static size_t g_par_elems = 0;                                   /* per-slot element count */
-static int    g_parity_on = 0;
-/* Which slot the CURRENT prepare/read uses. It must be passed in, not derived from the block
- * argument: the prefetch thread prepares with the PHYSICAL index (c->bi = phys[logical+1]) while
- * the block loop prepares and reads with the LOGICAL index, so deriving the slot from "bl & 1"
- * inside prepare picks a different half for staging than for replay - the DMA lands in one slot
- * and the GEMM reads the other. Measured symptom: hash 00efeb5b instead of 4a18d01e plus a 50 s
- * run from computing on uninitialised (denormal) weights. Calls never overlap in time - the loop
- * joins the prefetch thread before preparing its own block - so one file-scope value is safe. */
-/* f1_16/f2_16 are per-block f16 FFN weights staged by the SAME replay as the f16 scratch, so they
- * carry the same cross-block hazard: without their own slots, submitting block N+1's DMA while
- * block N still computes overwrites the FFN weights block N is reading. Measured consequence of
- * skipping this: full-run hash 6db5f027 instead of 4a18d01e, silent wrong output, no crash (L163). */
-#define FG_BY(bl) (g_parity_on ? ((size_t)g_par_slot * ((size_t)FD * H * sizeof(uint16_t))) : (size_t)0)
-#define F1_BY(bl) (g_parity_on ? ((size_t)g_par_slot * ((size_t)FD * H * sizeof(uint16_t))) : (size_t)0)
-#define F2_BY(bl) (g_parity_on ? ((size_t)g_par_slot * ((size_t)H  * FD * sizeof(uint16_t))) : (size_t)0)
-#define PAR_EL(bl) ((size_t)g_par_slot * g_par_elems)            /* element offset of the slot */
-#define PAR_BY(bl) (PAR_EL(bl) * sizeof(uint16_t))               /* byte offset of the slot */
+
 int g_f16_weights_ready = 0;
 /* End-of-compute timestamp of the previous block, for the inter-block gap probe. */
 double g_t_prev_done = 0.0;
@@ -1667,9 +1667,36 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
     wubumm_vk_buf_t *gpu_gate_p = NULL, *gpu_up_p = NULL, *gpu_o_p = NULL;
     if (h3_f16) {
-        fg16  = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)FD * H * sizeof(uint16_t), 0);
-        f1_16 = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)FD * H * sizeof(uint16_t), 0);
-        f2_16 = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)H  * FD * sizeof(uint16_t), 0);
+        { const char *hs = getenv("H3_HIVE_SLOTS");
+          g_hive_slots = hs ? atoi(hs) : 0;
+          wubu_hive_layout_t lay;
+          if (g_hive_slots > 0 && wubu_hive_layout_h3(&lay, IH, H, FD) == 0
+              && (g_hive = wubu_hive_create(g_hive_slots, &lay)) != NULL) {
+              g_hive_slot_elems = lay.slot_elems;
+              g_hive_off_qkv = lay.qkv; g_hive_off_fc1g = lay.fc1_gate;
+              g_hive_off_fc1u = lay.fc1_up; g_hive_off_fc2 = lay.fc2;
+              const size_t hb_bytes = wubu_hive_total_elems(g_hive) * sizeof(uint16_t);
+              wubumm_vk_buf_t *hb = wubumm_vk_buf_create(vk, hb_bytes, 0);
+              if (!hb) { fprintf(stderr, "HIVE: alloc failed, using separate buffers\n"); g_hive_slots = 0; g_hive = NULL; }
+              else {
+                  const size_t s1 = (size_t)FD * H * sizeof(uint16_t);
+                  const size_t s2 = (size_t)H  * FD * sizeof(uint16_t);
+                  fg16  = (wubumm_vk_buf_t *)malloc(sizeof(*fg16));
+                  f1_16 = (wubumm_vk_buf_t *)malloc(sizeof(*f1_16));
+                  f2_16 = (wubumm_vk_buf_t *)malloc(sizeof(*f2_16));
+                  *fg16 = *hb; *f1_16 = *hb; *f2_16 = *hb;
+                  fg16->offset  = (uint32_t)(g_hive_off_fc1g * sizeof(uint16_t)); fg16->size  = s1;
+                  f1_16->offset = (uint32_t)(g_hive_off_fc1u * sizeof(uint16_t)); f1_16->size = s1;
+                  f2_16->offset = (uint32_t)(g_hive_off_fc2  * sizeof(uint16_t)); f2_16->size = s2;
+                  fprintf(stderr, "HIVE: %d slot(s) x %.1f MB = %.1f MB\n", g_hive_slots,
+                          g_hive_slot_elems * sizeof(uint16_t) / 1048576.0, hb_bytes / 1048576.0);
+              }
+          }
+          if (g_hive_slots <= 0) {
+              fg16  = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+              f1_16 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+              f2_16 = wubumm_vk_buf_create(vk, (size_t)H  * FD * sizeof(uint16_t), 0);
+          } }
         x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(uint16_t), 0);
         ff16  = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
         gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
@@ -2011,12 +2038,17 @@ int main(int argc, char **argv) {
      * 30.06 / 30.39 s against 28.35-28.94 s with one slot, all bit-identical. So it is opt-in
      * (H3_PARITY=1) until the scheduling change that uses it lands; with g_par_elems = 0 every
      * PAR_EL/PAR_BY evaluates to 0 and behaviour is exactly the single-slot path. */
-    { const char *pp = getenv("H3_PARITY");
-      g_par_elems = (pp && pp[0] && !(pp[0] == '0' && pp[1] == '\0')) ? f16_scratch_elems : 0;
-      g_parity_on = (g_par_elems != 0); }
-    scratch_f16 = gpu_widen
-        ? wubumm_vk_buf_create(vk, (g_par_elems ? f16_scratch_elems * 2 : f16_scratch_elems) * sizeof(uint16_t), 0)
-        : NULL;
+    {   static wubumm_vk_buf_t scratch_view;
+        if (gpu_widen && g_hive && fg16) {
+            scratch_view = *fg16;
+            scratch_view.offset = (uint32_t)(g_hive_off_qkv * sizeof(uint16_t));
+            scratch_view.size = wubu_hive_total_elems(g_hive) * sizeof(uint16_t) - scratch_view.offset;
+            scratch_f16 = &scratch_view;
+        } else {
+            scratch_f16 = gpu_widen
+                ? wubumm_vk_buf_create(vk, f16_scratch_elems * sizeof(uint16_t), 0)
+                : NULL;
+        } }
     if (gpu_widen && !scratch_f16) {
         fprintf(stderr, "H3: F16 scratch alloc failed - falling back to CPU widen\n");
         gpu_widen = 0;
@@ -2494,11 +2526,11 @@ int main(int argc, char **argv) {
                  * replay records the DMA only, so no mmap->staging memcpy happens here. */
                 wubumm_vk_r2x_mode = 2;
                 wubumm_vk_r2x_set_parity(bl & 1);
-                g_par_slot = bl & 1;
+                g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)bl) : 0;
                 prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
                 wubumm_vk_r2x_mode = 0;
             } else {
-                g_par_slot = bl & 1;
+                g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)bl) : 0;
                 prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
             }
             double t_upload_done = h3_now_s();

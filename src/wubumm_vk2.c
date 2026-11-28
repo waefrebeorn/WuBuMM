@@ -585,8 +585,16 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     for (int i = 0; i < r2x_n[p]; i++) {
         VkBufferCopy c;
         c.srcOffset = r2x_plan[p][i].src_off;
-        c.dstOffset = r2x_plan[p][i].dst_off;
+        /* The destination's OWN offset plus the intra-buffer offset. Without the first term a
+         * view into a shared buffer received every tensor at its base, so with the hive all four
+         * per-block tensors overwrote the qkv region and the latent came out f00c00ad instead of
+         * 4a18d01e - while the separate-buffer version was correct only because offset was 0. */
+        c.dstOffset = (VkDeviceSize)r2x_plan[p][i].dst->offset + r2x_plan[p][i].dst_off;
         c.size      = r2x_plan[p][i].size;
+        /* A view must not describe more than the buffer holds from its offset. */
+        {   const VkDeviceSize room = (VkDeviceSize)r2x_plan[p][i].dst->size;
+            if (room && c.dstOffset + c.size > room) c.size = (room > c.dstOffset) ? room - c.dstOffset : 0;
+            if (!c.size) continue; }
         vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
         bytes += c.size;
     }
@@ -905,7 +913,7 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
     if (wubumm_vk_r2x_mode == 1) { wubumm_vk_r2x_stage_add(buf, dst_off, data, size); return; }
     if (wubumm_vk_r2x_mode == 2) return;
     if (!ctx || !buf || !data || !upload_cmd) return;
-    if (buf->mapped) { memcpy((char*)buf->mapped + dst_off, data, size); return; }
+    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset + dst_off, data, size); return; }
     if (up_pipe_on() && up_cap > 0 && upload_cmd && upload_stg_ptr) {
         /* Region full? Ship it and continue into the other region. */
         if (upload_stg_used + size > up_cap) up_flush(ctx);
@@ -922,7 +930,7 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
             if (imp) {
                 VkBufferCopy hc;
                 hc.srcOffset = head;
-                hc.dstOffset = dst_off;
+                hc.dstOffset = (VkDeviceSize)buf->offset + dst_off;   /* view base + intra */
                 hc.size = size;
                 vkCmdCopyBuffer(upload_cmd, imp->buffer, buf->buffer, 1, &hc);
                 upload_stg_used += size;   /* keep the region accounting identical */
@@ -944,7 +952,7 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
         }
         VkBufferCopy pcopy = {0};
         pcopy.srcOffset = soff;
-        pcopy.dstOffset = dst_off;
+        pcopy.dstOffset = (VkDeviceSize)buf->offset + dst_off;   /* view base + intra */
         pcopy.size = size;
         vkCmdCopyBuffer(upload_cmd, upload_stg_buf, buf->buffer, 1, &pcopy);
         upload_stg_used += size;
