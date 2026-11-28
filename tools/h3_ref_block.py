@@ -347,6 +347,8 @@ print(f"              shift_m absmax={float(np.abs(shift_m).max()):.4f} "
 print(f"  norm1_w absmax={float(np.abs(norm1).max()):.4f}  x rms in={float(np.sqrt(np.mean(x**2))):.4f}")
 
 h1 = modulate(x, norm1, smsa, sca_a, adaln_indices)   # [SEQ,H]
+h1.astype(np.float32).tofile(os.path.join(OUT, "h1.bin"))
+print(f"  dumped h1: text {float(np.sqrt(np.mean(h1[:TEXT_LEN]**2))):.4f} video {float(np.sqrt(np.mean(h1[TEXT_LEN:]**2))):.4f}")
 q = h1 @ to_q.T
 k = h1 @ to_k.T
 v = h1 @ to_v.T

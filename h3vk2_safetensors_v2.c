@@ -2892,6 +2892,17 @@ int main(int argc, char **argv) {
               wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_msa, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
+            /* H3_XH1=1: dump h1, the attention branch's modulated input (the tensor the QKV GEMM consumes).
+             * This is the last uncompared tensor in the block: h2 (MLP modulation) was proven exact, rope and
+             * norm change nothing, and the 2% deficit is already present in q - so h1 is where it must enter
+             * if the attention branch's shift/scale or modality row differs from the MLP branch's. */
+            if (getenv("H3_XH1") && bl_logical == start_bl) {
+                size_t _n1 = (size_t)total_tokens * (size_t)H;
+                float *_h1 = malloc(_n1 * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_x, _h1, _n1 * sizeof(float));
+                { FILE *f1 = fopen("build/x_h1.bin", "wb"); fwrite(_h1, 1, _n1 * sizeof(float), f1); fclose(f1); }
+                free(_h1);
+            }
             /* Debug: after scale */
             if (do_debug) {
                 float *dbg = malloc(x_bytes);
