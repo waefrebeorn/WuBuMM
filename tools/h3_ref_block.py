@@ -25,7 +25,11 @@ HEADS = 56
 HD = 128          # head_dim
 INNER = HEADS * HD
 FFN = 14336
-TE_DIM = 2688     # time_embed_dim
+REAL_ADALN = bool(os.environ.get("H3_REF_REAL_ADALN"))
+# The pi2step checkpoint's adaln_t_table is [1025, 8] and every block carries
+# adaln_proj.linear.weight [96768, 8], so THIS model's true time-embedding width is 8, not 2688.
+# The 2688 path belongs to a different variant and could never verify the engine's AdaLN (L212).
+TE_DIM = 8 if REAL_ADALN else 2688     # time_embed_dim
 ROT_DIM = 96      # 3*rope_freq_dim; head rotates first 96 of 128 dims
 SEQ = 8           # tiny sequence -> <2s
 MOD = 3
@@ -68,6 +72,21 @@ to_out = rnd(H, INNER)
 nq = rnd(HD); nk = rnd(HD)
 ff1 = rnd(FFN, H); fc2 = rnd(H, FFN); ffg = rnd(FFN, H)
 adaln_w = rnd(6*MOD*H, TE_DIM); adaln_b = rnd(6*MOD*H)
+if REAL_ADALN:
+    # Load the checkpoint's OWN modulation tensors so this is a test of the engine's real AdaLN
+    # parameterisation rather than of a synthetic one.
+    from safetensors import safe_open
+    _ck = os.environ.get("H3_CKPT", "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
+    _blk = int(os.environ.get("H3_REF_BLK", "0"))
+    with safe_open(_ck, framework="np") as _f:
+        adaln_w = np.asarray(_f.get_tensor(f"blocks.{_blk}.adaln_proj.linear.weight"), dtype=np.float32)
+        adaln_b = np.asarray(_f.get_tensor(f"blocks.{_blk}.adaln_proj.linear.bias"), dtype=np.float32)
+        _tab = np.asarray(_f.get_tensor("adaln_t_table"), dtype=np.float32)
+    assert adaln_w.shape == (6*MOD*H, TE_DIM), f"adaln_w {adaln_w.shape} != {(6*MOD*H, TE_DIM)}"
+    _tidx = int(os.environ.get("H3_REF_TIDX", "512"))
+    _temb_real = _tab[_tidx % _tab.shape[0]].copy()
+    print(f"  REAL adaln from blocks.{_blk}: w={adaln_w.shape} b={adaln_b.shape} "
+          f"temb=adaln_t_table[{_tidx % _tab.shape[0]}] {_temb_real.shape}")
 norm1 = rnd(H); norm2 = rnd(H)
 
 print("synthetic weights generated:")
@@ -81,7 +100,7 @@ dump("norm1", norm1); dump("norm2", norm2)
 rng = np.random.RandomState(20260818)
 x = rng.randn(SEQ, H).astype(np.float32) * 0.02
 # deterministic temb (block consumes it directly; time-embedder verified separately)
-temb = rng.randn(TE_DIM).astype(np.float32) * 0.05
+temb = (rng.randn(TE_DIM).astype(np.float32) * 0.05) if not REAL_ADALN else _temb_real
 
 # ---- REAL-INPUT MODE (L210): verify the engine's actual block on its own inputs ----
 # Synthetic x/temb can only prove the block math, not the wiring (RoPE on the real sequence,
