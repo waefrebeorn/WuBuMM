@@ -1472,15 +1472,15 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     static int use_v9 = -1;
     if (use_v9 < 0)
         use_v9 = (v9env && v9env[0] && !(v9env[0] == '0' && v9env[1] == '\0')) ? 1 : 0;
-    if (use_v9 && s_gemm_v9_id >= 0) {
-        if ((M % 128u) || (N % 64u) || (K % 32u)) {
-            fprintf(stderr, "VK-COOPMAT-V9: shape %ux%ux%u needs M%128 N%64 K%32\n", M, N, K);
-            return -1;
-        }
+    if (use_v9 && s_gemm_v9_id >= 0 && !(M % 128u) && !(N % 64u) && !(K % 32u)) {
         uint32_t p9[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b9[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
         return wubumm_vk_dispatch(ctx, s_gemm_v9_id, b9, 5, p9, 4, N / 64u, M / 128u, 1);
     }
+    /* A shape v9 cannot tile must FALL THROUGH to v6, not return -1: the caller does not treat a
+     * failed GEMM as fatal, so returning -1 here silently produced an uncomputed output and made
+     * the whole model diverge ("After block 50: range=[-723347.9, 790578.8]"). The M=64 bench
+     * shape, and any model GEMM whose M is not a multiple of 128, land here. */
     /* v7 is the same tiling with the shared-memory staging removed: coopMatLoad reads straight
      * from the storage buffers, which deletes 10,752 staging instructions per 32 MMAs (L104)
      * along with all 336 barriers. Opt-in until it is measured against v6. */
