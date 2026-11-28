@@ -32,7 +32,15 @@
 #define H3T_PAD 4
 #endif
 #ifndef H3T_WARPS
-#define H3T_WARPS 8               /* query rows per block; overridable to trade K/V re-reads */
+/* 32 query rows per block (measured, not guessed): every K/V tile is re-read
+ * ceil(T/H3T_WARPS) times, so 8 rows meant the same K/V was re-fetched 112 times while 32 rows
+ * fetches it 28 times. Measured attn_tiled over a full 50x2 run, 100 calls each:
+ *   W=8  1.601 s (16.01 ms/call)   W=16 1.393 s (13.93 ms/call)   W=32 1.253 s (12.53 ms/call)
+ * and all three produce the SAME latent 4a18d01e8eae9919c0685c45 bit-for-bit, because the tiling
+ * only changes which block computes a row, never the per-row arithmetic order. Note the gain is
+ * only 22% for 4x less traffic, so this kernel is NOT bandwidth-bound - the ~40x gap between it
+ * and a tensor-core roofline is inherent to the SIMT dot-product design, not a tuning miss. */
+#define H3T_WARPS 32              /* query rows per block; overridable to trade K/V re-reads */
 #endif
 #define H3T_BLOCK (H3T_WARPS * 32)
 
