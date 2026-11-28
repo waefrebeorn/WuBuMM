@@ -538,7 +538,19 @@ static _Thread_local int r2x_parity = 0;
 #endif
 int wubumm_vk_r2x_mode = 0;
 
+/* CHUNKED STAGE+COPY. The prefetch thread used to fill the whole 735 MB staging region and only
+ * then submit the DMA: 101.2 ms memcpy + 66.4 ms copy = 168 ms of serial work per block, which WAS
+ * the block time (L192). Filling and copying in chunks makes the cost max(fill,copy)+tail instead
+ * of their sum, because chunk i+1 is memcpy'd from the host while chunk i's copy is in flight. */
+static VkDevice r2x_dev = VK_NULL_HANDLE;
+static VkFence r2x_f[2][64];
+static int     r2x_nf[2];
+static int     r2x_sent[2];
+static size_t  r2x_sentb[2];
+static wubumm_vk_ctx_t *r2x_ctx = NULL;
+
 int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
+    r2x_ctx = ctx;
     if (r2x_buf && r2x_cap >= bytes) return 0;
     if (r2x_buf) {
         vkUnmapMemory(ctx->device, r2x_mem);
@@ -612,7 +624,60 @@ void wubumm_vk_r2x_stage_begin(int parity) {
      * prefetch run ahead - exactly the slots>=2 divergence. */
     r2x_used[r2x_parity] = (size_t)r2x_parity * (r2x_cap / 2);
     r2x_ready[r2x_parity] = 0;
+    r2x_sent[r2x_parity] = 0;
+    r2x_sentb[r2x_parity] = 0;
+    r2x_nf[r2x_parity] = 0;
 }
+/* Submit items [from,to) of parity p to the copy queue, asynchronously, and remember the fence.
+ * Identical clamping rules to wubumm_vk_r2x_replay, which must stay in step with this. */
+static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
+    if (to <= from || !r2x_buf) return 0;
+    if (r2x_nf[p] >= 64) return -1;
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(ctx->device, &cai, &cmd) != VK_SUCCESS) return -1;
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    for (int i = from; i < to; i++) {
+        VkBufferCopy c;
+        c.srcOffset = r2x_plan[p][i].src_off;
+        c.dstOffset = (VkDeviceSize)r2x_plan[p][i].dst->offset + r2x_plan[p][i].dst_off;
+        c.size      = r2x_plan[p][i].size;
+        {   const VkDeviceSize room = r2x_plan[p][i].dst->alloc
+                                     ? (VkDeviceSize)r2x_plan[p][i].dst->alloc
+                                     : (VkDeviceSize)r2x_plan[p][i].dst->offset +
+                                       (VkDeviceSize)r2x_plan[p][i].dst->size;
+            if (room && c.dstOffset + c.size > room) c.size = (room > c.dstOffset) ? room - c.dstOffset : 0;
+            if (!c.size) continue; }
+        vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
+    }
+    VkMemoryBarrier mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+    vkEndCommandBuffer(cmd);
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) return -1;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    r2x_dev = ctx->device;
+    r2x_f[p][r2x_nf[p]++] = fence;
+    return 0;
+}
+
 int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size) {
     int p = r2x_parity;
     if (r2x_n[p] >= R2X_MAX_ITEMS) { fprintf(stderr, "R2X: plan overflow\n"); return -1; }
@@ -626,6 +691,21 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
     r2x_plan[p][r2x_n[p]].src_off = r2x_used[p];
     r2x_n[p]++;
     r2x_used[p] += size;
+    /* Fill chunk, copy chunk: while this thread memcpys the next slice the copy engine drains the
+     * previous one. Without this the two jobs were strictly serial (L192: 101+66=168 ms/block, the
+     * block time). Chunk size defaults to 96 MB; H3_R2X_CHUNK=<MB> overrides, H3_R2X_CHUNK=0 off. */
+    if (getenv("H3_R2X_CHUNK")) {
+        static size_t chunk_bytes = 0;
+        if (!chunk_bytes) {
+            const int mb = atoi(getenv("H3_R2X_CHUNK"));
+            chunk_bytes = (size_t)(mb > 0 ? mb : 96) << 20;
+        }
+        if (chunk_bytes && r2x_used[p] - r2x_sentb[p] >= chunk_bytes) {
+            r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
+            r2x_sent[p] = r2x_n[p];
+            r2x_sentb[p] = r2x_used[p];
+        }
+    }
     return 0;
 }
 /* The slot that the WRITE side filled for this parity. The read side must use this exact value
@@ -635,7 +715,7 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
  * slot both derivations are 0, which is why slots=1 was bit-identical and slots>=2 were not. */
 static int r2x_slot[2] = {0, 0};
 static VkFence r2x_fence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-static VkDevice r2x_dev = VK_NULL_HANDLE;
+
 
 /* Slot-range audit. The caller sets the byte range the CURRENT block is allowed to read from the
  * hive; every binding large enough to be a weight tensor must fall inside it. Mechanical test for
@@ -656,6 +736,16 @@ _Thread_local int    wubumm_audit_on = 0;
 void wubumm_vk_r2x_set_slot(int slot) { r2x_slot[r2x_parity & 1] = slot; }
 int  wubumm_vk_r2x_get_slot(int parity) { return r2x_slot[parity & 1]; }
 int  wubumm_vk_r2x_wait(int parity) {
+    {   const int q = parity & 1;
+        if (r2x_dev == VK_NULL_HANDLE) return 0;
+        for (int i = 0; i < r2x_nf[q]; i++) {
+            if (r2x_f[q][i] == VK_NULL_HANDLE) continue;
+            vkWaitForFences(r2x_dev, 1, &r2x_f[q][i], VK_TRUE, 300000000000ULL);
+            vkDestroyFence(r2x_dev, r2x_f[q][i], NULL);
+            r2x_f[q][i] = VK_NULL_HANDLE;
+        }
+        r2x_nf[q] = 0;
+    }
     VkFence f = r2x_fence[parity & 1];
     if (f == VK_NULL_HANDLE || r2x_dev == VK_NULL_HANDLE) return 0;
     vkWaitForFences(r2x_dev, 1, &f, VK_TRUE, 300000000000ULL);
@@ -663,7 +753,14 @@ int  wubumm_vk_r2x_wait(int parity) {
     r2x_fence[parity & 1] = VK_NULL_HANDLE;
     return 0;
 }
-void wubumm_vk_r2x_stage_end(int parity) { r2x_ready[parity & 1] = 1; }
+void wubumm_vk_r2x_stage_end(int parity) {
+    const int p = parity & 1;
+    if (getenv("H3_R2X_CHUNK") && r2x_sent[p] < r2x_n[p]) {
+        r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
+        r2x_sent[p] = r2x_n[p];
+    }
+    r2x_ready[p] = 1;
+}
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
 
 int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
@@ -1741,7 +1838,7 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
     if (wubumm_vk_r2x_mode == 1) return;
     if (wubumm_vk_r2x_mode == 2) {
-        if (getenv("H3_ASYNC_R2X")) wubumm_vk_r2x_wait(r2x_parity);
+        if (getenv("H3_ASYNC_R2X") || getenv("H3_R2X_CHUNK")) wubumm_vk_r2x_wait(r2x_parity);
         else wubumm_vk_r2x_replay(ctx, r2x_parity);
         return;
     }
