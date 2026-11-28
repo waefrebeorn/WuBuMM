@@ -68,6 +68,7 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_warp4_shader.h"
 #include "vulkan/gemm_coopmat_v5_shader.h"
 #include "vulkan/gemm_coopmat_v6_shader.h"
+#include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v7_shader.h"
 #include "vulkan/gemm_coopmat_v8_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
@@ -994,6 +995,7 @@ static int s_gemm_smem_id = -1;    /* cooperative-matrix GEMM, shared-memory til
 static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 tile */
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
 static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register */
+static int s_gemm_v9_id = -1;      /* 8 warps, 128x64 tile: more work in flight */
 static int s_gemm_cm_nv_id = -1;   /* cooperative-matrix GEMM, NV flavour */
 
 int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
@@ -1462,6 +1464,23 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                               uint32_t M, uint32_t N, uint32_t K) {
     if (!ctx || !c_f32 || !a_f16 || !w_f16) return -1;
+    /* v9: 8 warps over a 128x64 tile. v6 sits at 17% of tensor peak and 44% of DRAM peak at the
+     * SAME time, so nothing is saturated and the limiter is work-in-flight; doubling the tile in M
+     * halves the weight re-reads (M/128 instead of M/64) and doubling the warps doubles the
+     * arithmetic the same staging feeds. Opt-in until the bench and the latent both agree. */
+    const char *v9env = getenv("H3_CMAT_V9");
+    static int use_v9 = -1;
+    if (use_v9 < 0)
+        use_v9 = (v9env && v9env[0] && !(v9env[0] == '0' && v9env[1] == '\0')) ? 1 : 0;
+    if (use_v9 && s_gemm_v9_id >= 0) {
+        if ((M % 128u) || (N % 64u) || (K % 32u)) {
+            fprintf(stderr, "VK-COOPMAT-V9: shape %ux%ux%u needs M%128 N%64 K%32\n", M, N, K);
+            return -1;
+        }
+        uint32_t p9[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b9[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v9_id, b9, 5, p9, 4, N / 64u, M / 128u, 1);
+    }
     /* v7 is the same tiling with the shared-memory staging removed: coopMatLoad reads straight
      * from the storage buffers, which deletes 10,752 staging instructions per 32 MMAs (L104)
      * along with all 336 barriers. Opt-in until it is measured against v6. */
@@ -2526,6 +2545,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                                sizeof(gemm_coopmat_v8_shader), 5, 4);
             s_gemm_v6_id = register_shader(ctx, gemm_coopmat_v6_shader,
                                            gemm_coopmat_v6_shader_size, 5, 4);
+            s_gemm_v9_id = register_shader(ctx, gemm_coopmat_v9_shader,
+                                           gemm_coopmat_v9_shader_size, 5, 4);
         }
         if (s_has_coopmat_nv)
             s_gemm_cm_nv_id = register_shader(ctx, gemm_coopmat_nv_shader,

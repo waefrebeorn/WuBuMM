@@ -112,6 +112,8 @@ int  wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
 int  wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                                uint32_t M, uint32_t N, uint32_t K);
+/* v9 is selected through wubumm_vk_gemm_coopmat_v6 with H3_CMAT_V9=1; there is no
+ * separate entry point because the callers and the precision contract are identical. */
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx);
