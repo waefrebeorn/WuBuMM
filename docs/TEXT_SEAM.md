@@ -110,6 +110,37 @@ hardcoded 100: the fixture changed under it.
 1. Run the real Qwen3-VL-32B encoder for the current prompt and save its `[T x 5120]`.
    8 GB VRAM cannot hold 32B; this needs CPU offload or a GGUF path, so it is a
    deliberate, heavy run rather than a quick check.
+
+### The reference encoder is already on disk — the blockers are in the runners
+
+```
+D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/Qwen3-VL-32B-Instruct-layer50_quanto_bf16_int8.safetensors  26.7 GB
+D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf                          14.6 GB
+```
+
+That is the truncated-at-layer-50 conversion, i.e. exactly the reference. Wan2GP's own
+`load_h3_qwen_config` reports **hidden 5120, num_hidden_layers 50**, so the model's
+`last_hidden_state` *is* layer 50 with no final norm to strip.
+
+**Both existing runners destroy the per-token structure:**
+
+| runner | what it does | why it cannot be the reference |
+|---|---|---|
+| `tools/encode_text_llama.py` | `llm.embed(prompt)` | llama.cpp **pools** the sequence to one vector |
+| `tools/encode_prompt_v2.py` | `embedding.mean(dim=1)` | explicit **mean over tokens** |
+
+The GGUF route cannot be repaired in place either: the `llama_cpp` build in Wan2GP's
+`.venv_win` has **no `pooling_type` argument** on `Llama.embed`, so it can only return a
+pooled vector. Getting per-token states from llama.cpp would need a package upgrade, and
+that venv is the one used for generation.
+
+`tools/h3_ref_textenc_torch.py` is the prepared gate: it loads the same layer-50 checkpoint
+through Wan2GP's `MiniMaxH3TextEncoder`, tokenises with **`add_special_tokens=False`** (the
+reference is not chat-templated), takes `last_hidden_state` **untouched** (no mean, no norm),
+and writes the engine's `[T x 5120]` + meta format. It prints shape/rms so a wrong space is
+visible immediately. Verified importable: module resolves, config reads 5120/50. The run
+itself is ~26.7 GB resident on CPU — an offline job, not something to start during a stream.
+
 2. Score `encode_text_pk.py`'s output against it: cos and per-token cosine. That single
    number is the encoder's fidelity, and it is the only honest way to say whether the
    approximation is good enough to condition on.
