@@ -89,7 +89,8 @@ struct wubumm_vk_ctx {
     VkPhysicalDevice physical;
     VkDevice device;
     VkQueue queue;
-    VkQueue copy_queue;      /* second queue, same family: transfer engine runs alongside compute */
+    VkQueue copy_queue;      /* transfer queue; from a DEDICATED family when one exists */
+    uint32_t copy_family;    /* queue family of copy_queue (== queue_family when not split) */
     uint32_t queue_count;
     uint32_t queue_family;
     VkCommandPool cmd_pool;
@@ -167,7 +168,15 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    /* When the copy queue lives in a different family, the buffer must be CONCURRENT across both or
+     * every transfer would need a queue-family ownership release/acquire pair. CONCURRENT is the
+     * correct trade here: the buffers are streamed, not render targets. */
+    uint32_t fams[2] = { ctx->queue_family, ctx->copy_family };
+    if (fams[0] != fams[1]) {
+        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi.queueFamilyIndexCount = 2;
+        bi.pQueueFamilyIndices = fams;
+    } else bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vkCreateBuffer(ctx->device, &bi, NULL, &buf->buffer) != VK_SUCCESS) { free(buf); return NULL; }
     
     VkMemoryRequirements mr;
@@ -232,7 +241,15 @@ wubumm_vk_buf_t *wubumm_vk_buf_create_exported(wubumm_vk_ctx_t *ctx, size_t size
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = buf->size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    /* When the copy queue lives in a different family, the buffer must be CONCURRENT across both or
+     * every transfer would need a queue-family ownership release/acquire pair. CONCURRENT is the
+     * correct trade here: the buffers are streamed, not render targets. */
+    uint32_t fams[2] = { ctx->queue_family, ctx->copy_family };
+    if (fams[0] != fams[1]) {
+        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi.queueFamilyIndexCount = 2;
+        bi.pQueueFamilyIndices = fams;
+    } else bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     bi.pNext = &ebi;
     VkResult vr = vkCreateBuffer(ctx->device, &bi, NULL, &buf->buffer);
     if (vr != VK_SUCCESS) { fprintf(stderr, "EXPORT: createBuffer %d\n", (int)vr); free(buf); return NULL; }
@@ -761,7 +778,15 @@ const wubumm_vk_buf_t *wubumm_vk_hostimp_get(wubumm_vk_ctx_t *ctx, const void *p
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = need;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    /* When the copy queue lives in a different family, the buffer must be CONCURRENT across both or
+     * every transfer would need a queue-family ownership release/acquire pair. CONCURRENT is the
+     * correct trade here: the buffers are streamed, not render targets. */
+    uint32_t fams[2] = { ctx->queue_family, ctx->copy_family };
+    if (fams[0] != fams[1]) {
+        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi.queueFamilyIndexCount = 2;
+        bi.pQueueFamilyIndices = fams;
+    } else bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buf = VK_NULL_HANDLE;
     if (vkCreateBuffer(ctx->device, &bi, NULL, &buf) != VK_SUCCESS) {
         fprintf(stderr, "HOSTIMP: vkCreateBuffer FAILED (%.0f MB)\n", need / 1048576.0); return NULL; }
@@ -2300,6 +2325,26 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { ctx->queue_family = i; break; }
     }
     if (ctx->queue_family == UINT32_MAX) { fprintf(stderr, "VK: no compute queue\n"); goto fail; }
+    /* A DEDICATED transfer-only family, if the device has one. Queues taken from the compute family
+     * are the same hardware channel and serialise against compute, so a copy submitted there cannot
+     * overlap the SMs - measured: the deferred wait bought 0.2 s SLOWER instead of hiding 6.5 s
+     * (L183, L185). This GPU exposes two such families (QF 1 n=2, QF 3/4 n=1). */
+    ctx->copy_family = ctx->queue_family;
+    /* OPT-IN. With the dedicated family the run no longer crashes (VUID-vkQueueSubmit fixed) but the
+     * latent changes to 00efeb5b, so the copy->compute handoff across two families is not yet
+     * correctly synchronised. Default stays on the same-family queue where results are bit-identical;
+     * enable with H3_DMA_QUEUE=1 to reproduce and fix. */
+    if (getenv("H3_DMA_QUEUE")) {
+        for (uint32_t i = 0; i < nqf; i++) {
+            if ((qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                !(qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
+                qf[i].queueCount >= 1) { ctx->copy_family = i; break; }
+        }
+    }
+    const int split_families = (ctx->copy_family != ctx->queue_family);
+    if (getenv("H3_QUEUES"))
+        fprintf(stderr, "QF: compute family %u, copy family %u (%s)\n", ctx->queue_family,
+                ctx->copy_family, split_families ? "DEDICATED TRANSFER" : "same family");
     
     /* Device */
     float qprio = 1.0f;
@@ -2314,6 +2359,15 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     float qprio2[2] = {1.0f, 1.0f};
     qinfo.queueCount = want_q;
     qinfo.pQueuePriorities = (want_q == 2) ? qprio2 : &qprio;
+    VkDeviceQueueCreateInfo qinfo2 = {0};
+    if (split_families) {
+        qinfo.queueCount = 1;                  /* one compute queue */
+        qinfo.pQueuePriorities = &qprio;
+        qinfo2.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qinfo2.queueFamilyIndex = ctx->copy_family;
+        qinfo2.queueCount = 1;                 /* one dedicated transfer queue */
+        qinfo2.pQueuePriorities = &qprio;
+    }
     /* 5 unconditional extensions, plus up to four conditional ones (external memory host,
      * KHR cooperative matrix, NV cooperative matrix) = 8 possible appends. This array was 7,
      * and only the external-memory-host append was bounds-guarded, so on any device exposing all
@@ -2395,7 +2449,13 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     VkDeviceCreateInfo dev_info = {0};
     dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dev_info.queueCreateInfoCount = 1;
-    dev_info.pQueueCreateInfos = &qinfo;
+    {   static VkDeviceQueueCreateInfo qinfos[2];
+        qinfos[0] = qinfo;
+        if (split_families) qinfos[1] = qinfo2;
+        dev_info.queueCreateInfoCount = split_families ? 2u : 1u;
+        dev_info.pQueueCreateInfos = qinfos;
+    }
+    if (0) dev_info.pQueueCreateInfos = &qinfo;
     dev_info.enabledExtensionCount = n_dev_exts;
     dev_info.ppEnabledExtensionNames = dev_exts;
     /* f16 cooperative matrix needs more than the coopmat feature: Vulkan's own
@@ -2448,7 +2508,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
     ctx->queue_count = want_q;
     ctx->copy_queue = ctx->queue;
-    if (want_q >= 2) vkGetDeviceQueue(ctx->device, ctx->queue_family, 1, &ctx->copy_queue);
+    if (split_families) {
+        /* Dedicated transfer family: one queue, index 0. The legacy line below would fetch queue 1
+         * of the COMPUTE family, which does not exist in split mode - that produced
+         * VUID-vkQueueSubmit-queue-parameter (Invalid queue) at the first replay. */
+        vkGetDeviceQueue(ctx->device, ctx->copy_family, 0, &ctx->copy_queue);
+    } else if (want_q >= 2) {
+        vkGetDeviceQueue(ctx->device, ctx->queue_family, 1, &ctx->copy_queue);
+    }
     fprintf(stderr, "VK-QUEUES: family %u reports %u, requested %u (copy queue %s)\n",
             ctx->queue_family, qf[ctx->queue_family].queueCount, want_q,
             (want_q >= 2) ? "separate" : "shared");
