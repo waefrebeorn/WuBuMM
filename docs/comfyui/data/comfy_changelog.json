@@ -1,0 +1,1742 @@
+[
+ {
+  "version": "v0.46.2",
+  "date": "November 20, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Kling 4.0 4K and HDR",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17862",
+     "desc": "4K output and 1080p/4K HDR on the Kling 4.0 video nodes"
+    },
+    {
+     "name": "Creatify Boreal-H3 and Aurora 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17851",
+     "desc": "Boreal-H3 Text to Video and Reference to Video, plus the Aurora 2.0 Avatar node"
+    },
+    {
+     "name": "Google Gemini Decision nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17876",
+     "desc": "Yes/No, Choice, Pick Image and Score nodes that answer a question about images, audio or video"
+    },
+    {
+     "name": "HeyGen Decision nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17878",
+     "desc": "Yes/No, Choice and Score nodes, in a standard and a Turbo model"
+    },
+    {
+     "name": "Mirelo video downscaling",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17829",
+     "desc": "Video to SFX downscales sources above 2160p by default"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Audio inputs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17866",
+     "desc": "Resampled and downmixed when an encoder rejects the clip, so 96 kHz and 3+ channel audio encodes"
+    },
+    {
+     "name": "Aspect ratio errors",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17865",
+     "desc": "Now report the image size and the allowed range"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.46.1",
+  "date": "November 19, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Ideogram 4.6",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17854",
+     "desc": "New model option on the Ideogram Text to Image, Edit and Precise Edit nodes, with 4K sizes and transparent backgrounds"
+    },
+    {
+     "name": "Tripo Smart UV",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17827",
+     "desc": "Re-unwraps UVs and remaps textures while keeping the rig and animation"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.46.0",
+  "date": "November 18, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Kling 4.0 aspect ratios",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17815",
+     "desc": "4:3 and 3:4 added to the Kling 4.0 nodes"
+    },
+    {
+     "name": "Beeble and Higgsfield on Comfy Router",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17794",
+     "desc": "SwitchX and Genjutsu motion transfer moved to the Router backend"
+    },
+    {
+     "name": "Claude Sonnet 4.5 removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17819",
+     "desc": "Retired from the Anthropic Claude node"
+    },
+    {
+     "name": "Fish Audio speech-to-text",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17828",
+     "desc": "Now runs transcribe-1-pro"
+    }
+   ],
+   "New Open-Source Model Support": [
+    {
+     "name": "PAN 2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17755",
+     "desc": "Video generation model support in core"
+    }
+   ],
+   "New Nodes": [
+    {
+     "name": "Video Deflicker",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17754",
+     "desc": "Removes flicker from video, with a faster RAFT optical flow"
+    },
+    {
+     "name": "Split Image Channels",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/13548",
+     "desc": "Red, green, blue and alpha outputs from one image"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "SenseNova",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16032",
+     "desc": "Thinking, interleaved generation and self-correction, plus the new ModelSamplingSenseNova node"
+    },
+    {
+     "name": "Qwen3-1.7B",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17787",
+     "desc": "Supported in Generate Text"
+    },
+    {
+     "name": "Save Image Advanced",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17727",
+     "desc": "Saves single channel PNGs"
+    },
+    {
+     "name": "Create Camera Info",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17730",
+     "desc": "Mesh input to frame any mesh"
+    },
+    {
+     "name": "Concatenate Video",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17621",
+     "desc": "Clips conform to the first clip\u2019s frame rate and audio"
+    },
+    {
+     "name": "\u2014force-output-rerun",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17809",
+     "desc": "Output nodes write their files again on a cache hit"
+    },
+    {
+     "name": "Vocabulary-pruned Qwen checkpoints",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17633",
+     "desc": "Embedded tokenizers supported"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Dynamic VRAM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16491",
+     "desc": "Fixed a sampling schedule leaking between models"
+    },
+    {
+     "name": "APG",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17741",
+     "desc": "Fixed output changes at cfg 1.0"
+    },
+    {
+     "name": "Google Omni",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17785",
+     "desc": "Video is downloaded when Google marks its file as failed"
+    }
+   ],
+   "Removals": [
+    {
+     "name": "DirectML support removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17711",
+     "desc": "The \u2014directml flag is gone, use CUDA or CPU"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.6",
+  "date": "November 17, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Kling 4.0 Image and Long Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17797",
+     "desc": "Image generation and editing with up to 10 reference images, new long webpage and e-commerce layouts"
+    },
+    {
+     "name": "HeyGen Avatar 6",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17793",
+     "desc": "Reference to Video and Identity to Video at 1080p and 2K"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.5",
+  "date": "November 17, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Bria RMBG 3.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17780",
+     "desc": "RMBG 3.0 model option on the Bria Remove Image Background node"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.4",
+  "date": "November 15, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Seedance 2.5 Flash",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17764",
+     "desc": "New Seedance 2.5 model at 480p and 720p"
+    },
+    {
+     "name": "Meta Muse Wonder, Spark 1.3 and Ember",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17744",
+     "desc": "Three Meta models added to OpenRouter LLM"
+    },
+    {
+     "name": "Claude Fable 5.2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17738",
+     "desc": "New model on the Anthropic Claude node"
+    },
+    {
+     "name": "HeyGen Video 1.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17721",
+     "desc": "1080p output, 30-second clips and auto duration"
+    },
+    {
+     "name": "Krea on Comfy Router",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17691",
+     "desc": "Krea nodes moved to the Router backend"
+    },
+    {
+     "name": "Wan on Comfy Router",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17639",
+     "desc": "Wan nodes moved to the Router backend"
+    },
+    {
+     "name": "Luma legacy nodes removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17714",
+     "desc": "Legacy nodes retired, Ray 3.2 and UNI-1 remain"
+    },
+    {
+     "name": "Qwen3.6 Max Preview removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17737",
+     "desc": "Retired from the OpenRouter LLM node"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Fish Audio Drama 3",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17718",
+     "desc": "Full price shown in the badge"
+    },
+    {
+     "name": "Topaz video nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17742",
+     "desc": "Request ID shown on polling timeouts"
+    },
+    {
+     "name": "Kling Avatar 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17740",
+     "desc": "Task ID shown on polling timeouts"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.3",
+  "date": "November 12, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Gemini 4 Hydrogen, Argon and Carbon",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17724",
+     "desc": "Three Gemini 4 models added to Google Gemini"
+    },
+    {
+     "name": "Seedance 2.5 4K",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17699",
+     "desc": "4K no longer marked enterprise-only"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.2",
+  "date": "November 12, 2026",
+  "sections": {
+   "Bug Fixes": [
+    {
+     "name": "Workflow loading",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17675",
+     "desc": "Fixed some workflows not working properly"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.1",
+  "date": "November 10, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "MiniMax H3 Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17661",
+     "desc": "MiniMax image model with text to image and image edit"
+    },
+    {
+     "name": "LTX VFX",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17664",
+     "desc": "AlphaGen with alpha output, SDR to HDR, Reframe and Upscale nodes"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.45.0",
+  "date": "November 10, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Seedream 5.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17631",
+     "desc": "ByteDance image model with text to image and image edit"
+    },
+    {
+     "name": "Breeze TTS 2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17611",
+     "desc": "Voice and text-to-speech nodes"
+    },
+    {
+     "name": "GPT Image V3",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17591",
+     "desc": "New model on the GPT Image node, plus GIF and SVG nodes"
+    },
+    {
+     "name": "GPT Image 2.6 Flare and Sunburst",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17558",
+     "desc": "Two models added to the GPT Image nodes"
+    },
+    {
+     "name": "Kling 4.0 Flash",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17536",
+     "desc": "New Flash model and an original-audio option on the Kling 4.0 nodes"
+    },
+    {
+     "name": "Gemini Omni Flash 1.2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17560",
+     "desc": "Added to the Omni video node"
+    },
+    {
+     "name": "Pika H3 Flex",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17509",
+     "desc": "Video and reference to video nodes"
+    },
+    {
+     "name": "Pika audio nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17328",
+     "desc": "Soundtrack, SFX and Music nodes"
+    },
+    {
+     "name": "Tencent HY LLM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17534",
+     "desc": "Tencent language model node"
+    },
+    {
+     "name": "Qwen Image on Comfy Router",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17527",
+     "desc": "Qwen Image nodes moved to the Router backend"
+    },
+    {
+     "name": "Seedance 2.5 4K",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17579",
+     "desc": "4K resolution option"
+    },
+    {
+     "name": "Grok image models retired",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17532",
+     "desc": "Price badges and deprecation tooltips updated"
+    }
+   ],
+   "New Open-Source Model Support": [
+    {
+     "name": "MiniMax-H3-Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17655",
+     "desc": "MiniMax image model with text to image and image edit templates"
+    },
+    {
+     "name": "WeVisOne-VL",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17632",
+     "desc": "Vision-language model support"
+    },
+    {
+     "name": "UltraTex texture rebaking",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17636",
+     "desc": "Re-bake texture maps for 3D assets"
+    },
+    {
+     "name": "RelayVSR",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17511",
+     "desc": "Video super-resolution model"
+    },
+    {
+     "name": "Qwen 3.x video input",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17582",
+     "desc": "Video inputs on the Qwen 3.x nodes"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "UNetSelfAttentionMultiply crash",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17603",
+     "desc": "Fixed a crash when using the node"
+    },
+    {
+     "name": "Qwen FP8 text generation",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17620",
+     "desc": "Fixed a crash when generating text"
+    },
+    {
+     "name": "Remesh Mesh",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17531",
+     "desc": "Fixed remeshing on imported meshes"
+    },
+    {
+     "name": "Resolution selector",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17555",
+     "desc": "Corrected megapixel precision"
+    },
+    {
+     "name": "pixel\\_space VAE selection",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17518",
+     "desc": "Clearer error when the wrong VAE is selected"
+    }
+   ],
+   "Performance & Stability": [
+    {
+     "name": "Qwen 3.x",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17361",
+     "desc": "Combined parallel linear weights"
+    },
+    {
+     "name": "SeedVR2 decode",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17508",
+     "desc": "Adaptive slicing to lower decode memory"
+    },
+    {
+     "name": "Get Video Components",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17562",
+     "desc": "Decoded frames are held once instead of twice"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.44.0",
+  "date": "November 4, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "MiniMax H3 Max editing nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17424",
+     "desc": "Recast, Extend, Reframe, Insert, Lip Sync and Camera Control nodes for rewriting the cast of a clip, lengthening it, fitting it to a new aspect ratio, inserting a shot, syncing lips to new audio and steering the camera"
+    },
+    {
+     "name": "Pruna P-Video Upscale",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17443",
+     "desc": "Upscale a finished video to a larger resolution"
+    },
+    {
+     "name": "Topaz Wonder 4",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17491",
+     "desc": "A new model option on Topaz Image Enhance"
+    },
+    {
+     "name": "Sonilo Music 1.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17475",
+     "desc": "Turn lyrics with verse and chorus tags into a full song"
+    },
+    {
+     "name": "Ideogram 4.5 Precise Edit context windows",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17428",
+     "desc": "Edit a region of the image inside the Precise Edit node"
+    },
+    {
+     "name": "OpenAI GPT-6.1 Terra and Sol",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17493",
+     "desc": "Two new models in the OpenAI nodes"
+    },
+    {
+     "name": "Flux Video Upscale V2 targets",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17394",
+     "desc": "1080p, 2K and 4K target resolutions"
+    },
+    {
+     "name": "Seedance 1.x deprecated",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17507",
+     "desc": "The ByteDance Seedance 1.x video nodes are marked deprecated"
+    }
+   ],
+   "Open-Source Model Support": [
+    {
+     "name": "P-H3-Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17506",
+     "desc": "Pruna AI\u2019s few-step image model built on MiniMax H3, with text to image and image edit templates"
+    },
+    {
+     "name": "MiniMax H3 latent upscaler",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17412",
+     "desc": "Upscale H3 latents with the dedicated upscaler model"
+    },
+    {
+     "name": "MiniMax Sol-H3-VAE",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17411",
+     "desc": "Load the Sol-H3-VAE alongside the standard H3 VAEs"
+    },
+    {
+     "name": "MiniMax H3 context windows",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17425",
+     "desc": "Context window support for MiniMax H3"
+    }
+   ],
+   "New Nodes": [
+    {
+     "name": "Text Generate V2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17492",
+     "desc": "Text generation that accepts a growing set of image inputs"
+    },
+    {
+     "name": "VAE compute dtype",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17450",
+     "desc": "Set the dtype used for VAE compute separately from the model"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "ProRes video saving",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17463",
+     "desc": "Save video in ProRes, with a choice of chroma subsampling ( [validation](https://github.com/Comfy-Org/ComfyUI/pull/17501))"
+    },
+    {
+     "name": "Job detail metadata",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17397",
+     "desc": "The API job detail response returns `execution_meta`"
+    },
+    {
+     "name": "fp8\\_e4m3fn\\_fast with dynamic VRAM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16941",
+     "desc": "No longer falls back to bf16 compute"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.43.1",
+  "date": "October 28, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Patina texture nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17384",
+     "desc": "Generate a seamlessly tiling PBR material from a photo or a text prompt, with basecolor, normal, roughness, metalness and height maps returned from the same latent"
+    },
+    {
+     "name": "VEED Dubbing",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17388",
+     "desc": "Translate the speech in a video into another language, cloning each speaker\u2019s voice and re-syncing their lips to the translation"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "Templates v0.11.98",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17391",
+     "desc": ""
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.43.0",
+  "date": "October 27, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Kling 4.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17364",
+     "desc": "Text to video, image to video, reference to video and edit video nodes, with clips up to 30 seconds and stereo audio generated in the same pass"
+    },
+    {
+     "name": "Meshy T2.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17280",
+     "desc": "Smart Topology text to 3D and image to 3D generation"
+    },
+    {
+     "name": "PixVerse V6 Max",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17287",
+     "desc": "A new PixVerse V6 Max model, with updated V6 price badges"
+    },
+    {
+     "name": "Bria guided nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17289",
+     "desc": "Guided Remove Background, Product Holding and Virtual Try-On"
+    },
+    {
+     "name": "Ideogram Vector Generate SVG",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17298",
+     "desc": "Generate SVG vectors from a prompt, or trace an image into one"
+    }
+   ],
+   "New Nodes": [
+    {
+     "name": "Branch",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16383",
+     "desc": "Select from connected inputs by name, with inputs you can rename"
+    },
+    {
+     "name": "Pad Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17224",
+     "desc": "Pad an image with a solid color or a mirrored copy of its edges, including padding to a fixed multiple"
+    },
+    {
+     "name": "MOSS model merge",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17349",
+     "desc": "A model specific merge node for MOSS"
+    },
+    {
+     "name": "ACEScg color space",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17023",
+     "desc": "Convert Image Color Space and Save Image (Advanced) accept ACEScg for EXR output"
+    }
+   ],
+   "Open-Source Model Support": [
+    {
+     "name": "Fibo 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17240",
+     "desc": "Text to image and image editing support for the open Fibo 2.0 weights"
+    },
+    {
+     "name": "MOSS-Image edit LoRAs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17296",
+     "desc": "LoRA loaders apply to MOSS-Image edit"
+    },
+    {
+     "name": "MOSS-Image attention bias and image strength",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17320",
+     "desc": "Conditioning for the edit model, with a control for how strongly the source image carries over"
+    },
+    {
+     "name": "MOSS-Image rope scaling",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17172",
+     "desc": "Rope scaling support for larger MOSS-Image resolutions"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "Qwen 3.x performance, part III",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17273",
+     "desc": "Adaptive tree MTP"
+    },
+    {
+     "name": "Comfy-Aimdo 0.6.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17274",
+     "desc": "With dynamic VRAM KV caches, part I"
+    },
+    {
+     "name": "Flux2 VAE fusion",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17196",
+     "desc": "The Flux2 VAE is fused and stripped through comfy-kitchen"
+    },
+    {
+     "name": "Pytorch attention in the VAE on AMD",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17271",
+     "desc": ""
+    },
+    {
+     "name": "Templates v0.11.96 and v0.11.97",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17368",
+     "desc": ""
+    },
+    {
+     "name": "Embedded docs v0.5.15",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17366",
+     "desc": ""
+    },
+    {
+     "name": "Frontend 1.57.4",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17329",
+     "desc": ""
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Top-p sampling threshold",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17221",
+     "desc": "The threshold is now applied where it should be"
+    },
+    {
+     "name": "Gemma 4 31B global attention",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17220",
+     "desc": "k\\_eq\\_v with 4 global KV heads"
+    },
+    {
+     "name": "Fibo 2.0 negative prompt",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17285",
+     "desc": "Text to image negative prompts are handled correctly"
+    },
+    {
+     "name": "Fibo 2.0 rope scaling",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17290",
+     "desc": "RoPE scaling is now NTK aware"
+    },
+    {
+     "name": "Offload stream synchronization",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17297",
+     "desc": "Streams are synced before a pin is stolen"
+    },
+    {
+     "name": "gfx11 head dimensions",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17323",
+     "desc": "Pytorch attention is no longer used for head dims above 256 on gfx11"
+    },
+    {
+     "name": "MOSS memory peak",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17338",
+     "desc": "Lower peak memory when running MOSS"
+    },
+    {
+     "name": "Proxy environment variables",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17346",
+     "desc": "The partner node client respects them"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.42.4",
+  "date": "October 22, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "VEED Fabric 1.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17242",
+     "desc": "Turn a still photo and a speech track into a talking, lip-synced video"
+    },
+    {
+     "name": "VEED Lipsync 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17242",
+     "desc": "Re-sync a speaker\u2019s mouth in footage you already shot to a new speech track"
+    },
+    {
+     "name": "VEED Remove Video Background and Clean Audio",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17242",
+     "desc": "Cut a subject out of a video with an alpha matte, and clean the speech in an audio or video soundtrack"
+    },
+    {
+     "name": "Mirelo SFX 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17265",
+     "desc": "Sound effects from a text prompt, or timed to the action in a video"
+    },
+    {
+     "name": "Krea 3 Image ultra thinking mode",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17260",
+     "desc": "A slower, higher-quality mode that generates several candidates and returns the best one"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "HeyGen Voice 1.0 price badge",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17257",
+     "desc": "The node now shows the current price"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "Templates v0.11.94",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17268",
+     "desc": ""
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.42.3",
+  "date": "October 21, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Bria FIBO 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17229",
+     "desc": "FIBO 2.0 text-to-image and Edit Turbo image editing nodes"
+    },
+    {
+     "name": "HeyGen Voice 1.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17043",
+     "desc": "Instant voice cloning and text to speech"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "MiniMax-H3 PDD head LoRAs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17239",
+     "desc": "Single-head LoRAs now apply to the PDD head banks"
+    },
+    {
+     "name": "Templates v0.11.93",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17238",
+     "desc": ""
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.42.2",
+  "date": "October 20, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "MOSS-Image Color and Depth Control",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17206",
+     "desc": "Compose with a flat color map and a depth map, with the depth map generated in a subgraph"
+    }
+   ],
+   "Partner Node Updates": [
+    {
+     "name": "Clarity AI Crystal Video Upscaler",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17192",
+     "desc": "Upscale video with the Crystal AI node"
+    },
+    {
+     "name": "FLUX 3 Max",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17202",
+     "desc": "and **FLUX 3 Video** 2K/4K resolutions ( [#17200](https://github.com/Comfy-Org/ComfyUI/pull/17200))"
+    },
+    {
+     "name": "Partner node sign-in tokens",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16943",
+     "desc": "Renewed the partner-node session tokens"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.92",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17234",
+     "desc": ""
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.42.1",
+  "date": "October 19, 2026",
+  "sections": {
+   "Bug Fixes": [
+    {
+     "name": "Graph cleanup",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17178",
+     "desc": "Synchronize model-prefetch graph cleanups so repeated runs release memory reliably"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.42.0",
+  "date": "October 18, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "MOSS-Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17095",
+     "desc": "Native support for text to image and layout-guided generation, with strong bilingual text rendering"
+    },
+    {
+     "name": "MOSS-Image layout prompts",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17099",
+     "desc": "Fused situ attention for MOSS-Image, plus layout prompts driven by bounding boxes"
+    }
+   ],
+   "Partner Node Updates": [
+    {
+     "name": "Quiver Arrow 1.x retired",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17102",
+     "desc": "Removed the retired Arrow 1.x models from the Quiver nodes"
+    }
+   ],
+   "Improvements": [
+    {
+     "name": "Qwen 3.x performance",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17007",
+     "desc": "Faster text generation for the Qwen 3.x family"
+    },
+    {
+     "name": "Qwen3.5 embeddings",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17159",
+     "desc": "Load embedding models on Qwen3.5"
+    },
+    {
+     "name": "PDD baked-in checkpoints",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17157",
+     "desc": "Support models that ship PDD baked into the weights"
+    },
+    {
+     "name": "3D remeshing",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16805",
+     "desc": "with a solid-mode crash fix ( [#17140](https://github.com/Comfy-Org/ComfyUI/pull/17140))"
+    },
+    {
+     "name": "Frontend 1.55.18",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16859",
+     "desc": ", ARM Linux execution ( [#17139](https://github.com/Comfy-Org/ComfyUI/pull/17139)), webcam node fix ( [#17144](https://github.com/Comfy-Org/ComfyUI/pull/17144)), text-generation cleanup fix ( [#17169](https://github.com/Comfy-Org/ComfyUI/pull/17169))"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.41.1",
+  "date": "October 15, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Krea 3 Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17067",
+     "desc": "Text-to-image and image editing in one node, with up to 8 reference images, 1K or 2K output, and a precise edit mode that leaves the rest of the image unchanged"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.85",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17068",
+     "desc": "Updated the bundled workflow templates. The Krea 3 templates from v0.11.84 now run with the new node:"
+    },
+    {
+     "name": "Krea 3: Text to Image",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_krea3_t2i.json",
+     "desc": "Generate one image from a text prompt"
+    },
+    {
+     "name": "Krea 3: Image Edit",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_krea3_image_edit.json",
+     "desc": "Change only the areas you describe while the rest of the image stays untouched"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.41.0",
+  "date": "October 15, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "FLUX.3 Image Klein",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17064",
+     "desc": "Native support for the base and step-distilled checkpoints, with the Qwen3-VL-4B text encoder and the existing Flux2 VAE"
+    }
+   ],
+   "New Node Updates": [
+    {
+     "name": "FLUX.3 Layout Prompt",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17064",
+     "desc": "Appends boxes from Create Bounding Boxes to the prompt as a FLUX.3 layout table"
+    },
+    {
+     "name": "Set Reference Multi Latent",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17009",
+     "desc": "Give a model several reference latents from one node, with [optional image inputs](https://github.com/Comfy-Org/ComfyUI/pull/17053)"
+    },
+    {
+     "name": "Convert SDR to HDR",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16990",
+     "desc": "Converts standard dynamic range images to HDR"
+    },
+    {
+     "name": "Latent size nodes",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16093",
+     "desc": "Get Image/Video Latent Size and Get Audio Latent Size report latent dimensions for overlap and mask setups"
+    }
+   ],
+   "Performance & Stability": [
+    {
+     "name": "MiniMax-H3 LightVAE",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17049",
+     "desc": "Support for the lightx2v LightVAE, plus loading the VAE encoder and decoder separately"
+    }
+   ],
+   "Developer Experience": [
+    {
+     "name": "Default workflow route",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16956",
+     "desc": "The default workflow now ships with core and is served at `GET /default_workflow`"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.84",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17065",
+     "desc": "Updated the bundled workflow templates, with these new templates:"
+    },
+    {
+     "name": "Flux.3 Image Klein: Text to Image",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_t2i.json",
+     "desc": "Generate an image from a text prompt with the base checkpoint"
+    },
+    {
+     "name": "Flux.3 Image Klein: Image Edit",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_image_edit.json",
+     "desc": "Edit one input image with two text prompts"
+    },
+    {
+     "name": "Flux.3 Image Klein Distilled: Text to Image",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_distilled_t2i.json",
+     "desc": "15 sampling steps with no classifier-free guidance"
+    },
+    {
+     "name": "Flux.3 Image Klein Distilled: Image Edit",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux3_klein_distilled_image_edit.json",
+     "desc": "Edit one input image with a single text prompt"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.40.0",
+  "date": "October 13, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "Qwen-Image 2.1 Turbo",
+     "url": "https://github.com/Comfy-Org/workflow_templates/pull/1328",
+     "desc": "The 8-step accelerated Qwen-Image 2.1 checkpoint, with new text-to-image and image edit templates"
+    }
+   ],
+   "New Node Updates": [
+    {
+     "name": "LoRA stack loaders",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16309",
+     "desc": "Apply several LoRAs in order from one node, each with its own file, strength, and on/off switch, to either the diffusion model or the text encoder"
+    },
+    {
+     "name": "Camera Angle",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16251",
+     "desc": "Pick a horizontal angle, vertical angle, and zoom to output a `camera_info` and a plain-English shot description for prompts"
+    },
+    {
+     "name": "Create Camera Info",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/14964",
+     "desc": "Build a `camera_info` in orbit, look-at, or quaternion mode for Render Splat and the other 3D camera nodes"
+    },
+    {
+     "name": "Latent Operation Blend",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16923",
+     "desc": "A new blend operation, plus start and end percent on `LatentApplyOperationCFG`"
+    },
+    {
+     "name": "LoRA attention config",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16880",
+     "desc": "LoRAs can replace a model\u2019s per-layer attention config, so turbo LoRAs can switch layers to sol or kitchen attention"
+    }
+   ],
+   "Partner Node Updates": [
+    {
+     "name": "Fish Audio Drama 3",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16999",
+     "desc": "Fish Audio\u2019s voice direction model on the Text to Speech node, with plain-language directions, word tags, and up to 5 voices"
+    },
+    {
+     "name": "Higgsfield Genjutsu Motion Transfer",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16913",
+     "desc": "Rebuild the cast, location, and style of a video from reference images while keeping its motion and audio"
+    },
+    {
+     "name": "HeyGen Video 1.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16876",
+     "desc": "Added 2K resolution to the HeyGen Video 1.0 nodes"
+    }
+   ],
+   "Performance & Stability": [
+    {
+     "name": "Qwen-Image 2.1 low VRAM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16870",
+     "desc": "comfy-aimdo 0.5.6 and fewer compiler rogues when the KV cache is offloaded to CPU"
+    },
+    {
+     "name": "Qwen 3.5 LLM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16820",
+     "desc": "Faster in low VRAM conditions"
+    },
+    {
+     "name": "Qwen 3.5 MTP",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16922",
+     "desc": "MTP decoding now also runs on prompts that contain images"
+    },
+    {
+     "name": "comfy\\_attention",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16806",
+     "desc": "Extended to the remaining models, and [model files can now use kitchen sol attention](https://github.com/Comfy-Org/ComfyUI/pull/16831)"
+    },
+    {
+     "name": "AMD gfx1151",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16726",
+     "desc": "Faster attention when keys and values do not fit in L2 cache"
+    },
+    {
+     "name": "Saved EXR",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16948",
+     "desc": "EXR files are now saved with compression"
+    },
+    {
+     "name": "GLB textures",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16867",
+     "desc": "Faster saving with PNG compression level 4"
+    },
+    {
+     "name": "3D outputs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16200",
+     "desc": "Every 3D node now reports its models as a standard `3d` output item"
+    },
+    {
+     "name": "cryptography removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16988",
+     "desc": "Dropped the cryptography package dependency"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Bypass LoRAs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16862",
+     "desc": "Fixed bypass LoRAs on fused Linear paths"
+    },
+    {
+     "name": "Qwen 3.5 MTP offload",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16877",
+     "desc": "Fixed MTP embedding offload"
+    },
+    {
+     "name": "MiniMax-H3 single images",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16881",
+     "desc": "Single images are now decoded as the first latent of a clip"
+    },
+    {
+     "name": "Half float video",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16949",
+     "desc": "Fixed loading half float files with PyAV"
+    },
+    {
+     "name": "Dynamic inputs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16377",
+     "desc": "Validation and lazy execution now work with dynamic inputs"
+    },
+    {
+     "name": "Asset dates",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16810",
+     "desc": "Scanned assets are dated by their file modification time"
+    }
+   ],
+   "Asset Library": [
+    {
+     "name": "Enable flag",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16929",
+     "desc": "The asset system stays off unless ComfyUI starts with `--enable-assets`, and the output folder is scanned again when it is on"
+    },
+    {
+     "name": "Windows portable",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16928",
+     "desc": "The asset system is on by default in the Windows standalone build"
+    },
+    {
+     "name": "Asset export API",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16578",
+     "desc": "The asset export API now works locally"
+    },
+    {
+     "name": "Video metadata",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/15180",
+     "desc": "Video metadata is extracted on ingest and scan"
+    },
+    {
+     "name": "EXR previews",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16898",
+     "desc": "Previews for EXR assets, written by `SaveImageAdvanced` for outputs"
+    }
+   ],
+   "Developer Experience": [
+    {
+     "name": "Prompt metadata",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16763",
+     "desc": "Attach metadata to a prompt\u2019s websocket messages and [preview image frames](https://github.com/Comfy-Org/ComfyUI/pull/16809)"
+    },
+    {
+     "name": "Custom node governance",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16167",
+     "desc": "Governed builds can restrict ComfyUI to approved custom node packs; normal installs are unchanged"
+    },
+    {
+     "name": "Content Security Policy",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/15565",
+     "desc": "The CSP now allows `blob:` and `data:` sources"
+    }
+   ],
+   "Installation": [
+    {
+     "name": "ARM64 NVIDIA portable",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16985",
+     "desc": "A new Windows portable build for ARM64 devices with NVIDIA GPUs"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.82",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/17001",
+     "desc": "Updated the bundled workflow templates, with these new templates:"
+    },
+    {
+     "name": "Qwen Image 2.1 Turbo: Text to Image",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_qwen_image_2_1_turbo_t2i.json",
+     "desc": "1024\u00d71024 images in 8 sampling steps, with an optional Qwen 3.5 prompt enhancer"
+    },
+    {
+     "name": "Qwen Image 2.1 Turbo: Image Edit",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_qwen_image_2_1_turbo_image_edit.json",
+     "desc": "Edit an image from two reference images with the Turbo checkpoint"
+    },
+    {
+     "name": "LTX-2.5 DFR: Image to Video",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_ltx2_5_dfr_i2v.json",
+     "desc": "Three-stage image-to-video with spatial and optional temporal upscaling, plus audio generated in the same pass"
+    },
+    {
+     "name": "Higgsfield Genjutsu: Motion Transfer",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_higgsfield_genjutsu_motion_transfer.json",
+     "desc": "Recast a video from 1 to 8 reference images while keeping its motion, camera movement, timing, and audio"
+    },
+    {
+     "name": "Fish Audio Drama 3: Two-Speaker Dialogue",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_fishaudio_drama3_dialogue.json",
+     "desc": "A dialogue scene between two voices in one script"
+    },
+    {
+     "name": "Fish Audio Drama 3: Directed Performance",
+     "url": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/api_fishaudio_drama3_directed.json",
+     "desc": "A single voice directed with plain-language directions and word tags"
+    },
+    {
+     "name": "The Luma Ray 2 image-to-video and text-to-video templates are deprecated, following the [R",
+     "url": "",
+     "desc": ""
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.39.2",
+  "date": "October 8, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Kling Virtual Try-On",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16844",
+     "desc": "Dress a person in a clothing item from a garment image, preserving their face and pose"
+    },
+    {
+     "name": "Clarity AI Crystal Upscaler",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16817",
+     "desc": "Faithful image upscaling with a scale factor up to 200x and adjustable detail reconstruction"
+    },
+    {
+     "name": "Vidu Q4 Preview",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16849",
+     "desc": "Image-to-video and reference-to-video nodes with 540p to 4K output and synchronized audio"
+    },
+    {
+     "name": "Quiver SVG",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16775",
+     "desc": "New V2 text-to-SVG and image-to-SVG nodes with per-model inputs; the original Quiver nodes are deprecated"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.78",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16851",
+     "desc": "Updated the bundled workflow templates"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.39.1",
+  "date": "October 7, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Nano Banana 2.1",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16822",
+     "desc": "Text-to-image and image editing in one node, with 1K to 4K output, three thinking levels, and up to 14 reference images"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.39.0",
+  "date": "October 5, 2026",
+  "sections": {
+   "New Node Updates": [
+    {
+     "name": "DynamicGroup widget input",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16260",
+     "desc": "Custom nodes can declare a repeatable group of widget inputs, such as LoRA rows and their strengths"
+    }
+   ],
+   "Partner Node Updates": [
+    {
+     "name": "Eleven v4 and v4 Turbo",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16737",
+     "desc": "New ElevenLabs speech and dialogue models on the text-to-speech and text-to-dialogue nodes"
+    },
+    {
+     "name": "Luma Ray 2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16741",
+     "desc": "The Ray 2 nodes are deprecated and will be removed on October 24"
+    },
+    {
+     "name": "GPT Image 2 background",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16744",
+     "desc": "Removed the transparent background option"
+    }
+   ],
+   "Performance & Stability": [
+    {
+     "name": "Save EXR",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16706",
+     "desc": "Added 16-bit float output, now the default bit depth for the `exr` option"
+    },
+    {
+     "name": "Save Video",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16663",
+     "desc": "Higher quality default encoding, CRF 18 on h264 and CRF 24 on AV1"
+    },
+    {
+     "name": "MiniMax-H3 VRAM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16677",
+     "desc": "Lower peak VRAM by releasing embedding temporaries before the blocks"
+    },
+    {
+     "name": "MiniMax-H3 VAE",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16657",
+     "desc": "Support for the LynnReal light H3 VAE"
+    },
+    {
+     "name": "Integrated GPUs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16746",
+     "desc": "Pinned memory is now disabled automatically"
+    },
+    {
+     "name": "comfy\\_attention",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16766",
+     "desc": "Extended to more model families"
+    },
+    {
+     "name": "Asset library",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16719",
+     "desc": "Scans now report CPU and paused time and classify failures"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Asset scans",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16696",
+     "desc": "Prune and offline marking now run in short batches so saves are not locked out"
+    },
+    {
+     "name": "Asset uploads",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16722",
+     "desc": "Uploads are copied into place when the destination is on another volume"
+    }
+   ],
+   "Command Line": [
+    {
+     "name": "Launch flags",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16672",
+     "desc": "Added `--offline` and `--disable-partner-nodes`; `--disable-api-nodes` is deprecated"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.76",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16739",
+     "desc": "Updated the bundled workflow templates"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.38.2",
+  "date": "October 2, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "FLUX 3 Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16716",
+     "desc": "BFL\u2019s FLUX 3 image model for text-to-image, image editing, and bounding box control"
+    },
+    {
+     "name": "Grok Imagine Video 1.5 Lite",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16721",
+     "desc": "A lower-cost tier on the Grok video node"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.38.1",
+  "date": "September 30, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Ideogram 4.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16689",
+     "desc": "Text-to-image, edit, and precise edit nodes for the new model"
+    },
+    {
+     "name": "HeyGen Video 1.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16695",
+     "desc": "Reference-to-video and image-to-video nodes"
+    },
+    {
+     "name": "Claude Sonnet 5.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16647",
+     "desc": "Added to the Claude node"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "Qwen-Image 2.1 cache",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16667",
+     "desc": "Fixed a crash when selecting int8 or int4 cache"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.38.0",
+  "date": "September 29, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "Ming Image 0.1 Design",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16482",
+     "desc": "A 6B text-to-image model for text-heavy design layouts, with transparent RGBA output"
+    },
+    {
+     "name": "MiniMax-H3 Fun ControlNet Union 2.0",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16471",
+     "desc": "Combine multiple control conditions in one H3 generation"
+    },
+    {
+     "name": "ID-V2V",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/15139",
+     "desc": "Identity-preserving video-to-video on Wan 2.1 and VACE based models"
+    },
+    {
+     "name": "Qwen-Image 2.1 ControlNet",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16519",
+     "desc": "Union Fun ControlNet support for Qwen-Image 2.1 editing"
+    },
+    {
+     "name": "Qwen-Image 2.1 tiny VAE",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16552",
+     "desc": "A tiny VAE for faster previews and lower memory use"
+    }
+   ],
+   "New Node Updates": [
+    {
+     "name": "Convert Image Color Space",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16541",
+     "desc": "Added the LogC3 and ACEScct HDR color spaces"
+    },
+    {
+     "name": "w6a8 quantization",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16483",
+     "desc": "Added support for the w6a8 format"
+    },
+    {
+     "name": "JsonExtractString",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16439",
+     "desc": "Parses JSON that is wrapped in a prefix or a suffix"
+    },
+    {
+     "name": "Per-block attention",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16419",
+     "desc": "Model files can declare which attention implementation each block uses"
+    }
+   ],
+   "Partner Node Updates": [
+    {
+     "name": "Seedance 2.5 Draft mode",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16529",
+     "desc": "Renders a fast 480p preview whose `draft_task_id` drives the 1080p final render"
+    },
+    {
+     "name": "Seedream 5.0 Flash",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16522",
+     "desc": "A faster, lower-cost model on the Seedream node, and the Pro max resolution now reaches 4.62MP"
+    },
+    {
+     "name": "GPT-6 Sol and Luna",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16520",
+     "desc": "Two lower-cost GPT-6 tiers on the OpenAI Chat node"
+    },
+    {
+     "name": "Sora nodes removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16609",
+     "desc": "The retired Sora video nodes are gone from ComfyUI"
+    }
+   ],
+   "Performance & Stability": [
+    {
+     "name": "Async weight offload on NPU",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16057",
+     "desc": "The async weight offload path now runs on Ascend NPU devices"
+    },
+    {
+     "name": "ACE-Step 1.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16461",
+     "desc": "CUDA graphs and the memory compiler on the autoregressive model"
+    },
+    {
+     "name": "Yue2 AR",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16626",
+     "desc": "Faster autoregressive generation for Yue2"
+    },
+    {
+     "name": "SeedVR2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16530",
+     "desc": "Optimized video upscaling"
+    },
+    {
+     "name": "Fast disk detection",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16425",
+     "desc": "Extended to all model loaders"
+    },
+    {
+     "name": "Asset scans",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16546",
+     "desc": "Asset scans and output rescans no longer block the UI on large libraries"
+    },
+    {
+     "name": "Lumina models",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16515",
+     "desc": "Lower memory usage and `comfy_attention` support"
+    },
+    {
+     "name": "torchaudio removed",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16457",
+     "desc": "Dropped the torchaudio dependency"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "ImageUpscaleWithModel",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16500",
+     "desc": "No longer crashes on RGBA images, and transparency survives the upscale"
+    },
+    {
+     "name": "Qwen VL preprocessing",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16548",
+     "desc": "Fixed a crash on 4-channel RGBA reference images"
+    },
+    {
+     "name": "MiniMax-H3 VAE",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16485",
+     "desc": "Fixed an `rms_rope` crash on offloaded `qk_norm_scale`"
+    },
+    {
+     "name": "HDR output",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16565",
+     "desc": "Fixed HDR output with negative values in Convert Image Color Space"
+    }
+   ],
+   "Workflow Templates": [
+    {
+     "name": "Templates v0.11.70",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16557",
+     "desc": "Updated the bundled workflow templates"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.37.2",
+  "date": "September 23, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "Recraft V4.1 Flash",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16501",
+     "desc": "A faster, lower-cost option on the Recraft V4 text-to-image node"
+    },
+    {
+     "name": "Claude Opus 5.5",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16479",
+     "desc": "Added to the Claude node"
+    },
+    {
+     "name": "Quiver Arrow 2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16478",
+     "desc": "Arrow 2 models with reasoning effort control on the SVG nodes"
+    }
+   ],
+   "New Node Updates": [
+    {
+     "name": "Generate Text",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16442",
+     "desc": "`system_prompt` replaces the chat template system turn, plus a thinking output"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.37.1",
+  "date": "September 22, 2026",
+  "sections": {
+   "Partner Node Updates": [
+    {
+     "name": "HY Image 3.5 Preview",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16462",
+     "desc": "Text-to-image and image edit with up to 5 reference images, native 2K output"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.37.0",
+  "date": "September 21, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "Qwen-Image-2.1",
+     "url": "https://blog.comfy.org/p/qwen-image-21-in-comfyui-open-weight",
+     "desc": "Native 2K generation and editing with an alpha channel and multi-image references"
+    },
+    {
+     "name": "MoGe 3",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16381",
+     "desc": "Fine-detail geometry estimation from a single image, with ViT-L and ViT-g checkpoints"
+    }
+   ],
+   "New Node Updates": [
+    {
+     "name": "YuE2 CFG",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16373",
+     "desc": "Added CFG control to the YuE2 Generate Music node"
+    },
+    {
+     "name": "Empty Latent Image",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16384",
+     "desc": "Default width and height are now 1024"
+    }
+   ],
+   "Partner Node Updates": [
+    {
+     "name": "GPT Image 2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16366",
+     "desc": "Added a transparent background option"
+    },
+    {
+     "name": "Meshy 7.1",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16412",
+     "desc": "Added Meshy 7.1 on Meshy 3D nodes"
+    },
+    {
+     "name": "Tripo P2 outputs",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16369",
+     "desc": "Refuse P2 runs that would write an empty GLB or FBX"
+    }
+   ],
+   "Performance & Stability": [
+    {
+     "name": "Auto fast-disk",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16333",
+     "desc": "Auto-enable `--fast-disk` on fast NVMe, plus Aimdo 0.5.5 and `--disable-fast-disk`"
+    },
+    {
+     "name": "Qwen text encoders",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/15623",
+     "desc": "CUDA graphs and W4A8 GEMV for Qwen3, 3.5, and 3.8"
+    },
+    {
+     "name": "Dynamic VRAM text encoder",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16374",
+     "desc": "Keep the text encoder on GPU when dynamic VRAM is on"
+    },
+    {
+     "name": "Wan VRAM",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16418",
+     "desc": "Lower peak VRAM with comfy-kitchen attention"
+    }
+   ],
+   "Bug Fixes": [
+    {
+     "name": "ACE-Step VAE",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16405",
+     "desc": "Fix VAE decode crashes on non-bf16 GPUs"
+    },
+    {
+     "name": "MiniMax Music 3",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16428",
+     "desc": "Fix noisy output when CUDA graphs are enabled"
+    }
+   ]
+  }
+ },
+ {
+  "version": "v0.36.0",
+  "date": "September 15, 2026",
+  "sections": {
+   "New Open-Source Model Support": [
+    {
+     "name": "FastVideo FastH3",
+     "url": "https://cloud.comfy.org/?template=video_fastvideo_fasth3_i2v",
+     "desc": "FastVideo 8-step distilled MiniMax H3 for text-to-video and image-to-video with native audio"
+    },
+    {
+     "name": "Marigold V2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16232",
+     "desc": "Depth, surface normal, and albedo estimation from a single image"
+    },
+    {
+     "name": "YuE2",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16250",
+     "desc": "Music generation from style prompts and lyrics"
+    }
+   ],
+   "New Node Updates": [
+    {
+     "name": "Video Concatenate",
+     "url": "https://github.com/Comfy-Org/ComfyUI/pull/16267",
+     "desc": "Join multiple video clips end to end"
+    }
+   ]
+  }
+ }
+]

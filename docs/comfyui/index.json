@@ -1,0 +1,23 @@
+{
+ "generated": "2026-11-28",
+ "sources": [
+  "https://docs.comfy.org/changelog/index",
+  "https://docs.comfy.org/catalog/changes/workflows",
+  "https://docs.comfy.org/catalog/changes/local",
+  "https://www.runflow.io/blog/comfyui-workflows-production-ready",
+  "https://www.creativeainews.com/articles/best-comfyui-workflows-2026-production-setups/"
+ ],
+ "files": {
+  "CHANGELOG_SEP_OCT_NOV_2026.md": "31 official releases, Sept-Nov 2026",
+  "OFFICIAL_TEMPLATES.md": "80 official workflow templates, 2026-09-23..2026-10-27",
+  "TOP_WORKFLOWS_2026.md": "ranked 25 (20 Runflow + 5 CreativeAI) with WuBuMM gap column",
+  "MODEL_INVENTORY.md": "what is on disk vs what the 25 need"
+ },
+ "counts": {
+  "releases": 31,
+  "templates": 80,
+  "top_workflows": 25,
+  "present_models": 21,
+  "missing_families": 11
+ }
+}
