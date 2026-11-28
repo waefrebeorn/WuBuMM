@@ -2150,7 +2150,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     float qprio2[2] = {1.0f, 1.0f};
     qinfo.queueCount = want_q;
     qinfo.pQueuePriorities = (want_q == 2) ? qprio2 : &qprio;
-    const char *dev_exts[7];
+    /* 5 unconditional extensions, plus up to four conditional ones (external memory host,
+     * KHR cooperative matrix, NV cooperative matrix) = 8 possible appends. This array was 7,
+     * and only the external-memory-host append was bounds-guarded, so on any device exposing all
+     * of them the last cooperative-matrix pointer was written 8 bytes past the end of the stack
+     * array. Latent in every build; AddressSanitizer names it as a stack-buffer-overflow at the
+     * NV_cooperative_matrix append. Guard every append against the real bound. */
+    enum { DEV_EXTS_MAX = 8 };
+    const char *dev_exts[DEV_EXTS_MAX];
     uint32_t n_dev_exts = 0;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
@@ -2168,7 +2175,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
             if (strcmp(e[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) have_emh = 1;
         free(e);
     }
-    if (have_emh && n_dev_exts < 7) dev_exts[n_dev_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    if (have_emh && n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     {   VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {0};
         hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
         VkPhysicalDeviceProperties2 p2 = {0};
@@ -2204,7 +2211,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
             f2.pNext = &cm_feat;
             vkGetPhysicalDeviceFeatures2(ctx->physical, &f2);
             if (cm_feat.cooperativeMatrix) {
-                dev_exts[n_dev_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+                if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
                 s_has_coopmat = 1;
             }
         }
@@ -2214,7 +2221,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
             f2.pNext = &cm_nv_feat;
             vkGetPhysicalDeviceFeatures2(ctx->physical, &f2);
             if (cm_nv_feat.cooperativeMatrix) {
-                dev_exts[n_dev_exts++] = "VK_NV_cooperative_matrix";
+                if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = "VK_NV_cooperative_matrix";
                 s_has_coopmat_nv = 1;
             }
         }
