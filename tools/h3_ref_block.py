@@ -125,7 +125,14 @@ if _t:
     temb = _tt.copy()
     print(f"  loaded real temb {temb.shape} from {_t}")
 # single timestep, single modality (text tag=1) -> row = 0*MOD + 1 = 1
-adaln_indices = np.full(SEQ, 1, dtype=np.int32)
+# The engine uploads ONE modulation set for all tokens and takes it from the FIRST six groups -
+# h3vk2_safetensors.c uploads params + 0*H .. params + 5*H (s_msa, sc_msa, g_msa, s_mlp, sc_mlp, g_mlp)
+# and every adaln_modulate dispatch carries group offset 0. That is modality tag 0. This harness used
+# row = 0*MOD + 1 (tag 1), i.e. a DIFFERENT set of six groups, while also applying it to every token.
+# H3_REF_ADALN_ROW selects the row so the two can be reconciled by measurement instead of by argument.
+_ADALN_ROW = int(os.environ.get("H3_REF_ADALN_ROW", "1"))
+adaln_indices = np.full(SEQ, _ADALN_ROW, dtype=np.int32)
+print(f"  adaln row = {_ADALN_ROW} (engine uploads groups 0..5 => row 0)")
 
 # 1D RoPE table (rot_dim=96): pairs (d, d+48) for d in 0..48
 # angles[s,d] = s * theta^(-2d/ROT_DIM); cos/sin over [S, ROT_DIM]
@@ -181,9 +188,11 @@ def modulate(x, w, shift, scale, rows):
 def gate_add(x, other, g, rows):
     return x + other * g
 
-# AdaLN params for our single row (modality=1)
+# AdaLN params for the selected row. `row` used to be hardcoded to 1 while adaln_indices was ALSO
+# changed, so H3_REF_ADALN_ROW appeared to do nothing - it only moved the per-token indices, never the
+# params they index. Both must move together for the comparison to mean anything.
 A = adaln_proj(temb)        # [MOD,6,H]
-row = 1
+row = _ADALN_ROW
 shift_a = A[row,0]; scale_a = A[row,1]; gate_a = A[row,2]
 shift_m = A[row,3]; scale_m = A[row,4]; gate_m = A[row,5]
 
