@@ -140,17 +140,28 @@ static void rmsnorm_t(float *out, const float *x, const float *w, int rows, int 
 static float silu_t(float x) { return x / (1.0f + expf(-x)); }
 
 /* qkv[T, heads, 3*hd] -> out[T, heads*hd]; full self-attention over T, no rope. */
+/* qkv layout: THREE CONTIGUOUS BLOCKS per row, not interleaved per head.
+ *
+ * ComfyUI's reference is unambiguous - comfy/ldm/minimax/model.py, Attention.forward:
+ *     q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
+ * i.e. q = qkv[:, :inner], k = qkv[:, inner:2*inner], v = qkv[:, 2*inner:3*inner], with
+ * inner = heads * head_dim. This function (and the qk-norm loop that feeds it) indexed the
+ * buffer as [head][q,k,v] instead, so q was read from part of k's block and v from whatever
+ * followed - the refiner's attention then attended to the wrong vectors entirely. Nothing caught
+ * it because the text path had no external reference at all: the only harness printed statistics.
+ * The inner stride is now `inner` between blocks and `hd` between heads within a block. */
 static void attn_t(float *out, const float *qkv, int T, int heads, int hd) {
     const float scale = 1.0f / sqrtf((float)hd);
+    const size_t inner = (size_t)heads * hd;
     int h;
     #pragma omp parallel for schedule(static)
     for (h = 0; h < heads; h++) {
         float *scores = (float *)malloc((size_t)T * T * sizeof(float));
         if (!scores) continue;
         for (int i = 0; i < T; i++) {
-            const float *qi = qkv + ((size_t)i * heads + h) * 3 * hd;
+            const float *qi = qkv + (size_t)i * 3 * inner + (size_t)h * hd;
             for (int j = 0; j < T; j++) {
-                const float *kj = qkv + ((size_t)j * heads + h) * 3 * hd + hd;
+                const float *kj = qkv + (size_t)j * 3 * inner + inner + (size_t)h * hd;
                 float dot = 0.0f;
                 for (int d = 0; d < hd; d++) dot += qi[d] * kj[d];
                 scores[(size_t)i * T + j] = dot * scale;
@@ -170,7 +181,7 @@ static void attn_t(float *out, const float *qkv, int T, int heads, int hd) {
             const float *sr = scores + (size_t)i * T;
             memset(oi, 0, (size_t)hd * sizeof(float));
             for (int j = 0; j < T; j++) {
-                const float *vj = qkv + ((size_t)j * heads + h) * 3 * hd + 2 * hd;
+                const float *vj = qkv + (size_t)j * 3 * inner + 2 * inner + (size_t)h * hd;
                 const float wgt = sr[j];
                 for (int d = 0; d < hd; d++) oi[d] += wgt * vj[d];
             }
@@ -254,9 +265,11 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
         free(nh); nh = NULL;
 
         for (int r = 0; r < tokens; r++) {
+            const float *row = qkv + (size_t)r * 3 * ih;
             for (int hh = 0; hh < heads; hh++) {
-                float *q = qkv + ((size_t)r * heads + hh) * 3 * head_dim;
-                float *k = q + head_dim;
+                /* blocked layout, as in attn_t: q | k | v, each `ih` wide */
+                float *q = (float *)row + (size_t)hh * head_dim;
+                float *k = (float *)row + ih + (size_t)hh * head_dim;
                 float ssq = 0.0f, ssk = 0.0f;
                 for (int d = 0; d < head_dim; d++) { ssq += q[d] * q[d]; ssk += k[d] * k[d]; }
                 const float iq = 1.0f / sqrtf(ssq / (float)head_dim + eps);
