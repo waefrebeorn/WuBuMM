@@ -1,0 +1,65 @@
+{
+ "note": "show-pipeline weights: universal Wan core + InfiniteTalk, chosen by template frequency (39/31/18 workflows) not by guesswork",
+ "items": [
+  {
+   "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+   "filename": "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+   "size_gb": 6.273,
+   "dest": "text_encoders",
+   "tier": 1,
+   "kind": "text_encoder",
+   "status": "VERIFIED",
+   "note": "Wan text encoder - required by 39 show workflows"
+  },
+  {
+   "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+   "filename": "split_files/vae/wan_2.1_vae.safetensors",
+   "size_gb": 0.236,
+   "dest": "vae",
+   "tier": 1,
+   "kind": "vae",
+   "status": "VERIFIED",
+   "note": "Wan VAE - required by 31 show workflows"
+  },
+  {
+   "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+   "filename": "split_files/clip_vision/clip_vision_h.safetensors",
+   "size_gb": 1.177,
+   "dest": "clip_vision",
+   "tier": 1,
+   "kind": "clip_vision",
+   "status": "VERIFIED",
+   "note": "CLIP vision - required by 18 show workflows (animate/motion)"
+  },
+  {
+   "repo_id": "Kijai/WanVideo_comfy",
+   "filename": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
+   "size_gb": 0.687,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "I2V 4-step distill LoRA - the speed lever for Wan I2V, 16 workflows"
+  },
+  {
+   "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+   "filename": "split_files/diffusion_models/wan2.1_infiniteTalk_single_fp16.safetensors",
+   "size_gb": 4.773,
+   "dest": "diffusion_models",
+   "tier": 1,
+   "kind": "diffusion_model",
+   "status": "VERIFIED",
+   "note": "InfiniteTalk single - audio-driven talking head"
+  },
+  {
+   "repo_id": "Comfy-Org/Wan_2.2_ComfyUI_repackaged",
+   "filename": "split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors",
+   "size_gb": 0.588,
+   "dest": "audio_encoders",
+   "tier": 1,
+   "kind": "audio_encoder",
+   "status": "VERIFIED",
+   "note": "wav2vec2 audio encoder - required for lipsync/S2V"
+  }
+ ]
+}
