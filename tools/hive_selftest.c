@@ -2,8 +2,10 @@
 #include "wubu_hive.h"
 
 int main(void) {
-    int f = wubu_hive_selftest();
-    if (f) { printf("HIVE SELFTEST: %d FAILURES\n", f); return 1; }
-    printf("HIVE SELFTEST: PASS\n");
+    int h = wubu_hive_selftest();
+    int a = wubu_arena_selftest();
+    printf("HIVE  SELFTEST: %s\n", h ? "FAIL" : "PASS");
+    printf("ARENA SELFTEST: %s\n", a ? "FAIL" : "PASS");
+    if (h || a) { printf("%d failure(s)\n", h + a); return 1; }
     return 0;
 }
