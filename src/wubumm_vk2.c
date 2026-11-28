@@ -549,7 +549,8 @@ static int     r2x_sent[2];
 static size_t  r2x_sentb[2];
 static wubumm_vk_ctx_t *r2x_ctx = NULL;
 static int r2x_chunked[2];
-static VkSemaphore r2x_sem[2];   /* copy-queue -> compute-queue handoff (L197) */   /* was this parity staged in chunks? */
+static VkSemaphore r2x_sem[2];
+static int r2x_subcnt[2];   /* items handed to the copy queue this block */   /* copy-queue -> compute-queue handoff (L197) */   /* was this parity staged in chunks? */
 
 int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     r2x_ctx = ctx;
@@ -632,6 +633,7 @@ void wubumm_vk_r2x_stage_begin(int parity) {
     r2x_ready[r2x_parity] = 0;
     /* Never clear a parity whose copies are still outstanding: wait for them first. */
     wubumm_vk_r2x_wait(r2x_parity);
+    r2x_subcnt[r2x_parity] = 0;
     r2x_sent[r2x_parity] = 0;
     r2x_sentb[r2x_parity] = 0;
 }
@@ -682,6 +684,7 @@ static int r2x_submit_chunk_sig(wubumm_vk_ctx_t *ctx, int p, int from, int to, V
     r2x_dev = ctx->device;
     r2x_lock_acq();
     if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
+    r2x_subcnt[p] += (to - from);
     r2x_unlock_acq();
     return 0;
 }
@@ -855,6 +858,9 @@ void wubumm_vk_r2x_stage_end(int parity) {
         }
         r2x_submit_barrier(r2x_ctx, p);
     }
+    if (getenv("H3_R2X_CHUNK_COV"))
+        fprintf(stderr, "CHUNKCOV p=%d items=%d submitted=%d %s\n", p, r2x_n[p], r2x_subcnt[p],
+                r2x_subcnt[p] < r2x_n[p] ? "SHORT" : "ok");
     r2x_ready[p] = 1;
 }
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
