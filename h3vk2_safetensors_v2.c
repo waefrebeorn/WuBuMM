@@ -891,6 +891,19 @@ static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_
  * sc_elem itself to file scope made it accumulate across blocks and sent block 1's weights past
  * block 0's - a silent wrong-weights run, not a crash. */
 uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
+/* DEVICE-SIDE PARITY for the f16 weight scratch. Right now block N+1's weights are written into
+ * the same memory block N's dispatches read, which is why the replay DMA must finish before the
+ * block can start and can never overlap compute. Giving odd/even blocks their own half of the
+ * buffer removes that dependency.
+ *
+ * The base is derived from the block index at each use site, NOT from a mutable global: the
+ * prefetch thread prepares block N+1 while the main thread reads block N, so a global "current
+ * parity" would race and hand one thread the other's slot - the same class of silent
+ * wrong-weights failure the g_*_src comment above documents. g_par_elems is written once at
+ * allocation and only read afterwards. */
+static size_t g_par_elems = 0;                                   /* per-slot element count */
+#define PAR_EL(bl) ((size_t)((bl) & 1) * g_par_elems)            /* element offset of the slot */
+#define PAR_BY(bl) (PAR_EL(bl) * sizeof(uint16_t))               /* byte offset of the slot */
 int g_f16_weights_ready = 0;
 /* End-of-compute timestamp of the previous block, for the inter-block gap probe. */
 double g_t_prev_done = 0.0;
@@ -955,7 +968,7 @@ uint32_t sc_elem = 0;
     fprintf(stderr, "    About to call wubumm_vk_buf_upload...\n");
     if (bw->qkv_f16) {
         qkv_src = sc_elem;
-        ub_add_off(vk, scratch_f16, (size_t)qkv_src * sizeof(uint16_t),
+        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)qkv_src * sizeof(uint16_t),
                    bw->qkv_f16, (size_t)3 * IH * H * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)3 * IH * H);
         g_qkv_src = qkv_src;          /* publish for the cooperative-matrix view */
@@ -994,7 +1007,7 @@ uint32_t sc_elem = 0;
 {   size_t out_bytes = (size_t)H * IH * sizeof(float);
     if (bw->out_f16) {
         out_src = sc_elem;
-        ub_add_off(vk, scratch_f16, (size_t)out_src * sizeof(uint16_t),
+        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)out_src * sizeof(uint16_t),
                    bw->out_f16, (size_t)H * IH * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)H * IH);
         g_out_src = out_src;          /* publish for the cooperative-matrix view */
@@ -1011,7 +1024,7 @@ uint32_t sc_elem = 0;
                (size_t)FD * H * sizeof(uint16_t));
     } else if (bw->fc1_f16) {
         fc1_src = sc_elem;
-        ub_add_off(vk, scratch_f16, (size_t)fc1_src * sizeof(uint16_t),
+        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)fc1_src * sizeof(uint16_t),
                    bw->fc1_f16, (size_t)2 * FD * H * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)2 * FD * H);
     } else {
@@ -1025,7 +1038,7 @@ uint32_t sc_elem = 0;
         ub_add(vk, f2_16, bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
     } else if (bw->fc2_f16) {
         fc2_src = sc_elem;
-        ub_add_off(vk, scratch_f16, (size_t)fc2_src * sizeof(uint16_t),
+        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)fc2_src * sizeof(uint16_t),
                    bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)H * FD);
     } else {
@@ -1037,18 +1050,18 @@ ub_end(vk);
 if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before widen/parity */
 /* Widening runs after the copies land (ub_end waited on the fence). */
 if (bw->qkv_f16) {
-    wubumm_vk_widen_f16(vk, scratch_f16, bq, (uint32_t)((size_t)IH * H), qkv_src, 0);
-    wubumm_vk_widen_f16(vk, scratch_f16, bk, (uint32_t)((size_t)IH * H), qkv_src + (uint32_t)((size_t)IH * H), 0);
-    wubumm_vk_widen_f16(vk, scratch_f16, bv, (uint32_t)((size_t)IH * H), qkv_src + (uint32_t)(2 * (size_t)IH * H), 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bq, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src, 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bk, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src + (uint32_t)((size_t)IH * H), 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bv, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src + (uint32_t)(2 * (size_t)IH * H), 0);
 }
 if (bw->out_f16)
-    wubumm_vk_widen_f16(vk, scratch_f16, bo, (uint32_t)((size_t)H * IH), out_src, 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bo, (uint32_t)((size_t)H * IH), PAR_EL(bl) + out_src, 0);
 if (bw->fc1_f16 && !h3_f16) {
-    wubumm_vk_widen_f16(vk, scratch_f16, bfg, (uint32_t)((size_t)FD * H), fc1_src, 0);
-    wubumm_vk_widen_f16(vk, scratch_f16, bf1, (uint32_t)((size_t)FD * H), fc1_src + (uint32_t)((size_t)FD * H), 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bfg, (uint32_t)((size_t)FD * H), PAR_EL(bl) + fc1_src, 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bf1, (uint32_t)((size_t)FD * H), PAR_EL(bl) + fc1_src + (uint32_t)((size_t)FD * H), 0);
 }
 if (bw->fc2_f16 && !h3_f16)
-    wubumm_vk_widen_f16(vk, scratch_f16, bf2, (uint32_t)((size_t)H * FD), fc2_src, 0);
+    wubumm_vk_widen_f16(vk, scratch_f16, bf2, (uint32_t)((size_t)H * FD), PAR_EL(bl) + fc2_src, 0);
 
 /* H3_WIDEN_PARITY=1: prove the GPU widen equals the trusted CPU F32 path,
  * element for element, on block 0. One-to-one or nothing. */
@@ -1970,8 +1983,18 @@ int main(int argc, char **argv) {
      * in VRAM instead of on the CPU. */
     size_t f16_scratch_elems = (size_t)3 * IH * H + (size_t)H * IH
                              + (size_t)2 * FD * H + (size_t)H * FD;
+    /* Two slots, one per block parity, so the next block's weights can be in flight while this
+     * block computes. ~514 MB more VRAM; peak was 4523 MiB of 8192 with 735 MB of that headroom
+     * already proven. */
+    /* Parity is a PREREQUISITE for overlapping the replay DMA with compute, but on its own it
+     * only costs: two slots spread the weights over 2x the address range and measured 29.83 /
+     * 30.06 / 30.39 s against 28.35-28.94 s with one slot, all bit-identical. So it is opt-in
+     * (H3_PARITY=1) until the scheduling change that uses it lands; with g_par_elems = 0 every
+     * PAR_EL/PAR_BY evaluates to 0 and behaviour is exactly the single-slot path. */
+    { const char *pp = getenv("H3_PARITY");
+      g_par_elems = (pp && pp[0] && !(pp[0] == '0' && pp[1] == '\0')) ? f16_scratch_elems : 0; }
     scratch_f16 = gpu_widen
-        ? wubumm_vk_buf_create(vk, f16_scratch_elems * sizeof(uint16_t), 0)
+        ? wubumm_vk_buf_create(vk, (g_par_elems ? f16_scratch_elems * 2 : f16_scratch_elems) * sizeof(uint16_t), 0)
         : NULL;
     if (gpu_widen && !scratch_f16) {
         fprintf(stderr, "H3: F16 scratch alloc failed - falling back to CPU widen\n");
@@ -2676,9 +2699,10 @@ int main(int argc, char **argv) {
                     const size_t slice = (size_t)IH * H;
                     wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                     wubumm_vk_buf_t wq = *scratch_f16, wk = *scratch_f16, wv = *scratch_f16;
-                    wq.offset += (uint32_t)((size_t)g_qkv_src * sizeof(uint16_t));
-                    wk.offset += (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t));
-                    wv.offset += (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t));
+                    const uint32_t par = (uint32_t)PAR_BY(bl);
+                    wq.offset += par + (uint32_t)((size_t)g_qkv_src * sizeof(uint16_t));
+                    wk.offset += par + (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t));
+                    wv.offset += par + (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t));
                     const int r1 = wubumm_vk_gemm_coopmat_v6(vk, gpu_q, x16, &wq,
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
                     const int r2 = wubumm_vk_gemm_coopmat_v6(vk, gpu_k, x16, &wk,
@@ -2961,7 +2985,7 @@ int main(int argc, char **argv) {
             if (qkv_cmat_done && scratch_f16 && ff16 && g_f16_weights_ready) {
                 const size_t o_slice = (size_t)H * IH;
                 wubumm_vk_buf_t wo = *scratch_f16;
-                wo.offset += (uint32_t)((size_t)g_out_src * sizeof(uint16_t));
+                wo.offset += (uint32_t)PAR_BY(bl) + (uint32_t)((size_t)g_out_src * sizeof(uint16_t));
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_attn_buf, (uint32_t)((size_t)total_tokens * IH));
                 const int ro = wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &wo,
                                                          (uint32_t)pad_rows, (uint32_t)H, (uint32_t)IH);
