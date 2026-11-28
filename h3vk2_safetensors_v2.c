@@ -1083,6 +1083,20 @@ if (bw->fc1_f16 && !h3_f16) {
 if (bw->fc2_f16 && !h3_f16)
     wubumm_vk_widen_f16(vk, scratch_f16, bf2, (uint32_t)((size_t)H * FD), PAR_EL(bl) + fc2_src, 0);
 
+if (getenv("H3_DUMP_ADDR") && bl <= 1) {
+    fprintf(stderr,
+        "ADDR bl=%d slot=%d | scratch=%llx off=%u sz=%zu | fg=%llx off=%u sz=%zu"
+        " | f1=%llx off=%u sz=%zu | f2=%llx off=%u sz=%zu\n",
+        bl, g_par_slot,
+        (unsigned long long)(uintptr_t)(scratch_f16 ? scratch_f16->buffer : NULL),
+        scratch_f16 ? (unsigned)scratch_f16->offset : 0u, scratch_f16 ? scratch_f16->size : (size_t)0,
+        (unsigned long long)(uintptr_t)(fg16 ? fg16->buffer : NULL),
+        fg16 ? (unsigned)fg16->offset : 0u, fg16 ? fg16->size : (size_t)0,
+        (unsigned long long)(uintptr_t)(f1_16 ? f1_16->buffer : NULL),
+        f1_16 ? (unsigned)f1_16->offset : 0u, f1_16 ? f1_16->size : (size_t)0,
+        (unsigned long long)(uintptr_t)(f2_16 ? f2_16->buffer : NULL),
+        f2_16 ? (unsigned)f2_16->offset : 0u, f2_16 ? f2_16->size : (size_t)0);
+}
 /* H3_WIDEN_PARITY=1: prove the GPU widen equals the trusted CPU F32 path,
  * element for element, on block 0. One-to-one or nothing. */
 if (getenv("H3_WIDEN_PARITY") && bl == 0 && bw->qkv_f16) {
@@ -2772,6 +2786,12 @@ int main(int argc, char **argv) {
                     wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                     wubumm_vk_buf_t wq = *scratch_f16, wk = *scratch_f16, wv = *scratch_f16;
                     const uint32_t par = (uint32_t)PAR_BY(bl);
+                    if (getenv("H3_DUMP_ADDR") && bl <= 1)
+                        fprintf(stderr, "ADDRVIEW bl=%d par=%u qkv_src=%u wq_off=%u wk_off=%u wv_off=%u\n",
+                                bl, par, g_qkv_src,
+                                (unsigned)(par + (uint32_t)((size_t)g_qkv_src * sizeof(uint16_t))),
+                                (unsigned)(par + (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t))),
+                                (unsigned)(par + (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t))));
                     wq.offset += par + (uint32_t)((size_t)g_qkv_src * sizeof(uint16_t));
                     wk.offset += par + (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t));
                     wv.offset += par + (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t));
