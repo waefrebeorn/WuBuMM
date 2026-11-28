@@ -414,6 +414,12 @@ x = x + gmsa * proj
 print(f"  GATES: gmsa={float(np.mean(gmsa)):.6e} gmlp={float(np.mean(gmlp)):.6e}")
 print(f"  ATTENTION branch delta rms={float(np.sqrt(np.mean((x-_before)**2))):.6e} "
       f"(proj rms={float(np.sqrt(np.mean(proj**2))):.4f})")
+# Dump the post-attention stream so the engine's own x_premlp.bin can be compared row by row. This is the
+# measurement that splits the remaining video difference into attention versus FFN instead of inferring it.
+_post = os.path.join(OUT, "x_postattn.bin")
+x.astype(np.float32).tofile(_post)
+print(f"  dumped post-attention x -> {_post} (text rms {float(np.sqrt(np.mean(x[:TEXT_LEN]**2))):.4f}, "
+      f"video rms {float(np.sqrt(np.mean(x[TEXT_LEN:]**2))):.4f})")
 
 # ffn branch
 def _rm(a, lo, hi):   # hi is now the true row count; SEQ=8 here is NOT the sequence length
