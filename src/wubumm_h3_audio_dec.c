@@ -17,6 +17,7 @@
 
 #include "wubumm_h3_conv.h"
 #include "wubumm_h3_snake.h"
+#include "wubumm_h3_audio_dec.h"   /* single source of truth for the structs */
 
 /* ---- Weight loading helper ---- */
 static const float *load_w(const char *dir, const char *name, int count) {
@@ -31,48 +32,8 @@ static const float *load_w(const char *dir, const char *name, int count) {
 }
 
 /* ---- AMP Block: parallel dilated conv pairs with alias-free SnakeBeta ---- */
-typedef struct {
-    /* convs1: [num_kernels] dilated convs */
-    const float *c1_w[3], *c1_b[3], *c1_wg[3]; /* weight_v, bias, weight_g */
-    /* convs2: [num_kernels] 1x dilation convs */
-    const float *c2_w[3], *c2_b[3], *c2_wg[3];
-    /* activations: 2 per kernel (before c1, before c2) */
-    const float *act_alpha[6], *act_beta[6];
-    /* resampling filters */
-    const float *up_filt[6], *down_filt[6];
-    int channels;
-    int kernels[3];
-    int dilations[3];
-} h3_amp_block_t;
+/* h3_amp_block_t / h3_resunit_t / h3_audio_decoder_t come from the header. */
 
-/* ---- Residual Unit (DAC encoder) ---- */
-typedef struct {
-    const float *snake1_a;
-    const float *conv1_w, *conv1_b, *conv1_wg;
-    const float *snake2_a;
-    const float *conv2_w, *conv2_b, *conv2_wg;
-    int dim, dilation;
-} h3_resunit_t;
-
-/* ---- Full H3 Audio Decoder ---- */
-typedef struct {
-    /* dec_in_proj: 32 -> 2048 */
-    const float *dec_in_w, *dec_in_b;
-    /* conv_pre: 2048 -> 1024, k=7 */
-    const float *conv_pre_w, *conv_pre_b, *conv_pre_wg;
-    /* 7 upsample stages */
-    struct {
-        const float *up_w, *up_b, *up_wg; /* transposed conv */
-        int rate, kernel;
-        h3_amp_block_t blocks[3]; /* 3 AMP blocks per stage */
-        int channels; /* channel count at this stage */
-    } stages[7];
-    /* activation_post */
-    const float *post_alpha, *post_beta;
-    const float *post_up_filt, *post_down_filt;
-    /* conv_post: 8 -> 1, k=7 */
-    const float *conv_post_w, *conv_post_wg;
-} h3_audio_decoder_t;
 
 /* ---- Forward declarations ---- */
 static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
@@ -99,7 +60,12 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
                                   blk->act_alpha[act_idx], blk->act_beta[act_idx],
                                   2, 12);
         int T_up = T * 2;
+        if (getenv("H3_AUDIO_TRACE"))
+            fprintf(stderr, "      [blk] k=%d ksize=%d dil=%d pad=%d act=%p alpha=%p beta=%p\n",
+                    k, ksize, dil, pad, (void*)x, (void*)blk->act_alpha[act_idx],
+                    (void*)blk->act_beta[act_idx]);
 
+        if (getenv("H3_AUDIO_TRACE")) fprintf(stderr, "      [blk] act ok, conv1 next (C=%d T_up=%d w=%p wg=%p b=%p)\n", C, T_up, (void*)blk->c1_w[k], (void*)blk->c1_wg[k], (void*)blk->c1_b[k]);
         /* Dilated conv1 */
         h3_conv1d_weight_norm_forward(tmp1, blk->c1_w[k], blk->c1_wg[k],
                                        blk->c1_b[k], tmp2, C, C, ksize, 1,
@@ -187,7 +153,12 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     float *x = (float *)malloc((size_t)2048 * T * 128 * sizeof(float)); /* workspace */
     float *tmp1 = (float *)malloc((size_t)2048 * T * 128 * sizeof(float));
     float *tmp2 = (float *)malloc((size_t)2048 * T * 128 * sizeof(float));
-    if (!x || !tmp1 || !tmp2) { free(z); free(x); free(tmp1); free(tmp2); return 0; }
+    /* tmp3 is a DEDICATED scratch for the AMP blocks. Previously the block was called as
+     * (in=next, out=cur, scratch=x, scratch=tmp1) while cur == buf == tmp1 for the first
+     * stages, so it wrote its output over its own scratch - aliasing that segfaulted on the
+     * reference fixture. Never let a scratch alias cur/next. */
+    float *tmp3 = (float *)malloc((size_t)2048 * T * 128 * sizeof(float));
+    if (!x || !tmp1 || !tmp2 || !tmp3) { free(z); free(x); free(tmp1); free(tmp2); free(tmp3); return 0; }
 
     /* dec_in_proj: 32 -> 2048 */
     h3_conv1d_forward(z, dec->dec_in_w, dec->dec_in_b, x, 32, 2048, 1, 1, 0, 1, T);
@@ -210,6 +181,9 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
         int T_in = T_pre;
         int T_out = T_in * rate;
 
+        if (getenv("H3_AUDIO_TRACE"))
+            fprintf(stderr, "  [dec] stage %d: C=%d rate=%d k=%d T_in=%d T_out=%d\n",
+                    s, C, rate, ksize, T_in, T_out);
         /* Upsample: transposed conv */
         h3_conv_transpose1d_forward(cur, dec->stages[s].up_w, dec->stages[s].up_b,
                                      next, (s == 0) ? 1024 : dec->stages[s-1].channels,
@@ -217,7 +191,11 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
 
         /* 3 AMP blocks */
         for (int b = 0; b < 3; b++) {
-            h3_amp_block_forward(&dec->stages[s].blocks[b], next, cur, x, tmp1, T_out);
+            if (getenv("H3_AUDIO_TRACE"))
+                fprintf(stderr, "    [dec] block %d (k=%d) out=%p scratch=%p C=%d T=%d\n",
+                        b, dec->stages[s].blocks[b].kernels[0], (void*)cur, (void*)x,
+                        dec->stages[s].blocks[b].channels, T_out);
+            h3_amp_block_forward(&dec->stages[s].blocks[b], next, cur, x, tmp3, T_out);
             float *swap = cur; cur = next; next = swap;
         }
 
@@ -238,6 +216,6 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
         else if (audio[i] > 1.0f) audio[i] = 1.0f;
     }
 
-    free(x); free(tmp1); free(tmp2);
+    free(x); free(tmp1); free(tmp2); free(tmp3);
     return T_out;
 }

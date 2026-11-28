@@ -37,7 +37,9 @@ typedef struct {
     const float *conv_pre_w, *conv_pre_b, *conv_pre_wg;
     /* 7 upsample stages */
     struct {
-        const float *up_w, *up_b;
+        /* up_wg exists in the decoder's layout; omitting it here shifted every following
+         * field by 8 bytes and made the decoder read garbage for rate/kernel/channels. */
+        const float *up_w, *up_b, *up_wg;
         int rate, kernel;
         h3_amp_block_t blocks[3];
         int channels;

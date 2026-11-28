@@ -166,13 +166,19 @@ void h3_downsample(const float *x, float *y, int ch, int T, int ratio, int kerne
 void h3_alias_free_activation(const float *x, float *y, int ch, int T,
                               const float *alpha, const float *beta,
                               int ratio, int kernel_size) {
-    int T_up = T * ratio;
-    float *tmp_up = (float *)malloc((size_t)ch * T_up * sizeof(float));
-    float *tmp_act = (float *)malloc((size_t)ch * T_up * sizeof(float));
+    /* h3_upsample writes T*ratio + 2*pad samples (pad = kernel_size/ratio - 1), NOT T*ratio.
+     * Allocating only T*ratio overflowed the heap by 2*pad*ch floats per call - that was the
+     * segfault in the audio decoder's first AMP block. Size both scratch buffers for the
+     * padded length and hand that same length to the activation and the downsample. */
+    const int pad = kernel_size / ratio - 1;
+    const int T_pad = T * ratio + 2 * pad;
+    float *tmp_up = (float *)malloc((size_t)ch * T_pad * sizeof(float));
+    float *tmp_act = (float *)malloc((size_t)ch * T_pad * sizeof(float));
+    if (!tmp_up || !tmp_act) { free(tmp_up); free(tmp_act); return; }
 
     h3_upsample(x, tmp_up, ch, T, ratio, kernel_size);
-    h3_snake_beta_forward(tmp_up, tmp_act, alpha, beta, ch, T_up);
-    h3_downsample(tmp_act, y, ch, T_up, ratio, kernel_size);
+    h3_snake_beta_forward(tmp_up, tmp_act, alpha, beta, ch, T_pad);
+    h3_downsample(tmp_act, y, ch, T_pad, ratio, kernel_size);
 
     free(tmp_up);
     free(tmp_act);
