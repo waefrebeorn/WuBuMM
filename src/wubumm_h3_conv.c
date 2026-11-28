@@ -84,14 +84,17 @@ void h3_conv1d_forward(const float *x, const float *w, const float *bias, float 
 void h3_conv_transpose1d_forward(const float *x, const float *w, const float *bias,
                                   float *y, int in_ch, int out_ch, int k,
                                   int stride, int pad, int T) {
-    int out_T = T * stride + k - stride; /* = (T-1)*stride + k */
+    /* PyTorch ConvTranspose1d output length = (T-1)*stride - 2*pad + k. The old code dropped
+     * the -2*pad term, so for stage 0 it produced 214 samples per channel while every consumer
+     * downstream read them at stride 210 - matching rms, uncorrelated content (cos 0.0145). */
+    int out_T = (T - 1) * stride - 2 * pad + k;
     memset(y, 0, (size_t)out_ch * out_T * sizeof(float));
 
     for (int ic = 0; ic < in_ch; ic++) {
         for (int t = 0; t < T; t++) {
             for (int ki = 0; ki < k; ki++) {
-                int out_t = t * stride + ki;
-                if (out_t < out_T) {
+                int out_t = t * stride + ki - pad;
+                if (out_t >= 0 && out_t < out_T) {
                     for (int oc = 0; oc < out_ch; oc++) {
                         y[oc * out_T + out_t] += w[ic * out_ch * k + oc * k + ki] *
                                                     x[ic * T + t];

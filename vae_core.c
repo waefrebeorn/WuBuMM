@@ -95,52 +95,82 @@ void vae_matmul_tiled(float *out, const float *x, const float *w, int M, int N, 
     const int nfull = N - (N % GEMM_NB);
     float *packed = (M >= 8 && nfull >= GEMM_NB && K >= 8) ? gemm_pack_get(w, N, K) : NULL;
     if (packed) {
-        int m0;   /* MSVC's OpenMP 2.0 requires the induction variable to be declared outside */
+        /* Cache structure: m-tile 64 x n-group 8, k-tile 64.
+         *
+         * With only 8 rows sharing a weight block, every pass re-read the whole tensor:
+         * (M/8) x weights = about 105 GB per block, 3.8 TB per decode - the decoder was
+         * streaming weights from RAM, not computing. Widening the m-tile to 64 lets one packed
+         * block serve 64 rows (8 sub-blocks of 8) before it is evicted, cutting weight traffic
+         * 8x. The k-tile keeps the 2 KB block it needs resident while the sub-blocks run.
+         *
+         * Accumulation stays k-ascending, and a partial sum is carried in out[] across k-tiles, so
+         * the summation ORDER is identical to the single-pass kernel - the result does not drift. */
+        #define GEMM_MT 64
+        #define GEMM_KT 64
+        int m0;
         #pragma omp parallel for schedule(static)
-        for (m0 = 0; m0 < M; m0 += 8) {
-            const int mend = (m0 + 8 <= M) ? m0 + 8 : M;
-            const int nrows = mend - m0;               /* 8, or the remainder */
+        for (m0 = 0; m0 < M; m0 += GEMM_MT) {
+            const int m1 = (m0 + GEMM_MT <= M) ? m0 + GEMM_MT : M;
             for (int nb = 0; nb < nfull / GEMM_NB; nb++) {
                 const float *B = packed + (size_t)nb * K * GEMM_NB;
-                __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
-                __m256 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
-                const float *x0 = x + (size_t)(m0 + 0) * K;
-                const float *x1 = (nrows > 1) ? x + (size_t)(m0 + 1) * K : x0;
-                const float *x2 = (nrows > 2) ? x + (size_t)(m0 + 2) * K : x0;
-                const float *x3 = (nrows > 3) ? x + (size_t)(m0 + 3) * K : x0;
-                const float *x4 = (nrows > 4) ? x + (size_t)(m0 + 4) * K : x0;
-                const float *x5 = (nrows > 5) ? x + (size_t)(m0 + 5) * K : x0;
-                const float *x6 = (nrows > 6) ? x + (size_t)(m0 + 6) * K : x0;
-                const float *x7 = (nrows > 7) ? x + (size_t)(m0 + 7) * K : x0;
-                for (int k = 0; k < K; k++) {
-                    const __m256 bv = _mm256_loadu_ps(B + (size_t)k * GEMM_NB);
-                    a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(x0 + k), bv, a0);
-                    a1 = _mm256_fmadd_ps(_mm256_broadcast_ss(x1 + k), bv, a1);
-                    a2 = _mm256_fmadd_ps(_mm256_broadcast_ss(x2 + k), bv, a2);
-                    a3 = _mm256_fmadd_ps(_mm256_broadcast_ss(x3 + k), bv, a3);
-                    a4 = _mm256_fmadd_ps(_mm256_broadcast_ss(x4 + k), bv, a4);
-                    a5 = _mm256_fmadd_ps(_mm256_broadcast_ss(x5 + k), bv, a5);
-                    a6 = _mm256_fmadd_ps(_mm256_broadcast_ss(x6 + k), bv, a6);
-                    a7 = _mm256_fmadd_ps(_mm256_broadcast_ss(x7 + k), bv, a7);
+                for (int k0 = 0; k0 < K; k0 += GEMM_KT) {
+                    const int k1 = (k0 + GEMM_KT <= K) ? k0 + GEMM_KT : K;
+                    const int first = (k0 == 0);
+                    for (int mm = m0; mm < m1; mm += 8) {
+                        const int mend = (mm + 8 <= m1) ? mm + 8 : m1;
+                        const int nr = mend - mm;
+                        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                        __m256 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+                        if (!first) {
+                            const float *o = out + (size_t)mm * N + nb * GEMM_NB;
+                            a0 = _mm256_loadu_ps(o);
+                            if (nr > 1) a1 = _mm256_loadu_ps(o + N);
+                            if (nr > 2) a2 = _mm256_loadu_ps(o + 2 * (size_t)N);
+                            if (nr > 3) a3 = _mm256_loadu_ps(o + 3 * (size_t)N);
+                            if (nr > 4) a4 = _mm256_loadu_ps(o + 4 * (size_t)N);
+                            if (nr > 5) a5 = _mm256_loadu_ps(o + 5 * (size_t)N);
+                            if (nr > 6) a6 = _mm256_loadu_ps(o + 6 * (size_t)N);
+                            if (nr > 7) a7 = _mm256_loadu_ps(o + 7 * (size_t)N);
+                        }
+                        const float *x0 = x + (size_t)(mm + 0) * K;
+                        const float *x1 = (nr > 1) ? x + (size_t)(mm + 1) * K : x0;
+                        const float *x2 = (nr > 2) ? x + (size_t)(mm + 2) * K : x0;
+                        const float *x3 = (nr > 3) ? x + (size_t)(mm + 3) * K : x0;
+                        const float *x4 = (nr > 4) ? x + (size_t)(mm + 4) * K : x0;
+                        const float *x5 = (nr > 5) ? x + (size_t)(mm + 5) * K : x0;
+                        const float *x6 = (nr > 6) ? x + (size_t)(mm + 6) * K : x0;
+                        const float *x7 = (nr > 7) ? x + (size_t)(mm + 7) * K : x0;
+                        for (int k = k0; k < k1; k++) {
+                            const __m256 bv = _mm256_loadu_ps(B + (size_t)k * GEMM_NB);
+                            a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(x0 + k), bv, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_broadcast_ss(x1 + k), bv, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_broadcast_ss(x2 + k), bv, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_broadcast_ss(x3 + k), bv, a3);
+                            a4 = _mm256_fmadd_ps(_mm256_broadcast_ss(x4 + k), bv, a4);
+                            a5 = _mm256_fmadd_ps(_mm256_broadcast_ss(x5 + k), bv, a5);
+                            a6 = _mm256_fmadd_ps(_mm256_broadcast_ss(x6 + k), bv, a6);
+                            a7 = _mm256_fmadd_ps(_mm256_broadcast_ss(x7 + k), bv, a7);
+                        }
+                        float *o = out + (size_t)mm * N + nb * GEMM_NB;
+                        _mm256_storeu_ps(o, a0);
+                        if (nr > 1) _mm256_storeu_ps(o + N, a1);
+                        if (nr > 2) _mm256_storeu_ps(o + 2 * (size_t)N, a2);
+                        if (nr > 3) _mm256_storeu_ps(o + 3 * (size_t)N, a3);
+                        if (nr > 4) _mm256_storeu_ps(o + 4 * (size_t)N, a4);
+                        if (nr > 5) _mm256_storeu_ps(o + 5 * (size_t)N, a5);
+                        if (nr > 6) _mm256_storeu_ps(o + 6 * (size_t)N, a6);
+                        if (nr > 7) _mm256_storeu_ps(o + 7 * (size_t)N, a7);
+                    }
                 }
-                float *o = out + (size_t)m0 * N + nb * GEMM_NB;
-                if (nrows > 0) _mm256_storeu_ps(o, a0);
-                if (nrows > 1) _mm256_storeu_ps(o + N, a1);
-                if (nrows > 2) _mm256_storeu_ps(o + 2 * (size_t)N, a2);
-                if (nrows > 3) _mm256_storeu_ps(o + 3 * (size_t)N, a3);
-                if (nrows > 4) _mm256_storeu_ps(o + 4 * (size_t)N, a4);
-                if (nrows > 5) _mm256_storeu_ps(o + 5 * (size_t)N, a5);
-                if (nrows > 6) _mm256_storeu_ps(o + 6 * (size_t)N, a6);
-                if (nrows > 7) _mm256_storeu_ps(o + 7 * (size_t)N, a7);
-            }
-            /* columns past the last full group of 8: scalar */
-            for (int n = nfull; n < N; n++) {
-                const float *wn = w + (size_t)n * K;
-                for (int m = m0; m < mend; m++) {
-                    const float *xm = x + (size_t)m * K;
-                    float sum = 0.0f;
-                    for (int k = 0; k < K; k++) sum += xm[k] * wn[k];
-                    out[(size_t)m * N + n] = sum;
+                /* columns past the last full group of 8: scalar */
+                for (int n = nfull; n < N; n++) {
+                    const float *wn = w + (size_t)n * K;
+                    for (int m = m0; m < m1; m++) {
+                        const float *xm = x + (size_t)m * K;
+                        float sum = 0.0f;
+                        for (int k = 0; k < K; k++) sum += xm[k] * wn[k];
+                        out[(size_t)m * N + n] = sum;
+                    }
                 }
             }
         }

@@ -97,12 +97,12 @@ static void ref_amp_block(const float *x, float *y,
 
     /* Standard conv (not anti-aliased for simplicity in reference) */
     int pad = (ksize * dilation - dilation) / 2;
-    h3_conv1d_weight_norm_forward(x, c1_w, c1_wg, c1_b, tmp1, C, C, ksize, 1, pad, 1, T);
+    h3_conv1d_weight_norm_forward(x, c1_w, c1_wg, c1_b, tmp1, C, C, ksize, 1, pad, 1, T, 1);
     h3_snake_beta_forward(tmp1, tmp2, act_alpha, act_beta, C, T);
     int pad2 = (ksize - 1) / 2;
-    h3_conv1d_weight_norm_forward(tmp2, c2_w, c2_wg, c2_b, tmp1, C, C, ksize, 1, pad2, 1, T);
+    h3_conv1d_weight_norm_forward(tmp2, c2_w, c2_wg, c2_b, tmp1, C, C, ksize, 1, pad2, 1, T, 1);
     h3_snake_beta_forward(tmp1, tmp2, act_alpha, act_beta, C, T);
-    h3_conv1d_weight_norm_forward(tmp2, c2_w, c2_wg, c2_b, tmp1, C, C, ksize, 1, pad2, 1, T);
+    h3_conv1d_weight_norm_forward(tmp2, c2_w, c2_wg, c2_b, tmp1, C, C, ksize, 1, pad2, 1, T, 1);
 
     /* residual */
     for (int i = 0; i < C * T; i++) y[i] = x[i] + tmp1[i];

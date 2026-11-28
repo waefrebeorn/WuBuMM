@@ -75,6 +75,12 @@ def main():
     head_dim = 64
     hidden_dim = 2048
 
+    import os as _os
+    _lim = _os.environ.get("H3_NVAE_BLOCKS")
+    if _lim:                      # bisect the decoder body against the torch path
+        num_blocks = max(1, min(int(_lim), num_blocks))
+        print(f"BLOCK LIMIT: running {num_blocks} of 36 blocks")
+    out_suffix = f"_b{num_blocks}" if _lim else ""
     for bl in range(num_blocks):
         if bl % 6 == 0:
             print(f"Block {bl}/{num_blocks}...")
@@ -111,11 +117,11 @@ def main():
 
     # Save
     output_flat = output.reshape(num_patches, 3072)
-    with open("build/h3_vae_numpy.bin", "wb") as f:
+    with open(f"build/h3_vae_numpy{out_suffix}.bin", "wb") as f:
         header = np.array([num_patches, 3072], dtype=np.int32)
         f.write(header.tobytes())
         f.write(output_flat.astype(np.float32).tobytes())
-    print("Saved h3_vae_numpy.bin")
+    print(f"Saved h3_vae_numpy{out_suffix}.bin")
 
 if __name__ == "__main__":
     main()

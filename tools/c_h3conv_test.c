@@ -110,7 +110,7 @@ int main(int argc, char **argv) {
         fill_rand(w_v, out_ch*in_ch*k, 20);
         fill_rand(w_g, out_ch, 30);
         fill_rand(b, out_ch, 40);
-        h3_conv1d_weight_norm_forward(x, w_v, w_g, b, y, in_ch, out_ch, k, stride, pad, 1, T);
+        h3_conv1d_weight_norm_forward(x, w_v, w_g, b, y, in_ch, out_ch, k, stride, pad, 1, T, 1);
         conv1d_wn_ref(x, w_v, w_g, b, y_ref, in_ch, out_ch, k, stride, pad, T);
         double md = 0;
         for (int i = 0; i < out_ch*out_T; i++) {

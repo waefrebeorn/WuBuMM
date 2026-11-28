@@ -143,7 +143,10 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
         for (int t = 0; t < T; t++) {
             for (int c = 0; c < 32; c++) {
                 const float v = latent[(size_t)t * 32 + c];
-                z[(size_t)t * 32 + c] = denorm ? v * H3A_STD[c] + H3A_MEAN[c] : v;
+                /* CHANNEL-MAJOR output: h3_conv1d_forward reads x[ic*T + t]. The latent arrives
+                 * channel-last (t*32+c), so writing t*32+c here fed the convolution a transposed
+                 * tensor - the first stage came out with the right rms and cos 0.0134. */
+                z[(size_t)c * T + t] = denorm ? v * H3A_STD[c] + H3A_MEAN[c] : v;
             }
         }
     }
@@ -160,14 +163,25 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
 
     /* dec_in_proj: 32 -> 2048 */
     h3_conv1d_forward(z, dec->dec_in_w, dec->dec_in_b, x, 32, 2048, 1, 1, 0, 1, T);
+    if (getenv("H3_AUDIO_DUMP")) {
+        FILE *df = fopen("build/c_decinproj.bin", "wbx");
+        if (df) { int hd[2] = {2048, T}; fwrite(hd, sizeof(int), 2, df);
+                  fwrite(x, sizeof(float), (size_t)2048 * T, df); fclose(df); }
+    }
     free(z);
 
     h3a_probe("dec_in_proj", x, 2048 * T);
+    if (getenv("H3_AUDIO_DUMP")) { }
     /* conv_pre: 2048 -> 1024, k=7 */
     int T_pre = T;
     float *buf = tmp1;
     h3_conv1d_weight_norm_forward(x, dec->conv_pre_w, dec->conv_pre_wg,
                                    dec->conv_pre_b, buf, 2048, 1024, 7, 1, 3, 1, T_pre, 1);
+    if (getenv("H3_AUDIO_DUMP")) {
+        FILE *df = fopen("build/c_convpre.bin", "wbx");
+        if (df) { int hd[2] = {1024, T_pre}; fwrite(hd, sizeof(int), 2, df);
+                  fwrite(buf, sizeof(float), (size_t)1024 * T_pre, df); fclose(df); }
+    }
 
     /* 7 upsample stages */
     float *cur = buf;
@@ -184,23 +198,47 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
             fprintf(stderr, "  [dec] stage %d: C=%d rate=%d k=%d T_in=%d T_out=%d\n",
                     s, C, rate, ksize, T_in, T_out);
         /* Upsample: transposed conv */
+        (void)0;
         h3_conv_transpose1d_forward(cur, dec->stages[s].up_w, dec->stages[s].up_b,
                                      next, (s == 0) ? 1024 : dec->stages[s-1].channels,
                                      C, ksize, rate, (ksize - rate) / 2, T_in);
+        if (getenv("H3_AUDIO_DUMP") && s == 0) {
+            FILE *df = fopen("build/c_up0.bin", "wbx");
+            if (df) { int hd[2] = {C, T_out}; fwrite(hd, sizeof(int), 2, df);
+                      fwrite(next, sizeof(float), (size_t)C * T_out, df); fclose(df); }
+        }
 
         h3a_probe("upsampled", next, C * T_out);
-        /* 3 AMP blocks */
-        for (int b = 0; b < 3; b++) {
-            if (getenv("H3_AUDIO_TRACE"))
-                fprintf(stderr, "    [dec] block %d (k=%d) out=%p scratch=%p C=%d T=%d\n",
-                        b, dec->stages[s].blocks[b].kernels[0], (void*)cur, (void*)x,
-                        dec->stages[s].blocks[b].channels, T_out);
-            /* in = cur, out = next, THEN swap: the old order wrote into cur and then swapped
-             * cur onto next, so cur ended up pointing at the block's INPUT and every block's
-             * output was discarded (the probe showed "after block" identical to "upsampled"). */
-            h3_amp_block_forward(&dec->stages[s].blocks[b], cur, next, x, tmp3, T_out);
-            float *swap = cur; cur = next; next = swap;
-            h3a_probe("  after block", cur, C * T_out);
+        /* 3 AMP blocks, ALL FROM THE SAME INPUT, averaged.
+         *
+         * Reference (MiniMaxH3AudioBigVGANDecoder.forward):
+         *     hidden = self.ups[i][0](hidden)
+         *     residual = None
+         *     for j in range(num_kernels):
+         *         block = self.resblocks[i*num_kernels + j](hidden)   # same `hidden` each time
+         *         residual = block if residual is None else residual + block
+         *     hidden = residual / num_kernels
+         * The old code ran the three blocks as a chain (cur -> next -> cur ...), which is a
+         * completely different function. */
+        /* Scratch must NOT alias cur/next: cur and next are two of the workspace slices, and the
+         * block writes its temporaries over them - which corrupted the block's own input and blew
+         * stage 0 up to rms 23.9 against the reference's 2.05. Carve fresh slices instead. */
+        {
+            const int N = C * T_out;
+            float *acc = x;
+            float *sc1 = x + (size_t)N;
+            float *sc2 = x + (size_t)2 * N;
+            memset(acc, 0, (size_t)N * sizeof(float));
+            for (int b = 0; b < 3; b++) {
+                h3_amp_block_forward(&dec->stages[s].blocks[b], next, tmp3, sc1, sc2, T_out);
+                for (int i = 0; i < N; i++) acc[i] += tmp3[i];
+            }
+            for (int i = 0; i < N; i++) cur[i] = acc[i] * (1.0f / 3.0f);
+        }
+        if (getenv("H3_AUDIO_DUMP") && s == 0) {
+            FILE *df = fopen("build/c_stage0.bin", "wbx");
+            if (df) { int hd[2] = {C, T_out}; fwrite(hd, sizeof(int), 2, df);
+                      fwrite(cur, sizeof(float), (size_t)C * T_out, df); fclose(df); }
         }
 
         T_pre = T_out;
