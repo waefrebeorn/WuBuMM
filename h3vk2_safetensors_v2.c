@@ -902,6 +902,13 @@ uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
  * wrong-weights failure the g_*_src comment above documents. g_par_elems is written once at
  * allocation and only read afterwards. */
 static size_t g_par_elems = 0;                                   /* per-slot element count */
+static int    g_parity_on = 0;
+/* f1_16/f2_16 are per-block f16 FFN weights staged by the SAME replay as the f16 scratch, so they
+ * carry the same cross-block hazard: without their own slots, submitting block N+1's DMA while
+ * block N still computes overwrites the FFN weights block N is reading. Measured consequence of
+ * skipping this: full-run hash 6db5f027 instead of 4a18d01e, silent wrong output, no crash (L163). */
+#define F1_BY(bl) (g_parity_on ? ((size_t)((bl) & 1) * ((size_t)FD * H * sizeof(uint16_t))) : (size_t)0)
+#define F2_BY(bl) (g_parity_on ? ((size_t)((bl) & 1) * ((size_t)H  * FD * sizeof(uint16_t))) : (size_t)0)
 #define PAR_EL(bl) ((size_t)((bl) & 1) * g_par_elems)            /* element offset of the slot */
 #define PAR_BY(bl) (PAR_EL(bl) * sizeof(uint16_t))               /* byte offset of the slot */
 int g_f16_weights_ready = 0;
@@ -1020,7 +1027,7 @@ uint32_t sc_elem = 0;
 {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
     if (bw->fc1_f16 && h3_f16) {
         ub_add(vk, fg16,  bw->fc1_f16, (size_t)FD * H * sizeof(uint16_t));
-        ub_add(vk, f1_16, bw->fc1_f16 + (size_t)FD * H,
+        ub_add_off(vk, f1_16, F1_BY(bl), bw->fc1_f16 + (size_t)FD * H,
                (size_t)FD * H * sizeof(uint16_t));
     } else if (bw->fc1_f16) {
         fc1_src = sc_elem;
@@ -1035,7 +1042,7 @@ uint32_t sc_elem = 0;
 /* FFN fc2: [H, FD] */
 {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
     if (bw->fc2_f16 && h3_f16) {
-        ub_add(vk, f2_16, bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
+        ub_add_off(vk, f2_16, F2_BY(bl), bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
     } else if (bw->fc2_f16) {
         fc2_src = sc_elem;
         ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)fc2_src * sizeof(uint16_t),
@@ -1648,8 +1655,8 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_gate_p = NULL, *gpu_up_p = NULL, *gpu_o_p = NULL;
     if (h3_f16) {
         fg16  = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
-        f1_16 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
-        f2_16 = wubumm_vk_buf_create(vk, (size_t)H  * FD * sizeof(uint16_t), 0);
+        f1_16 = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)FD * H * sizeof(uint16_t), 0);
+        f2_16 = wubumm_vk_buf_create(vk, (g_parity_on ? 2 : 1) * (size_t)H  * FD * sizeof(uint16_t), 0);
         x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(uint16_t), 0);
         ff16  = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
         gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
@@ -1992,7 +1999,8 @@ int main(int argc, char **argv) {
      * (H3_PARITY=1) until the scheduling change that uses it lands; with g_par_elems = 0 every
      * PAR_EL/PAR_BY evaluates to 0 and behaviour is exactly the single-slot path. */
     { const char *pp = getenv("H3_PARITY");
-      g_par_elems = (pp && pp[0] && !(pp[0] == '0' && pp[1] == '\0')) ? f16_scratch_elems : 0; }
+      g_par_elems = (pp && pp[0] && !(pp[0] == '0' && pp[1] == '\0')) ? f16_scratch_elems : 0;
+      g_parity_on = (g_par_elems != 0); }
     scratch_f16 = gpu_widen
         ? wubumm_vk_buf_create(vk, (g_par_elems ? f16_scratch_elems * 2 : f16_scratch_elems) * sizeof(uint16_t), 0)
         : NULL;
@@ -3077,7 +3085,8 @@ int main(int argc, char **argv) {
                 gpu_gate = gpu_gate_p;
                 gpu_up   = gpu_up_p;
                 wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, fg16, (uint32_t)pad_rows, FD, H);
-                wubumm_vk_gemm_coopmat_v6(vk, gpu_up,   x16, f1_16, (uint32_t)pad_rows, FD, H);
+                { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);
+                wubumm_vk_gemm_coopmat_v6(vk, gpu_up,   x16, &f1_par, (uint32_t)pad_rows, FD, H); }
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
@@ -3130,7 +3139,8 @@ int main(int argc, char **argv) {
             if (bw.fc2_f16 && h3_f16) {
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
                 gpu_o = gpu_o_p;
-                wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, f2_16, (uint32_t)pad_rows, H, FD);
+                { wubumm_vk_buf_t f2_par = *f2_16; f2_par.offset += (uint32_t)F2_BY(bl);
+              wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &f2_par, (uint32_t)pad_rows, H, FD); }
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
