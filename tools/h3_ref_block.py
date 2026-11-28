@@ -394,7 +394,19 @@ for hh in range(HEADS):
     # masking pattern that could leave the 76 text rows intact and damage the 784 video rows, which is
     # exactly the residual gap (text 0.9986, video 0.7686).
     _mask = os.environ.get("H3_REF_ATTN_MASK", "none")
-    if _mask == "textself":
+    if _mask == "videoonly":
+        # The mirror of "textself", which is the variant that was actually never tested: VIDEO queries
+        # restricted to video keys. The engine's attention-output dump (784 video rows, pre-out-proj)
+        # disagrees with this harness at 0.5326 mean rowcos while the post-out-proj stream agrees at
+        # 0.964, so the attention itself differs substantially and the projection disguises it. A key-set
+        # restriction on video queries is the one structural lever of that size.
+        _S = scores.shape[0]
+        if not hasattr(head_rms, "_mv"):
+            _mv = np.ones((_S, _S), dtype=np.float32)
+            _mv[TEXT_LEN:, :TEXT_LEN] = 0.0       # video queries cannot see text keys
+            head_rms._mv = _mv
+        scores = np.where(head_rms._mv > 0, scores, -1e30)
+    elif _mask == "textself":
         _S = scores.shape[0]
         if not hasattr(head_rms, "_m"):
             _m = np.ones((_S, _S), dtype=np.float32)
@@ -404,7 +416,13 @@ for hh in range(HEADS):
     scores -= scores.max(axis=-1, keepdims=True)
     w = np.exp(scores); w /= w.sum(axis=-1, keepdims=True)
     out[:, hh, :] = w @ vv
-attn_out = out.reshape(SEQ, INNER)
+attn_out = out.reshape(x.shape[0], INNER)
+# Dump the pre-out-projection attention output so it can be compared against the engine's c_attn_buf.bin.
+# Everything up to the post-attention stream now agrees to within 4%, and the remaining split is whether
+# that 3.6% arises in the QK/softmax side or in the value/output side - this separates them directly.
+attn_out.astype(np.float32).tofile(os.path.join(OUT, "attn_out.bin"))
+print(f"  dumped attn_out -> {os.path.join(OUT, 'attn_out.bin')} shape {attn_out.shape} "
+      f"rms {float(np.sqrt(np.mean(attn_out.astype(np.float64)**2))):.4f}")
 proj = attn_out @ to_out.T                  # [SEQ,H]
 # If gmsa is ~0 the attention branch is gated off, which would make the output independent of RoPE -
 # exactly what three different position schemes produced (byte-identical y_py, L231). Print the gates and
