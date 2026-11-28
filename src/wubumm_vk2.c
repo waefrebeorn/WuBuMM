@@ -621,6 +621,28 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
     if (getenv("H3_R2X_VERBOSE"))
         fprintf(stderr, "R2X: replayed %d copies, %.0f MB in %.1f ms\n", r2x_n[p], bytes / 1048576.0, dt);
+    if (getenv("H3_DUMP_PLAN")) {
+        /* What this replay actually moved, and WHERE it landed in device memory. L175 showed the
+         * FFN regions never change after block 0; this distinguishes "the item was never recorded"
+         * from "it was recorded but resolves to the wrong destination". */
+        size_t lo = (size_t)-1, hi = 0;
+        for (int i = 0; i < r2x_n[p]; i++) {
+            const size_t a = (size_t)r2x_plan[p][i].dst->offset + r2x_plan[p][i].dst_off;
+            if (a < lo) lo = a;
+            if (a + r2x_plan[p][i].size > hi) hi = a + r2x_plan[p][i].size;
+        }
+        fprintf(stderr, "PLAN p=%d n=%d bytes=%.1fMB dst=[%llu..%llu] ready=%d\n",
+                p, r2x_n[p], bytes / 1048576.0,
+                (unsigned long long)(lo == (size_t)-1 ? 0 : lo), (unsigned long long)hi, r2x_ready[p]);
+        if (getenv("H3_DUMP_PLAN_ITEMS")) {
+            for (int i = 0; i < r2x_n[p]; i++)
+                fprintf(stderr, "  ITEM %d: buf=%llx base=%llu dst_off=%llu size=%llu\n", i,
+                        (unsigned long long)(uintptr_t)r2x_plan[p][i].dst->buffer,
+                        (unsigned long long)r2x_plan[p][i].dst->offset,
+                        (unsigned long long)r2x_plan[p][i].dst_off,
+                        (unsigned long long)r2x_plan[p][i].size);
+        }
+    }
     r2x_ready[p] = 0;
     return 0;
 }
@@ -2829,6 +2851,15 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         bi[i].buffer = buffers[i]->buffer;
         bi[i].offset = buffers[i]->offset;
         bi[i].range = buffers[i]->size;
+        /* The resolved descriptor at submit time, in the path the engine actually uses. */
+        if (getenv("H3_DUMP_DESC")) {
+            fprintf(stderr, "DESC b=%u shader=%d %llx off=%llu range=%llu pc=[%u %u %u %u]\n",
+                    i, shader_id,
+                    (unsigned long long)(uintptr_t)bi[i].buffer,
+                    (unsigned long long)bi[i].offset, (unsigned long long)bi[i].range,
+                    push_count > 0 ? push_constants[0] : 0u, push_count > 1 ? push_constants[1] : 0u,
+                    push_count > 2 ? push_constants[2] : 0u, push_count > 3 ? push_constants[3] : 0u);
+        }
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[i].dstSet = ds;
         wr[i].dstBinding = i;
@@ -3102,10 +3133,23 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
     VkDescriptorBufferInfo bi[MAX_BUFFERS];
     VkWriteDescriptorSet wr[MAX_BUFFERS];
     memset(bi, 0, sizeof(bi)); memset(wr, 0, sizeof(wr));
+    static int desc_dump_n = 0;
+    const int desc_dump_on = getenv("H3_DUMP_DESC") != NULL;
     for (uint32_t i = 0; i < num_bufs; i++) {
         bi[i].buffer = buffers[i]->buffer;
         bi[i].offset = buffers[i]->offset;
         bi[i].range  = buffers[i]->size;
+        /* Dump what the GPU is actually handed. Every previous theory in this arc was about what
+         * the code INTENDS to compute; this prints the resolved descriptor at submit time, so a
+         * base applied twice (descriptor + push constant) becomes visible instead of inferred. */
+        if (desc_dump_on && desc_dump_n < 400) {
+            fprintf(stderr, "DESC d=%d b=%u shader=%d %llx off=%llu range=%llu pc=[%u %u %u %u]\n",
+                    desc_dump_n, i, shader_id,
+                    (unsigned long long)(uintptr_t)bi[i].buffer,
+                    (unsigned long long)bi[i].offset, (unsigned long long)bi[i].range,
+                    push_count > 0 ? push_constants[0] : 0u, push_count > 1 ? push_constants[1] : 0u,
+                    push_count > 2 ? push_constants[2] : 0u, push_count > 3 ? push_constants[3] : 0u);
+        }
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[i].dstSet = ds; wr[i].dstBinding = i; wr[i].descriptorCount = 1;
         wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
