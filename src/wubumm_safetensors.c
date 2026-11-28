@@ -515,11 +515,17 @@ int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int6
  * ~0.36 GB/s and cost 2.4 s of a 5.8 s refiner. */
 void wubumm_bf16_to_f32_bulk(const uint16_t *src, float *out, int64_t count) {
     int64_t i = 0;
+    /* The SIMD body must sit under the same guard as <immintrin.h>, otherwise a build without
+     * /arch:AVX2 fails to compile (__m128i / _mm256_* undeclared) even though the scalar path is
+     * perfectly correct and, per the note above, bit-identical for every input. Guarding it keeps
+     * the module buildable in every configuration instead of silently requiring one flag. */
+#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
     for (; i + 8 <= count; i += 8) {
         const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
         const __m256i w = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
         _mm256_storeu_ps(out + i, _mm256_castsi256_ps(w));
     }
+#endif
     for (; i < count; i++) out[i] = bf16_to_f32_val(src[i]);
 }
 
