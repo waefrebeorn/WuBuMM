@@ -137,6 +137,57 @@ def validate(tl):
     return p
 
 
+ASS_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Brainrot,Arial Black,132,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,9,3,5,40,40,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def _ass_time(t):
+    t = max(0.0, t)
+    h, r = divmod(t, 3600)
+    m, sec = divmod(r, 60)
+    return f"{int(h)}:{int(m):02d}:{sec:05.2f}"
+
+
+def to_ass(tl, group=MAX_WORDS_PER_CAPTION):
+    """Emit ASS dialogue lines with word-level karaoke over an upper-middle caption.
+
+    Captions are grouped `group` words at a time (the spec allows 1-2). Each word gets a
+    \\k duration in centiseconds, so the highlight advances word by word while the line
+    stays on screen - that is the retention mechanism, not decoration.
+    """
+    words = tl["words"]
+    dur_total = float(tl["video"]["dur_s"])
+    lines = [ASS_HEADER]
+    for i in range(0, len(words), group):
+        chunk = words[i:i + group]
+        start = float(chunk[0]["t"])
+        nxt = words[i + group]["t"] if i + group < len(words) else dur_total
+        end = min(dur_total, float(nxt))
+        # the karaoke must fill the line's whole span, or the last word finishes early
+        span_cs = int(round((end - start) * 100))
+        weights = [float(w.get("d", 1.0)) or 1.0 for w in chunk]
+        total = sum(weights) or 1.0
+        ks = [max(1, int(round(span_cs * wt / total))) for wt in weights]
+        ks[-1] += span_cs - sum(ks)          # absorb rounding into the last word
+        parts = [f"{{\\k{k}}}{w['w']}" for k, w in zip(ks, chunk)]
+        text = " ".join(parts)
+        lines.append(
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Brainrot,,0,0,1180,,{text}")
+    return "\n".join(lines) + "\n"
+
+
 def _selftest():
     text = ("Apple finds out that Banana is pregnant but the baby is half strawberry "
             "and the doctor is a grape who has been lying to the whole fruit bowl for months "
@@ -173,6 +224,24 @@ def _selftest():
     assert len(long_tl["words"]) == 400, "compression must not drop words"
     assert long_tl["words"][-1]["t"] < 38, "compressed words must fit inside dur_s"
     assert not validate(long_tl)
+    # captions: every line contiguous and its karaoke must fill the line's own span
+    ass = to_ass(tl)
+    import re as _re
+    def _t2s(x):
+        h, m, sec = x.split(":")
+        return int(h) * 3600 + int(m) * 60 + float(sec)
+    dlg = [l for l in ass.splitlines() if l.startswith("Dialogue:")]
+    assert dlg, "no dialogue lines emitted"
+    prev_end = None
+    for i, ln in enumerate(dlg):
+        f = ln.split(",", 9)
+        st, en, tx = _t2s(f[1]), _t2s(f[2]), f[9]
+        ks = [int(k) for k in _re.findall(r"\\k(\d+)", tx)]
+        assert abs(sum(ks) / 100 - (en - st)) <= 0.02, f"line {i}: karaoke {sum(ks)/100}s != span {en-st:.2f}s"
+        if prev_end is not None:
+            assert abs(prev_end - st) <= 0.001, f"line {i}: gap {prev_end:.2f} -> {st:.2f}"
+        prev_end = en
+
     print(f"selftest OK  ({len(tl['words'])} words, {tl['video']['dur_s']}s, "
           f"{len(caught)} faults caught)")
 
@@ -187,6 +256,11 @@ def main():
     n.add_argument("--wpm", type=float, default=165.0)
     n.add_argument("--duration", type=float, default=None)
     n.add_argument("--title", default="")
+
+    c = sub.add_parser("captions")
+    c.add_argument("timeline")
+    c.add_argument("--out", required=True)
+    c.add_argument("--group", type=int, default=MAX_WORDS_PER_CAPTION)
 
     v = sub.add_parser("validate")
     v.add_argument("timeline")
@@ -203,6 +277,18 @@ def main():
         for pr in probs:
             print("  PROBLEM:", pr)
         return 1 if probs else 0
+    if a.cmd == "captions":
+        with open(a.timeline, encoding="utf-8") as fh:
+            tl = json.load(fh)
+        if a.group < 1 or a.group > MAX_WORDS_PER_CAPTION:
+            print(f"error: group must be 1..{MAX_WORDS_PER_CAPTION}")
+            return 2
+        ass = to_ass(tl, a.group)
+        with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(ass)
+        n = sum(1 for ln in ass.splitlines() if ln.startswith("Dialogue:"))
+        print(f"wrote {a.out}: {n} caption lines, {len(tl['words'])} words")
+        return 0
     if a.cmd == "validate":
         with open(a.timeline, encoding="utf-8") as fh:
             probs = validate(json.load(fh))
