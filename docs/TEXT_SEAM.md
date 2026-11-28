@@ -43,9 +43,52 @@ y = (x - donor_mean) @ R * scale + target_mean     # donor: Qwen3.5-0.8B
 
 The Ridge keys exist at several donor sizes
 (`models/pk/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_{0.8,2,4,9}b.safetensors`), so the
-design intent is a cheap stand-in for a 26.7 GB model. **No like-for-like fidelity
-number exists** — nothing on disk compares the approximation to the real encoder for
-the same prompt.
+design intent is a cheap stand-in for a 26.7 GB model.
+
+### The fidelity IS measured — inside the key metadata
+
+The key file records its own held-out validation, over 126,134 samples from a 20,029-prompt
+corpus (2,338,822 tokens):
+
+```
+val_cosine_mean = 0.911050      val_cosine_p10 = 0.844364
+val_rel_l2      = 0.096811      val_r2        = 0.990125
+val_mse         = 4.021803      target_layer  = 50_unnormalized
+```
+
+So conditioning arrives at **cos ≈ 0.911** (10th percentile 0.844). Against the
+cos ≥ 0.999999 standard this repo uses for every other component, that is an order of
+magnitude short: the encoder, not the refiner, is the limiting term in the text path.
+
+### Donor size does NOT help as expected — and the current file uses the worst one
+
+| donor | d_donor | val_mse |
+|---|---|---|
+| **0.8B (in use)** | 1024 | **4.021803** |
+| 2B | 2048 | **3.406127** |
+| 4B | 2560 | 4.000640 |
+| 9B | 4096 | 3.865754 |
+
+Non-monotonic, and the best key is the **2B** one, 15 % better on val_mse than the 0.8B key
+that produced the current fixture. `lambda` is 10000 for all four, so the larger donors are
+almost certainly over-regularised — lambda should be swept per donor. Only the 0.8B donor is
+on disk (`D:/AI/hf_home/hub/models--unsloth--Qwen3.5-0.8B-GGUF`), so switching keys needs a
+download.
+
+### The fixtures are in different spaces (measured)
+
+```
+REAL 32B-era dump (100 tok): rms  1.0609   per-dim std  0.0171
+PK output         (76 tok) : rms 13.3813   per-dim std 12.1016     ratio 12.62x
+key target_mean            : std  4.7216   max 318.013
+```
+
+The key's target is **unnormalised layer 50**, whose `target_mean` has std 4.72 and values
+up to 318, so the pk output's scale (~13) is the plausible one and the old 100-token fixture
+was in a different (much smaller) space. The engine feeds whatever is in the file, so the
+conditioning scale silently changed by 12.6× when the pk path replaced the old dump. That is
+worth pinning explicitly: an assertion in the loader that the tensor's rms is in the expected
+range would have caught it.
 
 ## Fixtures on disk (measured this session)
 

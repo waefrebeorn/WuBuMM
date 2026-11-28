@@ -1483,6 +1483,28 @@ int main(int argc, char **argv) {
                 fflush(stderr);
                 fread(raw_emb, sizeof(float), (size_t)seq_len * 5120, f_raw);
                 fclose(f_raw);
+                /* Guard against a silent change of conditioning SPACE.
+                 *
+                 * The Plato's Key target is Qwen3-VL-32B layer 50 UNNORMALISED (its target_mean
+                 * has std 4.72 and values to 318), and the pk output lands at rms ~13. The older
+                 * 100-token fixture sat at rms 1.06 - a 12.6x smaller space - and nothing in the
+                 * pipeline noticed when the file changed underneath it, so the DiT was silently
+                 * conditioned on a differently-scaled tensor. The refiner cannot catch this: it is
+                 * RMSNorm-normalised internally, so it happily refines whatever scale it is given
+                 * and the error only appears in the rendered video. docs/TEXT_SEAM.md. */
+                {
+                    double ss = 0.0;
+                    const size_t nev = (size_t)seq_len * 5120;
+                    for (size_t i = 0; i < nev; i++) ss += (double)raw_emb[i] * raw_emb[i];
+                    const double erms = sqrt(ss / (double)nev);
+                    fprintf(stderr, "TEXT_EMBED: %d tokens, rms %.4f\n", seq_len, erms);
+                    if (erms < 3.0 || erms > 60.0) {
+                        fprintf(stderr, "TEXT_EMBED: WARNING rms %.4f is far from the unnormalised "
+                                        "layer-50 scale (~13); this looks like a normalised embedding "
+                                        "or a different encoder. The DiT expects the unnormalised "
+                                        "space - see docs/TEXT_SEAM.md\n", erms);
+                    }
+                }
                 fprintf(stderr, "DEBUG: raw embedding loaded, applying condition_proj...\n");
                 fflush(stderr);
 
