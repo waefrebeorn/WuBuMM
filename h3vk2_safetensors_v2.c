@@ -2902,12 +2902,15 @@ int main(int argc, char **argv) {
                     wk.offset += par + (uint32_t)(((size_t)g_qkv_src + slice) * sizeof(uint16_t));
                     wv.offset += par + (uint32_t)(((size_t)g_qkv_src + 2 * slice) * sizeof(uint16_t));
                     wq.size = slice_bytes; wk.size = slice_bytes; wv.size = slice_bytes;
+                    const double tq0 = h3_now_s();
                     const int r1 = wubumm_vk_gemm_coopmat_v6(vk, gpu_q, x16, &wq,
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
                     const int r2 = wubumm_vk_gemm_coopmat_v6(vk, gpu_k, x16, &wk,
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
                     const int r3 = wubumm_vk_gemm_coopmat_v6(vk, gpu_v, x16, &wv,
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
+                    if (getenv("H3_GEMM_T"))
+                        fprintf(stderr, "GT bl=%d qkv=%.1fms\n", bl, (h3_now_s() - tq0) * 1000.0);
                     if (r1 == 0 && r2 == 0 && r3 == 0) qkv_cmat_done = 1;
                     else fprintf(stderr, "QKV-CMAT: coopmat failed (%d/%d/%d) - falling back\n",
                                  r1, r2, r3);
@@ -3187,8 +3190,11 @@ int main(int argc, char **argv) {
                 wo.offset += (uint32_t)PAR_BY(bl) + (uint32_t)((size_t)g_out_src * sizeof(uint16_t));
                 wo.size = (size_t)H * IH * sizeof(uint16_t);   /* VUID-00342 */
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_attn_buf, (uint32_t)((size_t)total_tokens * IH));
+                const double to0 = h3_now_s();
                 const int ro = wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &wo,
                                                          (uint32_t)pad_rows, (uint32_t)H, (uint32_t)IH);
+                if (getenv("H3_GEMM_T"))
+                    fprintf(stderr, "GT bl=%d out=%.1fms\n", bl, (h3_now_s() - to0) * 1000.0);
                 if (ro != 0) {
                     fprintf(stderr, "OUT-CMAT: coopmat failed (%d) - falling back\n", ro);
                     uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
@@ -3282,10 +3288,13 @@ int main(int argc, char **argv) {
                             (unsigned long long)FG_BY(bl),
                             (unsigned long long)fg16->offset,
                             (unsigned long long)(fg16->offset + FG_BY(bl)));
+                const double tf0 = h3_now_s();
                 { wubumm_vk_buf_t fg_par = *fg16; fg_par.offset += (uint32_t)FG_BY(bl);
                   wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H); }
                 { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);
                 wubumm_vk_gemm_coopmat_v6(vk, gpu_up,   x16, &f1_par, (uint32_t)pad_rows, FD, H); }
+                if (getenv("H3_GEMM_T"))
+                    fprintf(stderr, "GT bl=%d fc1=%.1fms\n", bl, (h3_now_s() - tf0) * 1000.0);
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
@@ -3338,8 +3347,11 @@ int main(int argc, char **argv) {
             if (bw.fc2_f16 && h3_f16) {
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
                 gpu_o = gpu_o_p;
+                const double t2f0 = h3_now_s();
                 { wubumm_vk_buf_t f2_par = *f2_16; f2_par.offset += (uint32_t)F2_BY(bl);
               wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &f2_par, (uint32_t)pad_rows, H, FD); }
+                if (getenv("H3_GEMM_T"))
+                    fprintf(stderr, "GT bl=%d fc2=%.1fms\n", bl, (h3_now_s() - t2f0) * 1000.0);
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
