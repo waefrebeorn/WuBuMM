@@ -766,6 +766,10 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
         wubumm_vk_r2x_stage_begin(c->bi & 1);
         prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
         wubumm_vk_r2x_stage_end(c->bi & 1);
+        /* Submit the copy for this block now, into its OWN slot, and do not wait: the main thread is
+         * still computing the previous block. It waits in wubumm_vk_upload_end when this block's
+         * turn comes. Without this the transfer never overlaps anything (L182: flat 30 s). */
+        if (getenv("H3_ASYNC_R2X")) wubumm_vk_r2x_replay(c->vk, c->bi & 1);
         wubumm_vk_r2x_mode = 0;
         if (getenv("H3_TIMING"))
             fprintf(stderr, "R2X-SPLIT block %d stage=%.1fms (thread total %.1fms)\n",

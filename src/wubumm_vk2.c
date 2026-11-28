@@ -590,6 +590,8 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
  * derivations of "the slot for this parity" disagree as soon as there is more than one slot. At one
  * slot both derivations are 0, which is why slots=1 was bit-identical and slots>=2 were not. */
 static int r2x_slot[2] = {0, 0};
+static VkFence r2x_fence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+static VkDevice r2x_dev = VK_NULL_HANDLE;
 
 /* Slot-range audit. The caller sets the byte range the CURRENT block is allowed to read from the
  * hive; every binding large enough to be a weight tensor must fall inside it. Mechanical test for
@@ -609,6 +611,14 @@ _Thread_local int    wubumm_audit_on = 0;
 #endif
 void wubumm_vk_r2x_set_slot(int slot) { r2x_slot[r2x_parity & 1] = slot; }
 int  wubumm_vk_r2x_get_slot(int parity) { return r2x_slot[parity & 1]; }
+int  wubumm_vk_r2x_wait(int parity) {
+    VkFence f = r2x_fence[parity & 1];
+    if (f == VK_NULL_HANDLE || r2x_dev == VK_NULL_HANDLE) return 0;
+    vkWaitForFences(r2x_dev, 1, &f, VK_TRUE, 300000000000ULL);
+    vkDestroyFence(r2x_dev, f, NULL);
+    r2x_fence[parity & 1] = VK_NULL_HANDLE;
+    return 0;
+}
 void wubumm_vk_r2x_stage_end(int parity) { r2x_ready[parity & 1] = 1; }
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
 
@@ -668,6 +678,11 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     si.pCommandBuffers = &cmd;
     double t0 = up_now_ms();
     vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    /* DEFERRED WAIT (H3_ASYNC_R2X): submit and return. The prefetch thread lands block n+1 in its
+     * own slot while the main thread computes block n; the wait happens only when that block is
+     * about to be used (wubumm_vk_r2x_wait). This is the overlap the ring exists for, and its
+     * proven slot-independence is what makes a wrong hash here a scheduling bug by definition. */
+    if (getenv("H3_ASYNC_R2X")) { r2x_dev = ctx->device; r2x_fence[p] = fence; return 0; }
     vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL);
     double dt = up_now_ms() - t0;
     vkDestroyFence(ctx->device, fence, NULL);
@@ -1667,7 +1682,11 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
     if (wubumm_vk_r2x_mode == 1) return;
-    if (wubumm_vk_r2x_mode == 2) { wubumm_vk_r2x_replay(ctx, r2x_parity); return; }
+    if (wubumm_vk_r2x_mode == 2) {
+        if (getenv("H3_ASYNC_R2X")) wubumm_vk_r2x_wait(r2x_parity);
+        else wubumm_vk_r2x_replay(ctx, r2x_parity);
+        return;
+    }
     if (up_pipe_on() && up_cap > 0) {
         if (upload_count) {
             up_flush(ctx);            /* ship the last region */
