@@ -382,13 +382,20 @@ static uint16_t *sim_i8_roundtrip_f16(const uint16_t *w, int rows, int cols) {
 
 static void dequant_i8_rows(float *dst, const int8_t *src, const float *scale,
                             int rows, int cols) {
-    int row, col;
+    int row;
     #pragma omp parallel for schedule(static)
     for (row = 0; row < rows; row++) {
         const float s = scale[row];
         const int8_t *sr = src + (size_t)row * cols;
         float *dr = dst + (size_t)row * cols;
-        for (col = 0; col < cols; col++) dr[col] = (float)sr[col] * s;
+        /* col MUST be declared inside the region. Declared outside, it is a SHARED variable, so
+         * every thread increments the same counter in its inner loop: each row gets written
+         * partially and by whichever thread happened to hold the counter, leaving the rest of the
+         * row untouched. That made the dequantised matrices differ on every run (-216, -542, -654,
+         * -323, +54 for the same block-0 qkv) while the int8 bytes and scales both verified
+         * exactly - the giveaway that the fault was in the write, not the data. Declaring it here
+         * makes it private per iteration. */
+        for (int col = 0; col < cols; col++) dr[col] = (float)sr[col] * s;
     }
     if (convrot) wubumm_convrot_rotate_rows(dst, rows, cols);
 }
@@ -452,13 +459,45 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
         free(tmp); tmp = NULL; free(sc); sc = NULL;
     } else {
     if (load_st_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
+    if (load_st_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
+    if (getenv("H3_DUMP_W0") && bi == 0) {
+        long hs = 0, ts = 0;
+        const size_t nq = (size_t)3 * wq_bytes;
+        for (size_t i = 0; i < 1000; i++) hs += tmp[i];
+        for (size_t i = nq - 1000; i < nq; i++) ts += tmp[i];
+        fprintf(stderr, "DUMP_TAIL qkv n=%zu head1000=%ld tail1000=%ld last16=%d %d %d %d\n",
+                nq, hs, ts, tmp[nq-1], tmp[nq-2], tmp[nq-3], tmp[nq-4]);
+    }
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st_qkv, name, sc, 3 * IH);
+    if (getenv("H3_DUMP_SC") && bi == 0) {
+        /* Must run AFTER the scale vector is populated - probing before this call reads
+         * uninitialised memory and looks like corruption (it fooled me once already). */
+        fprintf(stderr, "DUMP_SC qkv n=%d: first5=%.6f %.6f %.6f %.6f %.6f last5=%.6f %.6f %.6f %.6f %.6f\n",
+                3 * IH, sc[0], sc[1], sc[2], sc[3], sc[4],
+                sc[3*IH-1], sc[3*IH-2], sc[3*IH-3], sc[3*IH-4], sc[3*IH-5]);
+    }
     memcpy(bw->qkv_scale, sc, 3 * IH * sizeof(float));
     if (gpu_dequant) {
         bw->qkv_i8 = tmp;
     } else {
         dequant_i8_rows(bw->qkv, (const int8_t *)tmp, sc, 3 * IH, H);
+        if (getenv("H3_DUMP_TMP") && bi == 0) {
+        /* FULL checksum of the loaded int8 blob, not just head/tail. The dequantised result varies
+         * run to run, which can only come from an input byte that was never written. */
+        long long fs = 0;
+        const size_t nq2 = (size_t)3 * wq_bytes;
+        for (size_t i = 0; i < nq2; i++) fs += (long long)tmp[i];
+        fprintf(stderr, "DUMP_TMP qkv n=%zu fullsum=%lld\n", nq2, fs);
+    }
+    if (getenv("H3_DUMP_IMM") && bi == 0) {
+            /* Sum the matrix IMMEDIATELY after dequant. The end-of-function sum disagrees with the
+             * file even though the int8 bytes (head and tail) and the scales both verify, so
+             * something after this point is overwriting bw->qkv. */
+            double im_s = 0.0, im_q = 0.0;
+            for (size_t i = 0; i < (size_t)3 * IH * H; i++) { double v = bw->qkv[i]; im_s += v; im_q += v * v; }
+            fprintf(stderr, "DUMP_IMM qkv sum=%.6f sumsq=%.6f\n", im_s, im_q);
+        }
         /* H3_DUMP_W0=1: print what the engine actually dequantised for block 0's qkv, plus a
          * checksum, so it can be diffed against the same tensor read straight from the file.
          * The int8 checkpoint produced by tools/quantize_i8_stream.py verifies at cos 0.999953
