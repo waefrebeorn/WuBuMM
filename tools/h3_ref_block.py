@@ -287,7 +287,11 @@ def rmsnorm(a, w, eps=EPS):
 def adaln_proj(temb):
     # adaln_w: [6*MOD*H, TE_DIM]; adaln_b: [6*MOD*H]
     # Mirrors mlx AdalnProj: linear(silu(t_emb)) -- SiLU is applied to temb first.
-    silu_t = temb * (1.0 / (1.0 + np.exp(-temb)))
+    # adaln_t_table is ALREADY SiLU-activated (the engine cites runtime/dit/_impl.py + adaln_curve.py:
+    # "the reference passes apply_silu=False in that case"), so applying SiLU again double-activates the
+    # curve. With REAL_ADALN the temb comes straight from that table -> no SiLU. Synthetic temb still gets
+    # the activation, which is what a raw time-embedding output would need.
+    silu_t = temb if REAL_ADALN else (temb * (1.0 / (1.0 + np.exp(-temb))))
     out = adaln_b + adaln_w @ silu_t          # [6*MOD*H]
     out = out.reshape(MOD, 6, H)             # [modality, expand, H]
     return out  # [mod, k, H]
@@ -346,6 +350,34 @@ print(f"              shift_m absmax={float(np.abs(shift_m).max()):.4f} "
       f"scale_m absmax={float(np.abs(scale_m).max()):.4f} max(1+scale_m)={float(np.abs(1.0+scale_m).max()):.4f}")
 print(f"  norm1_w absmax={float(np.abs(norm1).max()):.4f}  x rms in={float(np.sqrt(np.mean(x**2))):.4f}")
 
+if os.environ.get("H3_REF_H1_DIAG"):
+    # The engine's h1 is reproduced exactly by independent numpy (text 0.5442 = adaln row 1, video 0.2821 =
+    # row 0) yet this harness computes 0.5365 / 0.2353 (L259). Its rmsnorm and modulate are mathematically
+    # identical to that numpy, so the INPUTS must differ. Print them per modality alongside the expected
+    # A[row, 0] (shift) and A[row, 1] (scale) so the mismatch is visible rather than inferred.
+    for _lab, _r in (("text row 0", 0), ("video row 100", 100)):
+        _row = int(_tok_row[_r])
+        print(f"  H1DIAG {_lab}: tok_row={_row}  x_rms={float(np.sqrt(np.mean(x[_r]**2))):.5f} "
+              f"norm1_rms={float(np.sqrt(np.mean(norm1**2))):.5f} "
+              f"shift_rms={float(np.sqrt(np.mean(smsa[_r]**2))):.5f} "
+              f"scale_rms={float(np.sqrt(np.mean(sca_a[_r]**2))):.5f} "
+              f"| A[{_row},0]rms={float(np.sqrt(np.mean(A[_row,0]**2))):.5f} "
+              f"A[{_row},1]rms={float(np.sqrt(np.mean(A[_row,1]**2))):.5f} "
+              f"h1_rms={float(np.sqrt(np.mean(modulate(x, norm1, smsa, sca_a, adaln_indices)[_r]**2))):.5f}")
+if os.environ.get("H3_REF_H1_DIAG"):
+    # Same trap as L256 avoided: compute BOTH the harness's modulate() and an inline reference formula on the
+    # ACTUAL arrays in this process, then compare. Inputs were shown equal (x, norm1, shift, scale) yet the
+    # results disagreed with standalone numpy, which is a contradiction that only an in-process diff resolves.
+    _m = modulate(x, norm1, smsa, sca_a, adaln_indices)
+    for _r in (0, 100):
+        _ref = (x[_r] / np.sqrt(np.mean(x[_r]**2) + EPS) * norm1) * (1.0 + sca_a[_r]) + smsa[_r]
+        print(f"  H1DIAG2 row {_r}: harness_rms={float(np.sqrt(np.mean(_m[_r]**2))):.6f} "
+              f"inline_rms={float(np.sqrt(np.mean(_ref**2))):.6f} "
+              f"maxabsdiff={float(np.abs(_m[_r]-_ref).max()):.3e} "
+              f"rel={float(np.abs(_m[_r]-_ref).max()/np.abs(_ref).max()):.3e}")
+        print(f"            x_rms={float(np.sqrt(np.mean(x[_r]**2))):.6f} "
+              f"mean(x^2)={float(np.mean(x[_r]**2)):.6f} H={x.shape[-1]} EPS={EPS} "
+              f"scale_mean={float(sca_a[_r].mean()):.6f} shift_mean={float(smsa[_r].mean()):.6f}")
 h1 = modulate(x, norm1, smsa, sca_a, adaln_indices)   # [SEQ,H]
 h1.astype(np.float32).tofile(os.path.join(OUT, "h1.bin"))
 print(f"  dumped h1: text {float(np.sqrt(np.mean(h1[:TEXT_LEN]**2))):.4f} video {float(np.sqrt(np.mean(h1[TEXT_LEN:]**2))):.4f}")
