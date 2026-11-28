@@ -3134,9 +3134,10 @@ int main(int argc, char **argv) {
                 free(dbg_q);
             }
 
-            /* H3_XQK=1: dump the FINAL q and k (after qk-norm and rope) so the harness's tensors can be
-             * compared per head. Nine whole-block hypotheses have died (L251); the remaining ~5% attention
-             * discrepancy has to be located inside attention, and q/k is the first place it can be. */
+            /* H3_XQK=1: dump the FINAL q and k. THIS MUST SIT AFTER THE QK-NORM + ROPE CALLS - the first
+             * version of this probe was placed before them, captured pre-norm/pre-rope tensors, and
+             * produced a bogus "Q cos 0.273 with 3x the expected norms" (L252). A post-norm q has per-head
+             * norm ~sqrt(HD)*weight ~ 11.3; that is the check that identifies the stage. */
             if (getenv("H3_XQK") && bl_logical == start_bl) {
                 size_t _nq = (size_t)total_tokens * (size_t)IH;
                 float *_q = malloc(_nq * sizeof(float)), *_k = malloc(_nq * sizeof(float));
