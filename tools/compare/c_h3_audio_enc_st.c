@@ -21,6 +21,7 @@
 #include "wubumm_safetensors.h"
 
 static h3_audio_encoder_t enc;
+static h3_enc_pre_t pre;
 static const int DIL[3] = {1, 3, 9};
 
 static float *take(wubumm_st_t *st, const char *name, int64_t expect, int *bad) {
@@ -147,6 +148,33 @@ int main(int argc, char **argv) {
     enc.g_final = take(st, "encoder.block.7.weight_g", 2048, &bad);
     enc.b_final = take(st, "encoder.block.7.bias", 2048, &bad);
 
+    /* ---- pre_block + posterior heads ---- */
+    pre.n1_w = take(st, "pre_block.norm1.weight", 2048, &bad);
+    pre.n1_b = take(st, "pre_block.norm1.bias", 2048, &bad);
+    pre.n3_w = take(st, "pre_block.norm3.weight", 2048, &bad);
+    pre.n3_b = take(st, "pre_block.norm3.bias", 2048, &bad);
+    pre.qkv_w = take(st, "pre_block.attn.qkv.weight", (int64_t)6144 * 2048, &bad);
+    pre.q_bias = take(st, "pre_block.attn.q_bias", 2048, &bad);
+    pre.v_bias = take(st, "pre_block.attn.v_bias", 2048, &bad);
+    pre.attn_proj_w = take(st, "pre_block.attn.proj.weight", 32 * 32, &bad);
+    pre.attn_proj_b = take(st, "pre_block.attn.proj.bias", 32, &bad);
+    pre.proj_w = take(st, "pre_block.proj.weight", (int64_t)32 * 2048, &bad);
+    pre.proj_b = take(st, "pre_block.proj.bias", 32, &bad);
+    pre.n2_w = take(st, "pre_block.norm2.weight", 32, &bad);
+    pre.n2_b = take(st, "pre_block.norm2.bias", 32, &bad);
+    pre.nm_w = take(st, "pre_block.mlp.norm.weight", 32, &bad);
+    pre.nm_b = take(st, "pre_block.mlp.norm.bias", 32, &bad);
+    pre.w0_w = take(st, "pre_block.mlp.w0.weight", 64 * 32, &bad);
+    pre.w0_b = take(st, "pre_block.mlp.w0.bias", 64, &bad);
+    pre.w1_w = take(st, "pre_block.mlp.w1.weight", 64 * 32, &bad);
+    pre.w1_b = take(st, "pre_block.mlp.w1.bias", 64, &bad);
+    pre.w2_w = take(st, "pre_block.mlp.w2.weight", 32 * 64, &bad);
+    pre.w2_b = take(st, "pre_block.mlp.w2.bias", 32, &bad);
+    pre.mean_w = take(st, "mean_proj.weight", 32 * 32, &bad);
+    pre.mean_b = take(st, "mean_proj.bias", 32, &bad);
+    pre.logs_w = take(st, "logs_proj.weight", 32 * 32, &bad);
+    pre.logs_b = take(st, "logs_proj.bias", 32, &bad);
+
     if (bad) { fprintf(stderr, "ABORT: weight map incomplete\n"); wubumm_st_close(st); return 1; }
     fprintf(stderr, "[map] all encoder weights mapped\n");
 
@@ -192,7 +220,24 @@ int main(int argc, char **argv) {
     dump(outdir, "blk7", fin, 2048, cur_T);
     fails += cmp("blk7", fin, 2048, cur_T, refdir);
 
-    printf("\n%s  (%d stage(s) below cos 0.999)\n", fails ? "ENCODER TRUNK: FAIL" : "ENCODER TRUNK: 1:1", fails);
+    /* ---- pre_block: [2048,T] -> [32,T], plus the two posterior heads ---- */
+    {
+        const int C = 32, TT = cur_T;
+        float *lat = (float *)malloc((size_t)C * TT * sizeof(float));
+        float *mn = (float *)malloc((size_t)C * TT * sizeof(float));
+        float *lg = (float *)malloc((size_t)C * TT * sizeof(float));
+        if (!lat || !mn || !lg) { fprintf(stderr, "alloc fail (pre)\n"); return 1; }
+        h3_enc_pre_block_forward(&pre, fin, lat, mn, lg, TT);
+        dump(outdir, "preblock", lat, C, TT);
+        fails += cmp("preblock", lat, C, TT, refdir);
+        dump(outdir, "mean", mn, C, TT);
+        fails += cmp("mean", mn, C, TT, refdir);
+        dump(outdir, "logs", lg, C, TT);
+        fails += cmp("logs", lg, C, TT, refdir);
+        free(lat); free(mn); free(lg);
+    }
+
+    printf("\n%s  (%d stage(s) below cos 0.999)\n", fails ? "ENCODER: FAIL" : "ENCODER: 1:1", fails);
     free(sn); free(fin); free(cur); free(in.d);
     wubumm_st_close(st);
     return fails ? 1 : 0;

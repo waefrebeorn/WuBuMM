@@ -49,6 +49,44 @@ typedef struct {
     const float *v_final, *g_final, *b_final;   /* 2048 -> 2048, k=3, pad=1 */
 } h3_audio_encoder_t;
 
+/* pre_block: LayerNorm -> causal attention (heads are MEAN-pooled, then the remaining head
+ * dim is adaptively average-pooled 256 -> 32) -> LayerNorm/GeGLU MLP. It rewires the trunk's
+ * 2048 channels down to the 32 latent channels the sampler ever sees. */
+typedef struct {
+    const float *n1_w, *n1_b;          /* LayerNorm(2048) on the attention branch */
+    const float *qkv_w;                /* [6144, 2048], bias-less */
+    const float *q_bias, *v_bias;      /* [2048] each; the key bias is a frozen zero buffer */
+    const float *attn_proj_w, *attn_proj_b;  /* Linear(32, 32) after pooling */
+    const float *proj_w, *proj_b;      /* Linear(2048 -> 32) on the shortcut */
+    const float *n3_w, *n3_b;          /* LayerNorm(2048) for the shortcut */
+    const float *n2_w, *n2_b;          /* LayerNorm(32) on the residual, before the MLP */
+    const float *nm_w, *nm_b;          /* LayerNorm(32) INSIDE the MLP - two in series */
+    const float *w0_w, *w0_b;          /* [64, 32]  GeGLU gate    */
+    const float *w1_w, *w1_b;          /* [64, 32]  GeGLU value   */
+    const float *w2_w, *w2_b;          /* [32, 64]  projection    */
+    const float *mean_w, *mean_b;      /* Conv1d(32, 32, 1) - NOT a Linear */
+    const float *logs_w, *logs_b;
+} h3_enc_pre_t;
+
+#define H3_ENC_HEADS 8
+#define H3_ENC_HEAD_DIM 256
+#define H3_ENC_LATENT_CH 32
+#ifndef H3_LN_EPS
+#define H3_LN_EPS 1e-5f                  /* PyTorch nn.LayerNorm default */
+#endif
+
+/* Standard LayerNorm over the last axis of a [d] vector, in place. Mirrors the
+ * implementation already used by the flow model. */
+void h3_ln_forward(float *x, const float *w, const float *b, int d, float eps);
+
+/* GELU, approximate="tanh" - the exact form the reference nn.GELU uses. */
+float h3_gelu_tanh(float x);
+
+/* x: trunk output, channel-major [2048, T]. y: latents pre-normalisation [32, T].
+ * mean/logs: optional [32, T] head outputs (pass NULL to skip). */
+void h3_enc_pre_block_forward(const h3_enc_pre_t *pb, const float *x, float *y,
+                              float *mean, float *logs, int T);
+
 /* Hop length: prod(strides) = 2*4*4*5*5 */
 #define H3_ENC_HOP 800
 #define H3_ENC_TRUNK_CH 2048
