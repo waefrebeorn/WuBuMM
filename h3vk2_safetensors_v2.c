@@ -2140,6 +2140,26 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "GEMM_CHECK M=%u N=%u K=%u v6rc=%d v9rc=%d max_abs=%.6e cos=%.9f %s\n",
                         M, N, K, r6, r9, mx, cs,
                         (r9 == 0 && mx == 0.0) ? "IDENTICAL" : (cs > 0.999999 ? "close" : "MISMATCH"));
+                /* v10 check compares against the SAME v6 reference, so it must run while h6 is
+                 * still alive - an earlier revision downloaded into h6 after freeing it. */
+                if (!(N % 128u)) {
+                    float *h10 = (float *)malloc(cn * sizeof(float));
+                    wubumm_vk_gemm_force(3);
+                    int r10 = wubumm_vk_gemm_coopmat_v6(vk, bc, ba, bw2, M, N, K);
+                    wubumm_vk_wait(vk);
+                    wubumm_vk_buf_download(vk, bc, h10, cn * sizeof(float));
+                    wubumm_vk_gemm_force(0);
+                    double mx10 = 0.0, n10 = 0.0, dt10 = 0.0;
+                    for (size_t i = 0; i < cn; i++) {
+                        double a = h6[i], b = h10[i];
+                        double d = fabs(a - b);
+                        if (d > mx10) mx10 = d;
+                        n6 += 0.0; n10 += b * b; dt10 += a * b;
+                    }
+                    fprintf(stderr, "GEMM_CHECK10 M=%u N=%u K=%u v10rc=%d max_abs=%.6e %s\n",
+                            M, N, K, r10, mx10, (r10 == 0) ? (mx10 == 0.0 ? "IDENTICAL" : "DIFFERS") : "FAILED");
+                    free(h10);
+                }
                 free(h6); free(h9);
             }
             wubumm_vk_buf_destroy(vk, ba); wubumm_vk_buf_destroy(vk, bw2); wubumm_vk_buf_destroy(vk, bc);

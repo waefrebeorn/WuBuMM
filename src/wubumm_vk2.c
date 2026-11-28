@@ -69,6 +69,7 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_v5_shader.h"
 #include "vulkan/gemm_coopmat_v6_shader.h"
 #include "vulkan/gemm_coopmat_v9_shader.h"
+#include "vulkan/gemm_coopmat_v10_shader.h"
 #include "vulkan/gemm_coopmat_v7_shader.h"
 #include "vulkan/gemm_coopmat_v8_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
@@ -996,6 +997,7 @@ static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 t
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
 static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register */
 static int s_gemm_v9_id = -1;      /* 8 warps, 128x64 tile: more work in flight */
+static int s_gemm_v10_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
 /* Bench support: 0 = choose from the environment as usual, 1 = force v6, 2 = force v9.
  * Without this the v9 selection is cached on first call, so a single process can only ever
  * exercise one implementation and a numeric A/B is impossible. */
@@ -1480,6 +1482,18 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     static int use_v9 = -1;
     if (use_v9 < 0)
         use_v9 = (v9off && v9off[0] && !(v9off[0] == '0' && v9off[1] == '\0')) ? 0 : 1;
+    /* v10: 16 warps over 128x128. Same axis as v9, one step further. Opt-in, and verified first by
+     * the bench numeric check before it is ever allowed near the default path. */
+    const char *v10env = getenv("H3_CMAT_V10");
+    static int use_v10 = -1;
+    if (use_v10 < 0)
+        use_v10 = (v10env && v10env[0] && !(v10env[0] == '0' && v10env[1] == '\0')) ? 1 : 0;
+    const int want_v10 = (g_gemm_force == 3) ? 1 : ((g_gemm_force == 1 || g_gemm_force == 2) ? 0 : use_v10);
+    if (want_v10 && s_gemm_v10_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
+        uint32_t p10[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b10[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v10_id, b10, 5, p10, 4, N / 128u, M / 128u, 1);
+    }
     const int want_v9 = (g_gemm_force == 2) ? 1 : ((g_gemm_force == 1) ? 0 : use_v9);
     if (want_v9 && s_gemm_v9_id >= 0 && !(M % 128u) && !(N % 64u) && !(K % 32u)) {
         uint32_t p9[4] = { M, N, K, 0 };
@@ -2556,6 +2570,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                            gemm_coopmat_v6_shader_size, 5, 4);
             s_gemm_v9_id = register_shader(ctx, gemm_coopmat_v9_shader,
                                            gemm_coopmat_v9_shader_size, 5, 4);
+            s_gemm_v10_id = register_shader(ctx, gemm_coopmat_v10_shader,
+                                            gemm_coopmat_v10_shader_size, 5, 4);
         }
         if (s_has_coopmat_nv)
             s_gemm_cm_nv_id = register_shader(ctx, gemm_coopmat_nv_shader,
