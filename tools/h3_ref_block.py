@@ -382,6 +382,9 @@ def rope_apply(qk):
     rot = np.concatenate([lo*c - hi*s, hi*c + lo*s, tail], axis=-1)
     return rot
 q = rope_apply(q); k = rope_apply(k)
+q.astype(np.float32).tofile(os.path.join(OUT, "q_after_rope.bin"))
+k.astype(np.float32).tofile(os.path.join(OUT, "k_after_rope.bin"))
+print(f"  dumped q/k after rope: q{q.shape} k{k.shape}")
 v = v.reshape(SEQ, HEADS, HD)
 # attention
 scale = HD ** -0.5

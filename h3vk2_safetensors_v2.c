@@ -3134,6 +3134,18 @@ int main(int argc, char **argv) {
                 free(dbg_q);
             }
 
+            /* H3_XQK=1: dump the FINAL q and k (after qk-norm and rope) so the harness's tensors can be
+             * compared per head. Nine whole-block hypotheses have died (L251); the remaining ~5% attention
+             * discrepancy has to be located inside attention, and q/k is the first place it can be. */
+            if (getenv("H3_XQK") && bl_logical == start_bl) {
+                size_t _nq = (size_t)total_tokens * (size_t)IH;
+                float *_q = malloc(_nq * sizeof(float)), *_k = malloc(_nq * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_q, _q, _nq * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_k, _k, _nq * sizeof(float));
+                { FILE *fq = fopen("build/x_q.bin", "wb"); fwrite(_q, 1, _nq * sizeof(float), fq); fclose(fq); }
+                { FILE *fk = fopen("build/x_k.bin", "wb"); fwrite(_k, 1, _nq * sizeof(float), fk); fclose(fk); }
+                free(_q); free(_k);
+            }
             /* 3. Dense or Sparse-Linear Attention */
             if (use_cuda_interop && use_cuda_qknorm_only && !use_cuda_attn) {
                 int nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
@@ -3317,6 +3329,16 @@ int main(int argc, char **argv) {
                         XSTAT("after-attn");
             /* === MLP BRANCH === */
             /* 6a. RMSNorm (norm2) — GPU shader 43 (rmsnorm_generic, supports H>4096) */
+            /* H3_XH2=1 also dumps the PRE-modulation stream. h2 is computed from this array, not from the
+             * block input, so evaluating a modulation formula against the block input (L242) was invalid -
+             * rmsnorm drops magnitude but not direction. This gives the array the formulas actually see. */
+            if (getenv("H3_XH2") && bl_logical == start_bl) {
+                size_t _n = (size_t)total_tokens * (size_t)H;
+                float *_p = malloc(_n * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_x, _p, _n * sizeof(float));
+                { FILE *fp = fopen("build/x_premlp.bin", "wb"); fwrite(_p, 1, _n * sizeof(float), fp); fclose(fp); }
+                free(_p);
+            }
             wubumm_vk_rmsnorm(vk, gpu_x, norm2_w, gpu_rms_out, (uint32_t)total_tokens, H);
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
