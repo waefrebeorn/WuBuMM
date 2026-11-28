@@ -170,6 +170,7 @@ int  wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity);
 void wubumm_vk_r2x_set_slot(int slot);
 int  wubumm_vk_r2x_get_slot(int parity);
 int  wubumm_vk_r2x_wait(int parity);
+int  wubumm_vk_r2x_chunked(int parity);
 /* Set by the caller before a block: the hive byte range that block may read. */
 #if defined(_MSC_VER)
 extern __declspec(thread) size_t wubumm_audit_lo, wubumm_audit_hi;

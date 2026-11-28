@@ -548,6 +548,7 @@ static int     r2x_nf[2];
 static int     r2x_sent[2];
 static size_t  r2x_sentb[2];
 static wubumm_vk_ctx_t *r2x_ctx = NULL;
+static int r2x_chunked[2];   /* was this parity staged in chunks? */
 
 int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     r2x_ctx = ctx;
@@ -685,6 +686,18 @@ static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
     return 0;
 }
 
+/* A parity is chunked only when the chunk path is enabled for it. This exists to bisect the
+ * 0.9836 error by whole parities: if chunking parity 0 only moves half the trajectory, the defect
+ * is in the chunk path itself; if it changes nothing, the defect is in how the two parities meet. */
+static int r2x_chunk_ok(int p) {
+    const char *m = getenv("H3_R2X_CHUNK");
+    if (!m || !m[0] || (m[0] == '0' && m[1] == '\0')) return 0;
+    if (getenv("H3_R2X_CHUNK_P0")) return p == 0;
+    if (getenv("H3_R2X_CHUNK_P1")) return p == 1;
+    return 1;
+}
+int wubumm_vk_r2x_chunked(int parity) { return r2x_chunked[parity & 1]; }
+
 int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size) {
     int p = r2x_parity;
     if (r2x_n[p] >= R2X_MAX_ITEMS) { fprintf(stderr, "R2X: plan overflow\n"); return -1; }
@@ -701,7 +714,7 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
     /* Fill chunk, copy chunk: while this thread memcpys the next slice the copy engine drains the
      * previous one. Without this the two jobs were strictly serial (L192: 101+66=168 ms/block, the
      * block time). Chunk size defaults to 96 MB; H3_R2X_CHUNK=<MB> overrides, H3_R2X_CHUNK=0 off. */
-    if (getenv("H3_R2X_CHUNK")) {
+    if (r2x_chunk_ok(p)) {
         static size_t chunk_bytes = 0;
         if (!chunk_bytes) {
             const int mb = atoi(getenv("H3_R2X_CHUNK"));
@@ -772,7 +785,8 @@ int  wubumm_vk_r2x_wait(int parity) {
 }
 void wubumm_vk_r2x_stage_end(int parity) {
     const int p = parity & 1;
-    if (getenv("H3_R2X_CHUNK") && r2x_sent[p] < r2x_n[p]) {
+    r2x_chunked[p] = r2x_chunk_ok(p);
+    if (r2x_chunked[p] && r2x_sent[p] < r2x_n[p]) {
         r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
         r2x_sent[p] = r2x_n[p];
     }
@@ -1855,7 +1869,7 @@ int wubumm_vk_widen_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *src_f16,
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
     if (wubumm_vk_r2x_mode == 1) return;
     if (wubumm_vk_r2x_mode == 2) {
-        if (getenv("H3_ASYNC_R2X") || getenv("H3_R2X_CHUNK")) wubumm_vk_r2x_wait(r2x_parity);
+        if (getenv("H3_ASYNC_R2X") || wubumm_vk_r2x_chunked(r2x_parity)) wubumm_vk_r2x_wait(r2x_parity);
         else wubumm_vk_r2x_replay(ctx, r2x_parity);
         return;
     }
