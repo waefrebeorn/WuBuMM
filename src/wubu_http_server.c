@@ -96,7 +96,10 @@ static int run_generation(char *out_sha, double *out_ms, char prov_text[17], cha
     copy_file(s1, d1); copy_file(s2, d2);
 
     char cmd[2048];
-    snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" 1 build/out.bin", ENGINE, MODEL);
+    /* H3_ENGINE_EXE pins the binary (useful for A/B against two builds, and for fault injection such
+     * as a deliberately slow child to exercise the timeout branch). Default is the verified engine. */
+    { const char *ee = getenv("H3_ENGINE_EXE");
+      snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" 1 build/out.bin", (ee && *ee) ? ee : ENGINE, MODEL); }
 
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE hlog = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
