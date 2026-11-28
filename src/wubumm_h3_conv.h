@@ -7,7 +7,7 @@
 void h3_conv1d_weight_norm_forward(const float *x, const float *w_v, const float *w_g,
                                     const float *bias, float *y,
                                     int in_ch, int out_ch, int k, int stride,
-                                    int pad, int groups, int T);
+                                    int pad, int groups, int T, int dilation);
 
 void h3_conv1d_forward(const float *x, const float *w, const float *bias, float *y,
                        int in_ch, int out_ch, int k, int stride, int pad,

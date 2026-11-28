@@ -53,7 +53,9 @@ static float *take(wubumm_st_t *st, const char *name, int64_t want, int64_t *got
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <ckpt.safetensors> <latent.bin> <out.f32> [--no-denorm]\n", argv[0]);
+        fprintf(stderr, "usage: %s <ckpt.safetensors> <latent.bin> <out.f32> [--no-denorm]\n"
+                        "       %s <ckpt.safetensors> --block <in.bin> <stage> <block> <out.bin>\n",
+                argv[0], argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: a segfault must not eat the progress */
@@ -171,6 +173,33 @@ int main(int argc, char **argv) {
         }
         printf("blk0 ch=%d k=%d dil=%d | alpha[%.3f,%.3f] beta[%.3f,%.3f] | w_g[%.4f,%.4f] w_v[%.4f,%.4f]\n",
                C0, b0->kernels[0], b0->dilations[0], amn, amx, bmn, bmx, gmn, gmx, wmn, wmx);
+    }
+
+    /* ---- single-block mode: run one AMP block on a given [C][T] input and dump it ---- */
+    if (!strcmp(argv[2], "--block")) {           /* argv: ckpt --block in.bin stage block out.bin */
+        const int stage = atoi(argv[4]), blk_i = atoi(argv[5]);
+        FILE *bf = fopen(argv[3], "rb");
+        if (!bf) { fprintf(stderr, "cannot open %s\n", argv[3]); return 1; }
+        int bh[2];
+        if (fread(bh, sizeof(int), 2, bf) != 2) { fprintf(stderr, "bad header\n"); return 1; }
+        const int C = bh[0], T = bh[1];
+        float *xin = (float *)malloc((size_t)C * T * sizeof(float));
+        float *yout = (float *)malloc((size_t)C * T * sizeof(float));
+        if (fread(xin, sizeof(float), (size_t)C * T, bf) != (size_t)C * T) { fprintf(stderr, "short\n"); return 1; }
+        fclose(bf);
+        h3_amp_block_t *blk = &dec.stages[stage].blocks[blk_i];
+        printf("block %d/%d: C=%d (header) vs blk->channels=%d, T=%d, k=%d dil=%d\n",
+               stage, blk_i, C, blk->channels, T, blk->kernels[0], blk->dilations[0]);
+        if (blk->channels != C) { fprintf(stderr, "channel mismatch\n"); return 1; }
+        h3_amp_block_forward_public(blk, xin, yout, T);
+        double ss = 0; float mn = 1e30f, mx = -1e30f;
+        for (int i = 0; i < C * T; i++) { ss += (double)yout[i]*yout[i]; if (yout[i]<mn) mn=yout[i]; if (yout[i]>mx) mx=yout[i]; }
+        printf("out rms %.6f range [%.3f, %.3f]\n", sqrt(ss/((double)C*T)), mn, mx);
+        FILE *of2 = fopen(argv[6], "wb");
+        fwrite(bh, sizeof(int), 2, of2); fwrite(yout, sizeof(float), (size_t)C*T, of2);
+        fclose(of2);
+        printf("wrote %s\n", argv[6]);
+        return 0;
     }
 
     /* ---- latent fixture: [rows, cols] header, channel-major ---- */

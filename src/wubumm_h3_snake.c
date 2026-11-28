@@ -166,43 +166,32 @@ void h3_downsample(const float *x, float *y, int ch, int T, int ratio, int kerne
 void h3_alias_free_activation(const float *x, float *y, int ch, int T,
                               const float *alpha, const float *beta,
                               int ratio, int kernel_size) {
-    /* h3_upsample writes T*ratio + 2*pad samples (pad = kernel_size/ratio - 1), NOT T*ratio.
-     * Allocating only T*ratio overflowed the heap by 2*pad*ch floats per call - that was the
-     * segfault in the audio decoder's first AMP block. Size both scratch buffers for the
-     * padded length and hand that same length to the activation and the downsample. */
-    const int pad = kernel_size / ratio - 1;
-    const int T_pad = T * ratio + 2 * pad;
-    float *tmp_up = (float *)malloc((size_t)ch * T_pad * sizeof(float));
-    float *tmp_act = (float *)malloc((size_t)ch * T_pad * sizeof(float));
-    if (!tmp_up || !tmp_act) { free(tmp_up); free(tmp_act); return; }
-
-    h3_upsample(x, tmp_up, ch, T, ratio, kernel_size);
-    h3_snake_beta_forward(tmp_up, tmp_act, alpha, beta, ch, T_pad);
-
-    /* The up/down pair does NOT round-trip to T: the downsample returns
-     * (T_pad + pad_left + pad_right)/ratio, which is T + 10 for ratio 2 / kernel 12. Writing that
-     * straight out made the per-channel stride T+10 while every caller indexes it as T, and the
-     * AMP block then read far past the valid data (uninitialised -> 1e35). Crop to exactly T so
-     * the activation is length-preserving, which is what an anti-aliased activation must be. */
+    /* h3_upsample internally computes out_T = T*ratio + 2*pad and then CROPS IN PLACE to
+     * exactly T*ratio (see the memmove at its tail). So its output stride is T*ratio, NOT
+     * T*ratio + 2*pad - reading the padded length here walked into the neighbouring channel and
+     * past the buffer, corrupting the adjacent heap block. Every length below is T*ratio. */
+    const int T_up = T * ratio;
     const int dl = kernel_size / 2 - (kernel_size % 2 == 0 ? 1 : 0);
     const int dr = kernel_size / 2;
-    const int out_T = (T_pad + dl + dr) / ratio;
-    if (out_T == T) {
-        h3_downsample(tmp_act, y, ch, T_pad, ratio, kernel_size);
-    } else {
-        float *tmp_dn = (float *)malloc((size_t)ch * out_T * sizeof(float));
-        if (!tmp_dn) { free(tmp_up); free(tmp_act); return; }
-        h3_downsample(tmp_act, tmp_dn, ch, T_pad, ratio, kernel_size);
-        const int n = (out_T < T) ? out_T : T;
-        for (int c = 0; c < ch; c++) {
-            memcpy(y + (size_t)c * T, tmp_dn + (size_t)c * out_T, (size_t)n * sizeof(float));
-            for (int t = n; t < T; t++) y[(size_t)c * T + t] = 0.0f;   /* pad if short */
-        }
-        free(tmp_dn);
-    }
+    const int out_T = (T_up + dl + dr) / ratio;   /* the downsample's natural output length */
+    const int buf_T = (T_up > out_T ? T_up : out_T) + 2 * kernel_size;
 
+    float *tmp_up = (float *)malloc((size_t)ch * buf_T * sizeof(float));
+    float *tmp_dn = (float *)malloc((size_t)ch * out_T * sizeof(float));
+    if (!tmp_up || !tmp_dn) { free(tmp_up); free(tmp_dn); return; }
+
+    h3_upsample(x, tmp_up, ch, T, ratio, kernel_size);          /* -> T_up per channel */
+    h3_snake_beta_forward(tmp_up, tmp_up, alpha, beta, ch, T_up);   /* in place */
+    h3_downsample(tmp_up, tmp_dn, ch, T_up, ratio, kernel_size);    /* -> out_T per channel */
+
+    /* An anti-aliased activation is LENGTH-PRESERVING: hand back exactly T per channel. */
+    const int n = (out_T < T) ? out_T : T;
+    for (int c = 0; c < ch; c++) {
+        memcpy(y + (size_t)c * T, tmp_dn + (size_t)c * out_T, (size_t)n * sizeof(float));
+        for (int t = n; t < T; t++) y[(size_t)c * T + t] = 0.0f;
+    }
+    free(tmp_dn);
     free(tmp_up);
-    free(tmp_act);
 }
 
 /* ---- sinc helper ---- */

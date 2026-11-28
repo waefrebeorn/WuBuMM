@@ -79,32 +79,47 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
                     (void*)blk->act_beta[act_idx]);
 
         if (getenv("H3_AUDIO_TRACE")) fprintf(stderr, "      [blk] act ok, conv1 next (C=%d T_up=%d w=%p wg=%p b=%p)\n", C, T_up, (void*)blk->c1_w[k], (void*)blk->c1_wg[k], (void*)blk->c1_b[k]);
+        if (getenv("H3_AUDIO_TRACE")) h3a_probe("  act0", tmp1, C * T_up);
         /* Dilated conv1 */
         h3_conv1d_weight_norm_forward(tmp1, blk->c1_w[k], blk->c1_wg[k],
                                        blk->c1_b[k], tmp2, C, C, ksize, 1,
-                                       pad, 1, T_up);
+                                       pad, 1, T_up, dil);
 
+        if (getenv("H3_AUDIO_TRACE")) h3a_probe("  conv1", tmp2, C * T_up);
         /* SnakeBeta activation 2 */
         int act_idx2 = k * 2 + 1;
         h3_alias_free_activation(tmp2, tmp1, C, T_up,
                                   blk->act_alpha[act_idx2], blk->act_beta[act_idx2],
                                   2, 12);
 
+        if (getenv("H3_AUDIO_TRACE")) h3a_probe("  act1", tmp1, C * T_up);
         /* Conv2 (dilation=1) */
         int pad2 = (ksize - 1) / 2;
         h3_conv1d_weight_norm_forward(tmp1, blk->c2_w[k], blk->c2_wg[k],
                                        blk->c2_b[k], tmp2, C, C, ksize, 1,
-                                       pad2, 1, T_up);
+                                       pad2, 1, T_up, 1);
 
+        if (getenv("H3_AUDIO_TRACE")) h3a_probe("  conv2", tmp2, C * T_up);
         /* conv2 output is already at length T (the anti-aliasing lives inside the
          * activation), and BigVGAN SUMS the three dilated paths - it does not average them.
          * The old trailing h3_downsample halved the length and then y[i] was read as if it had
          * not, which is another out-of-bounds read. */
+        if (getenv("H3_AUDIO_TRACE"))
+            fprintf(stderr, "      [acc] k=%d tmp2[0..3]=%.6g %.6g %.6g %.6g | y[0..3]=%.6g %.6g %.6g %.6g | C*T=%d\n",
+                    k, tmp2[0], tmp2[1], tmp2[2], tmp2[3], y[0], y[1], y[2], y[3], C * T);
         for (int i = 0; i < C * T; i++) y[i] += tmp2[i];
     }
 
+    if (getenv("H3_AUDIO_TRACE")) {
+        h3a_probe("  sum(paths)", y, C * T);
+        int bad = -1; float badv = 0;
+        for (int i = 0; i < C * T; i++) if (fabsf(y[i]) > 1e6f) { bad = i; badv = y[i]; break; }
+        fprintf(stderr, "      [diag] first |y|>1e6 at i=%d (of %d) value=%g  -> ch=%d t=%d\n",
+                bad, C * T, badv, bad >= 0 ? bad / T : -1, bad >= 0 ? bad % T : -1);
+    }
     /* Residual add */
     for (int i = 0; i < C * T; i++) y[i] += x[i];
+    if (getenv("H3_AUDIO_TRACE")) h3a_probe("  +residual", y, C * T);
 }
 
 
@@ -141,6 +156,19 @@ static const float H3A_STD[32] = {
     1.8318420762504692f, 1.5540637421583379f, 1.9344930328968526f, 1.599198216109855f,
     1.718045989838149f, 1.6307219190837705f, 1.8661226051202384f, 1.5613768203168363f,
 };
+
+/* ---------------------------------------------------------------------------------------------
+ * Public single-block entry, for diffing one AMP block against the reference. Allocates its own
+ * scratch so callers cannot alias it into the block's input/output.
+ * ------------------------------------------------------------------------------------------- */
+void h3_amp_block_forward_public(h3_amp_block_t *blk, const float *x, float *y, int T) {
+    const size_t n = (size_t)blk->channels * (size_t)T;
+    float *t1 = (float *)malloc(n * sizeof(float));
+    float *t2 = (float *)malloc(n * sizeof(float));
+    if (!t1 || !t2) { free(t1); free(t2); return; }
+    h3_amp_block_forward(blk, x, y, t1, t2, T);
+    free(t1); free(t2);
+}
 
 /* ---- Full decoder forward ---- */
 int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
@@ -181,7 +209,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     int T_pre = T;
     float *buf = tmp1;
     h3_conv1d_weight_norm_forward(x, dec->conv_pre_w, dec->conv_pre_wg,
-                                   dec->conv_pre_b, buf, 2048, 1024, 7, 1, 3, 1, T_pre);
+                                   dec->conv_pre_b, buf, 2048, 1024, 7, 1, 3, 1, T_pre, 1);
 
     /* 7 upsample stages */
     float *cur = buf;
@@ -226,7 +254,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     /* conv_post: 8 -> 1, k=7 */
     int T_out = T_pre;
     h3_conv1d_weight_norm_forward(next, dec->conv_post_w, dec->conv_post_wg,
-                                   NULL, audio, 8, 1, 7, 1, 3, 1, T_out);
+                                   NULL, audio, 8, 1, 7, 1, 3, 1, T_out, 1);
 
     /* Clamp to [-1, 1] */
     for (int i = 0; i < T_out; i++) {

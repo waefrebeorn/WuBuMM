@@ -12,8 +12,13 @@
 void h3_conv1d_weight_norm_forward(const float *x, const float *w_v, const float *w_g,
                                     const float *bias, float *y,
                                     int in_ch, int out_ch, int k, int stride,
-                                    int pad, int groups, int T) {
-    int out_T = (T + 2 * pad - k) / stride + 1;
+                                    int pad, int groups, int T, int dilation) {
+    /* DILATION WAS NEVER APPLIED. The caller computed it, used it only to size the padding and
+     * then dropped it, so the three "dilated" paths in an AMP block were three identical convs
+     * with different padding - and for dilation>1 the padding made out_T exceed T, writing past
+     * the C*T buffers. That produced both the garbage and the segfault. */
+    const int keff = dilation * (k - 1) + 1;   /* kernel span with dilation */
+    int out_T = (T + 2 * pad - keff) / stride + 1;
     int oc_per_group = out_ch / groups;
     int ic_per_group = in_ch / groups;
 
@@ -34,7 +39,7 @@ void h3_conv1d_weight_norm_forward(const float *x, const float *w_v, const float
             for (int ic = 0; ic < ic_per_group; ic++) {
                 int ic_global = g * ic_per_group + ic;
                 for (int ki = 0; ki < k; ki++) {
-                    int xt = t * stride + ki - pad;
+                    int xt = t * stride + ki * dilation - pad;
                     if (xt >= 0 && xt < T) {
                         sum += scale * w_v[oc * ic_per_group * k + ic * k + ki] *
                                x[ic_global * T + xt];

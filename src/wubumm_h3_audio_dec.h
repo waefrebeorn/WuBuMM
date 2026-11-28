@@ -55,4 +55,7 @@ typedef struct {
 int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
                     int num_latent_frames);
 
+/* Single AMP block, for parity diffing against the reference. */
+void h3_amp_block_forward_public(h3_amp_block_t *blk, const float *x, float *y, int T);
+
 #endif /* WUBUMM_H3_AUDIO_DEC_H */
