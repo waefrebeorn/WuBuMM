@@ -328,10 +328,24 @@ def head_rms(a, w):
 q = head_rms(q, nq); k = head_rms(k, nk)
 # rope apply (pairs d,d+48)
 def rope_apply(qk):
+    # Two possible pairings for a [cos48|sin48] table over a 96-dim rotary slice: "half" pairs dim i with
+    # i+48, "interleaved" pairs 2i with 2i+1. The engine's shader decides this and it is not visible in
+    # the C, so test both rather than assume - the remaining gap is video-only, and video tokens carry
+    # much larger positions, so a pairing error would bite them hardest.
+    mode = os.environ.get("H3_REF_ROPE_PAIR", "half")
+    tail = qk[..., ROT_DIM:]
+    if mode == "interleaved":
+        a = qk[..., 0:ROT_DIM:2]; b = qk[..., 1:ROT_DIM:2]
+        c = cos[:, None, 0:ROT_DIM:2]; s = sin[:, None, 0:ROT_DIM:2]
+        out = np.empty_like(qk)
+        out[..., 0:ROT_DIM:2] = a * c - b * s
+        out[..., 1:ROT_DIM:2] = b * c + a * s
+        out[..., ROT_DIM:] = tail
+        return out
     lo = qk[..., :half]
     hi = qk[..., half:ROT_DIM]
     c = cos[:, None, :half]; s = sin[:, None, :half]
-    rot = np.concatenate([lo*c - hi*s, hi*c + lo*s, qk[..., ROT_DIM:]], axis=-1)
+    rot = np.concatenate([lo*c - hi*s, hi*c + lo*s, tail], axis=-1)
     return rot
 q = rope_apply(q); k = rope_apply(k)
 v = v.reshape(SEQ, HEADS, HD)
