@@ -1,6 +1,8 @@
 /* h3_text_cache.c — strict-keyed cache for the CPU token-refiner output. See the header for why
  * every key field is checked rather than trusted. */
+#include <stdlib.h>
 #include "h3_text_cache.h"
+#include "wubu_sha256.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +28,26 @@ int h3_text_cache_stat(const char *path, h3_text_cache_key_t *key) {
     if (stat(path, &st) != 0) return -1;
     key->src_size = (long long)st.st_size;
     key->src_mtime = (long long)st.st_mtime;
+    /* src_hash was DECLARED, written into the cache header and COMPARED on load, but never set - so
+     * the cache was keyed on size+mtime alone. That is not a proof of content: copying a file always
+     * misses (which is why the endpoint could never benefit from the cache) and a same-size edit with
+     * a preserved mtime would hit with the wrong payload. Hash the bytes with the same SHA-256 used
+     * for provenance, so a hit is evidence about content rather than metadata. */
+    key->src_hash = 0;
+    {
+        const size_t sz = (size_t)st.st_size;
+        unsigned char *whole = (unsigned char *)malloc(sz ? sz : 1);
+        if (!whole) return -1;
+        FILE *f = fopen(path, "rb");
+        if (!f) { free(whole); return -1; }
+        const size_t n = fread(whole, 1, sz, f);
+        fclose(f);
+        if (n != sz) { free(whole); return -1; }
+        unsigned char acc[32];
+        wubu_sha256_buf(whole, sz, acc);
+        free(whole);
+        for (int i = 0; i < 8; i++) key->src_hash = (key->src_hash << 8) | acc[i];
+    }
     return 0;
 }
 
