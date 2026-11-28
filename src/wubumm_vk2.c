@@ -158,6 +158,7 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
     wubumm_vk_buf_t *buf = (wubumm_vk_buf_t*)calloc(1, sizeof(*buf));
     if (!buf) return NULL;
     buf->size = size;
+    buf->alloc = size;
     buf->offset = 0;
     buf->arena_cursor = 0;
     buf->is_arena = 0;
@@ -221,6 +222,7 @@ wubumm_vk_buf_t *wubumm_vk_buf_create_exported(wubumm_vk_ctx_t *ctx, size_t size
     wubumm_vk_buf_t *buf = (wubumm_vk_buf_t *)calloc(1, sizeof(*buf));
     if (!buf) return NULL;
     buf->size = size;
+    buf->alloc = size;
     VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
 
     VkExternalMemoryBufferCreateInfo ebi = {0};
@@ -640,8 +642,10 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
          * Comparing an absolute dstOffset against the bare length silently zeroed every hive view
          * copy (offset 308 MB vs length 154 MB -> size 0 -> continue), so the FFN weights were
          * refreshed for block 0 only and every later block ran on stale data. */
-        {   const VkDeviceSize room = (VkDeviceSize)r2x_plan[p][i].dst->offset +
-                                      (VkDeviceSize)r2x_plan[p][i].dst->size;
+        {   const VkDeviceSize room = r2x_plan[p][i].dst->alloc
+                                     ? (VkDeviceSize)r2x_plan[p][i].dst->alloc
+                                     : (VkDeviceSize)r2x_plan[p][i].dst->offset +
+                                       (VkDeviceSize)r2x_plan[p][i].dst->size;
             if (room && c.dstOffset + c.size > room) c.size = (room > c.dstOffset) ? room - c.dstOffset : 0;
             if (!c.size) continue; }
         vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);

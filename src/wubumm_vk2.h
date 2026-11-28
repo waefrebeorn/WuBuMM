@@ -23,6 +23,11 @@ struct wubumm_vk_buf {
     VkBuffer buffer;
     VkDeviceMemory memory;
     size_t size;
+    /* Size of the PARENT allocation this buffer is a view of. `size` is a length that begins at
+     * `offset`, so bounds must be checked against offset + size within `alloc`, never against `size`
+     * alone - which silently zeroed copies for any view whose slot base pushed its offset past its
+     * own length. Set once at creation and inherited unchanged by every struct-copy view. */
+    size_t alloc;
     void *mapped;
     size_t offset;   /* sub-allocation offset within an arena (0 for standalone) */
     size_t arena_cursor;  /* valid only on the arena root: running sub-alloc offset */

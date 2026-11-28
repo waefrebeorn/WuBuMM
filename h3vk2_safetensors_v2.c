@@ -1150,6 +1150,23 @@ if (getenv("H3_DUMP_W8") && bl == 5) {
         }
     }
 }
+/* DECISIVE COPY CHECK: does the device slot hold THIS block's weights immediately after the
+ * replay? Compares the first four halves at the slot's fg address against the first four halves of
+ * the host tensor for this block. Device == host means the copy delivered the right bytes and the
+ * corruption (if any) happens between here and the GEMM; device != host means the replay copied a
+ * different source than the plan claims. */
+if (getenv("H3_DUMP_COPY") && fg16 && bw->fc1_f16) {
+    uint16_t hv[4] = {0,0,0,0};
+    wubumm_vk_buf_t fv = *fg16;
+    fv.offset = fg16->offset + (uint32_t)FG_BY(bl);
+    fv.size = sizeof(hv);
+    wubumm_vk_buf_download(vk, &fv, hv, sizeof(hv));
+    {   const uint16_t *hh = (const uint16_t *)bw->fc1_f16;
+        int same = (hv[0]==hh[0] && hv[1]==hh[1] && hv[2]==hh[2] && hv[3]==hh[3]);
+        fprintf(stderr, "COPYCHK bl=%d slot=%d off=%llu dev=%04x %04x %04x %04x host=%04x %04x %04x %04x %s\n",
+                bl, g_par_slot, (unsigned long long)fv.offset,
+                hv[0],hv[1],hv[2],hv[3], hh[0],hh[1],hh[2],hh[3], same ? "MATCH" : "DIFFER"); }
+}
 if (getenv("H3_DUMP_ADDR") && bl <= 1) {
     fprintf(stderr,
         "ADDR bl=%d slot=%d | scratch=%llx off=%u sz=%zu | fg=%llx off=%u sz=%zu"
