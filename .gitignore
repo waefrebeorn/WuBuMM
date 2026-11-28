@@ -2,7 +2,7 @@
 .venv_wubumm/
 build/
 build_tmp/
-models/
+/models/
 out/
 __pycache__/
 logs/
