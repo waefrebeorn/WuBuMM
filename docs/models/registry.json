@@ -1,0 +1,102 @@
+{
+ "schema": "models/1",
+ "generated_note": "verify with tools/model_registry.py check",
+ "roles": {
+  "wubumm.h3.pi2step_f16": {
+   "owner": "wuBuMM engine",
+   "path": "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors",
+   "note": "fast 2-step H3 transformer, f16; referenced by wubu_http_server.c + gate scripts",
+   "exists": true,
+   "bytes": 40245865760,
+   "gib": 37.482
+  },
+  "wubumm.h3.pi2step_i8": {
+   "owner": "wuBuMM engine",
+   "path": "C:/AI_NVMe/models/h3/minimax_h3_pi2step_i8.safetensors",
+   "note": "int8 convrot variant",
+   "exists": true,
+   "bytes": 20990469128,
+   "gib": 19.549
+  },
+  "wubumm.textenc.qwen3vl": {
+   "owner": "wuBuMM engine",
+   "path": "C:/AI_NVMe/pi3/models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+   "note": "32B Qwen3-VL nvfp4-awq; hardlinked into C:/AI_NVMe/models (one inode)",
+   "exists": true,
+   "bytes": 15687142551,
+   "gib": 14.61
+  },
+  "wubumm.vae.video": {
+   "owner": "wuBuMM engine",
+   "path": "D:/code/Wan2GP/ckpts/MiniMax-H3-video_vae_fp16.safetensors",
+   "note": "video VAE (frames parity 0.999618)",
+   "exists": true,
+   "bytes": 5207806512,
+   "gib": 4.85
+  },
+  "wubumm.vae.audio": {
+   "owner": "wuBuMM engine",
+   "path": "D:/code/Wan2GP/ckpts/MiniMax-H3-audio_vae_fp32.safetensors",
+   "note": "audio VAE (1:1 parity, cos 0.999999999)",
+   "exists": true,
+   "bytes": 605429308,
+   "gib": 0.564
+  },
+  "wubumm.tae": {
+   "owner": "wuBuMM engine",
+   "path": "C:/AI_NVMe/models/taeh3.safetensors",
+   "note": "TAE decode in normalised space",
+   "exists": true,
+   "bytes": 22709752,
+   "gib": 0.021
+  },
+  "wuburvc.hubert": {
+   "owner": "wuBuRVC",
+   "path": "D:/models/rvc/hubert_hf/pytorch_model.bin",
+   "note": "content features; plain state_dict, loads with weights_only=True (no fairseq)",
+   "exists": true,
+   "bytes": 377569754,
+   "gib": 0.352
+  },
+  "wuburvc.rmvpe": {
+   "owner": "wuBuRVC",
+   "path": "D:/models/rvc/rmvpe.pt",
+   "note": "f0 extractor; 741 tensors, fp16",
+   "exists": true,
+   "bytes": 181184272,
+   "gib": 0.169
+  },
+  "wuburvc.f0G40k": {
+   "owner": "wuBuRVC",
+   "path": "D:/models/rvc/pretrained_v2/f0G40k.pth",
+   "note": "generator seed",
+   "exists": true,
+   "bytes": 73106273,
+   "gib": 0.068
+  },
+  "wuburvc.f0D40k": {
+   "owner": "wuBuRVC",
+   "path": "D:/models/rvc/pretrained_v2/f0D40k.pth",
+   "note": "discriminator seed",
+   "exists": true,
+   "bytes": 142875703,
+   "gib": 0.133
+  },
+  "bench.comfy.sd15": {
+   "owner": "ComfyUI bench",
+   "path": "D:/engines/ComfyUI/models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors",
+   "note": "SD1.5 baseline checkpoint",
+   "exists": true,
+   "bytes": 2132696762,
+   "gib": 1.986
+  },
+  "bench.h3.unet_q4": {
+   "owner": "ComfyUI bench",
+   "path": "D:/engines/ComfyUI/models/unet/minimax_h3_fl2va_pruned_fp8_Q4_0.gguf",
+   "note": "H3 GGUF Q4_0",
+   "exists": true,
+   "bytes": 11377542880,
+   "gib": 10.596
+  }
+ }
+}
