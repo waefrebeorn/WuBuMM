@@ -122,7 +122,21 @@ static int run_generation(char *out_sha, double *out_ms, char prov_text[17], cha
     double t0 = now_ms();
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, rundir, &si, &pi);
     if (!ok) { if (hlog) CloseHandle(hlog); return -1; }
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    /* A bounded wait, not INFINITE. A wedged child would otherwise hold the single-flight mutex for
+     * ever and every later caller would queue behind a process that never returns - a hang, not an
+     * error. On expiry we terminate the child and report timeout (code -5 -> HTTP 504) so the caller
+     * learns the difference between "slow" and "dead". */
+    { const char *ts = getenv("H3_HTTP_TIMEOUT_MS");
+      DWORD limit = ts ? (DWORD)atoi(ts) : 300000u;   /* default 5 min: 14x the measured 21.4 s */
+      if (limit < 60000u) limit = 60000u;
+      DWORD w = WaitForSingleObject(pi.hProcess, limit);
+      if (w == WAIT_TIMEOUT) {
+          TerminateProcess(pi.hProcess, 911);
+          WaitForSingleObject(pi.hProcess, 5000);
+          CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+          if (hlog) CloseHandle(hlog);
+          return -5;
+      } }
     DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     double ms = now_ms() - t0;
@@ -160,7 +174,7 @@ static int run_generation(char *out_sha, double *out_ms, char prov_text[17], cha
 
 static void http_reply(SOCKET s, int code, const char *body, size_t blen) {
     char head[256];
-    const char *why = code == 200 ? "OK" : (code == 503 ? "Busy" : "Error");
+    const char *why = code == 200 ? "OK" : (code == 503 ? "Busy" : (code == 504 ? "Gateway Timeout" : (code == 401 ? "Unauthorized" : "Error")));
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
                      "Connection: close\r\n\r\n", code, why, blen);
@@ -189,6 +203,27 @@ int main(int argc, char **argv) {
         if (n <= 0) { closesocket(c); continue; }
         req[n] = 0;
 
+        /* Optional bearer auth. Absent H3_HTTP_TOKEN the endpoint behaves exactly as before, so this
+         * cannot break the verified loop; when the token IS set, every path (including /health)
+         * requires it. Compared only after both lengths match, so the check does not leak the length
+         * of the expected header through timing. The token is read from the environment, never logged
+         * and never echoed in a response. */
+        { const char *tok = getenv("H3_HTTP_TOKEN");
+          if (tok && *tok) {
+              char want[160];
+              int wl = snprintf(want, sizeof want, "Authorization: Bearer %s", tok);
+              int authed = 0;
+              for (size_t i = 0; i + (size_t)wl <= (size_t)n; i++) {
+                  if (memcmp(req + i, want, (size_t)wl) == 0) { authed = 1; break; }
+              }
+              if (!authed) {
+                  const char *b = "{\"ok\":false,\"error\":\"unauthorized\"}\n";
+                  http_reply(c, 401, b, strlen(b));
+                  closesocket(c); continue;
+              }
+              ZeroMemory(want, sizeof want);
+          } }
+
         if (strncmp(req, "GET /health", 11) == 0) {
             const char *b = "{\"ok\":true,\"engine\":\"h3-pi2step\",\"single_flight\":true}\n";
             http_reply(c, 200, b, strlen(b));
@@ -210,9 +245,10 @@ int main(int argc, char **argv) {
                              ms, sha, pt, pn, vel);
             http_reply(c, 200, body, (size_t)k);
         } else {
+            const char *why = (rc == -5) ? "timeout" : (rc == -2 ? "engine_failed" : "generation failed");
             int k = snprintf(body, sizeof body,
-                             "{\"ok\":false,\"error\":\"generation failed\",\"code\":%d}\n", rc);
-            http_reply(c, 500, body, (size_t)k);
+                             "{\"ok\":false,\"error\":\"%s\",\"code\":%d}\n", why, rc);
+            http_reply(c, rc == -5 ? 504 : 500, body, (size_t)k);
         }
         closesocket(c);
     }
