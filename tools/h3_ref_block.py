@@ -359,6 +359,9 @@ def head_rms(a, w):
     # exactly where the remaining video gap lives (video rowcos 0.7666 against text 0.9985).
     ss = np.sum(a.astype(np.float64)**2, axis=-1, keepdims=True)
     return a * (1.0/np.sqrt(ss/HD + EPS)) * w
+q.astype(np.float32).tofile(os.path.join(OUT, "q_pre_norm.bin"))   # raw QKV projection output
+k.astype(np.float32).tofile(os.path.join(OUT, "k_pre_norm.bin"))
+print(f"  dumped q/k PRE-norm: {q.shape} (head-norm {float(np.linalg.norm(q[0].reshape(HEADS, HD), axis=1).mean()):.3f})")
 q = head_rms(q, nq); k = head_rms(k, nk)
 # rope apply (pairs d,d+48)
 def rope_apply(qk):

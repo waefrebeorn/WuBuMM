@@ -3147,6 +3147,16 @@ int main(int argc, char **argv) {
                 { FILE *fk = fopen("build/x_k.bin", "wb"); fwrite(_k, 1, _nq * sizeof(float), fk); fclose(fk); }
                 free(_q); free(_k);
             }
+            if (getenv("H3_XQK_PRE") && bl_logical == start_bl) {
+                /* Pre-NORM q: the raw QKV projection output. The fused qknorm+rope shader makes the
+                 * normalised tensor hard to isolate, but the raw GEMM output is what settles whether the
+                 * remaining 2.4% is in the projection or in the norm (L257). */
+                size_t _nq = (size_t)total_tokens * (size_t)IH;
+                float *_q = malloc(_nq * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_q, _q, _nq * sizeof(float));
+                { FILE *fq = fopen("build/x_q_prenorm.bin", "wb"); fwrite(_q, 1, _nq * sizeof(float), fq); fclose(fq); }
+                free(_q);
+            }
             /* 3. Dense or Sparse-Linear Attention */
             if (use_cuda_interop && use_cuda_qknorm_only && !use_cuda_attn) {
                 int nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
