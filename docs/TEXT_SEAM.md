@@ -1,0 +1,78 @@
+# The H3 text seam — what is verified and what is approximated
+
+Status: **open**, and now precisely bounded. The refiner is verified; the encoder is not.
+
+## The chain
+
+```
+prompt
+  └─ Qwen3-VL-32B text encoder          <- 26.7 GB, NOT run in C11
+       └─ build/text_embeds_raw.bin        float32 [76 x 5120]
+            └─ wubumm_h3_text_refine        condition_proj -> 2 RefinerBlocks -> final_norm
+                 └─ DiT conditioning         [76 x 5376]
+```
+
+## Verified: the refiner (in-engine)
+
+`src/wubumm_h3_text.c` matches an independent numpy implementation written from
+ComfyUI's `comfy/ldm/minimax/model.py` alone:
+
+```
+C11 refiner vs tools/h3_ref_refiner.py : cos 1.000000000
+max abs diff 5.0e-05   rms 2.1358 / 2.1358   (76 tokens x 5376)
+```
+
+Two defects had to be fixed before that number meant anything:
+
+1. **qkv layout was transposed.** The reference does
+   `q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)` — three
+   contiguous blocks. The C indexed `[head][q,k,v]`. Measured against the reference,
+   the old reading scores **cos 0.842211235** and the corrected one **1.000000000**,
+   so the bug was costing 16 % of the conditioning on every generation.
+2. **The harness hardcoded `T = 100`** while the fixture holds 76 tokens, so rows
+   76..99 of every dump were uninitialised memory. `T` is now derived from the file.
+
+## Not verified: the encoder (upstream)
+
+`build/text_embeds_raw.bin` is produced by `tools/encode_text_pk.py`, a **Plato's Key
+approximation**, not by Qwen3-VL-32B:
+
+```
+y = (x - donor_mean) @ R * scale + target_mean     # donor: Qwen3.5-0.8B
+```
+
+The Ridge keys exist at several donor sizes
+(`models/pk/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_{0.8,2,4,9}b.safetensors`), so the
+design intent is a cheap stand-in for a 26.7 GB model. **No like-for-like fidelity
+number exists** — nothing on disk compares the approximation to the real encoder for
+the same prompt.
+
+## Fixtures on disk (measured this session)
+
+| file | tokens | sha256 (16) | provenance |
+|---|---|---|---|
+| `build/text_embeds_raw.bin` | 76 | `bd97fed2de3890d9` | Plato's Key (current) |
+| `build/text_embeds_check.bin` | 76 | `bd97fed2de3890d9` | identical to current |
+| `build/text_embeds_new.bin` | 76 | `bd97fed2de3890d9` | identical to current |
+| `build/text_embeds_raw_backup.bin` | 100 | — | pre-pk era |
+| `build/qwen3vl_text_embeds.bin` | 100 | `bbf1aa91889f2159` | appears to be the real encoder |
+
+The three 76-token files being byte-identical means the current path is deterministic.
+The 100-token fixtures are a **different prompt length**, so they cannot be diffed
+against the 76-token output — and it is almost certainly why `test_text_refine.c`
+hardcoded 100: the fixture changed under it.
+
+## What a real gate needs
+
+1. Run the real Qwen3-VL-32B encoder for the current prompt and save its `[T x 5120]`.
+   8 GB VRAM cannot hold 32B; this needs CPU offload or a GGUF path, so it is a
+   deliberate, heavy run rather than a quick check.
+2. Score `encode_text_pk.py`'s output against it: cos and per-token cosine. That single
+   number is the encoder's fidelity, and it is the only honest way to say whether the
+   approximation is good enough to condition on.
+3. If it is not, prefer a smaller *real* encoder whose hidden size can be projected to
+   5120 over a Ridge approximation — an approximation of the reference cannot be
+   validated against the reference's semantics, only against its outputs.
+
+Until (1) and (2) exist, treat conditioning quality as **unmeasured**, not as fine:
+the refiner being exact says only that whatever text arrives is refined correctly.
