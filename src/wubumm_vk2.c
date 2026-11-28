@@ -154,6 +154,20 @@ static uint32_t find_mem_type(VkPhysicalDevice phys, uint32_t bits, VkMemoryProp
 
 /* ---- Buffer management ---- */
 
+
+/* Staging buffers are the SOURCE of every upload copy, and those copies run on ctx->copy_queue.
+ * With a dedicated transfer family they must be CONCURRENT across both families or the transfer is
+ * undefined behaviour (the buffer is owned by the compute family). */
+static uint32_t fams_stg[2];
+static void set_staging_sharing(wubumm_vk_ctx_t *ctx, VkBufferCreateInfo *bi, uint32_t fams[2]) {
+    fams[0] = ctx->queue_family; fams[1] = ctx->copy_family;
+    if (fams[0] != fams[1]) {
+        bi->sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi->queueFamilyIndexCount = 2;
+        bi->pQueueFamilyIndices = fams;
+    }
+}
+
 wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int host_visible) {
     if (!ctx) return NULL;
     wubumm_vk_buf_t *buf = (wubumm_vk_buf_t*)calloc(1, sizeof(*buf));
@@ -374,6 +388,7 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = upload_stg_size;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
     if (vkCreateBuffer(ctx->device, &bi, NULL, &upload_stg_buf) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(ctx->device, upload_stg_buf, &mr);
@@ -535,6 +550,18 @@ int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = bytes;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
+    /* The staging buffer is the SOURCE of every replay copy, and the replay runs on the copy queue.
+     * Leaving sharingMode unset means EXCLUSIVE (0), i.e. owned by the compute family, so reading it
+     * from a queue in another family is undefined behaviour - which is exactly what turned
+     * H3_DMA_QUEUE=1 into 00efeb5b instead of 4a18d01e. */
+    {   uint32_t fams2[2] = { ctx->queue_family, ctx->copy_family };
+        if (fams2[0] != fams2[1]) {
+            bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bi.queueFamilyIndexCount = 2;
+            bi.pQueueFamilyIndices = fams2;
+        }
+    }
     if (vkCreateBuffer(ctx->device, &bi, NULL, &r2x_buf) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(ctx->device, r2x_buf, &mr);
@@ -778,6 +805,7 @@ const wubumm_vk_buf_t *wubumm_vk_hostimp_get(wubumm_vk_ctx_t *ctx, const void *p
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = need;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
     /* When the copy queue lives in a different family, the buffer must be CONCURRENT across both or
      * every transfer would need a queue-family ownership release/acquire pair. CONCURRENT is the
      * correct trade here: the buffers are streamed, not render targets. */
@@ -1763,6 +1791,8 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bi.size = stg_size;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
+        set_staging_sharing(ctx, &bi, fams_stg);
         vkCreateBuffer(ctx->device, &bi, NULL, &stg_buf);
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(ctx->device, stg_buf, &mr);
@@ -1791,6 +1821,8 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bi.size = size;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
+        set_staging_sharing(ctx, &bi, fams_stg);
         VkBuffer lcl_stg;
         vkCreateBuffer(stg_dev, &bi, NULL, &lcl_stg);
         VkMemoryRequirements mr;
@@ -1909,6 +1941,8 @@ void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx) {
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bi.size = BATCH_STG_SIZE;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
+        set_staging_sharing(ctx, &bi, fams_stg);
         vkCreateBuffer(ctx->device, &bi, NULL, &batch_stg_buf);
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(ctx->device, batch_stg_buf, &mr);
@@ -2027,6 +2061,8 @@ void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx) {
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bi.size = 128*1024*1024;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    set_staging_sharing(ctx, &bi, fams_stg);
+        set_staging_sharing(ctx, &bi, fams_stg);
         VkBuffer buf; VkDeviceMemory mem;
         vkCreateBuffer(ctx->device, &bi, NULL, &buf);
         VkMemoryRequirements mr;
