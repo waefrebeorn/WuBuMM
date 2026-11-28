@@ -146,7 +146,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Brainrot,Arial Black,132,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,9,3,5,40,40,0,1
+Style: Brainrot,Arial Black,132,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,9,3,8,40,40,560,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -184,7 +184,7 @@ def to_ass(tl, group=MAX_WORDS_PER_CAPTION):
         parts = [f"{{\\k{k}}}{w['w']}" for k, w in zip(ks, chunk)]
         text = " ".join(parts)
         lines.append(
-            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Brainrot,,0,0,1180,,{text}")
+            f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Brainrot,,0,0,0,,{text}")
     return "\n".join(lines) + "\n"
 
 
