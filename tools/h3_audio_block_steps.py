@@ -49,6 +49,16 @@ def main():
         out = blk(xt)
     rms(out, "block output")
 
+    # Dump path-0 intermediates so the C side can be diffed by CONTENT, not just rms.
+    with torch.no_grad():
+        for tag, t in (("act0", blk.activations[0](xt)),
+                       ("conv1", blk.convs1[0](blk.activations[0](xt))),
+                       ("act1", blk.activations[1](blk.convs1[0](blk.activations[0](xt))))):
+            a = t[0].detach().cpu().numpy().astype(np.float32)
+            with open(f"build/ref_{tag}.bin", "wb") as fh:
+                fh.write(struct.pack("ii", a.shape[0], a.shape[1])); fh.write(a.tobytes())
+            print(f"  wrote build/ref_{tag}.bin {a.shape}")
+
     # What does the activation alone do to the input?
     with torch.no_grad():
         rms(blk.activations[0](xt), "act[0] alone")

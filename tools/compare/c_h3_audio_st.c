@@ -171,6 +171,10 @@ int main(int argc, char **argv) {
             if (b0->c1_w[0][i] < wmn) wmn = b0->c1_w[0][i];
             if (b0->c1_w[0][i] > wmx) wmx = b0->c1_w[0][i];
         }
+        printf("blk0 c1_w[0][0..2]=%.6f %.6f %.6f | c2_w[0][0..2]=%.6f %.6f %.6f | same_ptr=%d\n",
+               b0->c1_w[0][0], b0->c1_w[0][1], b0->c1_w[0][2],
+               b0->c2_w[0][0], b0->c2_w[0][1], b0->c2_w[0][2],
+               b0->c1_w[0] == b0->c2_w[0]);
         printf("blk0 ch=%d k=%d dil=%d | alpha[%.3f,%.3f] beta[%.3f,%.3f] | w_g[%.4f,%.4f] w_v[%.4f,%.4f]\n",
                C0, b0->kernels[0], b0->dilations[0], amn, amx, bmn, bmx, gmn, gmx, wmn, wmx);
     }

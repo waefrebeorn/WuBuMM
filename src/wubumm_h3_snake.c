@@ -95,40 +95,46 @@ void h3_kaiser_sinc_filter(float *out, int kernel_size, float cutoff, float half
 }
 
 /* ---- Anti-aliased upsample (ratio x) using transposed conv with Kaiser-sinc ---- */
+int h3_up_full_length(int T, int ratio, int kernel_size) {
+    const int pad = kernel_size / ratio - 1;
+    const int L = T + 2 * pad;
+    return (L - 1) * ratio + kernel_size;      /* conv_transpose1d output length */
+}
+
 void h3_upsample(const float *x, float *y, int ch, int T, int ratio, int kernel_size) {
-    /* Compute filter */
-    float filt[64]; /* max kernel size */
+    /* Ported 1:1 from MiniMaxH3AudioUpSample1d.forward:
+     *   pad = kernel_size//ratio - 1
+     *   x   = F.pad(x, (pad, pad), mode="replicate")          <- REPLICATE, not zeros
+     *   y   = ratio * conv_transpose1d(x, filter, stride=ratio)
+     *   return y[..., pad_left:-pad_right]
+     * The convolution output is (T + 2*pad - 1)*ratio + kernel_size long - the old code sized
+     * the buffer T*ratio + 2*pad, which TRUNCATED real samples and then cropped past the end. */
+    float filt[64];
     h3_kaiser_sinc_filter(filt, kernel_size, 0.5f / ratio, 0.6f / ratio);
 
-    int pad = kernel_size / ratio - 1;
-    int pad_left = pad * ratio + (kernel_size - ratio) / 2;
-    int pad_right = pad * ratio + (kernel_size - ratio + 1) / 2;
-    int out_T = T * ratio + 2 * pad;
+    const int pad = kernel_size / ratio - 1;
+    const int pad_left = pad * ratio + (kernel_size - ratio) / 2;
+    const int pad_right = pad * ratio + (kernel_size - ratio + 1) / 2;
+    const int L = T + 2 * pad;
+    const int full = (L - 1) * ratio + kernel_size;
+    const int out_T = full - pad_left - pad_right;      /* == T * ratio */
 
-    memset(y, 0, (size_t)ch * out_T * sizeof(float));
+    memset(y, 0, (size_t)ch * full * sizeof(float));
 
     for (int c = 0; c < ch; c++) {
-        /* Pad input */
-        float *xp = (float *)calloc((size_t)T + 2 * pad, sizeof(float));
-        memcpy(xp + pad, x + c * T, T * sizeof(float));
-
-        /* Transposed conv (stride=ratio) */
-        for (int t = 0; t < T + 2 * pad; t++) {
+        for (int t = 0; t < L; t++) {
+            int src = t - pad;                          /* replicate padding */
+            if (src < 0) src = 0;
+            if (src >= T) src = T - 1;
+            const float xv = x[(size_t)c * T + src] * (float)ratio;
             for (int ki = 0; ki < kernel_size; ki++) {
-                int out_t = t * ratio + ki;
-                if (out_t < out_T) {
-                    y[c * out_T + out_t] += ratio * xp[t] * filt[ki];
-                }
+                const int ot = t * ratio + ki;
+                if (ot < full) y[(size_t)c * full + ot] += xv * filt[ki];
             }
         }
-        free(xp);
     }
-
-    /* Crop to remove padding: output length = T * ratio */
-    int final_T = T * ratio;
-    for (int c = 0; c < ch; c++) {
-        memmove(y + c * final_T, y + c * out_T + pad_left, final_T * sizeof(float));
-    }
+    for (int c = 0; c < ch; c++)
+        memmove(y + (size_t)c * out_T, y + (size_t)c * full + pad_left, (size_t)out_T * sizeof(float));
 }
 
 /* ---- Anti-aliased downsample (ratio x) using strided conv with Kaiser-sinc ---- */
@@ -174,7 +180,8 @@ void h3_alias_free_activation(const float *x, float *y, int ch, int T,
     const int dl = kernel_size / 2 - (kernel_size % 2 == 0 ? 1 : 0);
     const int dr = kernel_size / 2;
     const int out_T = (T_up + dl + dr) / ratio;   /* the downsample's natural output length */
-    const int buf_T = (T_up > out_T ? T_up : out_T) + 2 * kernel_size;
+    const int full = h3_up_full_length(T, ratio, kernel_size);   /* 2T + 30 for ratio 2, k 12 */
+    const int buf_T = (full > T_up ? full : T_up) + 2 * kernel_size;
 
     float *tmp_up = (float *)malloc((size_t)ch * buf_T * sizeof(float));
     float *tmp_dn = (float *)malloc((size_t)ch * out_T * sizeof(float));

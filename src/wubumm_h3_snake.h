@@ -13,6 +13,8 @@ void h3_snake_forward(const float *x, float *y, const float *alpha, int ch, int 
 void h3_snake_beta_forward(const float *x, float *y, const float *alpha, const float *beta, int ch, int T);
 
 /* Anti-aliased upsample by ratio x */
+int h3_up_full_length(int T, int ratio, int kernel_size);
+
 void h3_upsample(const float *x, float *y, int ch, int T, int ratio, int kernel_size);
 
 /* Anti-aliased downsample by ratio x */
