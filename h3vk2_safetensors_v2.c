@@ -3676,7 +3676,29 @@ int main(int argc, char **argv) {
                   for (size_t i = 0; i < nv; i++) { vr += (double)velocity[i] * velocity[i]; vm += velocity[i]; }
                   { FILE *fv = fopen("build/c_velocity.bin", "wb");
                     if (fv) { fwrite(velocity, sizeof(float), nv, fv); fclose(fv); } }
-                  fprintf(stderr, "    Velocity: rms=%.5f mean=%.5f (reference expects ~1.0 / ~0)\n",
+                  /* This used to print "(reference expects ~1.0 / ~0)" without comparing anything.
+                   * That reads like a check and is not one - the same instrument failure that hid
+                   * real defects for days (L215). At sigma=1 a flow-matching velocity is
+                   * noise-minus-data, so with unit-variance noise and a latent rms near 2 the
+                   * expected rms here is ~2.2, NOT 1.0; the band below is a factor-of-two window
+                   * around that, wide enough not to be brittle and narrow enough to catch a scale
+                   * error or a blown-up trajectory. */
+                  { int _nonfinite = 0;
+                    for (size_t _i = 0; _i < nv; _i++)
+                        if (!isfinite((double)velocity[_i])) _nonfinite++;
+                    { const double _vrm = sqrt(vr / (double)nv), _vmn = vm / (double)nv;
+                      const int _ok = (_vrm >= 1.2 && _vrm <= 4.0 && _nonfinite == 0
+                                       && fabs(_vmn) < 0.5);
+                      fprintf(stderr, "    VELOCITY_CHECK rms=%.5f mean=%.5f nonfinite=%d "
+                                      "band=[1.20,4.00] %s\n", _vrm, _vmn, _nonfinite,
+                              _ok ? "PASS" : "FAIL");
+                      if (!_ok && getenv("H3_STRICT_NUM")) {
+                          fprintf(stderr, "FATAL: velocity out of band (H3_STRICT_NUM set).\n");
+                          exit(3);
+                      }
+                    }
+                  }
+                  if (0) fprintf(stderr, "    Velocity: rms=%.5f mean=%.5f (reference expects ~1.0 / ~0)\n",
                           sqrt(vr / (double)nv), vm / (double)nv); }
             }
             int a_count = audio_rows > 0 ? audio_rows : NUM_PATCHES;
