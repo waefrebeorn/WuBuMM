@@ -663,6 +663,41 @@ static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
             if (!c.size) continue; }
         vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
     }
+    /* NO BARRIER PER CHUNK (L196 test). A barrier here declares a compute-stage dependency for
+     * buffers whose remaining chunks have not been copied yet, while the compute queue may already
+     * have work queued ahead of them. The dependency is published once, in r2x_submit_barrier, after
+     * the final chunk. */
+    vkEndCommandBuffer(cmd);
+    VkFenceCreateInfo fi = {0};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) return -1;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    r2x_dev = ctx->device;
+    r2x_lock_acq();
+    if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
+    r2x_unlock_acq();
+    return 0;
+}
+
+/* The single dependency for the whole chunked block: an empty submit that publishes every chunk's
+ * writes to the compute stage at once, exactly like the one-shot replay's trailing barrier. */
+static int r2x_submit_barrier(wubumm_vk_ctx_t *ctx, int p) {
+    VkCommandBufferAllocateInfo cai = {0};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = ctx->cmd_pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(ctx->device, &cai, &cmd) != VK_SUCCESS) return -1;
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
     VkMemoryBarrier mb = {0};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -790,6 +825,7 @@ void wubumm_vk_r2x_stage_end(int parity) {
         r2x_submit_chunk(r2x_ctx, p, r2x_sent[p], r2x_n[p]);
         r2x_sent[p] = r2x_n[p];
     }
+    if (r2x_chunked[p]) r2x_submit_barrier(r2x_ctx, p);
     r2x_ready[p] = 1;
 }
 int  wubumm_vk_r2x_stage_ready(int parity) { return r2x_ready[parity & 1]; }
