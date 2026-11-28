@@ -2049,7 +2049,12 @@ int main(int argc, char **argv) {
      * (H3_PARITY=1) until the scheduling change that uses it lands; with g_par_elems = 0 every
      * PAR_EL/PAR_BY evaluates to 0 and behaviour is exactly the single-slot path. */
     {   static wubumm_vk_buf_t scratch_view;
-        if (gpu_widen && g_hive && fg16) {
+        /* Mirror bisect: with H3_HIVE_SEP_SCRATCH the hive owns the FFN buffers but scratch_f16
+         * stays a normally created buffer, which is the configuration that separates "the hive
+         * cannot own scratch because the coopmat views derive from it" from "the FFN views are
+         * wrong". */
+        const int sep_scratch = getenv("H3_HIVE_SEP_SCRATCH") != NULL;
+        if (gpu_widen && g_hive && fg16 && !sep_scratch) {
             scratch_view = *fg16;
             scratch_view.offset = (uint32_t)(g_hive_off_qkv * sizeof(uint16_t));
             scratch_view.size = wubu_hive_total_elems(g_hive) * sizeof(uint16_t) - scratch_view.offset;
@@ -2058,6 +2063,8 @@ int main(int argc, char **argv) {
             scratch_f16 = gpu_widen
                 ? wubumm_vk_buf_create(vk, f16_scratch_elems * sizeof(uint16_t), 0)
                 : NULL;
+            if (gpu_widen && g_hive && sep_scratch && scratch_f16)
+                fprintf(stderr, "HIVE: scratch_f16 created normally (mirror bisect)\n");
         } }
     if (gpu_widen && !scratch_f16) {
         fprintf(stderr, "H3: F16 scratch alloc failed - falling back to CPU widen\n");
