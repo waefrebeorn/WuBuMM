@@ -36,6 +36,7 @@ static double h3_now_s(void) {
 
 #include "wubumm_vk2.h"
 #include "wubu_hive.h"
+#include "wubu_sha256.h"
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
 /* --- chunked upload batching ----------------------------------------------
@@ -1526,6 +1527,9 @@ int main(int argc, char **argv) {
                     free(tw); free(tb);
                 }
                 fprintf(stderr, "Computed text embedding: %d tokens from raw embedding\n", text_len);
+                { char fp[17]; wubu_sha256_fp(text_emb, (size_t)text_len * H * sizeof(float), fp);
+                  fprintf(stderr, "PROV text_embedding src=build/text_embeds_raw.bin tokens=%d fp=%s\n",
+                          text_len, fp); }
                 if (getenv("H3_DEBUG_TEXT")) {
                     FILE *ft = fopen("build/c_text_emb.bin", "wb");
                     if (ft) { fwrite(text_emb, sizeof(float), (size_t)text_len * H, ft); fclose(ft); }
@@ -1538,6 +1542,11 @@ int main(int argc, char **argv) {
             }
         } else {
             fprintf(stderr, "DEBUG: No text_embeds_raw.bin\n");
+                if (getenv("H3_STRICT_INPUTS")) {
+                    fprintf(stderr, "FATAL: no text conditioning available and H3_STRICT_INPUTS is set. "
+                                    "Refusing to run with a silently substituted input.\n");
+                    exit(2);
+                }
             fflush(stderr);
         }
     }
@@ -1644,7 +1653,9 @@ int main(int argc, char **argv) {
     /* One generator, draw order: video latent tensor, then audio rows. */
     const char *seed_env = getenv("H3_SEED");
     int spec_seed = seed_env ? atoi(seed_env) : 0;
+    const char *nsrc = "gauss_rand(seed=42)";
     if (spec_seed > 0) {
+        nsrc = "H3_SEED";
         spec_rng_seed((uint32_t)spec_seed);
         for (size_t i = 0; i < latent_elems; i++) latent[i] = spec_gauss();
         fprintf(stderr, "Spec noise: single generator seed %d -> video %zu elems first\n", spec_seed, latent_elems);
@@ -1653,6 +1664,7 @@ int main(int argc, char **argv) {
         if (f_noise) {
             fread(latent, sizeof(float), latent_elems, f_noise);
             fclose(f_noise);
+            nsrc = "build/c_noise_input.bin";
             fprintf(stderr, "Loaded noise from file: %zu elements\n", latent_elems);
         } else {
             srand(42);
@@ -1660,6 +1672,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Generated noise with gauss_rand()\n");
         }
     }
+    /* PROVENANCE: hash the bytes actually consumed, not the path they came from. A leftover
+     * build/c_noise_input.bin used to be loaded silently and changed every downstream hash while
+     * the "bit-identical" gate compared the OUTPUT (L204). */
+    { char fp[17]; wubu_sha256_fp(latent, latent_elems * sizeof(float), fp);
+      fprintf(stderr, "PROV noise src=%s elems=%zu fp=%s\n", nsrc, latent_elems, fp); }
 
     // Save latent for Python reference comparison
     FILE *f_latent = fopen("build/c_latent.bin", "wb");

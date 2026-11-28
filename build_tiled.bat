@@ -14,6 +14,7 @@ if errorlevel 1 exit /b 1
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^
    src\wubumm_h3_text.c ^
+  src\wubu_sha256.c ^
   src\h3_text_cache.c ^
   src\h3_linear.c ^
    build\cuda_h3_attn.obj ^
