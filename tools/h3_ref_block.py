@@ -215,15 +215,46 @@ if _pos_mode != "linear" and SEQ > TEXT_LEN:
         pos[TEXT_LEN:] = _vid + float(_pos_mode.split(":", 1)[1])
     print(f"  VIDEO_POS mode={_pos_mode} -> video positions {pos[TEXT_LEN]:.0f}..{pos[-1]:.0f}")
 half = ROT_DIM // 2  # 48
-freqs = (ROPE_THETA ** (-2.0 * np.arange(half, dtype=np.float32) / ROT_DIM))  # [48]
-ang = pos[:, None] * freqs[None, :]  # [S, 48]
-cos = np.concatenate([np.cos(ang), np.cos(ang)], axis=-1).astype(np.float32)  # [S,96]
+# EXACT engine position scheme (h3vk2_safetensors_v2.c:2074-2130, itself mirroring
+# comfy/ldm/minimax/model.py::PackedLayout). The 1D arange() scheme used here until now is a DIFFERENT
+# RoPE: the engine uses three axes with 16 frequencies each (3*16 = 48 rotary dims) and a fractional
+# (t,h,w) grid, so no amount of shifting a 1D position could ever match it. Geometry: LATENT_T=7,
+# LATENT_H=16, LATENT_W=28 => nh=8, nw=14, 8*14*7 = 784 video tokens, exactly the token count.
+LATENT_T, LATENT_H, LATENT_W = 7, 16, 28
+_N = x.shape[0]
+_nh, _nw = LATENT_H // 2, LATENT_W // 2
+_area = np.sqrt(float(LATENT_H) * float(LATENT_W))
+_hr, _wr = LATENT_H / _area, LATENT_W / _area
+_hpos = np.array([((i * (_hr / _nh)) + (1.0 - _hr) / 2.0) * 32.0 for i in range(_nh)])
+_wpos = np.array([((i * (_wr / _nw)) + (1.0 - _wr) / 2.0) * 32.0 for i in range(_nw)])
+_fpt = (1.0, 4.0, 4.0, 4.0, 4.0)
+_rescale = 5.0 / 3.0
+_cursor = float(TEXT_LEN)
+_tpos = []
+_acc = _cursor
+for _k in range(LATENT_T):
+    _tpos.append(_acc)
+    _acc += _rescale * _fpt[_k % 5]
+_tpos = np.array(_tpos)
+_invf = np.array([1.0 / (10000.0 ** (f / 16.0)) for f in range(16)], dtype=np.float32)
+_ang48 = np.zeros((_N, 48), dtype=np.float32)
+_per_frame = _nh * _nw
+for _n in range(_N):
+    if _n < TEXT_LEN:
+        _p = (float(_n), 0.0, 0.0)
+    else:
+        _vn = _n - TEXT_LEN
+        _k = _vn // _per_frame
+        if _k >= LATENT_T: _k = LATENT_T - 1
+        _rem = _vn % _per_frame
+        _p = (_tpos[_k], _hpos[_rem // _nw], _wpos[_rem % _nw])
+    for _ax in range(3):
+        _ang48[_n, _ax * 16:_ax * 16 + 16] = _p[_ax] * _invf
+ang = _ang48
+cos = np.concatenate([np.cos(ang), np.cos(ang)], axis=-1).astype(np.float32)   # [N,96] = cos48|cos48
 sin = np.concatenate([np.sin(ang), np.sin(ang)], axis=-1).astype(np.float32)
-
-dump("x_in", x)
-dump("temb", temb)
-adaln_indices.tofile(os.path.join(OUT, "adaln_indices.bin"))
-print("  dumped adaln_indices:", adaln_indices.shape)
+print(f"  POSITION SCHEME: 3-axis PackedLayout, text {TEXT_LEN} rows (t,h,w)=(i,0,0); "
+      f"video grid {LATENT_T}x{_nh}x{_nw} = {_per_frame*LATENT_T} tokens; t={_tpos[0]:.1f}..{_tpos[-1]:.1f}")
 dump("rotary_cos", cos); dump("rotary_sin", sin)
 
 # ---- reference forward (mirrors mlx dit.py DiTBlock) ----
@@ -288,10 +319,13 @@ v = h1 @ to_v.T
 # qk norm per head
 q = q.reshape(SEQ, HEADS, HD)
 k = k.reshape(SEQ, HEADS, HD)
-def head_rms(a):
-    ss = np.sum(a*a, axis=-1, keepdims=True)
-    return a * (1.0/np.sqrt(ss/HD + EPS)) * nq
-q = head_rms(q); k = head_rms(k)
+def head_rms(a, w):
+    # Per-head RMSNorm. This used to ignore its own `nk` and apply `nq` to BOTH q and k, so k was
+    # normalised with the wrong weight vector - a defect that only shows up through attention, which is
+    # exactly where the remaining video gap lives (video rowcos 0.7666 against text 0.9985).
+    ss = np.sum(a.astype(np.float64)**2, axis=-1, keepdims=True)
+    return a * (1.0/np.sqrt(ss/HD + EPS)) * w
+q = head_rms(q, nq); k = head_rms(k, nk)
 # rope apply (pairs d,d+48)
 def rope_apply(qk):
     lo = qk[..., :half]
