@@ -961,6 +961,13 @@ double g_t_tail = 0.0;
  * run on the prefetch thread (R2X stage/replay) instead of only inline under compute. */
 static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const BlockWeights *bw,
                                   int bl, const int *phys, int h3_f16) {
+    /* Audit range for this block: every large binding must fall inside its own slot. */
+    if (g_hive && getenv("H3_R2X_AUDIT")) {
+        const size_t sb = (size_t)g_hive_slot_elems * sizeof(uint16_t);
+        wubumm_audit_lo = slot_of((unsigned long long)bl) * sizeof(uint16_t);
+        wubumm_audit_hi = wubumm_audit_lo + sb;
+        wubumm_audit_on = 1;
+    } else wubumm_audit_on = 0;
 if (gpu_dequant && bw->qkv_i8) {
     /* 2026-11-26: ONE submit for the whole block's weights.
      * The old path did 8 x (vkQueueSubmit + vkQueueWaitIdle) per
@@ -3248,6 +3255,12 @@ int main(int argc, char **argv) {
                 wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                 gpu_gate = gpu_gate_p;
                 gpu_up   = gpu_up_p;
+                if (getenv("H3_DUMP_RT") && bl < 6)
+                    fprintf(stderr, "GEMM bl=%d slot_of=%llu FG_BY=%llu fg16off=%llu -> %llu\n", bl,
+                            (unsigned long long)slot_of((unsigned long long)bl),
+                            (unsigned long long)FG_BY(bl),
+                            (unsigned long long)fg16->offset,
+                            (unsigned long long)(fg16->offset + FG_BY(bl)));
                 { wubumm_vk_buf_t fg_par = *fg16; fg_par.offset += (uint32_t)FG_BY(bl);
                   wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H); }
                 { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);

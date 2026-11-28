@@ -486,7 +486,12 @@ static int   r2x_ready[2] = {0, 0};
 static VkBuffer r2x_buf = VK_NULL_HANDLE;
 static VkDeviceMemory r2x_mem = VK_NULL_HANDLE;
 static void *r2x_map = NULL;
-static size_t r2x_cap = 0, r2x_used = 0;
+static size_t r2x_cap = 0;
+/* One cursor PER PARITY. A single shared cursor was moved by both threads (the prefetch staging
+ * block n+1 and the main thread staging its first block), so the two halves of the staging buffer
+ * could be advanced interchangeably. Indexed by parity, each region is independent and the state is
+ * deterministic no matter which thread is staging. */
+static size_t r2x_used[2] = {0, 0};
 /* THREAD-LOCAL. The prefetch thread stages block n+1 into parity (n+1)&1 while the main thread
  * replays block n from parity n&1. With one shared variable, whichever thread wrote it last decided
  * which parity's PLAN the other thread appended to or replayed from - the plan items could land in
@@ -527,7 +532,7 @@ int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     if (vkAllocateMemory(ctx->device, &ai, NULL, &r2x_mem) != VK_SUCCESS) return -1;
     if (vkBindBufferMemory(ctx->device, r2x_buf, r2x_mem, 0) != VK_SUCCESS) return -1;
     if (vkMapMemory(ctx->device, r2x_mem, 0, VK_WHOLE_SIZE, 0, &r2x_map) != VK_SUCCESS) return -1;
-    r2x_cap = bytes; r2x_used = 0;
+    r2x_cap = bytes; r2x_used[0] = r2x_used[1] = 0;
     {   VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(ctx->physical, &mp);
         VkMemoryPropertyFlags f = mp.memoryTypes[ai.memoryTypeIndex].propertyFlags;
@@ -559,22 +564,22 @@ void wubumm_vk_r2x_stage_begin(int parity) {
      * staging and the plan for a parity pointed at bytes another block had already overwritten.
      * Invisible while only one block was ever in flight, fatal as soon as slot rotation let the
      * prefetch run ahead - exactly the slots>=2 divergence. */
-    r2x_used = (size_t)r2x_parity * (r2x_cap / 2);
+    r2x_used[r2x_parity] = (size_t)r2x_parity * (r2x_cap / 2);
     r2x_ready[r2x_parity] = 0;
 }
 int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size) {
     int p = r2x_parity;
     if (r2x_n[p] >= R2X_MAX_ITEMS) { fprintf(stderr, "R2X: plan overflow\n"); return -1; }
-    if (r2x_used + size > r2x_cap) { fprintf(stderr, "R2X: staging overflow (+%.0f MB)\n", (r2x_used + size) / 1048576.0); return -1; }
+    if (r2x_used[p] + size > (size_t)(p + 1) * (r2x_cap / 2)) { fprintf(stderr, "R2X: staging overflow (+%.0f MB)\n", (r2x_used[p] + size) / 1048576.0); return -1; }
     /* 8-worker copy: single-threaded memcpy into host-visible memory measured 288-314 ms
      * per block (R2X-SPLIT) against 75 ms for the threaded path. */
-    stg_copy_run((char *)r2x_map + r2x_used, data, size);
+    stg_copy_run((char *)r2x_map + r2x_used[p], data, size);
     r2x_plan[p][r2x_n[p]].dst = dst;
     r2x_plan[p][r2x_n[p]].dst_off = dst_off;
     r2x_plan[p][r2x_n[p]].size = size;
-    r2x_plan[p][r2x_n[p]].src_off = r2x_used;
+    r2x_plan[p][r2x_n[p]].src_off = r2x_used[p];
     r2x_n[p]++;
-    r2x_used += size;
+    r2x_used[p] += size;
     return 0;
 }
 /* The slot that the WRITE side filled for this parity. The read side must use this exact value
@@ -583,6 +588,23 @@ int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *da
  * derivations of "the slot for this parity" disagree as soon as there is more than one slot. At one
  * slot both derivations are 0, which is why slots=1 was bit-identical and slots>=2 were not. */
 static int r2x_slot[2] = {0, 0};
+
+/* Slot-range audit. The caller sets the byte range the CURRENT block is allowed to read from the
+ * hive; every binding large enough to be a weight tensor must fall inside it. Mechanical test for
+ * L180's conclusion - that some consumer reads slot 0 whatever slot the block owns - and it names
+ * the binding instead of leaving me to guess. */
+/* THREAD-LOCAL for the same reason as r2x_parity: the prefetch thread prepares block n+1 and would
+ * otherwise overwrite the range the main thread is auditing block n against. My first version used
+ * plain globals and produced 1,272 "violations" that were all false - the gemm print showed
+ * FG_BY(1)=770,703,360 and the correct 1,078,984,704 destination at the same moment the audit
+ * claimed a slot-0 read. Sixth time my instrument lied; the engine has been right every time. */
+#if defined(_MSC_VER)
+__declspec(thread) size_t wubumm_audit_lo = 0, wubumm_audit_hi = 0;
+__declspec(thread) int    wubumm_audit_on = 0;
+#else
+_Thread_local size_t wubumm_audit_lo = 0, wubumm_audit_hi = 0;
+_Thread_local int    wubumm_audit_on = 0;
+#endif
 void wubumm_vk_r2x_set_slot(int slot) { r2x_slot[r2x_parity & 1] = slot; }
 int  wubumm_vk_r2x_get_slot(int parity) { return r2x_slot[parity & 1]; }
 void wubumm_vk_r2x_stage_end(int parity) { r2x_ready[parity & 1] = 1; }
@@ -2894,6 +2916,19 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         wr[i].pBufferInfo = &bi[i];
     }
+        /* SLOT-RANGE AUDIT: a weight tensor is >= 77 MB, so any binding with a large offset is a
+         * hive tensor and must sit inside the range this block owns. Anything outside is a
+         * consumer reading another slot - exactly what slots>=2 does and slots=1 hides. */
+        if (wubumm_audit_on) {
+            for (uint32_t i = 0; i < num_bufs; i++) {
+                if (bi[i].offset < (64ULL << 20)) continue;
+                if (bi[i].offset < wubumm_audit_lo || bi[i].offset >= wubumm_audit_hi)
+                    fprintf(stderr, "AUDIT VIOLATION b=%u shader=%d off=%llu outside [%llu,%llu)\n",
+                            i, shader_id, (unsigned long long)bi[i].offset,
+                            (unsigned long long)wubumm_audit_lo,
+                            (unsigned long long)wubumm_audit_hi);
+            }
+        }
     vkUpdateDescriptorSets(ctx->device, num_bufs, wr, 0, NULL);
     dp_desc_ms += up_now_ms() - dp_t0;
 

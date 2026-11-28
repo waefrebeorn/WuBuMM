@@ -164,6 +164,14 @@ int  wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity);
 /* Which slot the write side filled for a parity - the read side must use this, not its own guess. */
 void wubumm_vk_r2x_set_slot(int slot);
 int  wubumm_vk_r2x_get_slot(int parity);
+/* Set by the caller before a block: the hive byte range that block may read. */
+#if defined(_MSC_VER)
+extern __declspec(thread) size_t wubumm_audit_lo, wubumm_audit_hi;
+extern __declspec(thread) int    wubumm_audit_on;
+#else
+extern _Thread_local size_t wubumm_audit_lo, wubumm_audit_hi;
+extern _Thread_local int    wubumm_audit_on;
+#endif
 int  wubumm_vk_dispatch_count(void);
 void wubumm_vk_dispatch_count_reset(void);
 double wubumm_vk_dp_desc(void);
