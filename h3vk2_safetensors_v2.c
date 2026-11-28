@@ -706,7 +706,17 @@ static size_t g_hive_off_qkv = 0, g_hive_off_fc1g = 0, g_hive_off_fc1u = 0, g_hi
 
 /* Device weight slot (block parity) that the next prepare/read uses. Declared up here because
  * prefetch_thread stages block N+1 through prepare_block_weights, long before the block loop. */
-static int g_par_slot = 0;
+/* THREAD-LOCAL, and it has to be: the prefetch thread prepares block n+1 (writing slot (n+1)%N)
+ * while the main thread computes block n (reading slot n%N). Both used to write this one global,
+ * so whichever thread ran last decided which slot the GEMMs read. With a single slot the value was
+ * always 0 and the race was invisible; with 2, 3 and 4 slots it produced three different wrong
+ * latents (1c98f0ef / dbef65ae / af70523e). One slot per thread, decided from that thread's own
+ * block index, and the race cannot exist. */
+#if defined(_MSC_VER)
+static __declspec(thread) int g_par_slot = 0;
+#else
+static _Thread_local int g_par_slot = 0;
+#endif
 /* Background weight prefetch: mmap'd safetensors is read-only/thread-safe. */
 typedef struct {
     wubumm_st_t *st;
@@ -2585,6 +2595,9 @@ int main(int argc, char **argv) {
             double t_read_done = h3_now_s();
             fprintf(stderr, "LOADSPLIT block %d read=%.1fms\n", bl+1, (t_read_done-t_load0)*1000.0);
             /* Upload block weights: INT8 + GPU dequant, or legacy FP32 */
+            if (getenv("H3_DUMP_RT") && bl <= 6)
+                fprintf(stderr, "BLK bl=%d parity=%d ready=%d mode=%d\n", bl, bl & 1,
+                        wubumm_vk_r2x_stage_ready(bl & 1), r2x_on ? 2 : 0);
             if (r2x_on && wubumm_vk_r2x_stage_ready(bl & 1) &&
                 !(pass == 0 && bl_logical == start_bl)) {
                 /* The prefetch thread staged this block under the previous block's compute;

@@ -591,8 +591,13 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
          * 4a18d01e - while the separate-buffer version was correct only because offset was 0. */
         c.dstOffset = (VkDeviceSize)r2x_plan[p][i].dst->offset + r2x_plan[p][i].dst_off;
         c.size      = r2x_plan[p][i].size;
-        /* A view must not describe more than the buffer holds from its offset. */
-        {   const VkDeviceSize room = (VkDeviceSize)r2x_plan[p][i].dst->size;
+        /* A view must not describe more than the buffer holds from its offset. `size` is a LENGTH
+         * that begins at `offset`, so the extent available is offset + size - NOT size alone.
+         * Comparing an absolute dstOffset against the bare length silently zeroed every hive view
+         * copy (offset 308 MB vs length 154 MB -> size 0 -> continue), so the FFN weights were
+         * refreshed for block 0 only and every later block ran on stale data. */
+        {   const VkDeviceSize room = (VkDeviceSize)r2x_plan[p][i].dst->offset +
+                                      (VkDeviceSize)r2x_plan[p][i].dst->size;
             if (room && c.dstOffset + c.size > room) c.size = (room > c.dstOffset) ? room - c.dstOffset : 0;
             if (!c.size) continue; }
         vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
