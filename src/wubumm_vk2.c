@@ -526,7 +526,18 @@ int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
                 bytes / 1048576.0, ai.memoryTypeIndex,
                 (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? " HOST_VISIBLE" : "",
                 (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? " COHERENT" : "",
-                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " DEVICE_LOCAL(!)" : ""); }
+                (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? " DEVICE_LOCAL(!)" : "");
+        fprintf(stderr, "R2X:   HOST_CACHED=%d  (0 means the copy writes through uncached memory)\n",
+                (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1 : 0);
+        for (uint32_t ti = 0; ti < mp.memoryTypeCount; ti++) {
+            VkMemoryPropertyFlags ff = mp.memoryTypes[ti].propertyFlags;
+            if (!(ff & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            fprintf(stderr, "R2X:   type %u heap %u: %s%s%s%s\n", ti, mp.memoryTypes[ti].heapIndex,
+                    (ff & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? "COHERENT " : "",
+                    (ff & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "CACHED " : "",
+                    (ff & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "DEVICE_LOCAL " : "",
+                    (ff & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) ? "LAZY " : "");
+        } }
     return 0;
 }
 
