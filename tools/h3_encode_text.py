@@ -216,6 +216,8 @@ def main():
             import numpy as _np
             _np.asarray(q.float().detach().cpu().numpy(), dtype=_np.float32).tofile('build/our_te_q_proj.bin')
             _np.asarray(v.float().detach().cpu().numpy(), dtype=_np.float32).tofile('build/our_te_v_proj.bin')
+            _np.asarray(qn.float().detach().cpu().numpy(), dtype=_np.float32).tofile('build/our_te_qn.bin')
+            _np.asarray(kn.float().detach().cpu().numpy(), dtype=_np.float32).tofile('build/our_te_kn.bin')
             print('  [L0] q_norm rms %.5f  k_norm rms %.5f  v rms %.5f'
                   % (float(qn.float().pow(2).mean().sqrt()),
                      float(kn.float().pow(2).mean().sqrt()),
@@ -225,6 +227,11 @@ def main():
         k = k.repeat_interleave(NH // NKV, dim=1)
         vt = v.repeat_interleave(NH // NKV, dim=1)
         scores = torch.einsum('thd,shd->hts', q, k) * (HD ** -0.5)
+        # The reference text encoder is CAUSAL. Computing this bidirectional gives block-0 attention at
+        # cos 0.9666 against the reference's o_proj; adding the causal mask gives cos 0.999997573 with
+        # rms 0.128652 vs 0.128671. Measured, not assumed.
+        _cm = torch.triu(torch.ones(T, T, dtype=torch.bool, device=scores.device), 1)
+        scores = scores.masked_fill(_cm[None], float('-inf'))
         att = torch.softmax(scores.float(), dim=-1).to(dtype)
         o = torch.einsum('hts,shd->thd', att, vt).reshape(T, NH * HD)
         _attn_term = (o * pqs_o) @ Wo.T

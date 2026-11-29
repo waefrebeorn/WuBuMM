@@ -1091,3 +1091,36 @@ o_proj is right and the residual 3.3 % is in the attention output `o` that feeds
 them and `o` are **RoPE** and the **softmax/AV product** -- which is exactly what the post-RoPE q/k hook
 is for. Note Qwen3-VL uses M-RoPE with sections; for a text-only prompt all axes share one position id,
 so M-RoPE collapses to plain RoPE and is not a candidate here.
+
+## TEXT ENCODER: the reference is CAUSAL -- final cos 0.000138 -> 0.999988044
+
+The last structural bug was the attention mask. The MiniMax-H3 text encoder is **causal**; ours was
+computing bidirectional attention. Measured on block 0 against the reference's `o_proj`:
+
+    bidirectional       cos 0.966583553   rms 0.122393   (ref 0.128671)
+    causal              cos 0.999997573   rms 0.128652   (ref 0.128671)
+    tile (wrong GQA)    cos 0.299869936
+    interleaved RoPE    cos 0.906120756
+    no RoPE             cos 0.903614271
+
+So RoPE form (half-split, theta 5e6) and the interleaved GQA mapping were already right, and the whole
+3.3 % residual was the mask.
+
+**Full 50-layer encoder against the reference conditioning:**
+
+    ours rms 70.63091   ref rms 71.32688   cos 0.999988044
+
+Per-layer rms now tracks the reference throughout (L19 67.70 vs 68.29, L39 68.28 vs 68.52,
+L49 70.63 vs 71.33) instead of diverging at L6 vs L17. The encoder no longer needs ComfyUI to prompt:
+`tools/h3_encode_text.py` runs locally in ~150 s on CPU.
+
+Residual 1.2e-5 cosine is consistent with the reference computing in bf16 while we use fp32 for the
+attention/norm maths; it is at the same order as the established comparison floor (0.999692).
+Closing it fully is now a precision question, not a correctness one.
+
+**Total for the text-encoder hunt: five bugs, each found by diffing tensors, never by tuning.**
+1. chat template applied when the reference uses raw prompts (29 -> 10 tokens)
+2. NVFP4 nibble order (cos 0.0287 -> 0.9196)
+3. missing AWQ `pre_quant_scale` on o_proj/down_proj inputs
+4. block scales in cuBLAS's swizzled 128x4 tile -- plus my own numpy->torch `transpose`/`permute` port bug
+5. bidirectional attention where the reference is causal (0.9666 -> 0.9999976 at block 0)
