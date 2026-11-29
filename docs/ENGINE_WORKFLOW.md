@@ -600,3 +600,37 @@ existing `build/ref_workflow5.json` graph on :8189 with that node attached. The 
 successfully today (it produced `gtr_cond.pt`), so the only thing that changes is where the hook lives.
 
 The script is kept for reference but should not be run standalone.
+
+### FOUND IT (part 1): H3 applies NO chat template -- and the reference's per-layer profile
+
+Two hard results, both measured inside the running ComfyUI server via the new
+`WubummTELayers` node (`custom_nodes/wubumm_save_av`, prints per-layer rms from the live CLIP):
+
+1. **No chat template.** ComfyUI tokenizes the raw prompt: 10 tokens for
+   `"a lone guitarist on a rooftop at sunset, cinematic"`. Our `tools/h3_encode_text.py` wrapped it in
+   `<|im_start|>system ... <|im_start|>assistant` by default, which produced **29 tokens** and is
+   why the conditioning was uncorrelated. Raw is now the default (`args.raw = True`, `--template`
+   opts back in). That alone was a real bug.
+2. **Even with the same 10 tokens, the encoder still disagrees**: cos **0.005343724**,
+   rms **71.3269** (reference) vs **13.8795** (ours).
+
+Reference per-layer rms, `MiniMaxH3TEModel_`, 50 layers hooked:
+
+| layer | rms | | layer | rms |
+|---|---|---|---|---|
+| 0 | 0.42409 | | 17 | 68.18041 |
+| 1 | 0.65675 | | 19 | 68.28731 |
+| 2 | 0.80687 | | 27 | 68.52441 |
+| 5 | 1.29581 | | FINAL | 71.32688 |
+
+Ours (printed every 10 layers): L19 **7.0737**, L29 **8.4104**, L39 **11.2975**, L49 **13.8795**.
+
+So the reference residual stream grows ~160x by layer 17 and then plateaus near 68, while ours grows
+slowly to 13.9 -- a ~5x deficit at the output and ~10x at layer 19, plus zero correlation. That is a
+structural difference in the encoder's per-layer computation (attention/MLP magnitude or a missing
+scale), not a precision effect.
+
+Next: make our tool print layers 0,1,2,5 (one-line change to the print interval) and compare against
+0.424/0.657/0.807/1.296. If layer 0 already differs, the fault is the embedding or the first
+LayerNorm; if it matches through layer 5 and diverges later, it is the attention/MLP scaling inside
+the blocks.

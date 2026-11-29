@@ -119,6 +119,11 @@ def main():
     ap.add_argument('--raw', action='store_true', help='no chat template')
     ap.add_argument('--cpu', action='store_true')
     args = ap.parse_args()
+    # MEASURED against ComfyUI's MiniMaxH3TEModel_: H3 applies NO chat template -- the prompt is
+    # tokenized raw (10 tokens for "a lone guitarist on a rooftop at sunset, cinematic", matching the
+    # stock Qwen tokenizer id for id, while the template wrapped 19 extra tokens around it). That
+    # wrap, not the transformer, is why our conditioning was uncorrelated at cos 0.0009.
+    args.raw = True
 
     dev = torch.device('cpu' if args.cpu else 'cuda')
     dtype = torch.bfloat16 if dev.type == 'cuda' else torch.float32
