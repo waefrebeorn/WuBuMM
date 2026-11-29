@@ -7,5 +7,6 @@ if %ERRORLEVEL% neq 0 (
  echo BUILD FAILED
  exit /b %ERRORLEVEL%
 )
+if errorlevel 1 exit /b 1
 echo BUILD OK: build\h3vk2_safetensors.exe
 echo Usage: build\h3vk2_safetensors.exe ^<safetensors_path^> ^<num_steps^> ^<text_embeds_file^>

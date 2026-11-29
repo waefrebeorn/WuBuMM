@@ -12,5 +12,6 @@ if %ERRORLEVEL% neq 0 (
  echo BUILD FAILED
  exit /b %ERRORLEVEL%
 )
+if errorlevel 1 exit /b 1
 echo BUILD OK: build\h3_vae_gpu.exe
 echo Usage: build\h3_vae_gpu.exe ^<safetensors^> ^<latents_file^> ^<output_raw^> [num_blocks]

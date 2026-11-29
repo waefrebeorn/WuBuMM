@@ -14,6 +14,10 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.42.34433\bin\Hostx64\x64\cl.exe" /O2 /std:c11 /W0 /openmp /arch:AVX2 /Fe:build\h3vk2_w%N%.exe ^
    h3vk2_safetensors_v2.c ^
+   src\h3vk2_phase.c ^
+   src\h3vk2_rng.c ^
+   src\h3vk2_f16.c ^
+   src\h3vk2_pi3.c ^
    src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^

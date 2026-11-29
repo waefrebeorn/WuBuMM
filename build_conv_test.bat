@@ -9,4 +9,5 @@ cl /nologo /O2 /arch:AVX2 /std:c11 /I src /I src\vulkan /Fe:build\test_conv2d_gp
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /arch:AVX2 /std:c11 /I src /I src\vulkan /Fe:build\test_tae_ops_gpu.exe tests\test_tae_ops_gpu.c src\wubumm_vk2.c /link vulkan-1.lib
 if errorlevel 1 exit /b 1
+if errorlevel 1 exit /b 1
 echo BUILD OK CONV GPU TEST

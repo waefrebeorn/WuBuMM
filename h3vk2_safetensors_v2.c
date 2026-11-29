@@ -19,6 +19,7 @@
 #include "h3vk2_phase.h"   /* h3_now_s + phase_mark — split out of this file 2026-11-29 */
 #include "h3vk2_rng.h"     /* spec_rng_* + gauss_rand */
 #include "h3vk2_f16.h"     /* f2h + sim_i8_roundtrip_f16 */
+#include "h3vk2_pi3.h"     /* pi3 adapter key mapping + LoRA application */
 
 
 #ifdef _WIN32
@@ -121,8 +122,8 @@ static void ub_end(wubumm_vk_ctx_t *vk) {
 #define SHADER_ADD_BIAS       13  /* add_bias: c = a + bias, 3 buffers, push{4} */
 
 /* pi-H3 adapter: LoRA merged into the native engine weights at load time.
- * Set H3_PI3_ADAPTER to the pi_h3_*_dwd_adapter_int8_convrot.safetensors path. */
-static wubumm_st_t *pi3_adapter = NULL;
+ * Set H3_PI3_ADAPTER to the pi_h3_*_dwd_adapter_int8_convrot.safetensors path.
+ * The pointer itself lives in src/h3vk2_pi3.c (split out 2026-11-29). */
 
 /* INT8 overlay: a store holding the big linears as I8 with per-channel F32 scales, so
  * W8A16 works without rewriting the 37 GB checkpoint. Off unless H3_I8_STORE is set. */
@@ -137,61 +138,10 @@ static int gpu_widen = 1;
  * different map; the GPU raw-INT8 dequant shader cannot do that, so convrot
  * checkpoints use the host dequant path. */
 static int convrot = 0;
-static float pi3_scale = 1.0f;
 
-/* pi-H3 adapters come in two key dialects:
- *   DWD / int8_convrot : blocks.N.attn.out_proj, blocks.N.mlp.fc1|fc2, final_layer.*
- *   plain (diffusers)  : transformer_blocks.N.attn.to_out.0, ff.net.0.proj, ff.net.2,
- *                        norm_out.*, proj_out.*, audio_proj_out.*
- * pi3_key() maps a canonical (DWD) name onto whichever dialect is present. */
-static const char *pi3_alt_name(const char *n, char *buf, size_t sz) {
-    if (!strncmp(n, "blocks.", 7)) {
-        const char *rest = n + 7;
-        const char *dot = strchr(rest, '.');
-        if (!dot) return NULL;
-        int bi = atoi(rest);
-        const char *sub = dot + 1;
-        if (!strncmp(sub, "attn.out_proj", 13))
-            snprintf(buf, sz, "transformer_blocks.%d.attn.to_out.0%s", bi, sub + 13);
-        else if (!strncmp(sub, "mlp.fc1", 7))
-            snprintf(buf, sz, "transformer_blocks.%d.ff.net.0.proj%s", bi, sub + 7);
-        else if (!strncmp(sub, "mlp.fc2", 7))
-            snprintf(buf, sz, "transformer_blocks.%d.ff.net.2%s", bi, sub + 7);
-        else if (!strncmp(sub, "adaln_proj.linear", 17))
-            snprintf(buf, sz, "transformer_blocks.%d.adaln_proj.linear%s", bi, sub + 17);
-        else return NULL;
-        return buf;
-    }
-    if (!strncmp(n, "final_layer.", 12)) {
-        const char *sub = n + 12;
-        if (!strcmp(sub, "video_out.weight")) snprintf(buf, sz, "proj_out.weight");
-        else if (!strcmp(sub, "video_out.bias")) snprintf(buf, sz, "proj_out.bias");
-        else if (!strcmp(sub, "audio_out.weight")) snprintf(buf, sz, "audio_proj_out.weight");
-        else if (!strcmp(sub, "audio_out.bias")) snprintf(buf, sz, "audio_proj_out.bias");
-        else if (!strcmp(sub, "norm.weight")) snprintf(buf, sz, "norm_out.norm.weight");
-        else if (!strcmp(sub, "adaln_proj.linear.weight")) snprintf(buf, sz, "norm_out.linear.weight");
-        else if (!strcmp(sub, "adaln_proj.linear.bias")) snprintf(buf, sz, "norm_out.linear.bias");
-        else return NULL;
-        return buf;
-    }
-    return NULL;
-}
-
-/* Resolve a canonical tensor name against the adapter, following the alias.
- * Returns the key to use inside pi3_adapter, or NULL when the adapter has no
- * such tensor (caller then falls back to the base checkpoint). */
-static const char *pi3_key(const char *name, char *buf, size_t sz) {
-    if (!pi3_adapter) return NULL;
-    if (wubumm_st_find(pi3_adapter, name)) return name;
-    const char *alt = pi3_alt_name(name, buf, sz);
-    if (alt && wubumm_st_find(pi3_adapter, alt)) return alt;
-    return NULL;
-}
-
-static int pi3_has(const char *name) {
-    char buf[256];
-    return pi3_key(name, buf, sizeof(buf)) != NULL;
-}
+/* pi3 adapter state + key-dialect mapping + LoRA application moved to src/h3vk2_pi3.c
+ * (split out 2026-11-29). pi3_adapter / pi3_scale / pi3_has / pi3_key / pi3_apply_lora are declared
+ * in h3vk2_pi3.h, so every call site in this file is unchanged. */
 
 /* Float checkpoints (tools/export_checkpoint_f16.py) carry already dequantised,
  * already un-rotated weights, so the INT8+ConvRot path must be skipped entirely:
@@ -214,29 +164,7 @@ static int load_float_matrix(wubumm_st_t *st, const char *name, float *dst, int6
     return 0;
 }
 
-static void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
-    if (!pi3_adapter) return;
-    char name[256], kb[256];
-    snprintf(name, sizeof(name), "%s.lora_A.weight", base_name);
-    const char *ka = pi3_key(name, kb, sizeof(kb));
-    if (!ka) return;  /* blocks 46-49 ship full INT8 weights instead */
-    int64_t ca = 0; float *a = wubumm_st_get_f32(pi3_adapter, ka, &ca);
-    snprintf(name, sizeof(name), "%s.lora_B.weight", base_name);
-    const char *kbb = pi3_key(name, kb, sizeof(kb));
-    int64_t cb = 0; float *b = kbb ? wubumm_st_get_f32(pi3_adapter, kbb, &cb) : NULL;
-    if (!a || !b || ca != (int64_t)rank * in_dim || cb != (int64_t)out_dim * rank) {
-        fprintf(stderr, "WARN: pi3 LoRA shape mismatch %s A=%lld B=%lld\n", base_name, (long long)ca, (long long)cb);
-    } else {
-        for (int o = 0; o < out_dim; o++) {
-            for (int i = 0; i < in_dim; i++) {
-                double d = 0.0;
-                for (int r = 0; r < rank; r++) d += (double)b[(size_t)o*rank+r] * a[(size_t)r*in_dim+i];
-                w[(size_t)o*in_dim+i] += (float)(d * pi3_scale);
-            }
-        }
-    }
-    free(a); free(b);
-}
+/* pi3 LoRA application moved to src/h3vk2_pi3.c (2026-11-29). */
 
 /* ---- Timesteps for 4-step generation ---- */
 static const int timesteps_4[] = {1024, 996, 945, 819};
@@ -1233,10 +1161,10 @@ int main(int argc, char **argv) {
     h3_phase("weights mapped (st_open)");
     { const char *ap = getenv("H3_PI3_ADAPTER");
       if (ap && *ap) {
-          pi3_adapter = wubumm_st_open(ap);
+          wubumm_st_t *aptr = wubumm_st_open(ap);
           const char *sc = getenv("H3_PI3_SCALE");
-          if (sc) pi3_scale = (float)atof(sc);
-          if (pi3_adapter) fprintf(stderr, "pi3: adapter %s (%d tensors), scale %.3f\n", ap, pi3_adapter->num_tensors, pi3_scale);
+          pi3_set_adapter(aptr, sc ? (float)atof(sc) : 1.0f);
+          if (pi3_adapter) fprintf(stderr, "pi3: adapter %s (%d tensors), scale %.3f\n", ap, pi3_adapter_tensors(), sc ? (float)atof(sc) : 1.0f);
           else fprintf(stderr, "WARN: cannot open pi3 adapter %s\n", ap);
       }
     }

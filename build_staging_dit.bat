@@ -8,4 +8,5 @@ cl /O2 /std:c11 /W0 /MT /Fe:build\h3vk2_staging_dit.exe ^
    src\wubumm_safetensors.c ^
    /I src /I src\vulkan ^
    /link vulkan-1.lib
+if errorlevel 1 exit /b 1
 echo BUILD OK: build\h3vk2_staging_dit.exe

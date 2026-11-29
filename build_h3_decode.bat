@@ -11,4 +11,5 @@ cl /nologo /O2 /arch:AVX2 /std:c11 /I src /I src\vulkan ^
    src\wubumm_st.c src\wubumm_nf4.c ^
    /link vulkan-1.lib
 if errorlevel 1 exit /b 1
+if errorlevel 1 exit /b 1
 echo BUILD OK H3 DECODE

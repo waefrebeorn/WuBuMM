@@ -8,4 +8,5 @@ set LIB=%LIB%;C:\VulkanSDK\1.4.357.0\Lib;C:\Program Files\NVIDIA GPU Computing T
    src\wubumm_vk2.c ^
    /I src /I src\vulkan ^
    /link vulkan-1.lib cudart.lib cublas.lib
+if errorlevel 1 exit /b 1
 echo BUILD OK: build\test_gemm33.exe
