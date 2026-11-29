@@ -747,3 +747,29 @@ was 0.01861), block out 0.2490 (ref 0.424), final 11.04 (ref 71.33). First linea
 so the remaining divergence over 50 layers is at least one more defect -- the 8 % residual at the very
 first linear is the next target, since 50 layers of a 0.92-per-layer error compounds to the 0.014 final
 cosine we measure.
+
+### Second real bug: AWQ `pre_quant_scale` was missing (100 tensors = 2 per layer)
+
+The checkpoint carries `self_attn.o_proj.pre_quant_scale` BF16 [8192] and
+`mlp.down_proj.pre_quant_scale` BF16 [25600] in **every** layer (100 total). These are AWQ smooth-quant
+pre-scales that multiply the *input* of those two projections before the matmul. We were not applying
+them at all.
+
+Effect on block 0 (reference in brackets):
+
+| term | before pqs | after pqs | reference |
+|---|---|---|---|
+| attention term | 0.02055 | **0.07588** | 0.12867 |
+| MLP term | 0.03207 | **0.24776** | 0.33621 |
+| block 0 out | 0.0436 | 0.2490 | 0.42409 |
+| FINAL rms | 13.88 | **16.34** | 71.33 |
+
+The 6.26x and 10.48x magnitude deficits collapse to 1.70x and 1.36x, which is what AWQ smoothing is
+supposed to do. But the final cosine against the reference conditioning is still **-0.0102**, so the
+direction is still wrong: at least one more structural defect remains after the nibble order (fixed,
+proven) and pre_quant_scale (fixed, proven by magnitudes).
+
+Order of work from here: (1) the 8 % residual at `q_proj` -- one linear, known input, reference tensor on
+disk, so it is directly testable in numpy; (2) any remaining per-layer structural difference. The
+nibble-order and pqs fixes are both independently proven, so the encoder is strictly closer than it was
+even though the end-to-end cosine does not show it yet.

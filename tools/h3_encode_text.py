@@ -169,6 +169,11 @@ def main():
         Wg = dequant_linear(r, pre + 'mlp.gate_proj', dev, dtype)
         Wu = dequant_linear(r, pre + 'mlp.up_proj', dev, dtype)
         Wd = dequant_linear(r, pre + 'mlp.down_proj', dev, dtype)
+        # AWQ "smooth quant" pre-scales: these are applied to the INPUT of o_proj and down_proj
+        # before the matmul (100 tensors in the checkpoint = 2 per layer x 50). Without them the
+        # attention and MLP terms come out 6x and 10x too small, which is exactly what we measured.
+        pqs_o = torch.from_numpy(r.f32(pre + 'self_attn.o_proj.pre_quant_scale')).to(dev, dtype)
+        pqs_d = torch.from_numpy(r.f32(pre + 'mlp.down_proj.pre_quant_scale')).to(dev, dtype)
 
         x = rmsnorm(h, w_in)
         if L == 0: print('  [L0] input_layernorm rms %.5f' % float(x.float().pow(2).mean().sqrt()), flush=True)
@@ -192,7 +197,7 @@ def main():
         scores = torch.einsum('thd,shd->hts', q, k) * (HD ** -0.5)
         att = torch.softmax(scores.float(), dim=-1).to(dtype)
         o = torch.einsum('hts,shd->thd', att, vt).reshape(T, NH * HD)
-        _attn_term = o @ Wo.T
+        _attn_term = (o * pqs_o) @ Wo.T
         if L == 0: print('  [L0] attn_term rms %.5f  (o rms %.5f)'
                          % (float(_attn_term.float().pow(2).mean().sqrt()),
                             float(o.float().pow(2).mean().sqrt())), flush=True)
@@ -202,7 +207,7 @@ def main():
         if L == 0: print('  [L0] post_attention_layernorm rms %.5f  after_attn_residual rms %.5f'
                          % (float(x.float().pow(2).mean().sqrt()),
                             float(h.float().pow(2).mean().sqrt())), flush=True)
-        _mlp_term = ((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) @ Wd.T
+        _mlp_term = (((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) * pqs_d) @ Wd.T
         if L == 0: print('  [L0] mlp_term rms %.5f'
                          % float(_mlp_term.float().pow(2).mean().sqrt()), flush=True)
         h = h + _mlp_term
