@@ -105,7 +105,11 @@ def main():
     with open(lat_path, "rb") as fh:
         rows, cols = struct.unpack("ii", fh.read(8))
         z = np.frombuffer(fh.read(), dtype=np.float32).reshape(rows, cols)
-    n_ch = meta.get("output_channel", 2)
+    # The H3 audio tokeniser is 32 latent channels that already fold stereo, so the 84 DiT
+    # audio rows are 84 TIME STEPS, not 2 x 42. Splitting them channel-major scrambles the
+    # timeline into something that decodes to a DC-heavy ring.
+    mono = "--mono" in sys.argv[5:] or os.environ.get("AUDIO_MONO") == "1"
+    n_ch = 1 if mono else meta.get("output_channel", 2)
     frames = rows // n_ch
     print("audio latent [%d, %d]: %d ch x %d frames, range [%.3f, %.3f]" % (
         rows, cols, n_ch, frames, z.min(), z.max()))
