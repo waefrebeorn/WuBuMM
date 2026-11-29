@@ -438,3 +438,18 @@ softmax from injected q/k), not in the engine, whose identity closes exactly.
 Lesson: **guard every debug dump by step and block, and offset it to the rows being compared.** An
 unguarded dump from a different block silently converts a correct implementation into an apparent
 bug -- and did, twice.
+
+### Where the harness's remaining 1.9 % lives: its attention output, not the engine
+
+After guarding `c_cuda_q/k` by step as well, the harness still reports
+`x_after_attn vs engine c_res1: cos 0.980961` and -- more usefully -- its own `attn_post` has rms
+**15.8131** while the engine's `c_out_proj` for the same block/step/rows has rms **17.783**. A 12 %
+magnitude difference in `o` *before* it is gated and added to a residual of rms 2.17 masks down to
+1.9 % in the sum, so the harness's attention is the thing that differs, and it is a reimplementation:
+it recomputes softmax and the v-projection itself from the injected q/k instead of using the engine's
+attention output.
+
+So the ladder is now: block identity exact (1.000000), attention output differing by 12 % rms inside
+a Python reimplementation. The next comparison is `attn_out` (pre-`out_proj`) and `v` on both sides,
+which the engine does not dump yet -- add `c_attn_out.bin` and `c_v_proj.bin` with the same
+step/block guards and the 12 % will localise to either the softmax or the projection in one run.

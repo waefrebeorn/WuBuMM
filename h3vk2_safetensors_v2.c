@@ -2743,7 +2743,7 @@ int main(int argc, char **argv) {
                                              bw.norm_q, bw.norm_k, dit_rope_cos_sin,
                                              total_tokens, HEADS, HDIM, 48);
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);
-                if (do_debug) {
+                if (do_debug && step == 0) {
                     float *dq = malloc((size_t)total_tokens*IH*sizeof(float));
                     wubumm_vk_buf_download(vk, gpu_q, dq, (size_t)total_tokens*IH*sizeof(float));
                     FILE *fq=fopen("build/c_cuda_q.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fq); fclose(fq);
