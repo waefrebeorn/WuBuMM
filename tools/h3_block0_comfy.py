@@ -25,11 +25,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
     ap.add_argument("--text", type=int, default=76)
+    ap.add_argument("--inject", action="store_true")
     args = ap.parse_args()
 
     from comfy.ldm.minimax.model import DiTBlock  # noqa: E402
 
     H, HEADS, HDIM, FFD = 5376, 56, 128, 14336
+    HD = HDIM
     x = np.fromfile("build/c_block_input_full.bin", dtype=np.float32)
     x = x[: x.size // H * H].reshape(-1, H)
     N = x.shape[0]
@@ -81,7 +83,36 @@ def main():
 
     blk.adaln_proj.forward = fake_adaln
 
-    segs = [(0, args.text, 1), (args.text, N, 0)]
+
+    # --inject: hand the block the ENGINE's verified q/k/v instead of letting it reproject.
+    # q and k are already post-RMSNorm+RoPE (verified 1:1 by tools/h3_qknorm_rope_check.py), so the
+    # only things still under test are the softmax attention, out_proj, the adaLN gates and the MLP.
+    if args.inject:
+        xm = np.fromfile("build/c_modulated.bin", dtype=np.float32).reshape(-1, H)
+        Nv = xm.shape[0]
+        w_v = get("blocks.0.attn.qkv_proj.weight")[2 * 7168:, :].numpy()
+        v_ = (xm @ w_v.T).reshape(Nv, HEADS, HD).astype(np.float32)
+        q_ = np.fromfile("build/c_cuda_q.bin", dtype=np.float32).reshape(-1, HEADS, HD)[76:76 + Nv]
+        k_ = np.fromfile("build/c_cuda_k.bin", dtype=np.float32).reshape(-1, HEADS, HD)[76:76 + Nv]
+        sc = np.einsum("ihd,jhd->hij", q_, k_, dtype=np.float32)
+        sc = np.multiply(sc, np.float32(1.0 / np.sqrt(HD)), dtype=np.float32)
+        sc = sc - sc.max(-1, keepdims=True)
+        pr = np.exp(sc, dtype=np.float32)
+        pr = np.divide(pr, pr.sum(-1, keepdims=True, dtype=np.float32), dtype=np.float32)
+        attn_out = np.einsum("hij,jhd->ihd", pr, v_, dtype=np.float32).reshape(Nv, HEADS * HD)
+        print(f"  injected q/k/v from engine: attn_out rms {np.sqrt((attn_out.astype(np.float64)**2).mean()):.4f}")
+
+        def fake_attn(x, rope_freqs=None, transformer_options={}):
+            return blk.attn.out_proj(torch.from_numpy(attn_out.astype(np.float32)))
+
+        blk.attn.forward = fake_attn
+    if args.inject:
+        # c_modulated.bin holds video rows only, so restrict the whole comparison to those rows
+        xt = xt[args.text:args.text + Nv]
+        N = Nv
+        segs = [(0, Nv, 0)]
+    else:
+        segs = [(0, args.text, 1), (args.text, N, 0)]
     with torch.no_grad():
         y = blk(xt, None, segs, None)
     yr = y.numpy()
@@ -89,6 +120,8 @@ def main():
 
     e = np.fromfile("build/c_block0_output.bin", dtype=np.float32)
     e = e[: e.size // H * H].reshape(-1, H)
+    if args.inject:
+        e = e[args.text:args.text + N]
     n2 = min(e.shape[0], N)
     a, b = yr[:n2].ravel().astype(np.float64), e[:n2].ravel().astype(np.float64)
     cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
