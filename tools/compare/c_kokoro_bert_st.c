@@ -618,7 +618,7 @@ int main(int argc, char **argv) {
             memcpy(har + (size_t)k * nf_got, mag + (size_t)k * nf_got, (size_t)nf_got * sizeof(float));
             memcpy(har + (size_t)(11 + k) * nf_got, pha + (size_t)k * nf_got, (size_t)nf_got * sizeof(float));
         }
-        dump_T(argv[3], "gen_har", har, 22, nf_got);
+        dump_T(argv[3], "gen_har", har, nf_got, 22);   /* dump_T(T, C) - args were swapped, transposing a correct [22,T] array */
         {   /* source waveform, to separate source errors from STFT errors */
             ref_t rs = ref_load(argv[2], "gen_src");
             if (rs.d) {

@@ -266,6 +266,9 @@ static float *norm_kernel(const kokoro_convspec_t *cs) {
      * [out, in, K] -> per output channel;  [in, out, K] (ConvTranspose1d) -> per INPUT channel */
     const int O = cs->transposed ? cs->ci : cs->co;
     const int per = (cs->transposed ? cs->co : cs->ci) * cs->k;
+    if (getenv("KOKORO_GEN_DEBUG"))
+        printf("[wn] tr=%d ci=%d co=%d k=%d -> O=%d per=%d (w_g=%s)\n",
+               cs->transposed, cs->ci, cs->co, cs->k, O, per, cs->w_g ? "set" : "NULL");
     float *w = (float *)malloc((size_t)O * per * sizeof(float));
     if (cs->w_g) {
         wn2(cs->w_v, cs->w_g, O, per, w);
