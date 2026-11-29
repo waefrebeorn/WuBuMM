@@ -16,13 +16,13 @@ Study pass 2026-11-29. Sources, all read this session:
 
 ## 1. The roster (this is an open set, not a list)
 
-Harvested mechanically from 30 SlopCannonTV uploads (credits parsed out of the descriptions —
-`tools/slopcannon_harvest.py`): **56 credited handles**. By credit count: **Devon8zzh (9)**, Roll1er (6),
-jbro_1776 (5), saintsofthesage / flutterwhat / kiss4bliss / shpeegleboop (4 each), cube__lol / Cryptonic_1200 /
-DBug0o / thenealpollack / AirBuddDwyer (3 each), then thoughtcrime___, AkaWhacked, dogsnfishing, 205gProtein,
-LapreAndrew, farmer_skot, Fever905, whatRanjuSaid, lalopenguin, vincit_amore, thedavidboyd, Bhusker_,
-SpencerT195353, FeetoOrourke, MilitantAI, JackScarizzy, simian_claw, TheKingOfStank, jtevesobs, javif4_,
-burnzzz0, boneGPT.
+Harvested mechanically from **80 SlopCannonTV uploads** (credits parsed out of the descriptions —
+`tools/slopcannon_harvest.py`): **61 credited handles** (14 uploads carry no parseable credit line, mostly the
+24/7 loop and shorts without a "film by"). By credit count: **Roll1er (16)**, **Devon8zzh (11)**,
+**AirBuddDwyer (10)**, shpeegleboop (8), jbro_1776 (7), flutterwhat (6), kiss4bliss / saintsofthesage (5 each),
+AkaWhacked / Cryptonic_1200 / dogsnfishing / LapreAndrew (4 each), then burnzzz0 / cube__lol / DBug0o /
+thenealpollack (3 each), plus ~45 more. The compilations carry the widest credit lists: **Vol. 4 = 27 creators,
+Vol. 5 = 24, Vol. 3 = 17, Vol. 6 = 14, Vol. 2 = 13.**
 
 Outside the Cannon's own credit lines (the genre around it): **anabology** (Claudia — the open character),
 **Extraltodeus**, **javiexmachina**, **StructOps**, **Telosapien (@telsopian)**, **Obie Fernandez**, **ROKturnal**,
