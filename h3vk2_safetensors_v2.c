@@ -57,7 +57,10 @@
 
 /* ---- Video latent dimensions ---- */
 #define LATENT_C 24
-#define LATENT_T 13   /* 7 -> 22 pixel frames; 13 -> 40. Longer clip for the same weight traffic. */
+#define LATENT_T 7    /* 7 latent frames -> 22 pixel frames. 13 is out of distribution:
+                       * at T=13 (audio rows scaled to 156) the same prompt+seed produced a
+                       * coherent ANIME PORTRAIT instead of the car, i.e. the model rejects the
+                       * extended frame grid. Long clips must come from sliding windows. */
 #define LATENT_H 16
 #define LATENT_W 28
 #define VIDEO_CH (LATENT_C * 1 * 2 * 2)  /* = 96 */
@@ -918,6 +921,29 @@ int main(int argc, char **argv) {
             }
             fprintf(stderr, "DEBUG: seq_len=%d, loading raw embedding...\n", seq_len);
             fflush(stderr);
+            /* The token count must agree with the file itself. The meta file is a separate copy
+             * that nothing keeps in sync, and a stale one silently binds the run to the *previous*
+             * prompt's length: the 43-token rooftop prompt ran as 34 tokens ("total_tokens will be
+             * 902") purely because build/text_embeds_raw_meta.txt still said shape=34x5120. Size
+             * wins; the meta is only used when the file size is not a multiple of the width. */
+            {
+                FILE *f_sz = fopen("build/text_embeds_raw.bin", "rb");
+                if (f_sz) {
+                    if (fseek(f_sz, 0, SEEK_END) == 0) {
+                        long bytes = ftell(f_sz);
+                        if (bytes > 0 && (bytes % (long)(5120 * sizeof(float))) == 0) {
+                            int from_size = (int)(bytes / (long)(5120 * sizeof(float)));
+                            if (from_size != seq_len) {
+                                fprintf(stderr,
+                                        "TEXT_EMBED: meta says %d tokens but the file holds %d -- "
+                                        "using the file\n", seq_len, from_size);
+                                seq_len = from_size;
+                            }
+                        }
+                    }
+                    fclose(f_sz);
+                }
+            }
             if (seq_len > 0) {
                 float *raw_emb = malloc((size_t)seq_len * 5120 * sizeof(float));
                 fprintf(stderr, "DEBUG: malloc'd raw_emb, reading...\n");
