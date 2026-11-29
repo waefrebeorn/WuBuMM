@@ -1,0 +1,93 @@
+{
+  "project": "obama_maxxing_local",
+  "song": "build/obama/track_master.m4a",
+  "lyric": "build/obama/lyric.txt",
+  "grid": "build/obama/SONG_WORDS_FINAL.json",
+  "engine": {
+    "base": "http://127.0.0.1:8189",
+    "unet": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "adapter": "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
+    "width": 480,
+    "height": 864,
+    "length": 124,
+    "fps": 24,
+    "steps": 2,
+    "note": "one take = 5.1667s of real generated motion+audio; the song stays the master and the take audio is dropped at assembly"
+  },
+  "world": "Sun-bleached beige backyard at 3pm, hard flat light, white plastic patio chairs, dry grass. One coherent elsewhere: the same yard's basement, reached by a concrete stairwell. Everything is played completely straight.",
+  "cast_lock": "The same one man in every shot: short light-brown hair, stubble, broad friendly smile, dark grey t-shirt. No other people anywhere, ever.",
+  "scenes": [
+    {
+      "id": "S01", "t_in": 0.0, "t_out": 5.0, "ref": "R03_crown", "sing": false,
+      "event": "A crown of thorns settles onto his head and one thorn catches his hair; his eyes are shut, then snap open straight at the lens on the second beat.",
+      "motion": "0.0-1.2 the crown lowers into frame and seats; 1.2-2.4 his jaw tightens, eyes still shut; 2.4-3.4 eyes snap open at the lens; 3.4-5.0 he holds the stare, breathing, one thorn visibly bending.",
+      "look": "White void studio, single hard light from camera-left, medium close-up, 50mm, locked off. Hair and crown in sharp focus, background pure white."
+    },
+    {
+      "id": "S02", "t_in": 5.0, "t_out": 10.0, "ref": "R06_crown_wide", "sing": false,
+      "event": "The white void assembles itself: white plastic chairs slide in from off-frame and form a perfect ring around him while he stands motionless in the centre.",
+      "motion": "0.0-1.5 two chairs slide in from left and right and stop hard; 1.5-3.0 four more arrive from behind and above, one dropping in from the top of frame; 3.0-4.2 the ring closes; 4.2-5.0 the last chair stops, dust rises.",
+      "look": "White void, wide shot, 24mm, slow push-in, hard top light, long shadows under the chairs. He is centred and small."
+    },
+    {
+      "id": "S03", "t_in": 10.0, "t_out": 15.0, "ref": "R01_face", "sing": true, "sing_from": 3.9,
+      "event": "He erupts up out of a white plastic chair in the backyard, arms flung wide, and lands facing the lens with his mouth already open on the first word.",
+      "motion": "0.0-2.0 he is folded into the chair, face down, shoulders shaking; 2.0-3.2 he bursts upright, chair skidding back; 3.2-3.9 he lands planted, chest heaving; 3.9-5.0 he sings straight into the lens, mouth wide, no head movement.",
+      "look": "Backyard, medium close-up, 35mm, handheld with a small settle at the burst, hard afternoon sun, dry grass and one tipped chair behind him."
+    },
+    {
+      "id": "S04", "t_in": 15.0, "t_out": 20.0, "ref": "R04_wide", "sing": true, "sing_from": 0.0,
+      "event": "He sprints the length of the yard toward the chair ring, skids to a stop in the dry grass and sings the line at the lens without breaking stride in his chest.",
+      "motion": "0.0-1.6 full sprint left to right, dust kicking; 1.6-2.4 skid, grass spraying; 2.4-5.0 planted, singing, one hand shading his eyes as he looks for something behind the lens.",
+      "look": "Backyard, wide, 24mm, camera tracks with him then stops, harsh sun, the chair ring far in the background."
+    },
+    {
+      "id": "S05", "t_in": 20.0, "t_out": 25.0, "ref": "R02_face_alt", "sing": true, "sing_from": 0.7,
+      "event": "He points a slow accusing finger at one empty chair in the ring, then turns the finger on the lens, and the empty chair rocks by itself.",
+      "motion": "0.0-0.7 he turns from the chair to the lens; 0.7-2.5 he sings while the finger stays up; 2.5-3.5 he walks two steps toward the chair; 3.5-5.0 the chair rocks once, he freezes.",
+      "look": "Backyard, medium shot, 50mm, locked off, hard sun, shallow depth so the chair ring is soft behind him."
+    },
+    {
+      "id": "S06", "t_in": 25.0, "t_out": 30.0, "ref": "R05_wide_alt", "sing": true, "sing_from": 0.0,
+      "event": "He backs down a dark concrete stairwell holding the lens in his stare, one hand on the rail, and the basement door above him slowly closes on its own.",
+      "motion": "0.0-1.4 he steps down backwards, singing; 1.4-3.0 the light above him narrows as the door swings; 3.0-4.0 the door clacks shut, he is in near-darkness, still singing; 4.0-5.0 one bare bulb flickers on above him.",
+      "look": "Concrete stairwell, medium, 35mm, camera above him looking down, one hard bulb, deep black at the bottom of frame."
+    },
+    {
+      "id": "S07", "t_in": 30.0, "t_out": 35.0, "ref": "R09_face_band", "sing": true, "sing_from": 0.0,
+      "event": "He pushes a flashlight into a hole broken in the basement wall; the beam lands on a white plastic chair standing alone in the dark, and something moves behind it.",
+      "motion": "0.0-1.2 he leans in, flashlight up; 1.2-2.6 the beam sweeps the hole and finds the chair; 2.6-3.6 the beam shakes as he breathes; 3.6-5.0 a shape crosses the beam once, fast, and he does not blink.",
+      "look": "Basement, close on his face and the hole, 50mm, single flashlight as the only source, hard falloff to black."
+    },
+    {
+      "id": "S08", "t_in": 35.0, "t_out": 40.0, "ref": "R01_face", "sing": true, "sing_from": 0.0,
+      "event": "His face fills the frame in the hole, lit from below by the flashlight bouncing off the wall, dust falling on him as he sings up at the lens.",
+      "motion": "0.0-1.8 he sings up at the lens, jaw working; 1.8-3.0 dust sifts down onto his hair and shoulders; 3.0-4.0 he blinks once, hard; 4.0-5.0 he keeps singing, eyes wet.",
+      "look": "Extreme close-up inside the hole, 85mm, locked off, light from below, everything outside the beam pure black."
+    },
+    {
+      "id": "S09", "t_in": 40.0, "t_out": 45.0, "ref": "R04_wide", "sing": true, "sing_from": 3.3,
+      "event": "He hauls himself up out of the hole and out of the basement door into the daylight, covered in grey dust, and stands blinking in the sun.",
+      "motion": "0.0-2.0 he drags himself through the hole, shoulders first; 2.0-3.3 he stumbles up the last stairs and out the door; 3.3-5.0 he stands in the yard, dust falling off him, singing at the lens.",
+      "look": "Basement door to backyard, wide, 24mm, blown-out daylight behind him, dust in the air catching the sun."
+    },
+    {
+      "id": "S10", "t_in": 45.0, "t_out": 50.0, "ref": "R02_face_alt", "sing": true, "sing_from": 0.1,
+      "event": "He sets the bait: a white plastic chair dragged into the exact centre of the ring, a radio taped to it playing, and he backs away from it singing.",
+      "motion": "0.0-1.8 he drags the chair, scraping, into the centre; 1.8-3.0 he tapes a small radio to the seat; 3.0-4.0 he backs away; 4.0-5.0 the radio crackles to life and he sings over it.",
+      "look": "Backyard, wide, 24mm, low angle from the grass, hard sun, the chair ring reading as a perfect circle around the empty centre."
+    },
+    {
+      "id": "S11", "t_in": 50.0, "t_out": 55.0, "ref": "R06_crown_wide", "sing": true, "sing_from": 0.0,
+      "event": "He stands in the middle of the circle conducting the empty chairs like an orchestra, and every chair turns to face him at once.",
+      "motion": "0.0-1.6 both arms up, conducting; 1.6-3.0 the chairs swivel inward one after another, hard; 3.0-4.2 he conducts harder, singing; 4.2-5.0 every chair stops, facing him exactly.",
+      "look": "Backyard, high angle looking down on the circle, 24mm, hard sun, long chair shadows pointing at him like spokes."
+    },
+    {
+      "id": "S12", "t_in": 55.0, "t_out": 60.0, "ref": "R01_face", "sing": true, "sing_from": 0.0,
+      "event": "Close on his face as he screams the last word at the lens; the crown of thorns slides off and hits the ground, and the frame goes black on the impact.",
+      "motion": "0.0-2.0 he sings/screams into the lens, veins standing; 2.0-3.4 the crown slides, tips; 3.4-4.2 it falls out of frame, he keeps staring; 4.2-5.0 hard cut to black on the impact sound.",
+      "look": "Backyard, extreme close-up, 85mm, locked off, hard sun, sweat and dust on his face."
+    }
+  ]
+}
