@@ -22,6 +22,7 @@
 #include "h3vk2_pi3.h"     /* pi3 adapter key mapping + LoRA application */
 #include "h3vk2_wload.h"    /* weight-store access: dtype checks, typed loads, dequant */
 #include "h3vk2_blockw.h"    /* BlockWeights record + per-block loader */
+#include "h3vk2_ubatch.h"    /* chunked weight-upload batching */
 
 
 #ifdef _WIN32
@@ -33,52 +34,8 @@
 #include "wubu_sha256.h"
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
-/* --- chunked upload batching ----------------------------------------------
- * 2026-11-26: the FP32 weight path did 10 x (vkQueueSubmit + waitIdle) per
- * block and stages ~1.5 GB per block on the f16 checkpoint. Fence round-trips,
- * not PCIe bandwidth, were eating the block. Batch up to UB_CAP bytes per
- * submit, flushing automatically so staging never has to hold a whole block.
- */
-#define UB_CAP (768u << 20)
-static size_t ub_used = 0;
-static int ub_open = 0, ub_count = 0;
-static void ub_begin(wubumm_vk_ctx_t *vk) {
-    /* reserve first: growing inside a recording batch would free the staging
-     * VkBuffer that earlier vkCmdCopyBuffer calls already reference */
-    wubumm_vk_upload_reserve(vk, (size_t)UB_CAP);
-    wubumm_vk_upload_begin(vk);
-    ub_used = 0; ub_count = 0; ub_open = 1;
-}
-/* Total bytes actually handed to the upload path for the current block. The log line
- * "Uploading QKV: N bytes" is a FIXED string that does not reflect what is really staged, so the
- * volume has to be counted rather than read. */
-double g_ub_bytes = 0.0;
-static void ub_add(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
-                   const void *d, size_t sz) {
-    g_ub_bytes += (double)sz;
-    if (!ub_open) ub_begin(vk);
-    if (ub_count && ub_used + sz > UB_CAP) {
-        wubumm_vk_upload_end(vk);
-        ub_begin(vk);
-    }
-    wubumm_vk_upload_add(vk, b, d, sz);
-    ub_used += sz; ub_count++;
-}
-static void ub_add_off(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b, size_t off,
-                       const void *d, size_t sz) {
-    g_ub_bytes += (double)sz;
-    if (!ub_open) ub_begin(vk);
-    if (ub_count && ub_used + sz > UB_CAP) {
-        wubumm_vk_upload_end(vk);
-        ub_begin(vk);
-    }
-    wubumm_vk_upload_add_off(vk, b, off, d, sz);
-    ub_used += sz; ub_count++;
-}
-static void ub_end(wubumm_vk_ctx_t *vk) {
-    if (ub_open && ub_count) wubumm_vk_upload_end(vk);
-    ub_open = 0; ub_count = 0; ub_used = 0;
-}
+/* Upload batching (ub_begin/ub_add/ub_add_off/ub_end) moved to src/h3vk2_ubatch.c
+ * (split out 2026-11-29) with its byte counter inside an opaque struct. */
 #include "wubumm_h3_text.h"
 #include "h3_text_cache.h"
 #include "cuda_h3_attn.h"
@@ -144,6 +101,8 @@ static int convrot = 0;
  * src/h3vk2_wload.c so the loader never touches file-scope state. Created once, after i8_store
  * and convrot are final. */
 static h3vk2_wload *gw = NULL;
+/* Upload batcher (opaque): byte counter + open/flush state live in the module. */
+static h3vk2_ubatch *ub = NULL;
 /* Model geometry, handed to the block loader so it never reads these globals itself. */
 static const h3vk2_bwdims g_dims = { IH, H, FD, TE, HDIM, (ADALN_GROUPS * H) };
 
@@ -502,7 +461,7 @@ if (gpu_dequant && bw->qkv_i8) {
       wubumm_vk_buf_t *db[]={i8_fc2,sc_fc2,bf2};
       wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
                 } else {
-ub_begin(vk);
+h3vk2_ub_begin(ub, vk);
 /* F16 widen bookkeeping: sc_elem is the element cursor into scratch_f16. */
 uint32_t qkv_src = 0, out_src = 0, fc1_src = 0, fc2_src = 0;
 uint32_t sc_elem = 0;
@@ -512,31 +471,31 @@ uint32_t sc_elem = 0;
     fprintf(stderr, "    About to call wubumm_vk_buf_upload...\n");
     if (bw->qkv_f16) {
         qkv_src = sc_elem;
-        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)qkv_src * sizeof(uint16_t),
+        h3vk2_ub_add_off(ub, vk, scratch_f16, PAR_BY(bl) + (size_t)qkv_src * sizeof(uint16_t),
                    bw->qkv_f16, (size_t)3 * IH * H * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)3 * IH * H);
         g_qkv_src = qkv_src;          /* publish for the cooperative-matrix view */
         g_f16_weights_ready = 1;
     } else {
-        ub_add(vk, bq, bw->qkv, qkv_bytes);
+        h3vk2_ub_add(ub, vk, bq, bw->qkv, qkv_bytes);
     }
     fprintf(stderr, "    W-BRANCH qkv=%s outs=%s fc1=%s fc2=%s\n",
             bw->qkv_f16 ? "f16" : "f32", bw->out_f16 ? "f16" : "f32",
             bw->fc1_f16 ? "f16" : "f32", bw->fc2_f16 ? "f16" : "f32");
     fprintf(stderr, "    QKV upload done\n");
-    if (!bw->qkv_f16) ub_add(vk, bk, bw->qkv + (size_t)IH * H, qkv_bytes);
+    if (!bw->qkv_f16) h3vk2_ub_add(ub, vk, bk, bw->qkv + (size_t)IH * H, qkv_bytes);
     fprintf(stderr, "    K upload done\n");
-    if (!bw->qkv_f16) ub_add(vk, bv, bw->qkv + 2 * (size_t)IH * H, qkv_bytes);
+    if (!bw->qkv_f16) h3vk2_ub_add(ub, vk, bv, bw->qkv + 2 * (size_t)IH * H, qkv_bytes);
     fprintf(stderr, "    V upload done\n");
     /* Upload norm1/norm2 weights */
     {
         float qkw[2 * HDIM];
         memcpy(qkw, bw->norm_q, HDIM * sizeof(float));
         memcpy(qkw + HDIM, bw->norm_k, HDIM * sizeof(float));
-        ub_add(vk, gpu_qkw, qkw, sizeof(qkw));
+        h3vk2_ub_add(ub, vk, gpu_qkw, qkw, sizeof(qkw));
     }
-    ub_add(vk, norm1_w, bw->norm1, H * sizeof(float));
-    ub_add(vk, norm2_w, bw->norm2, H * sizeof(float));
+    h3vk2_ub_add(ub, vk, norm1_w, bw->norm1, H * sizeof(float));
+    h3vk2_ub_add(ub, vk, norm2_w, bw->norm2, H * sizeof(float));
     /* Debug: check norm weights */
     if (bl == 0 || bl == 1) {
         float nmin=1e30f, nmax=-1e30f;
@@ -551,45 +510,45 @@ uint32_t sc_elem = 0;
 {   size_t out_bytes = (size_t)H * IH * sizeof(float);
     if (bw->out_f16) {
         out_src = sc_elem;
-        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)out_src * sizeof(uint16_t),
+        h3vk2_ub_add_off(ub, vk, scratch_f16, PAR_BY(bl) + (size_t)out_src * sizeof(uint16_t),
                    bw->out_f16, (size_t)H * IH * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)H * IH);
         g_out_src = out_src;          /* publish for the cooperative-matrix view */
     } else {
-        ub_add(vk, bo, bw->out, out_bytes);
+        h3vk2_ub_add(ub, vk, bo, bw->out, out_bytes);
     }
 }
 /* FFN fc1: [2*FD, H] - f16 straight to the tensor-core buffers when
  * H3_VK_F16 is on (no f32 widening, half the link traffic). */
 {   size_t fc1_bytes = (size_t)FD * H * sizeof(float);
     if (bw->fc1_f16 && h3_f16) {
-        ub_add_off(vk, fg16, FG_BY(bl), bw->fc1_f16, (size_t)FD * H * sizeof(uint16_t));
-        ub_add_off(vk, f1_16, F1_BY(bl), bw->fc1_f16 + (size_t)FD * H,
+        h3vk2_ub_add_off(ub, vk, fg16, FG_BY(bl), bw->fc1_f16, (size_t)FD * H * sizeof(uint16_t));
+        h3vk2_ub_add_off(ub, vk, f1_16, F1_BY(bl), bw->fc1_f16 + (size_t)FD * H,
                (size_t)FD * H * sizeof(uint16_t));
     } else if (bw->fc1_f16) {
         fc1_src = sc_elem;
-        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)fc1_src * sizeof(uint16_t),
+        h3vk2_ub_add_off(ub, vk, scratch_f16, PAR_BY(bl) + (size_t)fc1_src * sizeof(uint16_t),
                    bw->fc1_f16, (size_t)2 * FD * H * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)2 * FD * H);
     } else {
-        ub_add(vk, bfg, bw->fc1, fc1_bytes);
+        h3vk2_ub_add(ub, vk, bfg, bw->fc1, fc1_bytes);
     }
-    if (!bw->fc1_f16) ub_add(vk, bf1, bw->fc1 + (size_t)FD * H, fc1_bytes);
+    if (!bw->fc1_f16) h3vk2_ub_add(ub, vk, bf1, bw->fc1 + (size_t)FD * H, fc1_bytes);
 }
 /* FFN fc2: [H, FD] */
 {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
     if (bw->fc2_f16 && h3_f16) {
-        ub_add_off(vk, f2_16, F2_BY(bl), bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
+        h3vk2_ub_add_off(ub, vk, f2_16, F2_BY(bl), bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
     } else if (bw->fc2_f16) {
         fc2_src = sc_elem;
-        ub_add_off(vk, scratch_f16, PAR_BY(bl) + (size_t)fc2_src * sizeof(uint16_t),
+        h3vk2_ub_add_off(ub, vk, scratch_f16, PAR_BY(bl) + (size_t)fc2_src * sizeof(uint16_t),
                    bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)H * FD);
     } else {
-        ub_add(vk, bf2, bw->fc2, fc2_bytes);
+        h3vk2_ub_add(ub, vk, bf2, bw->fc2, fc2_bytes);
     }
 }
-ub_end(vk);
+h3vk2_ub_end(ub, vk);
 
 if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before widen/parity */
     /* CHUNK MODE ONLY: the widens below read the region the chunk copies are filling, so drain
@@ -873,6 +832,7 @@ int main(int argc, char **argv) {
 
     /* Both inputs to the weight-load context are final now: create it once. */
     gw = h3vk2_wload_create(i8_store, convrot);
+    ub = h3vk2_ubatch_create();
     if (!gw) { fprintf(stderr, "FAIL: cannot create weight-load context\n"); return 1; }
 
     /* Create Vulkan context */
@@ -3059,8 +3019,8 @@ int main(int argc, char **argv) {
                         wubumm_vk_dispatch_count());
                 fprintf(stderr, "      BCAST block %d %.1f ms\n", bl + 1, g_bcast_ms);
                 g_bcast_ms = 0.0;
-                fprintf(stderr, "      UPLOAD block %d %.1f MB\n", bl + 1, g_ub_bytes / 1048576.0);
-                g_ub_bytes = 0.0;
+                fprintf(stderr, "      UPLOAD block %d %.1f MB\n", bl + 1, h3vk2_ub_bytes(ub) / 1048576.0);
+                h3vk2_ub_reset_bytes(ub);
                 fprintf(stderr, "      DP block %d desc=%.1f rec=%.1f submit=%.1f wait=%.1f clean=%.1f ms\n",
                         bl + 1, wubumm_vk_dp_desc(), wubumm_vk_dp_rec(),
                         wubumm_vk_dp_sub(), wubumm_vk_dp_wait(), wubumm_vk_dp_clean());

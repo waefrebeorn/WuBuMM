@@ -3,13 +3,15 @@
 Rule for every split: **opaque structs, minimal includes, no god headers, one responsibility per module,
 reuse instead of a second copy.** Every split must be proven by a *real link*, not by "the file compiles".
 
-## 2026-11-29 — `h3vk2_safetensors_v2.c` (4,015 → 3,493 lines, 6 modules out)
+## 2026-11-29 — `h3vk2_safetensors_v2.c` (4,015 → 3,452 lines, 7 modules out)
 
 | module | lines | headers | state |
 |---|---|---|---|
 | `src/h3vk2_phase.{h,c}` | 32 | none (stdio + win32/time only) | `h3_now_s`, `phase_mark` |
 | `src/h3vk2_rng.{h,c}` | 56 | `<stdint.h>` | `spec_rng_seed/next/gauss`, `gauss_rand` |
 | `src/h3vk2_f16.{h,c}` | 78 | `<stdint.h>` | `f2h`, `sim_i8_roundtrip_f16` |
+| `src/h3vk2_ubatch.{h,c}` | 61 | `wubumm_vk2.h` | **opaque** `struct h3vk2_ubatch` (byte counter,
+  open/flush state); `ub_begin/add/add_off/end`, `ub_bytes`, `ub_reset_bytes` — 20 call sites migrated |
 | `src/h3vk2_blockw.{h,c}` | 290 | `<stdint.h>` + safetensors + wload | `BlockWeights` record,
   `h3vk2_blockw_load(wl, st, bi, dims, gpu_dequant, gpu_widen, bw)`, `h3vk2_blockw_free` —
   geometry (IH/H/FD/TE/HDIM/ADALN_SZ) now travels as data, not as six macros in the caller |
@@ -33,7 +35,7 @@ What it was actually doing:
 
 Fixed all three, plus a real `if errorlevel 1 exit /b 1` before `echo BUILD OK`.
 **Result: `build/h3vk2_safetensors_v2.exe` rebuilt 2026-11-29 00:33 (1,078,272 B) and again at 00:35
-after the pi3 split (1,077,760 B) 00:37 after the wload split, and 00:38 after the blockw split (1,078,272 B each) — both real links, both from a script that can now fail loudly.** A build script that
+after the pi3 split (1,077,760 B) 00:37 after the wload split, 00:38 after the blockw split (1,078,272 B), 00:40 after the ubatch split (1,081,856 B) — both real links, both from a script that can now fail loudly.** A build script that
 cannot fail silently is worth more than the split that exposed it.
 
 ### Still monolithic (queue)

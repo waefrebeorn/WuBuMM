@@ -16,6 +16,7 @@ if errorlevel 1 exit /b 1
    src\h3vk2_pi3.c ^
    src\h3vk2_wload.c ^
    src\h3vk2_blockw.c ^
+   src\h3vk2_ubatch.c ^
    src\wubu_hive.c ^
    src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
