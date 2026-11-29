@@ -125,6 +125,19 @@ static void dump_T(const char *dir, const char *tag, const float *tok_major, int
     fclose(f);
 }
 
+/* channel-major [C,T] writer: for arrays that are ALREADY [C,T] (har, audio), where dump_T
+ * would transpose correct data into a misleading file. */
+static void dump(const char *dir, const char *tag, const float *chan_major, int C, int T) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/c_%s.bin", dir, tag);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(&C, 4, 1, f);
+    fwrite(&T, 4, 1, f);
+    fwrite(chan_major, 4, (size_t)C * T, f);
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: a crash must not hide progress */
     if (argc < 4) {
@@ -618,8 +631,7 @@ int main(int argc, char **argv) {
             memcpy(har + (size_t)k * nf_got, mag + (size_t)k * nf_got, (size_t)nf_got * sizeof(float));
             memcpy(har + (size_t)(11 + k) * nf_got, pha + (size_t)k * nf_got, (size_t)nf_got * sizeof(float));
         }
-        dump_T(argv[3], "gen_har", har, nf_got, 22);   /* dump_T(T, C) - args were swapped, transposing a correct [22,T] array */
-        {   /* source waveform, to separate source errors from STFT errors */
+            {   /* source waveform, to separate source errors from STFT errors */
             ref_t rs = ref_load(argv[2], "gen_src");
             if (rs.d) {
                 const int n = rs.ch * rs.T;
@@ -709,15 +721,19 @@ int main(int argc, char **argv) {
         if (rxd.d && rhar.d) {
             const int T0 = rxd.T;                       /* 206 */
             const int nfg = rhar.T;                     /* 12361 */
-            const int MAXT = 12361, MAXC = 512;
+            const int MAXT = nfg, MAXC = 512;   /* must follow the input; 12361 was the first
+                                                 * sentence's length and overflowed on longer ones */
             /* 4 stream buffers + a full resblock scratch (kernel C*C*11 plus three C*T buffers,
              * which at 128x12360 is much larger than the kernel) */
             const size_t blkneed = (size_t)512 * 512 * 11 + 3 * (size_t)512 * MAXT + 4096;
             float *gscr = (float *)malloc(((size_t)4 * MAXC * MAXT + blkneed) * sizeof(float));
             float *audio = (float *)malloc((size_t)(nfg * 5) * sizeof(float));
-            int alen = kokoro_generator(rhar.d, nfg, rxd.d, T0, ups, rb, ncv, nrb, &post,
+            /* KOKORO_SELFHAR=1 feeds OUR harmonic source instead of the reference one, closing
+             * the composed har->generator seam that the isolated test leaves open. */
+            const float *hsrc = getenv("KOKORO_SELFHAR") ? har : rhar.d;
+            int alen = kokoro_generator(hsrc, nfg, rxd.d, T0, ups, rb, ncv, nrb, &post,
                                         style, audio, gscr);
-            printf("  gen audio   %d samples (ref expects 61800)\n", alen);
+            printf("  gen audio   %d samples\n", alen);
             ref_t ra = ref_load(argv[2], "gen_audio");
             if (ra.d) {
                 const int n = ra.ch * ra.T < alen ? ra.ch * ra.T : alen;
