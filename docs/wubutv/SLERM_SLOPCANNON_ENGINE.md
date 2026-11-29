@@ -1,23 +1,24 @@
 
-## First end-to-end run of the separator (2026-11-29, measured on this box)
+## Analysis chain ported to this box (2026-11-29)
 
-Compiled with `compile_graph.py <dir>` (de-hardcoded): **173 instructions, 18 slots, arena 546.3 MB,
-weight blob 63.6 MB** → `program.bin` 8,628 B + `prog_weights.bin` 66,697,744 B.
+Every tool needed for Stage 1 now builds and runs here, none of them on a blade:
 
-```
-sep_main.exe track_44k_stereo.wav vocals_c11.wav --out-inst inst_c11.wav --threads 8
-demix done: 90.3s wall for 59.9s of audio (1.51x realtime); model 88.8s, stft 0.9s; chunks 0-14 of 15
-```
+| binary | bytes | proven on this machine |
+|---|---|---|
+| `c11_sep.exe` | 353,135 | full demix, 90.3 s for 59.9 s (1.51× realtime) |
+| `c11_voice.exe` | 448,824 | 5,993 frames @10 ms, 6 voiced segments, 1.61 s |
+| `c11_hpss.exe` | 400,776 | `harm.bin` 15,377,688 B in 0.35 s |
+| `c11_superflux.exe` | 498,436 | 3 ODF grids (L 1,874 / S 3,747 frames) in 0.27 s |
+| `c11_mir.exe` | 451,257 | built (not yet exercised) |
 
-That is **1.51× realtime on a Ryzen 5 3600 via the AVX2 kernel**, against the blade's 840 s for a ~4 min
-track (≈3.5× realtime). The AVX2 port is not a downgrade in wall-clock terms.
+Port costs, all one-liners: `_WIN32` rusage shim in `c11_voice.c`; `json.c` lives in `c11_mir/` so
+`-I../c11_mir`; `hpss.c` has its own `main`, so `c11_hpss` and `c11_mir` are built separately rather than
+linked together.
 
-### What the vocal stem then proved
-
-1. **The vocal starts at ~14 s.** Whisper on the isolated stem returns "We need Obama back, We have to
-   find Obama and bring Obama back" at **13.92–20.44 s**. The earlier full-mix alignment (first word
-   14.56 s) was structurally right; my first reading of it as "clearly wrong" was the error.
-2. **The source lyric video's highlight is a timer, not karaoke** — it steps at exactly 2/10/18/26/34/42/50/58 s.
+With `curve.json` (f0 + voicing per 10 ms frame) and `onsets/odf_*.txt` in hand, the remaining Stage-1
+work is `slerm_snap.py`: peak-pick the ODF, then distribute the known 59 words by syllable count across
+the voiced spans. That is the only way to get a grid for the 20–50 s stretch whisper cannot hear.
+actly 2/10/18/26/34/42/50/58 s.
    Its line grid is therefore void as a measurement, and `LYRICS.md` is now marked accordingly.
 3. **Forced alignment improves but does not pass**: mean token score 0.046 (mix) → **0.102 (vocal stem)**.
    Gate is 0.30, so the grid is still `[inferred]`.
