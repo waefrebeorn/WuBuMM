@@ -129,3 +129,39 @@ limiter, so this pull cannot saturate the house the way the 2026-11-28 full-spee
 
 **Status:** 🟡 in flight (2026-11-28 22:37 EST). Promote to ✅ only when both sidecar `size` checks
 pass against the Hub listing above.
+
+## RMBG-3.0 (Bria) — evaluated 2026-11-28, NOT acquired (licence + VRAM)
+
+Flagged by @SD_Tutorial 2026-11-27 ("RMBG-3.0 is a Fibo 2 fine-tune for background removal… pretty
+good even on hard cases"), with the ComfyUI node details in the thread. Measured from the Hub API,
+not from the announcement:
+
+| repo | gated | licence | bytes | key files |
+|---|---|---|---|---|
+| `briaai/RMBG-3.0` | **auto (gated)** | `bria-fibo` → CC BY-NC 4.0 | 16.26 GB | transformer in 4 shards (4.99+4.99+5.00+1.26 GB) |
+| `briaai/RMBG-3.0-Comfy` | no | `cc-by-nc-4.0` | 38.93 GB | bf16 16.45, **int8_convrot 8.41**, qwen3vl_4b_bf16 8.88, qwen3vl_4b_int8_convrot 4.86, flux2 VAE |
+| `briaai/Fibo-2.0-edit-turbo` | **auto (gated)** | `bria-fibo` | 25.49 GB | required base for the diffusers pipe |
+| `1038lab/RMBG-3.0` (mirror) | no | `bria-fibo` | 30.22 GB | bf16 16.25 / fp8 8.13 / **nvfp4 5.83** |
+
+Mechanics: Fibo 2.0 (8B flow-matching DiT) + Qwen3-VL-4B encoder + FLUX.2 VAE latents, distilled to
+**4 steps, cfg 1.0**, conditioned on one **fixed instruction string** (a changed or missing prompt
+returns a colour image instead of a matte). ComfyUI support in PR #17240 (needs ComfyUI ≥ 0.46.0),
+template "Remove Background: RMBG 3.0". Quality claim from Bria: #1 of 6 vendors over 234 hard
+images, beats BiRefNet 75.9 % head-to-head.
+
+**Why it is not going on the disk:**
+
+1. **Licence.** CC BY-NC 4.0 for the weights; commercial use needs a paid Bria agreement or their
+   API. Our lanes are commercial output, so this model cannot ship in a client or network video.
+   That is a hard gate, not a preference — `docs/slerm/SLERM_LIST.md` §4 (LICENCE GATE).
+2. **VRAM.** Upstream: 32 GB recommended, **28.5 GiB measured peak** on an L40S at ~1 MP.
+   The ComfyUI int8 pair is still 8.41 GB of transformer weights alone — more than our whole card
+   — and the community NVFP4 build needs Blackwell (sm_100), which Turing (sm_75) cannot execute.
+   Even quantized, this does not run on the 2080 SUPER without CPU offload.
+3. **Gated repo.** Accepting a licence on the boss's account is a legal act, not a download.
+
+**What to run instead:** BiRefNet (`segmentation/model.safetensors`, 0.414 GB, **MIT** — the only
+commercially clean matte path we hold), RMBG-2.0 if a licence is ever bought (0.8 GB, BiRefNet
+architecture), and PixelMatte once it fits. Note for a future port: `*_int8_convrot` files are the
+same Comfy-Org conv-rotation convention as H3, so they need the Hadamard-256 un-rotation
+(`src/wubumm_convrot.*`) or the output is garbage.

@@ -106,7 +106,8 @@ not a porting target.
 The channel monetises, so this column is a business constraint, not a footnote:
 
 - ✅ **Safe for commercial use:** Kokoro (Apache-2.0), Wan 2.2 (Apache-2.0), Kandinsky (MIT),
-  MOSS-Image (Apache-2.0), BiRefNet (MIT), Real-ESRGAN (BSD-3), RelayVSR (Apache-2.0), SCAIL-2 (MIT).
+  MOSS-Image (Apache-2.0), BiRefNet (MIT), Real-ESRGAN (BSD-3), RelayVSR (Apache-2.0), SCAIL-2 (MIT),
+  **PixelMatte (Apache-2.0, weights included — 14.0/15.2 GB, needs offload on this card)**.
 - ⚠️ **Revenue-capped:** Stable Audio 3 (<$1 M), LTX-2.5 (<$10 M), Fish Drama 3 (<$500 k).
 - 🔴 **Non-commercial only:** Fibo 2.0 (CC BY-NC), MMAudio (CC BY-NC), F5-TTS (CC BY-NC),
   XTTS-v2 (CPML), Breeze TTS 2 (research/non-commercial), YuE2 (CC BY-NC), Ming-Image TE is MIT but
