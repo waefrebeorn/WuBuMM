@@ -184,7 +184,7 @@ def main():
         x = rmsnorm(h, w_pa)
         h = h + ((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) @ Wd.T
 
-        if L % 10 == 9 or L == 49:
+        if L < 8 or L % 10 == 9 or L == 49:
             print('layer %2d done  hidden rms %.4f  (%.0fs)' %
                   (L, float(h.float().pow(2).mean().sqrt()), time.time() - t0), flush=True)
         del Wq, Wk, Wv, Wo, Wg, Wu, Wd, w_in, w_pa, w_qn, w_kn

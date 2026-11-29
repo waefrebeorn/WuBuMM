@@ -634,3 +634,36 @@ Next: make our tool print layers 0,1,2,5 (one-line change to the print interval)
 0.424/0.657/0.807/1.296. If layer 0 already differs, the fault is the embedding or the first
 LayerNorm; if it matches through layer 5 and diverges later, it is the attention/MLP scaling inside
 the blocks.
+
+### Text encoder: the embedding is EXACT; the divergence starts inside block 0
+
+Hooked the reference's embedding and norms as well (`WubummTELayers` now hooks `embed_tokens` and every
+`*norm`), same 10-token prompt:
+
+| reference tensor | rms |
+|---|---|
+| `embed_tokens` output | **0.02112** |
+| `layers.0.input_layernorm` | 0.00557 |
+| `layers.0.self_attn.q_norm` | 1.78089 |
+| `layers.0.self_attn.k_norm` | 6.58416 |
+| `layers.0.post_attention_layernorm` | 0.01267 |
+| `layers.0` output | 0.42409 |
+| `layers.1.input_layernorm` | 0.00437 |
+| `layers.1.self_attn.q_norm` | 1.72687 |
+| `layers.1.self_attn.k_norm` | 2.15697 |
+| `layers.1.post_attention_layernorm` | 0.19068 |
+| FINAL | 71.32688 |
+
+Our embedding rms computed straight from the checkpoint is **0.02112** -- identical to the reference's
+to five decimals. So the int8 per-row dequantisation is **correct**, and the tokenizer/template fix
+already landed. The front end is now fully verified.
+
+Ours after block 0: **0.0436** against the reference's **0.42409** -- the reference amplifies ~20x in
+block 0 while we amplify ~2x, and the divergence exists from the very first block, not later.
+
+So the remaining fault is inside the block computation. The reference's own internals give the ladder
+to walk: our equivalent of `input_layernorm` should be 0.00557, q_norm 1.78, k_norm 6.58,
+post_attention_layernorm 0.01267, block-0 output 0.424. Print those five numbers in
+`tools/h3_encode_text.py` for block 0 and the first one that disagrees is the bug -- most likely the
+attention output scaling or the MLP gate/up product, since q_norm/k_norm are 100-1000x the normed
+input and that ratio is what produces the 20x amplification.
