@@ -235,9 +235,11 @@ Strip the genre and the same six rules are underneath every one of them:
 6. **Cut on a reaction, end on a picture.** The last frame is a face or an object changing
    state — never a line of explanation.
 
-All four lanes are vertical-first (9:16) except our own slate, which is 16:9 6×10 s, and
-the TV network's masters, which are 16:9 with a 9:16 cut. Both cuts generated, never cropped
-(`SLOPCANNON_SLERM_STUDY.md`).
+All four lanes are vertical-first (9:16) except our own slate, which is 16:9 6×10 s.
+**For our own music videos the standing format rule is ONE 16:9 master only — no 9:16 reel, no chat copy**
+(user, 2026-11-05, recorded in `~/code/WUBUMV/skills/slopcannon/SKILL.md`); the older
+"both cuts generated, never cropped" line in `SLOPCANNON_SLERM_STUDY.md` is **stale** and superseded.
+The 9:16 study material in the fruit-soap and forehead-numbers lanes is still valid for those lanes.
 
 ---
 

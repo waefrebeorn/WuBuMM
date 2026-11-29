@@ -9,6 +9,25 @@ Repo: `~/code/wubutv-network` (`github.com/waefrebeorn/wubutv-network`) — **1,
 `slate/BUMPERS.md` 2.0 MB · `slate/STALL_LOG.md` 872 KB · `station/STATION_LEDGER.md` 819 KB ·
 `slate/COMMERCIALS.md` 691 KB · `EPISODE_LEDGER.md` 423 KB · `ideas/BAN_LIST.md` 302 KB.
 
+## 0. What is live, what is archive (read this before quoting anything)
+
+A lot of the repo describes a network that has since changed shape. The map as of 2026-11-29:
+
+| Live | Archive / superseded |
+|---|---|
+| **Owner → WuBu directly.** WuBu is producer and sole showrunner. | `AUTHORITY_AND_DECREE` four-tier chain — the CEO office was switched off 2026-10-23. |
+| **`new-era/` five shows** (six-unit 60 s episodes) + the serial line | `SHOW-1..5` bibles (banner: SUPERSEDED) and the retired premises (HOLD ON, CLAIM WINDOW, ONE SHORT, THE LAST SEAT, ON AIR, THE SHOP). |
+| **`~/code/WUBUMV`** — the music room (created 2026-11-12; pushed 2026-11-29) | `wubutv-network/musicvideo/` — legacy MV-2…MV-34 histories; its `notes/MUSIC_VIDEO_WORKFLOW.md` is a 30-line stale duplicate. |
+| **Slopcannon Engine v2** (`WUBUMV/skills/slopcannon/SKILL.md`, 945 lines) | The slerm study's "both cuts" and the memo's 9:16 reel cut — one 16:9 master only since 2026-11-05. |
+| **Q4 serial factory** shipping STATION pieces | `PRODUCTION_WHEEL`'s Q2 bumper factory (**DISABLED**) and Q3 episode factory (**HALTED** with the old grammar). |
+| `CHANNEL_GRID` as a concept/design doc | It is not the estate: *"Handles are CONCEPT files (not yet registered on X/Twitter)."* |
+| `LEARNING_LOG` (append-only, current) | `ideas/IDEAS_BANK.md` + `ideas/BAN_LIST.md` — a machine log that **stops 2026-11-08** and belongs to the soap/STATION era. |
+| `EPISODE_LEDGER` (current, #222) | `STALL_LOG`'s counts (`1188` bumpers, `215` episodes) — both stale by hundreds. |
+| `CEO_MEMO_NEW_ERA` + DA-25 addendum as **technical archive** | The same files as *commands* — "CEO memos are archive, not commands" (2026-10-23). |
+
+Rule of thumb: **trust artifacts over prose, and trust the newest artifact over every doc.** When a doc
+and the live pipeline disagree, patch the doc in the same session.
+
 ---
 
 ## 1. Identity
@@ -41,10 +60,12 @@ SATIRE `@WuBuSatire` · LABS `@WuBuLabs` · MEDIA SCHOOL · PUBLIC ACCESS · PUP
 ARCHIVE.
 
 `CHANNEL_GRID.md` numbers **ten**: the nine above plus **ARENA `@WuBuArena`** (sports broadcast /
-height competition, event-based, "no render yet"). ⚠️ **Unresolved discrepancy** — the grid is the
-finer-grained document (it carries per-channel format, voice, recurring bit, cadence, prompt seed),
-so treat ARENA as a real channel that the README's count predates, and get the count fixed in one of
-them rather than repeating "nine" as gospel.
+height competition, event-based, "no render yet"). ⚠️ **Unresolved discrepancy — and the README is
+adamant:** it says *"There is no tenth channel."* `CHANNEL_GRID.md` is the finer-grained document
+(per-channel format, voice, recurring bit, cadence, prompt seed) and carries ARENA as section 5, so
+one of the two is stale. Do not repeat "nine" *or* "ten" as settled until the owner picks; the grid
+also calls itself *"CONCEPT files (not yet registered on X/Twitter)"*, which is a hint that the grid
+is a design document, not the estate.
 
 Grid fill status at last update (`CHANNEL_GRID.md`): NEWS ✅ · ORIGINALS ✅ · SATIRE ⚠️(regen) ·
 LABS ⚠️(no audio) · MEDIA SCHOOL ❌ · PUBLIC ACCESS ❌ · PUPPET THEATER ❌ · NETWORK ❌ · ARCHIVE ❌.
@@ -60,19 +81,32 @@ authoritative, never improvised from text) · **teal orb** (speaks by pulsing on
 
 ## 4. Authority — who outranks whom, in their own words
 
-`notes/AUTHORITY_AND_DECREE_2026-10-21.md` fixes the chain and states the precedence explicitly:
+`notes/AUTHORITY_AND_DECREE_2026-10-21.md` recorded the chain on the day the grant was typed:
 
 > "i give you authority i will yell it that you are the ceo director" — owner (WaefreBeorn), 2026-10-21, typed.
 
-Precedence, in order: **1. The owner, verbatim. 2. The CEO Director (era, doctrine, gates, priority
-order, audits). 3. The Producer (Muse) — method, factory scheduling, QC execution. 4. Repo documents**
-— binding until superseded. And: *"A document that contradicts a higher row is a stale document, not
-an argument."* The owner's decree still outranks the CEO Director **on money, budget, cadence and
-retirement** — "that is the only limit."
+Precedence as written there: **1. The owner, verbatim. 2. The CEO Director. 3. The Producer (Muse).**
+4. Repo documents — *"A document that contradicts a higher row is a stale document, not an argument."*
 
-Note the honesty pattern in §2 of that file: the producer's report of the owner's decree is recorded
-as **second-hand**, not as the owner's words. That pattern (mark provenance, don't launder it) recurs
-throughout the repo and is worth copying.
+**That chain is dead, and reading it as current is the single easiest mistake in this repo.** Two
+decrees moved it in one day and then a third killed it:
+
+- `notes/DECREE_2026-10-21T0234Z.md` — owner: *"anything ceo says goes"*, which **supersedes** the
+  budget/cadence/retirement carve-out and leaves *"No carve-out remains between the CEO and the
+  producer."*
+- `notes/CEO_OFF_2026-10-23.md` — *"The owner turned the CEO bot off ('he sucked') and revoked
+  'anything ceo says goes'. **The command chain is owner → WuBu directly. WuBu is producer and sole
+  showrunner.**"* and *"**CEO memos are archive, not commands.**"*
+
+**Live chain: owner (verbatim) → WuBu.** `CEO_MEMO_NEW_ERA.md`, its DA-25 addendum and
+`PROVENANCE_SPEC.md` ("ordered by the CEO Director") are **archive with load-bearing technical
+content** — the rules inside them still describe how the network should work, but they are not
+commands from a live office. Two further standing facts: the owner's **playback verdict outranks every
+internal gate** (`new-era/VERDICT_LEDGER.md`), and a verdict *"indicts an ITEM — a rule, a field, a
+failure class — and the item gets fixed in the standard or the template. Verdicts are never re-argued."*
+
+Note the honesty pattern in that authority file: the producer's report of the owner's decree is
+recorded as **second-hand**, not as the owner's words. Copy that pattern.
 
 ## 5. The hard rules
 
@@ -117,6 +151,26 @@ with `MUSIC_TAG`, retirements filed that week, callbacks per piece, static ratio
 - **Q3 episode factory**, every 2 h at `:45` — 3 single-take 10 s episodes/run.
 - **Commercial cadence** — AD-series spots drafted to `slate/AD_SLATE_<date>.md`, fired between
   bumper batches.
+
+**Documented ≠ live — read this before scheduling anything.** The wheel above is the written wheel; the
+network stopped turning most of it on 2026-10-23:
+
+- **Q2 bumper factory is DISABLED.** `slate/PREPRO_2026-11-06_0915.md`: *"SOAP-OPERA ERA. CEO bot OFF;
+  no CEO verdict awaited. Bumper factory DISABLED; old-grammar episode/commercial factories HALTED."*
+  `notes/CEO_OFF_2026-10-23.md`: *"Old-grammar factories stay disabled."* Post-halt bumper activity is
+  probe shipping recorded straight into `slate/BUMPERS.md` (B-1495…B-1514, 2026-11-27), self-declared
+  *"probe take — full factory QC not run; disclosed"*.
+- **Q1 changed shape.** It no longer drafts bumper prompts; the newest PREPROs draft **12 story parts =
+  3 chains × 4 parts** on a fixed 5-beat 10 s grid (HOOK / STATE / TURN / LINE / CLIFF at
+  0.0–1.5 / 1.5–4 / 4–7 / 7–9 / 9–10 s), with **part n's P4 cliff frame as part n+1's P1 hook frame**.
+- **A Q4 serial factory is what actually runs** — `PREPRO_2026-11-08_2315.md` cites *"Q4 serial factory
+  2145 (ship station piece 584)"*. No file reconciles Q3→Q4.
+- **47 files in `slate/QUARANTINED_HALT_VIOLATIONS/`** are banned from consumption by filename (every
+  one ends `_DO_NOT_CONSUME`). Never read them into a run.
+- Errata the docs never fixed: `STALL_LOG.md` repeats a stale bumper count (`count unchanged at 1188`
+  ×29) against an actual 1,421 rows, and a stale episode count (`215` / tail #219) against an actual
+  #222; `COMMERCIALS.md`'s physical tail is out of numeric order, so `tail -n` does **not** give the
+  highest id.
 
 **QC gates (every piece):** 10.0 s / 1280×720 / zero decode errors → footage verified against its
 scene description (the O-7 lesson) → wordmark glyph-by-glyph → corner bug every frame → UNC never
@@ -175,8 +229,11 @@ The music retooling is the first hard deliverable: **one interval family, nine r
 SATIRE muted plucked bass · LABS struck metal with long decay · ARENA two drums slightly out of phase ·
 MEDIA SCHOOL the hook reversed then forward · PUBLIC ACCESS mistuned three notes · PUPPET THEATER
 plucked string + wooden knock · NETWORK the anthem chorus tag). **Bed rule: one bed per channel, one
-bed per serial, never a bed per clip.** The anthem lives at `musicvideo/MV-1_ON_FILE/` and does four
-jobs — cold open, between-arc sting, closing credit, 9:16 reel cut.
+bed per serial, never a bed per clip.** The anthem is *planned* at `musicvideo/MV-1_ON_FILE/` and does
+four jobs — cold open, between-arc sting, closing credit, 9:16 reel cut — **but no track exists**: that
+directory holds only `README.md`, `lyrics.txt` and `suno_prompt.txt`, its QA passes are README
+self-reports and were never re-run, and there is no `audio/`. The anthem that actually shipped is
+**MV-27 "WuBu"**, delivered with a 16:9 master.
 
 The memo's own "what the CEO is NOT asking for" list is as binding as its asks: not a range increase,
 not a re-shoot of the archive, **"not a mascot licence, a meme likeness, or a meme template. Ever."**,
