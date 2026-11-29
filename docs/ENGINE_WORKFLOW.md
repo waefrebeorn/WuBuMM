@@ -56,6 +56,22 @@ Known-fast paths are the only paths. If a number is slow, first check **which bi
 it, then whether a GPU/TC path already exists (`h3_vae_gpu.c`, `h3vk2_ubatch.c`, CUDA attention),
 before adding work to a CPU loop. A 15-minute step is a bug report.
 
+## VAE decode is GEMM-bound — measured, not assumed
+
+`h3_vae_gpu_v3.exe` now prints its own split per block (`weights` vs `compute`):
+
+| kernel | per block | verdict |
+|---|---|---|
+| `gemm_simple` | **17.0 s** (weights 44 ms, compute 16.9 s) | what ships today |
+| `gemm_tiled` | **444 s** (compute 443.9 s) | wrong shape family for this GEMM; reverted |
+
+So the cost is the GEMM itself, at roughly **31 GFLOPS** — not the per-block weight upload
+(45 ms for ~334 MB) and not dispatch overhead. At ~535 GFLOP per block the only real fix is a
+faster kernel: the engine already has the int8 path the DiT uses (`gemm_i8`, 4 buffers
+{A, B_i8, scales, C}) at roughly 99 GFLOPS, which would put a block near 5 s, and
+`gemm_fp16_tc` if the operands are converted to f16. Do not swap in a tiled kernel by name
+without timing it: `gemm_tiled` looked like the obvious upgrade and was 26× slower.
+
 ## Storage
 
 - Models live on **D:** (`D:/models/h3`), which has 676 GB free; C: is a 465 GB NVMe with 42 GB

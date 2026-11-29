@@ -33,12 +33,13 @@
  * order in wubumm_vk2_create(), and by the time this decoder ran, 35 was the H3 VAE attention and
  * 36 was the 7-buffer SLA attention -- so the rmsnorm and residual dispatches were rejected and
  * the decoder fell back to whatever the buffers already held. */
-static int g_sh_gemm_simple = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
+static int g_sh_gemm_simple = -1, g_sh_gemm_tiled = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
 static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1;
 
 static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
     struct { const char *name; int *slot; int want_bufs; } tbl[] = {
         {"gemm_simple_shader",            &g_sh_gemm_simple,  3},
+        {"gemm_tiled_shader",             &g_sh_gemm_tiled,   3},
         {"swiglu_shader",                 &g_sh_swiglu,       3},
         {"add_bias_shader",               &g_sh_add_bias,     3},
         {"h3_vae_attention_gpu_shader",   &g_sh_vae_attn,     4},
@@ -58,6 +59,8 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
     return 0;
 }
 
+/* gemm_simple is the naive kernel: ~31 GFLOPS on this box, which is what made a VAE block
+ * cost 17 s. gemm_tiled has the same contract (3 buffers, push{6}) and is the tiled path. */
 #define SHADER_GEMM_SIMPLE    (g_sh_gemm_simple)
 #define SHADER_SWIGLU         (g_sh_swiglu)
 #define SHADER_ADD_BIAS       (g_sh_add_bias)
@@ -334,6 +337,8 @@ int main(int argc, char **argv) {
         QueryPerformanceCounter(&bs);
 
         /* Upload block weights */
+        LARGE_INTEGER t_up0, t_up1, t_cmp0;
+        QueryPerformanceCounter(&t_up0);
         wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
         wubumm_vk_buf_upload(vk,gpu_bqkv_b,w->bqkv_b[bl],3*VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);
@@ -346,6 +351,10 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_upload(vk,gpu_s2,w->scale2[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_n1_w,w->bn1[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_n2_w,w->bn2[bl],VAE_HIDDEN*sizeof(float));
+
+        QueryPerformanceCounter(&t_up1);
+        double ms_up = 1000.0*(double)(t_up1.QuadPart-t_up0.QuadPart)/(double)freq.QuadPart;
+        QueryPerformanceCounter(&t_cmp0);
 
         /* RMSNorm 1 on GPU (3-buffer) */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,0};
@@ -438,7 +447,10 @@ int main(int argc, char **argv) {
         QueryPerformanceCounter(&be);
         double bt=(double)(be.QuadPart-bs.QuadPart)/(double)freq.QuadPart;
         total+=bt;
-        fprintf(stderr,"  Block %d/%d: %.3f s\n",bl+1,num_blocks,bt); fflush(stderr);
+        LARGE_INTEGER t_end; QueryPerformanceCounter(&t_end);
+        double ms_cmp = 1000.0*(double)(t_end.QuadPart-t_cmp0.QuadPart)/(double)freq.QuadPart;
+        fprintf(stderr,"  Block %d/%d: %.3f s  (weights %.1f ms, compute %.1f ms)\n",
+                bl+1,num_blocks,bt,ms_up,ms_cmp); fflush(stderr);
     }
     fprintf(stderr,"  Avg: %.3f s/block\n",total/num_blocks);
 
