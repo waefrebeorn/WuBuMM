@@ -53,28 +53,8 @@
  * gauss_rand_lcg) on 2026-11-29: the same 15-bit LCG was copy-pasted into three files. */
 
 /* Load a tensor from safetensors as F32 */
-static float *load_st_f32(wubumm_st_t *st, const char *name, int64_t expected_count) {
-    int64_t count;
-    float *data = wubumm_st_get_f32(st, name, &count);
-    if (!data) { fprintf(stderr, "FAIL: cannot load %s\n", name); return NULL; }
-    if (count < expected_count) {
-        fprintf(stderr, "FAIL: %s count %lld < expected %lld\n", name, (long long)count, (long long)expected_count);
-        free(data); return NULL;
-    }
-    return data;
-}
-
-/* Load raw int8 data from safetensors */
-static int load_st_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t count) {
-    const st_tensor_info_t *ti = wubumm_st_find(st, name);
-    if (!ti) { fprintf(stderr, "FAIL: tensor not found: %s\n", name); return -1; }
-    if (ti->dtype != ST_DTYPE_I8) { fprintf(stderr, "FAIL: %s is not I8 (dtype=%d)\n", name, ti->dtype); return -2; }
-    int64_t n = ti->size;
-    if (n < count) { fprintf(stderr, "FAIL: %s size %lld < %lld\n", name, (long long)n, (long long)count); return -3; }
-    const uint8_t *src = st->data + st->data_offset + ti->offset;
-    memcpy(dst, src, (size_t)count);
-    return 0;
-}
+/* load_st_f32 + load_st_i8 moved to src/h3vk2_wload.c (2026-11-29): both were byte-identical to
+ * h3vk2_wload_f32 / h3vk2_wload_i8, so this file now calls the one implementation. */
 
 /* load_st_f32_direct + load_st_bf16_f32 moved to src/h3vk2_wload.c (2026-11-29) so this file
  * and the v2 pipeline share one implementation instead of two. */
@@ -135,12 +115,12 @@ static int load_block_weights(wubumm_st_t *st, int block_idx, BlockWeights *bw) 
     /* QKV proj: INT8 [21504, 5376] + scale [21504, 1] */
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight", block_idx);
     bw->qkv = (uint8_t*)malloc(qkv_bytes);
-    if (load_st_i8(st, name, bw->qkv, (int64_t)qkv_bytes) < 0) return -1;
+    if (h3vk2_wload_i8(st, name, bw->qkv, (int64_t)qkv_bytes) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight_scale", block_idx);
     bw->qkv_scale = (float*)malloc(3 * IH * sizeof(float));
     int64_t sc_cnt;
-    float *sc_tmp = load_st_f32(st, name, 3 * IH);
+    float *sc_tmp = h3vk2_wload_f32(st, name, 3 * IH);
     if (!sc_tmp) return -1;
     memcpy(bw->qkv_scale, sc_tmp, 3 * IH * sizeof(float));
     free(sc_tmp);
@@ -148,11 +128,11 @@ static int load_block_weights(wubumm_st_t *st, int block_idx, BlockWeights *bw) 
     /* Output proj: INT8 [5376, 7168] + scale [5376, 1] */
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", block_idx);
     bw->out = (uint8_t*)malloc(out_bytes);
-    if (load_st_i8(st, name, bw->out, (int64_t)out_bytes) < 0) return -1;
+    if (h3vk2_wload_i8(st, name, bw->out, (int64_t)out_bytes) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", block_idx);
     bw->out_scale = (float*)malloc(H * sizeof(float));
-    sc_tmp = load_st_f32(st, name, H);
+    sc_tmp = h3vk2_wload_f32(st, name, H);
     if (!sc_tmp) return -1;
     memcpy(bw->out_scale, sc_tmp, H * sizeof(float));
     free(sc_tmp);
@@ -187,11 +167,11 @@ static int load_block_weights(wubumm_st_t *st, int block_idx, BlockWeights *bw) 
     /* MLP fc1: INT8 [28672, 5376] + scale [28672, 1] */
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", block_idx);
     bw->fc1 = (uint8_t*)malloc(fc1_bytes);
-    if (load_st_i8(st, name, bw->fc1, (int64_t)fc1_bytes) < 0) return -1;
+    if (h3vk2_wload_i8(st, name, bw->fc1, (int64_t)fc1_bytes) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", block_idx);
     bw->fc1_scale = (float*)malloc(2 * FD * sizeof(float));
-    sc_tmp = load_st_f32(st, name, 2 * FD);
+    sc_tmp = h3vk2_wload_f32(st, name, 2 * FD);
     if (!sc_tmp) return -1;
     memcpy(bw->fc1_scale, sc_tmp, 2 * FD * sizeof(float));
     free(sc_tmp);
@@ -199,11 +179,11 @@ static int load_block_weights(wubumm_st_t *st, int block_idx, BlockWeights *bw) 
     /* MLP fc2: INT8 [5376, 14336] + scale [5376, 1] */
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", block_idx);
     bw->fc2 = (uint8_t*)malloc(fc2_bytes);
-    if (load_st_i8(st, name, bw->fc2, (int64_t)fc2_bytes) < 0) return -1;
+    if (h3vk2_wload_i8(st, name, bw->fc2, (int64_t)fc2_bytes) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", block_idx);
     bw->fc2_scale = (float*)malloc(H * sizeof(float));
-    sc_tmp = load_st_f32(st, name, H);
+    sc_tmp = h3vk2_wload_f32(st, name, H);
     if (!sc_tmp) return -1;
     memcpy(bw->fc2_scale, sc_tmp, H * sizeof(float));
     free(sc_tmp);

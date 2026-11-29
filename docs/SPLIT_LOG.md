@@ -82,3 +82,14 @@ The build caught the second-order dependency: the files also *seeded* the delete
 | `build_h3vk2_cond.bat` | `h3vk2_video_cond.exe` | 328,704 B, Sep 6 (stale) | **601,088 B, Nov 29** |
 
 Three experimental targets had been silently reusing September binaries. They compile today.
+
+### De-duplication 3: v1's last two loaders are gone
+
+`h3vk2_safetensors.c`'s `load_st_f32` and `load_st_i8` were **byte-identical** to `h3vk2_wload_f32` /
+`h3vk2_wload_i8`. Deleted; the file calls the module (10 call sites). v1: **803 → 765 lines**, rebuilds
+clean (`h3vk2_safetensors.exe` 603,648 B, 00:44). v1 now owns **zero** local loader implementations.
+
+Remaining v1 duplication is only its `BlockWeights` record + `load_block_weights`/`free_block_weights`,
+and that record is a *superset* of the v2 one (it carries `q_norm`/`k_norm`). Merging means the shared
+record grows those two fields and `h3vk2_blockw_load` learns the optional per-head norm tensors — do that
+before either file is deleted, or the fields get re-invented a fourth time.
