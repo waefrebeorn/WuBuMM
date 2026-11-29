@@ -1,0 +1,202 @@
+{
+  "serverNow": 1795928255719,
+  "now": {
+    "slotId": "01M8JG7T6HQTVRJGXBB5BFJTWG",
+    "videoId": "50gxC0OUTFx",
+    "title": "TIMEWAVE ZERO",
+    "creator": {
+      "handle": "shpeegleboop2",
+      "name": "shpeegleboop",
+      "avatarUrl": "/m/a/01M58DHS8AH5NFW7WCXAARFM0K/01M58DHS8AZDYCBYJ2N5CNBZVB/96"
+    },
+    "startsAt": 1795928084448,
+    "endsAt": 1795928256948,
+    "durationMs": 172500,
+    "posterUrl": "/m/p/50gxC0OUTFx/01M5MZX2Y65YMEK1XSZJQJC392/1920",
+    "thumbUrl": "/m/p/50gxC0OUTFx/01M5MZX2Y65YMEK1XSZJQJC392/320"
+  },
+  "next": [
+    {
+      "slotId": "01M8JGH0RMH9PEP5SGRRWNACCP",
+      "videoId": "9BXSHeRUvKA",
+      "title": "Hank Hill - Mother (Danzig)",
+      "creator": {
+        "handle": "AirBuddDwyer",
+        "name": "AirBuddDwyer",
+        "avatarUrl": "/m/a/01M5FQQT6MAE2BP0BSCBEVQ6EV/01M5J9NNYP7ZRES8QK1M35SCNW/96"
+      },
+      "startsAt": 1795928258948,
+      "endsAt": 1795928463828,
+      "durationMs": 204880,
+      "posterUrl": "/m/p/9BXSHeRUvKA/01M5MY25EH3CZJA8M1A3TZRDRA/1920",
+      "thumbUrl": "/m/p/9BXSHeRUvKA/01M5MY25EH3CZJA8M1A3TZRDRA/320"
+    },
+    {
+      "slotId": "01M8JGT3YC8V3MYJEAPGRN58GT",
+      "videoId": "HDdxBpzrI1e",
+      "title": "penguin",
+      "creator": {
+        "handle": "jtevesobs",
+        "name": "jtevesobs",
+        "avatarUrl": "/m/a/01M4WATMAB7V57C7BZ34CJ0QFD/01M6CSSYE6FWNFRW6CKFFN8M63/96"
+      },
+      "startsAt": 1795928465828,
+      "endsAt": 1795928704658,
+      "durationMs": 238830,
+      "posterUrl": "/m/p/HDdxBpzrI1e/01M55QF34HTW4X7WAY7KYFZPY7/1920",
+      "thumbUrl": "/m/p/HDdxBpzrI1e/01M55QF34HTW4X7WAY7KYFZPY7/320"
+    },
+    {
+      "slotId": "01M8JGT3YCSX0PHNSY2GZNQ8WM",
+      "videoId": "HM9KGoCSZ3l",
+      "title": "Love Me",
+      "creator": {
+        "handle": "alfredalfer77",
+        "name": "Emily Youcis",
+        "avatarUrl": "/m/a/01M645AQMEXPR6WQNTZ4DW26VT/01M649DSTNVZW3QA2NJ8VNN6RJ/96"
+      },
+      "startsAt": 1795928706658,
+      "endsAt": 1795928840578,
+      "durationMs": 133920,
+      "posterUrl": "/m/p/HM9KGoCSZ3l/01M6466XDBVG3FBZ5Q7FJR4229/1920",
+      "thumbUrl": "/m/p/HM9KGoCSZ3l/01M6466XDBVG3FBZ5Q7FJR4229/320"
+    },
+    {
+      "slotId": "01M8JH366C72TBJPFJPV9M66ED",
+      "videoId": "DBDOvb5sj3v",
+      "title": "Hank Hill - Lateralus (Tool)",
+      "creator": {
+        "handle": "AirBuddDwyer",
+        "name": "AirBuddDwyer",
+        "avatarUrl": "/m/a/01M5FQQT6MAE2BP0BSCBEVQ6EV/01M5J9NNYP7ZRES8QK1M35SCNW/96"
+      },
+      "startsAt": 1795928842578,
+      "endsAt": 1795929406748,
+      "durationMs": 564170,
+      "posterUrl": "/m/p/DBDOvb5sj3v/01M5QP3NYRX5NN75346PBH1G8B/1920",
+      "thumbUrl": "/m/p/DBDOvb5sj3v/01M5QP3NYRX5NN75346PBH1G8B/320"
+    },
+    {
+      "slotId": "01M8JHNNFAZ47F2AZ5MKJ5E55X",
+      "videoId": "74OR1L0dDAK",
+      "title": "Peter Griffin - Juicy",
+      "creator": {
+        "handle": "AirBuddDwyer",
+        "name": "AirBuddDwyer",
+        "avatarUrl": "/m/a/01M5FQQT6MAE2BP0BSCBEVQ6EV/01M5J9NNYP7ZRES8QK1M35SCNW/96"
+      },
+      "startsAt": 1795929408748,
+      "endsAt": 1795929711498,
+      "durationMs": 302750,
+      "posterUrl": "/m/p/74OR1L0dDAK/01M5S0W139G71BZPA021HV74P1/1920",
+      "thumbUrl": "/m/p/74OR1L0dDAK/01M5S0W139G71BZPA021HV74P1/320"
+    },
+    {
+      "slotId": "01M8JHYN6PPGH7GXF8H6M5YB91",
+      "videoId": "9jQ4ry3ybeD",
+      "title": "Engines",
+      "creator": {
+        "handle": "KallistosIII",
+        "name": "Kallistos III",
+        "avatarUrl": null
+      },
+      "startsAt": 1795929713498,
+      "endsAt": 1795929867078,
+      "durationMs": 153580,
+      "posterUrl": "/m/p/9jQ4ry3ybeD/01M57KQTHGREJYZKHH8XRQV92V/1920",
+      "thumbUrl": "/m/p/9jQ4ry3ybeD/01M57KQTHGREJYZKHH8XRQV92V/320"
+    },
+    {
+      "slotId": "01M8JHYN6PBXS8VRQT3BEM8K9G",
+      "videoId": "DgS7kje2rcG",
+      "title": "Slop City",
+      "creator": {
+        "handle": "alfredalfer77",
+        "name": "Emily Youcis",
+        "avatarUrl": "/m/a/01M645AQMEXPR6WQNTZ4DW26VT/01M649DSTNVZW3QA2NJ8VNN6RJ/96"
+      },
+      "startsAt": 1795929869078,
+      "endsAt": 1795929903658,
+      "durationMs": 34580,
+      "posterUrl": "/m/p/DgS7kje2rcG/01M645GJZ45G9R734CP48BY8ZC/1920",
+      "thumbUrl": "/m/p/DgS7kje2rcG/01M645GJZ45G9R734CP48BY8ZC/320"
+    },
+    {
+      "slotId": "01M8JHYN6P3N4ZD4BASFNS422H",
+      "videoId": "JSJJnBrF6ge",
+      "title": "ULTIMA PURGATIO",
+      "creator": {
+        "handle": "EnormousProfit",
+        "name": "EnormousProfit",
+        "avatarUrl": "/m/a/01M5741XCRH44EH97X2BG2TSHZ/01M5741XCR3D2QJGNGFKK4RSHN/96"
+      },
+      "startsAt": 1795929905658,
+      "endsAt": 1795930035868,
+      "durationMs": 130210,
+      "posterUrl": "/m/p/JSJJnBrF6ge/01M5QP3BTRA6KGZ60TYHZY3FW4/1920",
+      "thumbUrl": "/m/p/JSJJnBrF6ge/01M5QP3BTRA6KGZ60TYHZY3FW4/320"
+    },
+    {
+      "slotId": "01M8JJ7V3JQNPCBKW0CXHVE6V2",
+      "videoId": "HoLRuzEH4Rb",
+      "title": "THE GROVE STILL STANDS",
+      "creator": {
+        "handle": "KallistosIII",
+        "name": "Kallistos III",
+        "avatarUrl": null
+      },
+      "startsAt": 1795930037868,
+      "endsAt": 1795930320448,
+      "durationMs": 282580,
+      "posterUrl": "/m/p/HoLRuzEH4Rb/01M57M4XD3BRSNFYSB2HW4JV5M/1920",
+      "thumbUrl": "/m/p/HoLRuzEH4Rb/01M57M4XD3BRSNFYSB2HW4JV5M/320"
+    },
+    {
+      "slotId": "01M8JJH2XEW4SDR0K8D1CSHYZ6",
+      "videoId": "2bEmt6Z7idj",
+      "title": "Horses Drink the Water",
+      "creator": {
+        "handle": "jtevesobs",
+        "name": "jtevesobs",
+        "avatarUrl": "/m/a/01M4WATMAB7V57C7BZ34CJ0QFD/01M6CSSYE6FWNFRW6CKFFN8M63/96"
+      },
+      "startsAt": 1795930322448,
+      "endsAt": 1795930530828,
+      "durationMs": 208380,
+      "posterUrl": "/m/p/2bEmt6Z7idj/01M4WEY9BC6RRRB3FQE5PK7C5T/1920",
+      "thumbUrl": "/m/p/2bEmt6Z7idj/01M4WEY9BC6RRRB3FQE5PK7C5T/320"
+    },
+    {
+      "slotId": "01M8JJH2XEJ7J3Z6DFZ2ET1A1D",
+      "videoId": "2txQglwxmDt",
+      "title": "I DONT GOT A LINKEDIN I JUST LINK UP",
+      "creator": {
+        "handle": "boneGPT",
+        "name": "bone",
+        "avatarUrl": "/m/a/01M4P6S8MV07RK9M1GNDPQ6AZK/01M4W364503D1KG0AVD21GK971/96"
+      },
+      "startsAt": 1795930532828,
+      "endsAt": 1795930630458,
+      "durationMs": 97630,
+      "posterUrl": "/m/p/2txQglwxmDt/01M4WJ4TMP6TVNXTNJ64SZFQC6/1920",
+      "thumbUrl": "/m/p/2txQglwxmDt/01M4WJ4TMP6TVNXTNJ64SZFQC6/320"
+    },
+    {
+      "slotId": "01M8JJTT8J61X3FKTSY5AVHHQD",
+      "videoId": "6RRRbsLdj1z",
+      "title": "Smoking Doinks in Amish",
+      "creator": {
+        "handle": "jtevesobs",
+        "name": "jtevesobs",
+        "avatarUrl": "/m/a/01M4WATMAB7V57C7BZ34CJ0QFD/01M6CSSYE6FWNFRW6CKFFN8M63/96"
+      },
+      "startsAt": 1795930632458,
+      "endsAt": 1795930760418,
+      "durationMs": 127960,
+      "posterUrl": "/m/p/6RRRbsLdj1z/01M4WF5DCS66GKDHX2HZR1TJ0V/1920",
+      "thumbUrl": "/m/p/6RRRbsLdj1z/01M4WF5DCS66GKDHX2HZR1TJ0V/320"
+    }
+  ],
+  "pollSeconds": 4,
+  "leaseMs": 10000
+}
