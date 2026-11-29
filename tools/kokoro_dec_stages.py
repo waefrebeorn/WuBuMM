@@ -168,11 +168,15 @@ def main():
             if i == g.num_upsamples - 1:
                 xx = g.reflection_pad(xx)
             xx = xx + xs_
+            if i == 0:
+                dump("gen_s0pre", xx[0])
             acc = None
             for j in range(g.num_kernels):
                 r = g.resblocks[i * g.num_kernels + j](xx, s)
                 acc = r if acc is None else acc + r
             xx = acc / g.num_kernels
+            if i == 0:
+                dump("gen_s0", xx[0])
         dump("gen_pre", xx[0])
         xx = F.leaky_relu(xx)
         xx = g.conv_post(xx)

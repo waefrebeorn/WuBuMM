@@ -322,6 +322,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
             const int n = nT < T ? nT : T;
             for (int c = 0; c < C; c++)
                 for (int t = 0; t < n; t++) cur[(size_t)c * T + t] += nsrc[(size_t)c * nT + t];
+            if (i == 0) dbg2("gen_s0pre", cur, C, T);
         }
 
         if (getenv("KOKORO_GEN_DEBUG")) printf("[gen]   ups done C=%d T=%d\n", C, T);
@@ -332,6 +333,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
             else for (size_t z = 0; z < (size_t)C * T; z++) nxt[z] += tmp2[z];
         }
         for (size_t z = 0; z < (size_t)C * T; z++) cur[z] = nxt[z] / 3.0f;
+        if (i == 0) dbg2("gen_s0", cur, C, T);
     }
 
     if (getenv("KOKORO_GEN_DEBUG")) printf("[gen] loop done C=%d T=%d\n", C, T);
