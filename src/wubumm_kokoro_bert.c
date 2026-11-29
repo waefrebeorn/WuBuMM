@@ -59,6 +59,13 @@ static void dbg(const char *tag, const float *v, int T, int C) {
     fclose(f);
 }
 
+void kokoro_bert_encoder(const float *bert, int T, const float *w, const float *b, float *out) {
+    /* 768 -> 512: KOKORO_HIDDEN is the input width, KOKORO_DEN the output width */
+    for (int t = 0; t < T; t++)
+        kokoro_linear(bert + (size_t)t * KOKORO_HIDDEN, w, b, out + (size_t)t * KOKORO_DEN,
+                      KOKORO_HIDDEN, KOKORO_DEN);
+}
+
 int kokoro_albert_scratch(int T) {
     /* x[T*H] + Q,K,V[T*H each] + ctx[H] + proj[H] + ffn[F] */
     return (int)((size_t)T * KOKORO_HIDDEN * 4 + 2 * KOKORO_HIDDEN + KOKORO_FFN);

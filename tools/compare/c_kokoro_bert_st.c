@@ -181,7 +181,144 @@ int main(int argc, char **argv) {
                                       "(pemb is exact; drift is monotone per layer)\n");
     else                       printf("KOKORO ALBERT: FAIL\n");
 
+    /* ------------------------------------------------------------------ *
+     * prosody predictor: bert_encoder -> DurationEncoder -> LSTM -> 50 bins
+     * ------------------------------------------------------------------ */
+    const float *be_w = take(st, "bert_encoder.module.weight",
+                             (int64_t)KOKORO_DEN * KOKORO_HIDDEN, &bad);
+    const float *be_b = take(st, "bert_encoder.module.bias", KOKORO_DEN, &bad);
+
+    kokoro_dur_enc_t e;
+    memset(&e, 0, sizeof(e));
+    char k1[256];                       /* shared by the BL / BL2 key builders */
+    for (int b = 0; b < 3; b++) {
+        const int li = 2 * b;          /* lstms.0/2/4 are the LSTMs, .1/3/5 the AdaLayerNorms */
+        kokoro_bilstm_t *L = &e.lstm[b];
+#define BL(field, suffix)                                                          \
+        do {                                                                       \
+            snprintf(k1, sizeof(k1), "predictor.module.text_encoder.lstms.%d." suffix, li); \
+            L->field = take(st, k1, -1, &bad);                                     \
+        } while (0)
+        BL(w_ih, "weight_ih_l0");
+        BL(w_hh, "weight_hh_l0");
+        BL(b_ih, "bias_ih_l0");
+        BL(b_hh, "bias_hh_l0");
+        BL(w_ih_r, "weight_ih_l0_reverse");
+        BL(w_hh_r, "weight_hh_l0_reverse");
+        BL(b_ih_r, "bias_ih_l0_reverse");
+        BL(b_hh_r, "bias_hh_l0_reverse");
+#undef BL
+        snprintf(k1, sizeof(k1), "predictor.module.text_encoder.lstms.%d.fc.weight", li + 1);
+        e.ada_fc_w[b] = take(st, k1, (int64_t)2 * KOKORO_DEN * KOKORO_STYLE_DIM, &bad);
+        snprintf(k1, sizeof(k1), "predictor.module.text_encoder.lstms.%d.fc.bias", li + 1);
+        e.ada_fc_b[b] = take(st, k1, 2 * KOKORO_DEN, &bad);
+    }
+#define BL2(field, name)                                                           \
+    do {                                                                           \
+        snprintf(k1, sizeof(k1), "predictor.module.lstm." name);                   \
+        e.dur_lstm.field = take(st, k1, -1, &bad);                                 \
+    } while (0)
+    BL2(w_ih, "weight_ih_l0");
+    BL2(w_hh, "weight_hh_l0");
+    BL2(b_ih, "bias_ih_l0");
+    BL2(b_hh, "bias_hh_l0");
+    BL2(w_ih_r, "weight_ih_l0_reverse");
+    BL2(w_hh_r, "weight_hh_l0_reverse");
+    BL2(b_ih_r, "bias_ih_l0_reverse");
+    BL2(b_hh_r, "bias_hh_l0_reverse");
+#undef BL2
+    e.dur_w = take(st, "predictor.module.duration_proj.linear_layer.weight",
+                   (int64_t)KOKORO_MAX_DUR * KOKORO_DEN, &bad);
+    e.dur_b = take(st, "predictor.module.duration_proj.linear_layer.bias", KOKORO_MAX_DUR, &bad);
+    if (bad) { fprintf(stderr, "ABORT: predictor weight map incomplete\n"); return 1; }
+
+    ref_t sty = ref_load(argv[2], "style");
+    if (!sty.d) return 1;
+    float style[KOKORO_STYLE_DIM];
+    memcpy(style, sty.d, sizeof(style));
+
+    float *denc = (float *)malloc((size_t)T * KOKORO_DEN * sizeof(float));
+    kokoro_bert_encoder(out, T, be_w, be_b, denc);
+    dump_T(argv[3], "denc", denc, T, KOKORO_DEN);
+
+    float *pscratch = (float *)malloc((size_t)kokoro_dur_enc_scratch(T) * sizeof(float));
+    float *ptenc = (float *)malloc((size_t)T * (KOKORO_DEN + KOKORO_STYLE_DIM) * sizeof(float));
+    kokoro_duration_encoder(&e, denc, style, T, ptenc, pscratch);
+    dump_T(argv[3], "pred_tenc", ptenc, T, KOKORO_DEN + KOKORO_STYLE_DIM);
+
+    float *plstm = (float *)malloc((size_t)T * KOKORO_DEN * sizeof(float));
+    float *logits = (float *)malloc((size_t)T * KOKORO_MAX_DUR * sizeof(float));
+    kokoro_predictor_dur(&e, ptenc, T, plstm, logits, pscratch);
+    dump_T(argv[3], "lstm", plstm, T, KOKORO_DEN);
+    dump_T(argv[3], "dur_logits", logits, T, KOKORO_MAX_DUR);
+
+    int32_t durs[KOKORO_MAX_POS];
+    int total = 0;
+    for (int t = 0; t < T; t++) {
+        float s = 0.0f;
+        for (int n = 0; n < KOKORO_MAX_DUR; n++)
+            s += 1.0f / (1.0f + expf(-logits[(size_t)t * KOKORO_MAX_DUR + n]));
+        int d = (int)(s + 0.5f);            /* torch.round then clamp(min=1) */
+        if (d < 1) d = 1;
+        durs[t] = d; total += d;
+    }
+    printf("\n  durations: total frames %d  (80 fps -> %.2fs)\n", total, total / 80.0);
+
+    /* --- stage scores against the reference dumps --- */
+    /* The reference dumps do NOT share a layout: denc/dur_logits were written transposed [C,T],
+     * while pred_tenc/lstm came straight off d[0] and are token-major [T,C]. Comparing them with one
+     * assumption produced a fake cos 0.0009 on a block that is actually 0.999999 correct. */
+    struct { const char *tag; const float *c; int C; int tok_major; } stg[] = {
+        {"denc", denc, KOKORO_DEN, 0},
+        {"pred_tenc", ptenc, KOKORO_DEN + KOKORO_STYLE_DIM, 1},
+        {"lstm", plstm, KOKORO_DEN, 1},
+        {"dur_logits", logits, KOKORO_MAX_DUR, 0},
+    };
+    int all_ok = 1;
+    for (int i = 0; i < 4; i++) {
+        ref_t rr = ref_load(argv[2], stg[i].tag);
+        if (!rr.d) { all_ok = 0; continue; }
+        const int C = stg[i].C;
+        double dt = 0, na2 = 0, nb2 = 0, md2 = 0;
+        for (int c = 0; c < C; c++)
+            for (int t = 0; t < T; t++) {
+                double a = stg[i].c[(size_t)t * C + c];
+                double b = stg[i].tok_major ? rr.d[(size_t)t * C + c]
+                                            : rr.d[(size_t)c * T + t];
+                dt += a * b; na2 += a * a; nb2 += b * b;
+                double dd = fabs(a - b); if (dd > md2) md2 = dd;
+            }
+        double cs = (na2 > 0 && nb2 > 0) ? dt / (sqrt(na2) * sqrt(nb2)) : 0.0;
+        printf("  %-11s [%4d,%3d]  cos %.9f  max|d| %.3e\n", stg[i].tag, C, T, cs, md2);
+        if (cs < 0.999) all_ok = 0;
+        free(rr.d);
+    }
+
+    /* duration integers must agree token for token */
+    char dp[512];
+    snprintf(dp, sizeof(dp), "%s/ref_pred_dur.bin", argv[2]);
+    FILE *fp = fopen(dp, "rb");
+    int mism = -1;
+    if (fp) {
+        int dh[2];
+        if (fread(dh, 4, 2, fp) == 2) {
+            int nref = dh[0] * dh[1];
+            int32_t *rd = (int32_t *)malloc((size_t)nref * sizeof(int32_t));
+            if (rd && fread(rd, sizeof(int32_t), nref, fp) == (size_t)nref) {
+                mism = 0;
+                for (int i = 0; i < nref && i < T; i++) if (rd[i] != durs[i]) mism++;
+            }
+            free(rd);
+        }
+        fclose(fp);
+    }
+    printf("  pred_dur     token mismatches: %d\n", mism);
+    if (mism != 0) all_ok = 0;
+
+    printf("%s\n", all_ok ? "KOKORO PROSODY: 1:1" : "KOKORO PROSODY: FAIL");
+
+    free(denc); free(pscratch); free(ptenc); free(plstm); free(logits); free(sty.d);
     free(tok); free(out); free(scratch); free(r.d);
     wubumm_st_close(st);
-    return (cos >= 0.999) ? 0 : 1;
+    return all_ok ? 0 : 1;
 }

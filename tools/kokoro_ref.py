@@ -115,6 +115,7 @@ def main():
         dump("denc", d_en[0])                             # [512, T]
 
         s = ref_s[:, 128:]
+        dump("style", s[0])                               # [128] prosody style vector
         d = m.predictor.text_encoder(d_en, s, input_lengths, text_mask)
         dump("pred_tenc", d[0])
 

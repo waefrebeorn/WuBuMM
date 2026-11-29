@@ -27,7 +27,12 @@
 #define KOKORO_HEAD_DIM     64      /* 768 / 12 */
 #define KOKORO_LAYERS       12
 #define KOKORO_MAX_POS      512
-#define KOKORO_LN_EPS       1e-12f
+#define KOKORO_LN_EPS       1e-12f   /* ALBERT */
+#define KOKORO_LN_EPS_ADALN 1e-5f    /* StyleTTS2 LayerNorm / AdaLayerNorm */
+#define KOKORO_STYLE_DIM    128
+#define KOKORO_MAX_DUR      50
+#define KOKORO_LSTM_HID     256
+#define KOKORO_DEN          512   /* bert_encoder out / predictor width */
 
 /* Weight pointers for one ALBERT layer group (shared across all LAYERS applications). */
 typedef struct {
@@ -69,5 +74,37 @@ int kokoro_albert_forward(const kokoro_albert_t *m, const int32_t *ids, int T,
 
 /* Floats of scratch kokoro_albert_forward needs for T tokens. */
 int kokoro_albert_scratch(int T);
+
+/* ---- prosody predictor (kokoro/modules.py: DurationEncoder + ProsodyPredictor) ---- */
+
+typedef struct {
+    const float *w_ih, *w_hh, *b_ih, *b_hh;      /* forward direction */
+    const float *w_ih_r, *w_hh_r, *b_ih_r, *b_hh_r;  /* reverse direction */
+} kokoro_bilstm_t;
+
+typedef struct {
+    kokoro_bilstm_t lstm[3];                      /* DurationEncoder: 640 -> 512 each */
+    const float *ada_fc_w[3], *ada_fc_b[3];       /* AdaLayerNorm fc: 128 -> 1024 */
+    kokoro_bilstm_t dur_lstm;                     /* ProsodyPredictor.lstm: 640 -> 512 (duration path) */
+    kokoro_bilstm_t shared;                       /* ProsodyPredictor.shared: 640 -> 512 (F0/N path) */
+    const float *dur_w, *dur_b;                   /* duration_proj: 512 -> 50 */
+} kokoro_dur_enc_t;
+
+/* bert_encoder: Linear(768 -> 512) per token. out is [T,512]. */
+void kokoro_bert_encoder(const float *bert, int T, const float *w, const float *b, float *out);
+
+void kokoro_bilstm(const float *x, int T, int I, int H,
+                   const float *wih, const float *whh, const float *bih, const float *bhh,
+                   const float *wih_r, const float *whh_r, const float *bih_r, const float *bhh_r,
+                   float *out, float *scratch);
+
+void kokoro_ada_ln(float *x, int T, int C, const float *style, int D,
+                   const float *fc_w, const float *fc_b, float *gb);
+
+int  kokoro_dur_enc_scratch(int T);
+void kokoro_duration_encoder(const kokoro_dur_enc_t *e, const float *x, const float *style,
+                             int T, float *out, float *scratch);
+void kokoro_predictor_dur(const kokoro_dur_enc_t *e, const float *d, int T,
+                          float *lstm_out, float *logits, float *scratch);
 
 #endif /* WUBUMM_KOKORO_H */
