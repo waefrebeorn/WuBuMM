@@ -83,6 +83,18 @@ def main():
         meta["latents_mean"] = f.get_tensor("latents_mean").float().tolist()
         meta["latents_std"] = f.get_tensor("latents_std").float().tolist()
     if meta.get("latents_mean") is None:
+        # HF publishes the per-channel denorm constants in the component config.json; the
+        # Wan2GP repack drops both metadata and tensors, and decoding without them is what
+        # makes the waveform ring (the latent is in normalised space).
+        cfg_p = os.path.join(REPO, "reference", "MiniMax-H3", "audio_vae", "config.json")
+        if os.path.exists(cfg_p):
+            cfg = json.load(open(cfg_p))
+            if cfg.get("latents_mean"):
+                meta["latents_mean"] = cfg["latents_mean"]
+                meta["latents_std"] = cfg["latents_std"]
+                meta["sample_rate"] = cfg.get("sampling_rate", 32000)
+                print("  denorm constants taken from %s" % cfg_p)
+    if meta.get("latents_mean") is None:
         n = 32
         meta["latents_mean"] = [0.0] * n
         meta["latents_std"] = [1.0] * n
