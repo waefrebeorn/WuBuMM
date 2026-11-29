@@ -480,3 +480,23 @@ validated to machine precision by identity and to 0.995228 end to end.
 Working rule for this codebase: **validate stages by identity where possible (`res1 == x + gate*o`)
 and by end-to-end cosine against the reference where not.** A hand-written reimplementation in a
 checker is another thing that can be wrong, and in this case was.
+
+### Local text encoder: where the hunt stands
+
+Our `tools/h3_encode_text.py` disagrees with ComfyUI's conditioning at cos 0.0009 (24 tokens each,
+rms 13.88 vs 46.16), and that disagreement is the only remaining reason the pipeline needs a second
+process to prompt. Findings so far:
+
+- `comfy/text_encoders/minimax.py` defines a variant whose `forward` returns
+  `(x, self.text_connector(hidden_states))` -- a learned projection on top of the encoder.
+- The TE checkpoint we run (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`) has **no connector
+  tensors at all**: its 2054 tensors are `model.*` (1703) and `visual.*` (351). ComfyUI's log also
+  says it loaded `MiniMaxH3TEModel_` (trailing underscore), i.e. a different class from the
+  connector one.
+- Therefore the reference conditioning is a plain encoder output, and our difference is inside the
+  encoder itself: token ids (same count, possibly different tokens), the attention/RoPE path, or the
+  tap layer.
+
+Next step for the rewrite: have ComfyUI print the token ids it feeds the encoder (a two-line node
+addition), then compare them against `reference/qwen3vl_tok/tokenizer.json` for the same prompt. If
+the ids differ the tokenizer is the whole story; if they match, the transformer path is.
