@@ -86,7 +86,7 @@ static void convt(const float *x, int C, int T, const float *w, const float *b,
             /* plain Conv1d weights are [out, in, K]: (o*C + i)*K.
              * Do NOT copy the ConvTranspose indexing here - a blind string replace once applied
              * the transposed layout to this function and silently broke the noise branch. */
-            const float *wr = w + ((size_t)o * C + i) * K;
+            const float *wr = w + ((size_t)i * O + o) * K;   /* ConvTranspose1d: [in, out, K] */
             const float *xi = x + (size_t)i * T;
             for (int t = 0; t < T; t++) {
                 const float xv = xi[t];
