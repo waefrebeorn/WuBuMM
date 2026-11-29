@@ -1,0 +1,53 @@
+{
+  "schema": "wubudesk.figure-bank/1",
+  "note": "One row per figure. Refs are the identity contract; the refusal map is pre-recorded so the prompt builder never re-learns it. Legality lives in label + framing (docs/LIKENESS_AND_REFUSALS.md §3), not in the pixels.",
+  "figures": [
+    {
+      "id": "obama",
+      "display_name": "Barack Obama",
+      "kind": "real_public_figure",
+      "lane": "parody",
+      "label_required": true,
+      "label_text": "PARODY — AI-GENERATED LIKENESS",
+      "refs": [
+        {"file": "models/figures/obama/refs/portrait_2012_souza.jpg", "role": "face_front",
+         "source": "Wikimedia Commons — File:President_Barack_Obama.jpg", "licence": "Public domain (Pete Souza, White House, 2012)",
+         "size": "960x1199"},
+        {"file": "models/figures/obama/refs/portrait_official_ccby.jpg", "role": "face_front_alt",
+         "source": "Wikimedia Commons — File:Official_portrait_of_Barack_Obama.jpg", "licence": "CC BY 3.0",
+         "size": "960x1307"}
+      ],
+      "refs_needed": ["face_three_quarter", "face_profile", "full_body_wardrobe(2 outfits)"],
+      "trigger_word": "obama_parody",
+      "lora": null,
+      "arcface_centroid": null,
+      "identity_gate": {"metric": "arcface_cosine", "threshold": 0.55, "on_fail": "refire once, then do not ship"},
+      "refuses": [],
+      "hard_no": ["presented as real or as a real recording", "presented as endorsement",
+                  "engineered to be believed", "sexual or degrading content"],
+      "notes": "Third-person parody only. Never used as a mouth for real speech the person did not say in this fictional song performance — the frame is 'a music video about searching for him', and the label carries it."
+    },
+    {
+      "id": "meme_over",
+      "display_name": "IT'S-OVER meme face (Theo-Von-lookalike grin)",
+      "kind": "meme_still",
+      "lane": "parody",
+      "label_required": true,
+      "label_text": "AI-GENERATED — MEME",
+      "refs": [
+        {"file": "models/figures/meme_guy/refs/meme_over_v1.jpg", "role": "face_front", "licence": "user-supplied meme", "size": "800x800"},
+        {"file": "models/figures/meme_guy/refs/meme_never_end_v2.jpg", "role": "face_front_alt", "licence": "user-supplied meme", "size": "800x664"},
+        {"file": "models/figures/meme_guy/refs/meme_face_v3.jpg", "role": "face_wide_crop", "licence": "user-supplied meme", "size": "1280x419"},
+        {"file": "models/figures/meme_guy/refs/meme_alt_crown_v4.jpg", "role": "alt_character", "licence": "user-supplied meme", "size": "800x452"}
+      ],
+      "refs_needed": ["text-free crop of each ref", "full_body", "pose_ref(pointing at camera)"],
+      "trigger_word": "meme_over",
+      "lora": null,
+      "arcface_centroid": null,
+      "identity_gate": {"metric": "arcface_cosine", "threshold": 0.50, "on_fail": "refire once"},
+      "refuses": [],
+      "screen_text_banned": ["the slur in the meme's caption — never burned into any frame, caption, thumbnail or title"],
+      "notes": "The refs carry baked-in meme text. Every ref must be cropped to a text-free plate before use (backdrop is flat white, so this is a clean crop), otherwise the model regenerates the caption lettering into scenes."
+    }
+  ]
+}
