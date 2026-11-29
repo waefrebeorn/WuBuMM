@@ -2487,10 +2487,15 @@ int main(int argc, char **argv) {
             if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
-                FILE *f = (step == 0 && bl_logical == 0) ? fopen("build/c_modulated.bin", "wb") : NULL;
                 /* video rows start at video_start; the buffer also holds text+audio */
-                fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, f);
-                fclose(f);
+                if (step == 0 && bl_logical == 0) {
+                    FILE *f = fopen("build/c_modulated.bin", "wb");
+                    if (f) {
+                        fwrite(dbg + (size_t)video_start * H, sizeof(float),
+                               (size_t)NUM_PATCHES * H, f);
+                        fclose(f);
+                    }
+                }
                 fprintf(stderr, "    Saved c_modulated.bin (first 10: %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f)\n",
                     dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7], dbg[8], dbg[9]);
                 free(dbg);
@@ -2773,7 +2778,7 @@ int main(int argc, char **argv) {
                 /* attn_out (post-softmax, pre-out_proj) for the video rows: the one tensor that
                  * separates "our softmax/V differ" from "our out_proj differs" when the block-0
                  * harness disagrees. Guarded by step/block and offset like every other dump. */
-                if (step == 0 && bl_logical == 0) {
+                if (getenv("H3_DUMP_ATTN_OUT") && step == 0 && bl_logical == 0) {
                     float *ao = malloc((size_t)total_tokens * IH * sizeof(float));
                     if (ao) {
                         wubumm_vk_buf_download(vk, gpu_attn_buf, ao, (size_t)total_tokens * IH * sizeof(float));
