@@ -585,3 +585,18 @@ our own is 13.88 -- and ComfyUI builds conditioning through a model-specific wra
 (`MiniMaxH3TEModel_`). If the hook shows the reference's layer-49 rms near 13.9, then the 46.16 is a
 *wrapper* output (a projection or a scale applied after the encoder) and the encoder itself may
 already be correct.
+
+### Standalone TE load segfaults -- the hook must run inside the server
+
+`tools/te_layers_ref.py` (load_clip on the TE alone with `disable_mmap`, hook every `.layers.N.`, print
+per-layer rms) dies with **rc=139 before it prints the TE class**, i.e. inside `comfy.sd.load_clip`,
+not in my hook code. Standalone `load_clip` is evidently not supported outside the server's
+`main.py` init path (model_management / mmap setup), so this approach is a dead end as written.
+
+Correct approach, reusing machinery that already works on this box: add the node to the existing
+`custom_nodes/wubumm_save_av` package -- a `WubummTELayers(CLIP, STRING)` node that registers the same
+hooks on the *already-loaded* CLIP inside the running server and prints per-layer rms -- then run the
+existing `build/ref_workflow5.json` graph on :8189 with that node attached. The server loads the TE
+successfully today (it produced `gtr_cond.pt`), so the only thing that changes is where the hook lives.
+
+The script is kept for reference but should not be run standalone.
