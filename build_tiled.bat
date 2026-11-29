@@ -18,7 +18,7 @@ if errorlevel 1 exit /b 1
    src\h3vk2_blockw.c ^
    src\h3vk2_ubatch.c ^
    src\wubu_hive.c ^
-   src\wubumm_vk2.c ^
+   src\wubumm_vk_arena.c src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^
    src\wubumm_h3_text.c ^

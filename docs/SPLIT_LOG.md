@@ -105,3 +105,15 @@ entry points**, all of which should collapse to one entry point with a variant/t
 Blocker to note for whoever starts it: `wubumm_vk2.c` is compiled into **15 build scripts**, so every
 extraction has to add its new .c to all of them or those targets silently keep linking the old object —
 the same failure mode that left four binaries stale since September.
+
+### Split 6: `wubumm_vk_arena` out of `src/wubumm_vk2.c` (module 8 of the plan, done first)
+
+`src/wubumm_vk_arena.{c}` (66 lines, includes `<stdlib.h>` + `wubumm_vk2.h` only) now owns
+`arena_create / suballoc / slice_free / reset / destroy`. `wubumm_vk2.c`: **3,613 → 3,569 lines**.
+
+The cost was the build matrix, exactly as the plan warned: **33 build scripts** gained
+`src\wubumm_vk_arena.c`. Three (`build_test_dispatch`, `build_test_gemm`, `build_test_gemm2`) did not match
+the token pattern and need a manual look — the extractor printed their names rather than patching blind,
+which is the behaviour to keep.
+
+**Verified:** `h3vk2_safetensors_v2.exe` 1,084,928 B and `h3vk2_safetensors.exe` 606,720 B, both 00:46.

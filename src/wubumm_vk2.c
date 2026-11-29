@@ -3392,52 +3392,8 @@ void wubumm_vk_reset_pool_no_wait(wubumm_vk_ctx_t *ctx) {
 #define VK_SHADER_GEMM_BF16 15
 
 /* ============================================================ */
-/* Persistent arena pool — one real Vulkan allocation, sub-offset slices. */
+/* Persistent arena pool moved to src/wubumm_vk_arena.c (2026-11-29, module 8 of the split plan). */
 /* ============================================================ */
-
-wubumm_vk_buf_t *wubumm_vk_arena_create(wubumm_vk_ctx_t *ctx, size_t size, int host_visible) {
-    wubumm_vk_buf_t *arena = wubumm_vk_buf_create(ctx, size, host_visible);
-    if (!arena) return NULL;
-    arena->is_arena = 1;
-    arena->arena_cursor = 0;
-    return arena;
-}
-
-/* Hand out [off, off+size) within the arena (offset-aligned). Returns a slice
- * that shares arena->buffer/->memory. Free slices via wubumm_vk_arena_slice_free();
- * free the arena via wubumm_vk_arena_destroy(). */
-wubumm_vk_buf_t *wubumm_vk_arena_suballoc(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *arena,
-                                          size_t size, size_t align) {
-    (void)ctx;
-    if (!arena || !arena->is_arena) return NULL;
-    if (align < 1) align = 1;
-    size_t off = (arena->arena_cursor + align - 1) & ~(align - 1);
-    if (off + size > arena->size) return NULL;  /* arena full */
-    arena->arena_cursor = off + size;
-    wubumm_vk_buf_t *sub = (wubumm_vk_buf_t*)calloc(1, sizeof(*sub));
-    if (!sub) return NULL;
-    sub->buffer = arena->buffer;
-    sub->memory = arena->memory;
-    sub->mapped = arena->mapped ? (char*)arena->mapped + off : NULL;
-    sub->size = size;
-    sub->offset = off;
-    sub->is_arena = 0;
-    return sub;
-}
-
-void wubumm_vk_arena_slice_free(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *slice) {
-    (void)ctx;
-    if (!slice || slice->is_arena) return;
-    free(slice);
-}
-
-void wubumm_vk_arena_reset(wubumm_vk_buf_t *arena) {
-    if (arena && arena->is_arena) arena->arena_cursor = 0;
-}
-
-void wubumm_vk_arena_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *arena) {
-    wubumm_vk_buf_destroy(ctx, arena);  /* frees the single real allocation */
-}
 
 /* ============================================================ */
 /* Batched dispatch recorder — one command buffer, one submit. */

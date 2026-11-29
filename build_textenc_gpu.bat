@@ -9,7 +9,7 @@ set LIBS="%VK_SDK%\Lib\vulkan-1.lib"
 echo Building h3_qwen3vl_textenc_gpu.exe...
 if exist build\h3_qwen3vl_textenc_gpu.exe del /f build\h3_qwen3vl_textenc_gpu.exe
 cl /Od /W3 /Zi /Fe:build\h3_qwen3vl_textenc_gpu.exe ^
-   h3_qwen3vl_textenc_gpu.c src\wubumm_vk2.c ^
+   h3_qwen3vl_textenc_gpu.c src\wubumm_vk_arena.c src\wubumm_vk2.c ^
    /D_CRT_SECURE_NO_WARNINGS ^
    %INCLUDES% ^
    %LIBS% ^
