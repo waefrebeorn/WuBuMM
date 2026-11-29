@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "durationMs": 60000,
+  "scenes": [
+    {
+      "startMs": 0,
+      "endMs": 10000,
+      "cast": ["MEME"],
+      "beat": "[Shot 1] MEME (head-and-shoulders; dead centre; static) against a flat white backdrop, exactly as in the reference image: short dark hair, light stubble, wide grin, dark shirt. Cut to [Shot 2] MEME (waist-up; slight push-in) same white backdrop. At 00:00.400, MEME (S1) sings, <d>[English]we need Obama back. We have to find Obama and bring Obama back.</d> His mouth opens for the whole line and his eyes stay on the camera. No other people in frame."
+    },
+    {
+      "startMs": 10000,
+      "endMs": 20000,
+      "cast": ["OBAMA"],
+      "beat": "[Shot 1] OBAMA (full body, seen from behind then side-on; slow tracking dolly to his left) walks alone down an empty suburban street at 2 a.m., hands in pockets, shoulders low. Streetlights flicker. He stops at a corner and looks back over his shoulder. [Shot 2] OBAMA (silhouette; static wide) continues across an empty intersection. Nobody speaks in this scene; the vocal is playback over the picture and no one's mouth is in view."
+    },
+    {
+      "startMs": 20000,
+      "endMs": 30000,
+      "cast": ["OBAMA"],
+      "beat": "[Shot 1] A white searchlight beam sweeps across a dark field and a treeline, dust in the beam; helicopter silhouette crossing the sky. [Shot 2] OBAMA (three-quarter back; handheld) crouches at the edge of the beam and pulls his collar up. [Shot 3] A telephone pole: a taped MISSING poster, printed in the style of a supermarket notice, reads OBAMA in black marker with a phone-number tear-off strip, flapping in the wind. Camera holds on the poster. No one speaks; the vocal is playback and no mouth is in view."
+    },
+    {
+      "startMs": 30000,
+      "endMs": 40000,
+      "cast": ["OBAMA"],
+      "beat": "[Shot 1] OBAMA (wide; static) in a shallow dug hole in dry grass behind a fence, knees up, reading a folded newspaper by torchlight. [Shot 2] OBAMA (close; static) looks up as a searchlight passes over the rim of the hole and freezes. [Shot 3] The searchlight sweeps past and the hole is dark again. No one speaks; the vocal is playback and no mouth is in view."
+    },
+    {
+      "startMs": 40000,
+      "endMs": 50000,
+      "cast": ["MEME"],
+      "beat": "[Shot 1] MEME (head-and-shoulders; dead centre; static) on the same flat white backdrop, now leaning in slightly closer. At 00:40.200, MEME (S1) sings, <d>[English]away and we need to fix it. We need to find and bring him out with the Obama bait</d> His mouth moves for the full line, he points one finger at the camera on the word bait. No other people in frame."
+    },
+    {
+      "startMs": 50000,
+      "endMs": 60000,
+      "cast": ["MEME", "OBAMA"],
+      "beat": "BLOCKING MAP: MEME stands foreground right, waist-up, close to camera. OBAMA stands 20 feet back at centre, small in frame, inside a ring of ten people holding lanterns. [Shot 1] Wide: a circle of lanterns in a dark field, a covered cage at the centre as bait; OBAMA steps out of the treeline towards it. [Shot 2] MEME (head-and-shoulders; static) foreground. At 00:50.100, MEME (S1) sings, <d>[English]inside the middle of the Obama circle.</d> MEME holds the last word and grins at the camera. OBAMA walks into the lantern ring behind him and OBAMA's mouth remains closed for the full line."
+    }
+  ]
+}
