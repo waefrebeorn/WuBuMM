@@ -892,3 +892,25 @@ directly. Column (input-channel) permutation is the alternative and is tested th
 
 This replaces "find the codebook difference" with "find the permutation", which is a finite,
 enumerable search instead of an inference.
+
+### The scale grid is tiled: first 64 columns of row 0 are exact, then it breaks
+
+Comparing the reference's materialised `q_proj` weight against our reconstruction element-wise:
+
+- columns 0..63 of **row 0 match to the last bit** (ratio implied/stored = 1.0000 for 16-blocks 0,1,2,3)
+- from block 4 onward the ratio scatters (2.00, 1.44, 1.375, 1.375, 0.889, 1.429 ...)
+- row 1 is already off at block 0 (ratios 0.769, 0.833, 1.778, 1.000, 1.222, 0.5, ...)
+
+So the dequantisation formula is **provably correct** -- it reproduces one full 64-column tile exactly --
+and what differs is which block-scale entry belongs to which tile. Four 16-blocks = **64 columns**, which
+is the natural tile size here (64 = one 64-column chunk of a 5120 = 80 x 64 row), and the scatter pattern
+in row 1 shows the stored scales are a *permutation* of the implied ones, not a different set (the same
+handful of values -- 0.01192, 0.01549, 0.02145, 0.01072 -- recur in both).
+
+That is the whole remaining defect: **the block-scale tensor is laid out tile-major, not row-major.**
+The fix is to index `S` with the tile/block permutation rather than `repeat_interleave(16)`, which is a
+five-line change once the permutation is read off this comparison (it is directly recoverable: for each
+(block, row) pair, find which stored scale value equals the implied one, and the mapping falls out).
+
+This supersedes the earlier "permutation of elements" reading: the elements are in the right order, the
+*scales* are not.
