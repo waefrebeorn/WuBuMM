@@ -199,6 +199,11 @@ uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id);
  * an artifact, so a drifted shader id can never ship a silently-uncomputed result. */
 void wubumm_vk_set_strict(int on);
 
+/* Resolve a shader by the name of its SPIR-V variable at registration ("gemm_i8_tiled_shader",
+ * "h3_rmsnorm3_shader", ...). -1 if not registered. Use this instead of a numeric id: the ids are
+ * a positional index into the registration block and drift whenever a shader is added. */
+int wubumm_vk_shader_id(wubumm_vk_ctx_t *ctx, const char *name);
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,

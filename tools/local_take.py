@@ -58,12 +58,20 @@ def read_latent(path):
     return rows, cols, body
 
 
-def step_vae(latent, out_patch, blocks):
-    exe = os.path.join(ROOT, "build", "h3_vae_st.exe")
+def step_vae(latent, out_patch, blocks, gpu=True):
+    """GPU decoder first (Vulkan), CPU only as a fallback. The CPU path is 28 s/block = 17 min for
+    a take; a 17-minute step in the take loop is the bug, not the baseline."""
+    exe = None
+    if gpu:
+        cand = os.path.join(ROOT, "build", "h3_vae_gpu_v3.exe")
+        if os.path.exists(cand):
+            exe = cand
+    if exe is None:
+        exe = os.path.join(ROOT, "build", "h3_vae_st.exe")
     if not os.path.exists(exe):
-        raise SystemExit("missing build/h3_vae_st.exe")
+        raise SystemExit("missing video VAE decoder")
     r = run([exe, VAE_WEIGHTS, latent, out_patch, str(blocks)], cwd=ROOT)
-    print("VAE rc=%d" % r.returncode)
+    print("VAE rc=%d  (%s)" % (r.returncode, os.path.basename(exe)))
     for line in (r.stderr + r.stdout).strip().splitlines()[-4:]:
         print("  " + line)
     if r.returncode != 0 or not os.path.exists(out_patch):
@@ -82,7 +90,15 @@ def step_frames(patch, out_f32, T, H, W):
     return out_f32
 
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
 def f32_to_rgb24(frames_path, H=16, W=28):
+    """VAE output is ImageNet-normalised, NOT [-1,1]. The repo's reference conversion is
+    pixel = out * STD + MEAN per channel (tools/vae_to_mp4.py). Mapping [-1,1]->[0,255] instead
+    put a ~+0.4 DC lift on every channel and read as a washed yellow-green cast; the decode was
+    fine, the display transform was wrong."""
     h, w = H * 16, W * 16
     a = np.fromfile(frames_path, dtype=np.float32)
     if a.size % (3 * h * w):
@@ -90,9 +106,9 @@ def f32_to_rgb24(frames_path, H=16, W=28):
     F = a.size // (3 * h * w)
     a = a.reshape(F, 3, h, w)
     lo, hi = float(a.min()), float(a.max())
-    # libplacebo-free normalisation: the VAE writes roughly [-1,1]; clamp, don't rescale per frame
-    a = np.clip(a, -1.0, 1.0)
-    a = (a + 1.0) * 127.5
+    for c in range(3):
+        a[:, c] = a[:, c] * IMAGENET_STD[c] + IMAGENET_MEAN[c]
+    a = np.clip(a, 0.0, 1.0) * 255.0
     rgb = np.transpose(a, (0, 2, 3, 1)).astype(np.uint8)
     return rgb, F, (lo, hi)
 
@@ -112,6 +128,7 @@ def main() -> int:
     ap.add_argument("--latent")
     ap.add_argument("--out", required=True)
     ap.add_argument("--blocks", type=int, default=36)
+    ap.add_argument("--cpu-vae", action="store_true", help="force the CPU decoder (parity checks)")
     ap.add_argument("--T", type=int, default=7)
     ap.add_argument("--H", type=int, default=16)
     ap.add_argument("--W", type=int, default=28)
@@ -132,7 +149,7 @@ def main() -> int:
           f"mean {body.mean():.3f} std {body.std():.3f} nan {int(np.isnan(body).sum())}")
 
     patch = os.path.join(outdir, "vae_patch.bin")
-    step_vae(latent, patch, a.blocks)
+    step_vae(latent, patch, a.blocks, gpu=not a.cpu_vae)
     frames_f32 = os.path.join(outdir, "frames.f32")
     step_frames(patch, frames_f32, a.T, a.H, a.W)
 

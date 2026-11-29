@@ -107,6 +107,12 @@ struct wubumm_vk_ctx {
         uint32_t num_buffers;
         uint32_t push_size;
     } shaders[MAX_SHADERS];
+    /* Name of each registered shader, captured by the registering macro from the SPIR-V variable
+     * name. Numeric ids are a positional index into wubumm_vk2_create(), and that order has
+     * already drifted under three callers (the DiT's int8 GEMM, this file's SLA attention, the VAE
+     * decoder's rmsnorm/attention), each time producing a rejected dispatch that nobody checked.
+     * Ask for a shader by name instead. */
+    const char *shader_names[MAX_SHADERS];
     int num_shaders;
     /* Vulkan timestamp queries (H3_VK_TIME=1). ncu cannot profile Vulkan compute here, so this is
      * the only device-side attribution available for the coopmat GEMMs. Dispatches are serialised
@@ -2414,6 +2420,25 @@ void wubumm_vk_buf_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
 /* ---- Context ---- */
 
 static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
+                           uint32_t num_buffers, uint32_t push_size);
+
+/* Records the shader's own name next to its id so callers can ask for it by name instead of
+ * depending on the registration order. See the shader_names field comment. */
+static int register_shader_named(wubumm_vk_ctx_t *ctx, const char *name, const void *spirv,
+                                 size_t spirv_size, uint32_t num_buffers, uint32_t push_size) {
+    int id = register_shader(ctx, spirv, spirv_size, num_buffers, push_size);
+    if (id >= 0 && id < MAX_SHADERS) ctx->shader_names[id] = name;
+    return id;
+}
+
+int wubumm_vk_shader_id(wubumm_vk_ctx_t *ctx, const char *name) {
+    if (!ctx || !name) return -1;
+    for (int i = 0; i < ctx->num_shaders; i++)
+        if (ctx->shader_names[i] && strcmp(ctx->shader_names[i], name) == 0) return i;
+    return -1;
+}
+
+static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
                            uint32_t num_buffers, uint32_t push_size) {
     int id = ctx->num_shaders;
     if (id >= MAX_SHADERS) return -1;
@@ -2814,6 +2839,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     }
     
     /* Register all shaders */
+    /* Name-capturing wrapper: `#spv` stringifies the SPIR-V variable at the call site, so every
+     * registration below records its own name with no call-site edit. */
+    #define register_shader(c_, spv_, sz_, nb_, ps_) \
+        register_shader_named((c_), #spv_, (spv_), (sz_), (nb_), (ps_))
     /* GEMM: C[M,K] = A[M,N] * B[N,K], push = {M,N,K,0,0,0} (6 uint32s) */
     register_shader(ctx, gemm_shader, gemm_shader_size, 3, 6);
     /* GEMV: y[M] = W[M,K] * x[K], push = {M,K,0,0} (4 uint32s) */

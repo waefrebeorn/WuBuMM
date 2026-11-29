@@ -1727,7 +1727,13 @@ int main(int argc, char **argv) {
      *   0.96 for 4 steps, fss = 0.6 (ComfyUI-piFlow get_piflow_schedule).
      */
     const char *sched_env = getenv("H3_SCHED");
-    int sched_mode = 0;
+    /* Default is the pi-Flow grid, because the delivery path ships the pi-H3 adapters and their
+     * 2-step distillation was trained on THAT grid. The old "simple" default gives
+     * 1.0 -> 0.9231 -> 0 for 2 steps; the reference scheduler (ComfyUI-piFlow) gives
+     * 0.99377 -> 0.86534 -> 0, which puts 13.5% of the sigma budget in the first step instead of
+     * 7.7%. Running a distilled adapter on the wrong grid costs image quality for free.
+     * H3_SCHED=simple restores the old behaviour. */
+    int sched_mode = 3;
     if (sched_env && !strcmp(sched_env, "sigma")) sched_mode = 1;      /* the pre-2026-11-24 grid */
     else if (sched_env && !strcmp(sched_env, "lowbias")) sched_mode = 2;
     else if (sched_env && !strcmp(sched_env, "pi")) sched_mode = 3;

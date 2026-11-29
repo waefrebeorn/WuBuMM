@@ -29,12 +29,41 @@
 #define VAE_SUFFIX   (VAE_REG_TOK + VAE_CLS_TOK)
 #define VAE_ROPE_DIM 48
 
-#define SHADER_GEMM_SIMPLE    20
-#define SHADER_SWIGLU         21
-#define SHADER_ADD_BIAS       13
-#define SHADER_VAE_ATTN_GPU   33
-#define SHADER_RMSNORM3       35
-#define SHADER_SCALE_RESIDUAL 36
+/* Shader ids are resolved BY NAME at startup. Numeric ids are an index into the registration
+ * order in wubumm_vk2_create(), and by the time this decoder ran, 35 was the H3 VAE attention and
+ * 36 was the 7-buffer SLA attention -- so the rmsnorm and residual dispatches were rejected and
+ * the decoder fell back to whatever the buffers already held. */
+static int g_sh_gemm_simple = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
+static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1;
+
+static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
+    struct { const char *name; int *slot; int want_bufs; } tbl[] = {
+        {"gemm_simple_shader",            &g_sh_gemm_simple,  3},
+        {"swiglu_shader",                 &g_sh_swiglu,       3},
+        {"add_bias_shader",               &g_sh_add_bias,     3},
+        {"h3_vae_attention_gpu_shader",   &g_sh_vae_attn,     4},
+        {"h3_rmsnorm3_shader",            &g_sh_rmsnorm3,     3},
+        {"h3_residual_shader",            &g_sh_scale_resid,  3},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
+        int id = wubumm_vk_shader_id(vk, tbl[i].name);
+        if (id < 0) { fprintf(stderr, "SHADER %s NOT REGISTERED\n", tbl[i].name); bad = 1; continue; }
+        uint32_t nb = wubumm_vk_shader_buffers(vk, id);
+        fprintf(stderr, "SHADER %-32s id=%2d bufs=%u want=%d %s\n", tbl[i].name, id, nb, tbl[i].want_bufs, nb == (uint32_t)tbl[i].want_bufs ? "OK" : "MISMATCH");
+        if (nb != (uint32_t)tbl[i].want_bufs) { bad = 1; continue; }
+        *tbl[i].slot = id;
+    }
+    if (bad) { fprintf(stderr, "FATAL: VAE shader contract broken\n"); return -1; }
+    return 0;
+}
+
+#define SHADER_GEMM_SIMPLE    (g_sh_gemm_simple)
+#define SHADER_SWIGLU         (g_sh_swiglu)
+#define SHADER_ADD_BIAS       (g_sh_add_bias)
+#define SHADER_VAE_ATTN_GPU   (g_sh_vae_attn)
+#define SHADER_RMSNORM3       (g_sh_rmsnorm3)
+#define SHADER_SCALE_RESIDUAL (g_sh_scale_resid)
 
 static void compute_rope(float *cos_out, float *sin_out,
                          int lt, int lh, int lw, int seq_full) {
@@ -121,6 +150,38 @@ static int vae_load(VAEWeights *v, const char *path) {
         if (h3vk2_wload_f32_direct(v->st, name, dst, (int64_t)(cnt)) != 0) { \
             fprintf(stderr, "FAIL: %s\n", name); return -1; } \
     } while(0)
+
+    /* INT8 linears: the Comfy-Org video VAE stores to_qkv/to_out/w1/w2 as I8 + `<name>_scale`
+     * and ConvRot-rotates the weights, which is why it carried a .comfy_quant marker on every one.
+     * The CPU decoder (wubumm_h3_vae_st.c) handles that by rotating ACTIVATIONS before each GEMM.
+     * The GPU kernels have no such hook, so un-rotate on the way in instead: dequant to f32 with
+     * wubumm_convrot_rotate_rows, and the dense GEMMs then see plain weights. Same bytes, one
+     * division of labour -- and it is the only path that gets the 17-minute CPU decode off the
+     * takes. Validity is not asserted: it is gated by comparing this decoder's output against the
+     * CPU decoder's on the same latent. */
+    int convrot = wubumm_st_find(v->st, "decoder.transformer_blocks.0.attn.to_qkv.comfy_quant") ? 1 : 0;
+    h3vk2_wload *wl = h3vk2_wload_create(NULL, convrot);
+    fprintf(stderr, "  VAE int8 linears: convrot=%d\n", convrot);
+    #define LOAD_W(name, dst, cnt, rows, cols) do { \
+        const st_tensor_info_t *ti_ = wubumm_st_find(v->st, name); \
+        if (!ti_) { fprintf(stderr, "FAIL: missing %s\n", name); return -1; } \
+        if (ti_->dtype != ST_DTYPE_I8) { \
+            if (h3vk2_wload_f32_direct(v->st, name, dst, (int64_t)(cnt)) != 0) { \
+                fprintf(stderr, "FAIL: %s\n", name); return -1; } \
+        } else { \
+            if ((int64_t)(rows) * (int64_t)(cols) != (int64_t)(cnt)) { \
+                fprintf(stderr, "FAIL: %s shape %lldx%lld != %lld\n", name, \
+                        (long long)(rows), (long long)(cols), (long long)(cnt)); return -1; } \
+            char sc_[300]; snprintf(sc_, sizeof sc_, "%s_scale", name); \
+            int64_t nsc_ = 0; float *scale_ = wubumm_st_get_f32(v->st, sc_, &nsc_); \
+            if (!scale_ || nsc_ < (int64_t)(rows)) { \
+                fprintf(stderr, "FAIL: %s (scale %lld rows %lld)\n", sc_, (long long)nsc_, \
+                        (long long)(rows)); free(scale_); return -1; } \
+            const int8_t *src_ = (const int8_t *)(v->st->data + v->st->data_offset + ti_->offset); \
+            h3vk2_wload_dequant_rows(wl, dst, src_, scale_, (int)(rows), (int)(cols)); \
+            free(scale_); \
+        } \
+    } while(0)
     v->x_embed_w = malloc(VAE_HIDDEN*VAE_LATENT*sizeof(float));
     v->x_embed_b = malloc(VAE_HIDDEN*sizeof(float));
     v->norm_out_w = malloc(VAE_HIDDEN*sizeof(float));
@@ -149,13 +210,13 @@ static int vae_load(VAEWeights *v, const char *path) {
         v->scale1[i]=malloc(VAE_HIDDEN*sizeof(float)); v->scale2[i]=malloc(VAE_HIDDEN*sizeof(float));
         snprintf(n,256,"decoder.transformer_blocks.%d.norm1.weight",i); LOAD_F16(n,v->bn1[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.norm2.weight",i); LOAD_F16(n,v->bn2[i],VAE_HIDDEN);
-        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.weight",i); LOAD_F16(n,v->bqkv_w[i],3LL*VAE_HIDDEN*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.weight",i); LOAD_W(n,v->bqkv_w[i],3LL*VAE_HIDDEN*VAE_HIDDEN,3LL*VAE_HIDDEN,VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.bias",i); LOAD_F16(n,v->bqkv_b[i],3LL*VAE_HIDDEN);
-        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_F16(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_W(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN,VAE_HIDDEN,VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.bias",i); LOAD_F16(n,v->bout_b[i],VAE_HIDDEN);
-        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.weight",i); LOAD_F16(n,v->bw1_w[i],(int64_t)VAE_FF_OUT*VAE_HIDDEN);
+        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.weight",i); LOAD_W(n,v->bw1_w[i],(int64_t)VAE_FF_OUT*VAE_HIDDEN,VAE_FF_OUT,VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.bias",i); LOAD_F16(n,v->bw1_b[i],VAE_FF_OUT);
-        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.weight",i); LOAD_F16(n,v->bw2_w[i],(int64_t)VAE_HIDDEN*VAE_FF_HID);
+        snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.weight",i); LOAD_W(n,v->bw2_w[i],(int64_t)VAE_HIDDEN*VAE_FF_HID,VAE_HIDDEN,VAE_FF_HID);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.bias",i); LOAD_F16(n,v->bw2_b[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.scale1",i); LOAD_F16(n,v->scale1[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.scale2",i); LOAD_F16(n,v->scale2[i],VAE_HIDDEN);
@@ -175,6 +236,8 @@ int main(int argc, char **argv) {
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
     if (!vk) return 1;
     fprintf(stderr, "VK: %s\n", wubumm_vk_device_name(vk));
+    if (vae_resolve_shaders(vk) != 0) return 1;
+    wubumm_vk_set_strict(1);
 
     FILE *f = fopen(argv[2], "rb");
     int dims[2]; fread(dims, 8, 1, f);
