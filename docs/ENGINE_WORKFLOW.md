@@ -773,3 +773,25 @@ Order of work from here: (1) the 8 % residual at `q_proj` -- one linear, known i
 disk, so it is directly testable in numpy; (2) any remaining per-layer structural difference. The
 nibble-order and pqs fixes are both independently proven, so the encoder is strictly closer than it was
 even though the end-to-end cosine does not show it yet.
+
+### The q_proj 8 % is per-output-channel, not a global factor
+
+With the fixed nibble order (`hi` first, `repeat_interleave(16)` block scales, `weight_scale_2` applied)
+and the reference's own saved `input_layernorm` output:
+
+- cos(ours, reference `q_proj`) = **0.919569**
+- best-fit scale per output channel k_i = `<out_i, ref_i> / <out_i, out_i>` varies **0.632 - 1.235**
+  around a mean of **1.0019**
+
+A single wrong scalar would move all k_i together; a wrong *global* dequant step would make them equal.
+k_i scattering by +-25 % per channel while the mean is 1.00 means the per-channel weight rows are
+individually wrong -- i.e. the error is inside the per-row quantisation (block-scale assignment or the
+4-bit code mapping), not in anything applied after the matmul. Transposing the scale grid
+(`repeat(S.T, 16, axis=0).T`) gives the identical 0.919569, so the grid orientation is not the issue
+either.
+
+Decisive next test: have `WubummTELayers` save the reference's **dequantised weight matrix** itself
+(ComfyUI holds it after patch loading -- `module.weight` for `layers.0.self_attn.q_proj`), then compare
+element-wise against our dequantised `W`. That removes every inference about layout and codebook: a
+per-element ratio map either shows a clean block pattern (scale grid bug) or a scattered pattern (code
+mapping bug).
