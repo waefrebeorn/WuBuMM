@@ -118,13 +118,44 @@ def main():
         # as the intentional randomness it is.
         g = dec.generator
         f0u = g.f0_upsamp(f0[:, None]).transpose(1, 2)
-        _orig_randn = torch.randn_like
+        # TWO RNGs feed the source, not one:
+        #   randn_like  -> the additive noise term
+        #   torch.rand  -> rand_ini, the initial phase of each of the 8 harmonics
+        #                (rand_ini[:,0] is zeroed by the code, so only the fundamental is deterministic)
+        # capture the sine generator's internals: phase and sines for the fundamental
+        from kokoro.istftnet import SineGen as _SG
+        _orig_f02sine = _SG._f02sine
+
+        def _f02sine_wrap(self, f0_values):
+            out = _orig_f02sine(self, f0_values)
+            try:
+                dump("src_sines_all", out[0].transpose(0, 1).reshape(9, -1))
+                # reproduce the phase path with torch ops so the C side has something exact to
+                # compare each interpolation against
+                rad = (f0_values / self.sampling_rate) % 1
+                rad2 = F.interpolate(rad.transpose(1, 2), scale_factor=1 / self.upsample_scale,
+                                     mode="linear").transpose(1, 2)
+                ph = torch.cumsum(rad2, dim=1) * 2 * torch.pi
+                ph2 = F.interpolate(ph.transpose(1, 2) * self.upsample_scale,
+                                    scale_factor=self.upsample_scale, mode="linear").transpose(1, 2)
+                dump("src_rad_f", rad2[0, :, 0].reshape(1, -1))
+                dump("src_phase_f", ph[0, :, 0].reshape(1, -1))
+                dump("src_phase_up", ph2[0, :, 0].reshape(1, -1))
+            except Exception as e:
+                print("  (sines capture failed:", type(e).__name__, ")")
+            return out
+
+        _SG._f02sine = _f02sine_wrap
+
+        _orig_randn, _orig_rand = torch.randn_like, torch.rand
         torch.randn_like = lambda t, *a, **k: torch.zeros_like(t)
+        torch.rand = lambda *a, **k: torch.zeros(*(a if a else k.get("size", (1,))))
         try:
             har_source, _noise, _uv = g.m_source(f0u)
         finally:
-            torch.randn_like = _orig_randn
+            torch.randn_like, torch.rand = _orig_randn, _orig_rand
         har_source = har_source.transpose(1, 2).squeeze(1)
+        dump("gen_src", har_source[0])
         har_spec, har_phase = g.stft.transform(har_source)
         har = torch.cat([har_spec, har_phase], dim=1)
         dump("gen_har", har[0])

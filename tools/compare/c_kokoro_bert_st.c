@@ -538,6 +538,87 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---- harmonic source + STFT (gen_har) ---- */
+    {
+        const float *lw = take(st, "decoder.module.generator.m_source.l_linear.weight", 9, &bad);
+        const float *lb = take(st, "decoder.module.generator.m_source.l_linear.bias", 1, &bad);
+        if (bad) { fprintf(stderr, "ABORT: m_source.l_linear missing\n"); return 1; }
+        const int NF0 = 2 * got_frames;              /* 206 f0 samples */
+        float *src = (float *)malloc((size_t)NF0 * 300 * sizeof(float));
+        /* Diagnostic: run the source twice - once from OUR f0 head, once from the reference f0 -
+         * to separate source-algorithm error from tiny upstream f0 differences, which the
+         * phase*upsample_scale*sin path amplifies. */
+        ref_t rf = ref_load(argv[2], "f0");
+        const float *f0_use = f0out;
+        if (rf.d && rf.ch * rf.T >= NF0) {
+            /* Diagnostic: Kokoro's source multiplies the accumulated phase by upsample_scale (300)
+             * before sin(), so any float32 difference in f0 becomes waveform-level decorrelation.
+             * Our own f0 is cos 0.99999997 but not bit-exact, which alone drops the source from
+             * 0.999999 to 0.9717. Using ref f0 here measures the GENERATOR, not f0 rounding. */
+            float *s2 = (float *)malloc((size_t)NF0 * 300 * sizeof(float));
+            kokoro_sine_source(rf.d, NF0, lw, lb, s2);
+            ref_t rs = ref_load(argv[2], "gen_src");
+            if (rs.d) {
+                double dt = 0, na = 0, nb = 0, md = 0;
+                const int n = rs.ch * rs.T;
+                for (int i = 0; i < n; i++) {
+                    double a = s2[i], b = rs.d[i];
+                    dt += a * b; na += a * a; nb += b * b;
+                    double d2 = fabs(a - b); if (d2 > md) md = d2;
+                }
+                double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
+                printf("  gen_src(ref f0) cos %.9f  max|d| %.3e\n", cs, md);
+                free(rs.d);
+            }
+            free(s2);
+            f0_use = rf.d;
+        }
+        kokoro_sine_source(f0_use, NF0, lw, lb, src);
+        const int L = NF0 * 300;                     /* 61800 */
+        const int nf = kokoro_stft_frames(L);
+        float *mag = (float *)malloc((size_t)11 * nf * sizeof(float));
+        float *pha = (float *)malloc((size_t)11 * nf * sizeof(float));
+        const int nf_got = kokoro_stft(src, L, mag, pha);
+        /* har = [mag 11 rows ; phase 11 rows] , [22, nf] */
+        float *har = (float *)malloc((size_t)22 * nf_got * sizeof(float));
+        for (int k = 0; k < 11; k++) {
+            memcpy(har + (size_t)k * nf_got, mag + (size_t)k * nf_got, (size_t)nf_got * sizeof(float));
+            memcpy(har + (size_t)(11 + k) * nf_got, pha + (size_t)k * nf_got, (size_t)nf_got * sizeof(float));
+        }
+        dump_T(argv[3], "gen_har", har, 22, nf_got);
+        {   /* source waveform, to separate source errors from STFT errors */
+            ref_t rs = ref_load(argv[2], "gen_src");
+            if (rs.d) {
+                const int n = rs.ch * rs.T;
+                double dt = 0, na = 0, nb = 0, md = 0;
+                for (int i = 0; i < n; i++) {
+                    double a = src[i], b = rs.d[i];
+                    dt += a * b; na += a * a; nb += b * b;
+                    double d2 = fabs(a - b); if (d2 > md) md = d2;
+                }
+                double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
+                printf("  gen_src     [%4d]  cos %.9f  max|d| %.3e  n_c=%d n_ref=%d\n", n, cs, md, L, n);
+                free(rs.d);
+            }
+        }
+        ref_t rr = ref_load(argv[2], "gen_har");
+        if (!rr.d) printf("  gen_har     MISSING ref\n");
+        else if (rr.ch != 22 || rr.T != nf_got) printf("  gen_har     SHAPE %dx%d ref=%dx%d\n", 22, nf_got, rr.ch, rr.T);
+        else {
+            double dt = 0, na = 0, nb = 0, md = 0;
+            for (int c = 0; c < 22; c++)
+                for (int t = 0; t < nf_got; t++) {
+                    double a = har[(size_t)c * nf_got + t], b = rr.d[(size_t)c * nf_got + t];
+                    dt += a * b; na += a * a; nb += b * b;
+                    double d2 = fabs(a - b); if (d2 > md) md = d2;
+                }
+            double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
+            printf("  gen_har     [%4d,%5d]  cos %.9f  max|d| %.3e\n", 22, nf_got, cs, md);
+        }
+        if (rr.d) free(rr.d);
+        free(har); free(mag); free(pha); free(src);
+    }
+
     /* The reference dumps do NOT share a layout: denc/dur_logits were written transposed [C,T],
      * while pred_tenc/lstm came straight off d[0] and are token-major [T,C]. Comparing them with one
      * assumption produced a fake cos 0.0009 on a block that is actually 0.999999 correct. */

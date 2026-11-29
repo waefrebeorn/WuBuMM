@@ -137,6 +137,12 @@ void kokoro_decoder_head(const float *asr, int F, const float *f0c, const float 
                          const float *ar_w, const float *ar_g, const float *ar_b,
                          float *out, float *scratch);
 
+/* generator harmonic source + STFT */
+void kokoro_sine_source(const float *f0_frames, int F, const float *lin_w, const float *lin_b,
+                        float *out);
+int  kokoro_stft(const float *x, int L, float *mag, float *phase);
+int  kokoro_stft_frames(int L);
+
 /* bert_encoder: Linear(768 -> 512) per token. out is [T,512]. */
 void kokoro_bert_encoder(const float *bert, int T, const float *w, const float *b, float *out);
 
