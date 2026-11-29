@@ -1,0 +1,65 @@
+{
+ "note": "efficient-stack winners from docs/slerm/FASTEST_STACKS.md: smallest modern variant per capability, measured from the Hub",
+ "items": [
+  {
+   "repo_id": "unsloth/flux-3-image-klein-GGUF",
+   "filename": "flux-3-image-klein-Q4_K_M.gguf",
+   "size_gb": 3.42,
+   "dest": "unet",
+   "tier": 1,
+   "kind": "diffusion_model",
+   "status": "VERIFIED",
+   "note": "FLUX.3 Klein GGUF Q4_K_M - smaller than SDXL (4.78) and 3 years newer"
+  },
+  {
+   "repo_id": "black-forest-labs/flux-3-image-klein-comfy",
+   "filename": "text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors",
+   "size_gb": 6.26,
+   "dest": "text_encoders",
+   "tier": 1,
+   "kind": "text_encoder",
+   "status": "VERIFIED",
+   "note": "smallest FLUX.3 text encoder (w4a8 vs int8 9.08 vs bf16 17.53)"
+  },
+  {
+   "repo_id": "black-forest-labs/flux-3-image-klein-comfy",
+   "filename": "vae/flux2-vae.safetensors",
+   "size_gb": 0.31,
+   "dest": "vae",
+   "tier": 1,
+   "kind": "vae",
+   "status": "VERIFIED",
+   "note": "flux2 VAE"
+  },
+  {
+   "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+   "filename": "split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors",
+   "size_gb": 2.643,
+   "dest": "diffusion_models",
+   "tier": 2,
+   "kind": "diffusion_model",
+   "status": "VERIFIED",
+   "note": "Wan 2.1 1.3B - cheapest real video model, fast prompt iteration"
+  },
+  {
+   "repo_id": "Comfy-Org/ACE-Step-1.5",
+   "filename": "split_files/diffusion_models/acestep_v1.5_turbo.safetensors",
+   "size_gb": 4.46,
+   "dest": "diffusion_models",
+   "tier": 2,
+   "kind": "diffusion_model",
+   "status": "VERIFIED",
+   "note": "ACE-Step 1.5 turbo music, 4.46 vs 6.16 for v1"
+  },
+  {
+   "repo_id": "Comfy-Org/ACE-Step-1.5",
+   "filename": "split_files/text_encoders/qwen_1.7b_ace15.safetensors",
+   "size_gb": 3.45,
+   "dest": "text_encoders",
+   "tier": 2,
+   "kind": "text_encoder",
+   "status": "VERIFIED",
+   "note": "1.7B music text encoder vs the 4B at 7.80 GB"
+  }
+ ]
+}
