@@ -1,0 +1,37 @@
+# SPLIT LOG — de-monolithing the C11 tree
+
+Rule for every split: **opaque structs, minimal includes, no god headers, one responsibility per module,
+reuse instead of a second copy.** Every split must be proven by a *real link*, not by "the file compiles".
+
+## 2026-11-29 — `h3vk2_safetensors_v2.c` (4,015 → 3,904 lines, 3 modules out)
+
+| module | lines | headers | state |
+|---|---|---|---|
+| `src/h3vk2_phase.{h,c}` | 32 | none (stdio + win32/time only) | `h3_now_s`, `phase_mark` |
+| `src/h3vk2_rng.{h,c}` | 56 | `<stdint.h>` | `spec_rng_seed/next/gauss`, `gauss_rand` |
+| `src/h3vk2_f16.{h,c}` | 78 | `<stdint.h>` | `f2h`, `sim_i8_roundtrip_f16` |
+
+Clean at `gcc -std=c11 -O2 -Wall -Wextra -Wshadow` (zero warnings) and at MSVC `/std:c11`.
+
+### The build script was the real bug
+
+`build_h3vk2_v2.bat` had not produced a working exe for days — the exe on disk was 616,960 B from
+Nov 24. It printed `BUILD OK` **unconditionally**, because nothing checked `errorlevel` after `cl`.
+What it was actually doing:
+
+1. `fatal error C1083: wubu_hive.h` — the header lives in `include/`, but only `/I src /I src\vulkan` was passed.
+2. Seven missing sources: `h3_linear.c`, `h3_text_cache.c`, `wubu_hive.c`, `wubu_sha256.c`, and the
+   tiled CUDA kernel (`cuda_h3_attn_tiled.cu`, which defines `cuda_h3_attn_device_tiled`).
+3. That `.cu` carries its own `main`; the guard already exists — it must be compiled `-DH3T_NO_MAIN`.
+
+Fixed all three, plus a real `if errorlevel 1 exit /b 1` before `echo BUILD OK`.
+**Result: `build/h3vk2_safetensors_v2.exe` rebuilt 2026-11-29 00:33, 1,078,272 B.** A build script that
+cannot fail silently is worth more than the split that exposed it.
+
+### Still monolithic (queue)
+
+- `h3vk2_safetensors_v2.c` — remaining: pi3 adapter/name mapping, BlockWeights load/free, upload batching,
+  the run loop with its `H3_DUMP_*` branches, `main`.
+- `src/wubumm_vk2.c` — 3,612 lines.
+- `code/WUBUMV/tools/c11_mir/c11_mir.c` 1,248 · `c11_voice/c11_voice.c` 1,118 · `c11_mir/json.c` 948 ·
+  `c11_tsm/c11_tsm.c` 898 · `c11_flow/c11_flow.c` 799 · `c11_mir/hpss.c` 511.

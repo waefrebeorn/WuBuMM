@@ -16,31 +16,9 @@
 #include <stdint.h>
 #include <time.h>
 
-#ifdef _WIN32
-#include <windows.h>
-static double h3_now_s(void) {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)f.QuadPart;
-}
-#else
-static double h3_now_s(void) {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-#endif
-
-/* Phase attribution (L218): per-block numbers cannot explain a 21.4 s request, so mark the major
- * boundaries once and print elapsed + cumulative. Instrumentation must not affect results, so
- * nothing here touches compute state. */
-static double g_ph_t0, g_ph_start;
-static void phase_mark(const char *label) {
-    double now = h3_now_s();
-    if (g_ph_start == 0.0) { g_ph_start = now; g_ph_t0 = now; }
-    fprintf(stderr, "PHASE %-10s %8.1f ms   cum %8.1f ms\n",
-            label, (now - g_ph_t0) * 1000.0, (now - g_ph_start) * 1000.0);
-    g_ph_t0 = now;
-}
+#include "h3vk2_phase.h"   /* h3_now_s + phase_mark — split out of this file 2026-11-29 */
+#include "h3vk2_rng.h"     /* spec_rng_* + gauss_rand */
+#include "h3vk2_f16.h"     /* f2h + sim_i8_roundtrip_f16 */
 
 
 #ifdef _WIN32
@@ -266,41 +244,8 @@ static const int timesteps_4[] = {1024, 996, 945, 819};
 /* ---- Gaussian noise helpers ---- */
 static unsigned int _gauss_seed = 42;
 
-/* One generator for all noise draws, per diffusers MiniMaxH3PrepareLatentsStep:
- * conditioning -> video latent tensor -> audio rows. H3_SEED enables it. */
-static uint32_t spec_rng_state = 0;
-static void spec_rng_seed(uint32_t seed) { spec_rng_state = seed; }
-static uint32_t spec_rng_next(void) {
-    spec_rng_state = spec_rng_state * 1664525u + 1013904223u;
-    return spec_rng_state;
-}
-static float spec_gauss(void) {
-    static int has_spare = 0;
-    static float spare = 0.0f;
-    if (has_spare) { has_spare = 0; return spare; }
-    float u1 = (float)(spec_rng_next() >> 8) / 16777216.0f;
-    if (u1 < 1e-7f) u1 = 1e-7f;
-    float u2 = (float)(spec_rng_next() >> 8) / 16777216.0f;
-    float mag = sqrtf(-2.0f * logf(u1));
-    spare = mag * sinf(2.0f * 3.14159265f * u2);
-    has_spare = 1;
-    return mag * cosf(2.0f * 3.14159265f * u2);
-}
-
-static float gauss_rand(void) {
-    static int has_spare = 0;
-    static float spare;
-    if (has_spare) { has_spare = 0; return spare; }
-    float u1, u2, s;
-    do { 
-        u1 = 2.0f * (float)rand() / RAND_MAX - 1.0f;  // Map to (-1, 1)
-        u2 = 2.0f * (float)rand() / RAND_MAX - 1.0f;  // Map to (-1, 1)
-        s = u1 * u1 + u2 * u2; 
-    } while (s >= 1.0f || s == 0.0f);
-    s = sqrtf(-2.0f * logf(s) / s);
-    has_spare = 1; spare = u2 * s;
-    return u1 * s;
-}
+/* spec_rng_seed / spec_rng_next / spec_gauss / gauss_rand moved to src/h3vk2_rng.c
+ * (split out of this 4,015-line file on 2026-11-29 — same code, one module, no duplication). */
 
 /* Load raw int8 data from safetensors */
 static int load_st_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t count) {
@@ -337,63 +282,7 @@ typedef struct {
 
 /* ConvRot-aware INT8 -> F32 dequant: w = q * scale[row], then Hadamard
  * un-rotate per 256-feature group (Comfy-Org INT8 ConvRot checkpoints). */
-/* Minimal f32 -> f16 with round-to-nearest-even, for the H3_SIM_I8 oracle only. */
-static uint16_t f2h(float f) {
-    uint32_t x; memcpy(&x, &f, 4);
-    uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t man = x & 0x7FFFFFu;
-    if (((x >> 23) & 0xFFu) == 0xFFu) return (uint16_t)(sign | 0x7C00u);
-    if (exp <= 0) {
-        if (exp < -10) return (uint16_t)sign;
-        man |= 0x800000u;
-        return (uint16_t)(sign | (man >> (14 - exp)));
-    }
-    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
-    man += 0x1000u;
-    if (man & 0x800000u) { man = 0u; exp++; if (exp >= 31) return (uint16_t)(sign | 0x7C00u); }
-    return (uint16_t)(sign | ((uint32_t)exp << 10) | (man >> 13));
-}
-
-/* H3_SIM_I8 simulation: round-trip a F16 weight matrix through per-row symmetric INT8 and return
- * a NEW f16 buffer holding the result. Precision-identical to what the int8-on-the-wire path would
- * feed the GEMM (quantise per row, dequantise, store f16), so the end-to-end cosine can be measured
- * before any shader or upload change exists. Test oracle only; the buffer is intentionally leaked
- * because it is a debug path. */
-static uint16_t *sim_i8_roundtrip_f16(const uint16_t *w, int rows, int cols) {
-    uint16_t *out = (uint16_t *)malloc((size_t)rows * cols * sizeof(uint16_t));
-    if (!out) return NULL;
-    for (int r = 0; r < rows; r++) {
-        const uint16_t *wr = w + (size_t)r * cols;
-        uint16_t *orow = out + (size_t)r * cols;
-        float mx = 0.0f;
-        for (int c = 0; c < cols; c++) {
-            uint32_t u = wr[c];
-            int sg = (u >> 15) & 1, ex = (u >> 10) & 0x1F, mn = u & 0x3FF;
-            float v;
-            if (ex == 0) v = (mn / 1024.0f) * ldexpf(1.0f, -14);
-            else if (ex == 31) v = 0.0f;
-            else v = (1.0f + mn / 1024.0f) * ldexpf(1.0f, (int)ex - 15);
-            if (sg) v = -v;
-            if (fabsf(v) > mx) mx = fabsf(v);
-        }
-        const float scale = (mx > 0.0f) ? mx / 127.0f : 1.0f;
-        for (int c = 0; c < cols; c++) {
-            uint32_t u = wr[c];
-            int sg = (u >> 15) & 1, ex = (u >> 10) & 0x1F, mn = u & 0x3FF;
-            float v;
-            if (ex == 0) v = (mn / 1024.0f) * ldexpf(1.0f, -14);
-            else if (ex == 31) v = 0.0f;
-            else v = (1.0f + mn / 1024.0f) * ldexpf(1.0f, (int)ex - 15);
-            if (sg) v = -v;
-            float q = rintf(v / scale);
-            if (q > 127.0f) q = 127.0f;
-            if (q < -127.0f) q = -127.0f;
-            orow[c] = f2h(q * scale);   /* same rounding the GPU dequant_i8_f16 performs */
-        }
-    }
-    return out;
-}
+/* f2h + sim_i8_roundtrip_f16 moved to src/h3vk2_f16.c (split out of this file 2026-11-29). */
 
 static void dequant_i8_rows(float *dst, const int8_t *src, const float *scale,
                             int rows, int cols) {
