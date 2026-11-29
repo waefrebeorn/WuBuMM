@@ -667,3 +667,32 @@ post_attention_layernorm 0.01267, block-0 output 0.424. Print those five numbers
 `tools/h3_encode_text.py` for block 0 and the first one that disagrees is the bug -- most likely the
 attention output scaling or the MLP gate/up product, since q_norm/k_norm are 100-1000x the normed
 input and that ratio is what produces the 20x amplification.
+
+### Block-0 ladder: our norms match the checkpoint; the reference's do not
+
+Our block-0 internals (10-token prompt) against the reference's hooks, plus the checkpoint's own weight
+rms read independently:
+
+| tensor | checkpoint weight rms | ours | reference |
+|---|---|---|---|
+| `input_layernorm` | 0.00629 | **0.00557** | **0.00557** |
+| `self_attn.q_norm` | 1.85670 | 1.85525 | 1.78089 |
+| `self_attn.k_norm` | 2.65440 | 2.51341 | **6.58416** |
+| `post_attention_layernorm` | 0.01845 | 0.01827 | 0.01267 |
+| block 0 output | -- | 0.0436 | **0.42409** |
+
+Two things fall out, and the second is a correction to my own assumption:
+
+1. Our loaded norms equal the checkpoint's weights (q_norm 1.855 vs 1.857, k_norm 2.513 vs 2.654,
+   post-norm 0.0183 vs 0.0185), and `input_layernorm` matches the reference to five decimals. So the
+   reader and the RMSNorm are right.
+2. **RMSNorm output rms is not equal to the weight's rms in the reference** -- its q_norm reports
+   1.781 against a 1.857 weight and its k_norm reports 6.584 against a 2.654 weight. So my
+   "ladder = weight rms" expectation is wrong for that model, and the norm rows are not
+   apples-to-apples between the two implementations. The reference's norm is doing something other
+   than `x_norm * w` (different reduction axis, a fused scale, or the hook not capturing what the name
+   implies).
+
+The valid signal is the block output: **0.0436 ours vs 0.42409 reference**, a ~10x deficit starting in
+block 0. The next probe is therefore the attention and MLP outputs themselves (`o @ Wo.T` and the
+`silu(gate)*up @ down` term) on both sides, not the norms.

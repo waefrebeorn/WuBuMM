@@ -167,11 +167,17 @@ def main():
         Wd = dequant_linear(r, pre + 'mlp.down_proj', dev, dtype)
 
         x = rmsnorm(h, w_in)
+        if L == 0: print('  [L0] input_layernorm rms %.5f' % float(x.float().pow(2).mean().sqrt()), flush=True)
         q = (x @ Wq.T).view(T, NH, HD)
         k = (x @ Wk.T).view(T, NKV, HD)
         v = (x @ Wv.T).view(T, NKV, HD)
         qn = rmsnorm(q, w_qn)
         kn = rmsnorm(k, w_kn)
+        if L == 0:
+            print('  [L0] q_norm rms %.5f  k_norm rms %.5f  v rms %.5f'
+                  % (float(qn.float().pow(2).mean().sqrt()),
+                     float(kn.float().pow(2).mean().sqrt()),
+                     float(v.float().pow(2).mean().sqrt())), flush=True)
         q = qn * cos[:, None, :] + rotate_half(qn) * sin[:, None, :]
         k = kn * cos[:, None, :] + rotate_half(kn) * sin[:, None, :]
         k = k.repeat_interleave(NH // NKV, dim=1)
@@ -182,6 +188,9 @@ def main():
         h = h + o @ Wo.T
 
         x = rmsnorm(h, w_pa)
+        if L == 0: print('  [L0] post_attention_layernorm rms %.5f  after_attn_residual rms %.5f'
+                         % (float(x.float().pow(2).mean().sqrt()),
+                            float(h.float().pow(2).mean().sqrt())), flush=True)
         h = h + ((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) @ Wd.T
 
         if L < 8 or L % 10 == 9 or L == 49:
