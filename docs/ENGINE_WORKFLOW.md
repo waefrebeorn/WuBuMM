@@ -1074,3 +1074,20 @@ computation itself. Candidates, in order of likelihood given a 0.967 (not 0.03) 
 Next measurement: dump the post-RoPE `q` and `k` for token 0 and compare against the same tensors hooked
 inside the live server (they can be added to `WubummTELayers` the same way q_proj was). Whichever of
 q/k after RoPE stops matching 1.0 names the bug, and it is the last stage before softmax.
+
+### o_proj pre_quant_scale: multiply is right, and the residual is in `o` itself
+
+Recomputed o_proj in numpy from our dumped attention output, three ways, against the reference's o_proj:
+
+    no pqs      rms 0.176418   cos 0.860841665
+    * pqs       rms 0.122431   cos 0.966629128     <- our current path
+    / pqs       rms 0.395401   cos 0.741238659
+
+    reference   rms 0.128671
+
+Multiplying by `pre_quant_scale` is confirmed correct (0.967 vs 0.861 without), so the AWQ handling at
+o_proj is right and the residual 3.3 % is in the attention output `o` that feeds it. With q_proj at
+0.999998215, q_norm/k_norm/v matching to fine digits and pqs confirmed, the only stages left between
+them and `o` are **RoPE** and the **softmax/AV product** -- which is exactly what the post-RoPE q/k hook
+is for. Note Qwen3-VL uses M-RoPE with sections; for a text-only prompt all axes share one position id,
+so M-RoPE collapses to plain RoPE and is not a candidate here.
