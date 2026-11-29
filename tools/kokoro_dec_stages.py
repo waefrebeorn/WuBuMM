@@ -164,7 +164,11 @@ def main():
             xx = F.leaky_relu(xx, negative_slope=0.1)
             xs_ = g.noise_convs[i](har)
             xs_ = g.noise_res[i](xs_, s)
+            if i == 0:
+                dump("gen_noise0", xs_[0])
             xx = g.ups[i](xx)
+            if i == 0:
+                dump("gen_ups0", xx[0])
             if i == g.num_upsamples - 1:
                 xx = g.reflection_pad(xx)
             xx = xx + xs_

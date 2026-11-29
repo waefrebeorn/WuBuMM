@@ -661,6 +661,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 2; i++) {
             ups[i].ci = updim[i][0]; ups[i].co = updim[i][1]; ups[i].k = updim[i][2];
             ups[i].stride = updim[i][3]; ups[i].pad = updim[i][4];
+            ups[i].transposed = 1;      /* ups[i].weight_v is [in, out, K] */
             char kb[256];
             snprintf(kb, sizeof(kb), "decoder.module.generator.ups.%d.weight_v", i);
             ups[i].w_v = take(st, kb, -1, &bad);

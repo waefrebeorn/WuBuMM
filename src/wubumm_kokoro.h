@@ -142,6 +142,7 @@ void kokoro_decoder_head(const float *asr, int F, const float *f0c, const float 
 
 typedef struct {
     int ci, co, k, stride, pad;
+    int transposed;              /* ConvTranspose1d weights are [in, out, K], not [out, in, K] */
     const float *w_v, *w_g, *b;
 } kokoro_convspec_t;
 

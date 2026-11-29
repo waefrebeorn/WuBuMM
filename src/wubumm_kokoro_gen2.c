@@ -83,7 +83,8 @@ static void convt(const float *x, int C, int T, const float *w, const float *b,
         const float bv = b ? b[o] : 0.0f;
         for (int t = 0; t < Tout; t++) yo[t] = bv;
         for (int i = 0; i < C; i++) {
-            const float *wr = w + ((size_t)o * C + i) * K;
+            /* ConvTranspose1d weights are [in, out, K]: index (i*O + o)*K, not (o*C + i)*K */
+            const float *wr = w + ((size_t)i * O + o) * K;
             const float *xi = x + (size_t)i * T;
             for (int t = 0; t < T; t++) {
                 const float xv = xi[t];
@@ -244,7 +245,8 @@ static void convs2(const float *x, int C, int T, const float *w, const float *b,
         const float bv = b ? b[o] : 0.0f;
         for (int t = 0; t < Tout; t++) yo[t] = bv;
         for (int i = 0; i < C; i++) {
-            const float *wr = w + ((size_t)o * C + i) * K;
+            /* ConvTranspose1d weights are [in, out, K]: index (i*O + o)*K, not (o*C + i)*K */
+            const float *wr = w + ((size_t)i * O + o) * K;
             const float *xi = x + (size_t)i * T;
             for (int t = 0; t < Tout; t++) {
                 const int base = t * stride - pad;
@@ -260,10 +262,13 @@ static void convs2(const float *x, int C, int T, const float *w, const float *b,
 }
 
 static float *norm_kernel(const kokoro_convspec_t *cs) {
-    const int O = cs->co, per = cs->ci * cs->k;
+    /* weight_norm normalises over every dim except dim 0, so the axis follows the weight layout:
+     * [out, in, K] -> per output channel;  [in, out, K] (ConvTranspose1d) -> per INPUT channel */
+    const int O = cs->transposed ? cs->ci : cs->co;
+    const int per = (cs->transposed ? cs->co : cs->ci) * cs->k;
     float *w = (float *)malloc((size_t)O * per * sizeof(float));
     if (cs->w_g) {
-        wn2(cs->w_v, cs->w_g, O, per, w);       /* weight-normalised (ups, conv_post) */
+        wn2(cs->w_v, cs->w_g, O, per, w);
     } else {
         memcpy(w, cs->w_v, (size_t)O * per * sizeof(float));   /* plain conv (noise_convs) */
     }
@@ -299,6 +304,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
             free(wk);
             kokoro_resblock(&nres[i], nsrc, nT, style, tmp2, blk);
             memcpy(nsrc, tmp2, (size_t)nconv[i].co * nT * sizeof(float));
+            if (i == 0) dbg2("gen_noise0", nsrc, nconv[i].co, nT);
         }
 
         if (getenv("KOKORO_GEN_DEBUG")) printf("[gen]   noise done nT=%d\n", nT);
@@ -311,6 +317,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
                   ups[i].pad, Tu, cur);
             free(wk);
         }
+        if (i == 0) dbg2("gen_ups0", cur, ups[i].co, Tu);
         C = ups[i].co;
         T = Tu;
         if (i == 1) {
