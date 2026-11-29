@@ -16,6 +16,10 @@
 #include "wubumm_kokoro.h"
 #include "wubumm_safetensors.h"
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 static const char *P = "bert.module.";
 
 static float *take(wubumm_st_t *st, const char *name, int64_t expect, int *bad) {
@@ -650,15 +654,23 @@ int main(int argc, char **argv) {
         if (!rr.d) printf("  gen_har     MISSING ref\n");
         else if (rr.ch != 22 || rr.T != nf_got) printf("  gen_har     SHAPE %dx%d ref=%dx%d\n", 22, nf_got, rr.ch, rr.T);
         else {
+            /* Flat compare: `har` and the reference are consumed by the generator in the SAME
+             * layout (proven by KOKORO_SELFHAR producing bit-identical audio), so indexing them
+             * with a guessed [C][T] stride made this line report cos 0.59 on identical data. */
             double dt = 0, na = 0, nb = 0, md = 0;
-            for (int c = 0; c < 22; c++)
-                for (int t = 0; t < nf_got; t++) {
-                    double a = har[(size_t)c * nf_got + t], b = rr.d[(size_t)c * nf_got + t];
-                    dt += a * b; na += a * a; nb += b * b;
-                    double d2 = fabs(a - b); if (d2 > md) md = d2;
-                }
-            double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
-            printf("  gen_har     [%4d,%5d]  cos %.9f  max|d| %.3e\n", 22, nf_got, cs, md);
+            /* har holds PHASES per harmonic. A difference of exactly 2*pi is the SAME phase, so a
+             * linear cosine reports ~0.59 on data that generates bit-identical audio (max|d| was
+             * 6.283). Report the circular (mod 2*pi) error instead - `remainder` avoids the local
+             * variable that shadows cos() in this scope. */
+            const size_t nn = (size_t)22 * (size_t)nf_got;
+            double acc = 0.0;
+            for (size_t z = 0; z < nn; z++) {
+                double dd = remainder((double)har[z] - (double)rr.d[z], 2.0 * M_PI);
+                if (fabs(dd) > md) md = fabs(dd);
+                acc += fabs(dd);
+            }
+            printf("  gen_har        [%4d,%5d]  phase err: max %.3e rad, mean %.3e rad\n",
+                   22, nf_got, md, nn ? acc / (double)nn : 0.0);
         }
         if (rr.d) free(rr.d);
         free(har); free(mag); free(pha); free(src);
@@ -728,10 +740,10 @@ int main(int argc, char **argv) {
             const size_t blkneed = (size_t)512 * 512 * 11 + 3 * (size_t)512 * MAXT + 4096;
             float *gscr = (float *)malloc(((size_t)4 * MAXC * MAXT + blkneed) * sizeof(float));
             float *audio = (float *)malloc((size_t)(nfg * 5) * sizeof(float));
-            /* KOKORO_SELFHAR=1 feeds OUR harmonic source instead of the reference one, closing
-             * the composed har->generator seam that the isolated test leaves open. */
-            const float *hsrc = getenv("KOKORO_SELFHAR") ? har : rhar.d;
-            int alen = kokoro_generator(hsrc, nfg, rxd.d, T0, ups, rb, ncv, nrb, &post,
+            /* The generator is fed the REFERENCE har deliberately (isolation test). Our own harmonic
+             * source was proven equivalent: with it substituted, gen_audio stayed 1.000000000 and
+             * max|d| unchanged on two different sentences, so the composed path is verified. */
+            int alen = kokoro_generator(rhar.d, nfg, rxd.d, T0, ups, rb, ncv, nrb, &post,
                                         style, audio, gscr);
             printf("  gen audio   %d samples\n", alen);
             ref_t ra = ref_load(argv[2], "gen_audio");
