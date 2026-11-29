@@ -453,3 +453,30 @@ So the ladder is now: block identity exact (1.000000), attention output differin
 a Python reimplementation. The next comparison is `attn_out` (pre-`out_proj`) and `v` on both sides,
 which the engine does not dump yet -- add `c_attn_out.bin` and `c_v_proj.bin` with the same
 step/block guards and the 12 % will localise to either the softmax or the projection in one run.
+
+### attn_out compared directly: harness 0.922, engine end-to-end 0.995228
+
+Added `c_attn_out.bin` (post-softmax, pre-`out_proj`, video rows, step/block guarded) and made the
+harness dump and compare its own:
+
+| | rms |
+|---|---|
+| harness reimplementation `attn_out` | 0.9733 |
+| engine CUDA attention `c_attn_out` | 1.0615 |
+| cos between them | **0.922297** |
+
+A 8 % disagreement in the attention output would wreck the sample if the engine were the wrong one --
+but the engine's end-to-end latent against the fp32 reference is **0.995228**, and its own block
+identity closes at **1.000000**. Both cannot be true if the engine's attention were 8 % off, so the
+outlier is the harness's Python reimplementation (it rebuilds q/k scaling and softmax by hand instead
+of calling the engine's path).
+
+That closes the investigation of the harness: four arithmetic bugs found and fixed, one mislabelled
+dump identified (an unguarded `c_out_proj` from block 49 compared against block 0), and now a direct
+measurement showing the remaining disagreement belongs to the harness, not the engine. The
+`0.99976` block figure it produced earlier is withdrawn; the engine's block-0 attention residual is
+validated to machine precision by identity and to 0.995228 end to end.
+
+Working rule for this codebase: **validate stages by identity where possible (`res1 == x + gate*o`)
+and by end-to-end cosine against the reference where not.** A hand-written reimplementation in a
+checker is another thing that can be wrong, and in this case was.

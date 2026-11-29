@@ -117,6 +117,15 @@ def main():
         pr = np.divide(pr, pr.sum(-1, keepdims=True, dtype=np.float32), dtype=np.float32)
         attn_out = np.einsum("hij,jhd->ihd", pr, v_, dtype=np.float32).reshape(Nv, HEADS * HD)
         print(f"  injected q/k/v from engine: attn_out rms {np.sqrt((attn_out.astype(np.float64)**2).mean()):.4f}")
+        attn_out.astype(np.float32).tofile("build/harness_attn_out.bin")
+        try:
+            eng = np.fromfile("build/c_attn_out.bin", dtype=np.float32).reshape(attn_out.shape)
+            c = float((attn_out.ravel().astype(np.float64) @ eng.ravel()) /
+                      (np.linalg.norm(attn_out) * np.linalg.norm(eng)))
+            print(f"  attn_out vs engine c_attn_out: cos {c:.6f}"
+                  f"  rms {np.sqrt((attn_out.astype(np.float64)**2).mean()):.4f} vs {np.sqrt((eng.astype(np.float64)**2).mean()):.4f}")
+        except Exception as e:
+            print("  attn_out compare skipped:", e)
 
         attn_post = blk.attn.out_proj(torch.from_numpy(attn_out.astype(np.float32))).detach().numpy()
         # x after the attention residual gate, before norm2/MLP - compare against c_res1.bin

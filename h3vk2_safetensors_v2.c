@@ -2770,6 +2770,22 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "CUDA_INTEROP: attn call %.2f ms (mode=%d)\n",
                         (h3_now_s()-tk0)*1000.0, use_cuda_attn);
                 if (rc) fprintf(stderr, "CUDA_INTEROP: attention failed rc=%d\n", rc);
+                /* attn_out (post-softmax, pre-out_proj) for the video rows: the one tensor that
+                 * separates "our softmax/V differ" from "our out_proj differs" when the block-0
+                 * harness disagrees. Guarded by step/block and offset like every other dump. */
+                if (step == 0 && bl_logical == 0) {
+                    float *ao = malloc((size_t)total_tokens * IH * sizeof(float));
+                    if (ao) {
+                        wubumm_vk_buf_download(vk, gpu_attn_buf, ao, (size_t)total_tokens * IH * sizeof(float));
+                        FILE *fa = fopen("build/c_attn_out.bin", "wb");
+                        if (fa) {
+                            fwrite(ao + (size_t)video_start * IH, sizeof(float),
+                                   (size_t)NUM_PATCHES * IH, fa);
+                            fclose(fa);
+                        }
+                        free(ao);
+                    }
+                }
                 double t_pre2 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
                 double t_end = h3_now_s();
