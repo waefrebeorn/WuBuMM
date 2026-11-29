@@ -28,6 +28,19 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+static void dbg2(const char *tag, const float *v, int C, int T) {
+    const char *dir = getenv("KOKORO_DEBUG");
+    if (!dir || !*dir) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/c_%s.bin", dir, tag);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    int hdr[2] = {C, T};
+    fwrite(hdr, 4, 2, f);
+    fwrite(v, sizeof(float), (size_t)C * T, f);
+    fclose(f);
+}
+
 static void wn2(const float *v, const float *g, int O, int per, float *w) {
     for (int o = 0; o < O; o++) {
         const float *vo = v + (size_t)o * per;
@@ -322,6 +335,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
     }
 
     if (getenv("KOKORO_GEN_DEBUG")) printf("[gen] loop done C=%d T=%d\n", C, T);
+    dbg2("gen_pre", cur, C, T);
     leaky2(cur, (size_t)C * T, 0.01f);
     {
         float *wk = norm_kernel(post);
@@ -329,6 +343,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
         free(wk);
     }
 
+    dbg2("gen_post", nxt, post->co, T);
     const int bins = 11;
     float *spec = (float *)malloc((size_t)bins * T * sizeof(float));
     float *ph = (float *)malloc((size_t)bins * T * sizeof(float));
@@ -337,6 +352,8 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
             spec[(size_t)k * T + t] = expf(nxt[(size_t)k * T + t]);
             ph[(size_t)k * T + t] = sinf(nxt[(size_t)(bins + k) * T + t]);
         }
+    dbg2("gen_spec", spec, bins, T);
+    dbg2("gen_phase", ph, bins, T);
     const int len = kokoro_istft(spec, ph, bins, T, audio);
     free(spec); free(ph);
     return len;
