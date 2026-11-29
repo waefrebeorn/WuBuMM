@@ -336,6 +336,99 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* ---- F0 and N heads ---- */
+    kokoro_bilstm_t shared_lstm;
+    memset(&shared_lstm, 0, sizeof(shared_lstm));
+#define SL(field, name) do { snprintf(k1, sizeof(k1), "predictor.module.shared." name); \
+                             shared_lstm.field = take(st, k1, -1, &bad); } while (0)
+    SL(w_ih, "weight_ih_l0");
+    SL(w_hh, "weight_hh_l0");
+    SL(b_ih, "bias_ih_l0");
+    SL(b_hh, "bias_hh_l0");
+    SL(w_ih_r, "weight_ih_l0_reverse");
+    SL(w_hh_r, "weight_hh_l0_reverse");
+    SL(b_ih_r, "bias_ih_l0_reverse");
+    SL(b_hh_r, "bias_hh_l0_reverse");
+#undef SL
+
+    const int bdim[3][3] = {{512, 512, 0}, {512, 256, 1}, {256, 256, 0}};
+    kokoro_adain_blk_t f0b[3], nheads[3];
+    memset(f0b, 0, sizeof(f0b));
+    memset(nheads, 0, sizeof(nheads));
+    for (int hd = 0; hd < 2; hd++) {
+        const char *H = hd ? "N" : "F0";
+        kokoro_adain_blk_t *dst = hd ? nheads : f0b;
+        for (int k = 0; k < 3; k++) {
+            kokoro_adain_blk_t *b = &dst[k];
+            b->c_in = bdim[k][0]; b->c_out = bdim[k][1]; b->upsample = bdim[k][2];
+            char kb[320];
+#define KL(field, sub) do { snprintf(kb, sizeof(kb), "predictor.module.%s.%d." sub, H, k); \
+                                snprintf(k1, sizeof(k1), "%s%s", kb, "");                   \
+                                b->field = take(st, k1, -1, &bad); } while (0)
+            KL(w1_v, "conv1.weight_v");
+            KL(w1_g, "conv1.weight_g");
+            KL(b1, "conv1.bias");
+            KL(w2_v, "conv2.weight_v");
+            KL(w2_g, "conv2.weight_g");
+            KL(b2, "conv2.bias");
+            KL(n1_fc_w, "norm1.fc.weight");
+            KL(n1_fc_b, "norm1.fc.bias");
+            KL(n2_fc_w, "norm2.fc.weight");
+            KL(n2_fc_b, "norm2.fc.bias");
+#undef KL
+            if (b->c_in != b->c_out) {
+                snprintf(k1, sizeof(k1), "predictor.module.%s.%d.conv1x1.weight_v", H, k);
+                b->wsc_v = take(st, k1, -1, &bad);
+                snprintf(k1, sizeof(k1), "predictor.module.%s.%d.conv1x1.weight_g", H, k);
+                b->wsc_g = take(st, k1, -1, &bad);
+            }
+            if (b->upsample) {
+                snprintf(k1, sizeof(k1), "predictor.module.%s.%d.pool.weight_v", H, k);
+                b->pool_v = take(st, k1, -1, &bad);
+                snprintf(k1, sizeof(k1), "predictor.module.%s.%d.pool.weight_g", H, k);
+                b->pool_g = take(st, k1, -1, &bad);
+                snprintf(k1, sizeof(k1), "predictor.module.%s.%d.pool.bias", H, k);
+                b->pool_b = take(st, k1, -1, &bad);
+            }
+        }
+    }
+    if (bad) { fprintf(stderr, "ABORT: F0/N weight map incomplete\n"); return 1; }
+
+    float *fscr = (float *)malloc((size_t)kokoro_f0n_scratch(got_frames) * sizeof(float));
+    float *f0out = (float *)malloc((size_t)got_frames * 2 * sizeof(float));
+    float *nout = (float *)malloc((size_t)got_frames * 2 * sizeof(float));
+    for (int hd = 0; hd < 2; hd++) {
+        const char *H = hd ? "N" : "F0";
+        kokoro_f0n_head_t head;
+        memset(&head, 0, sizeof(head));
+        head.lstm = shared_lstm;
+        head.blocks = hd ? nheads : f0b;
+        head.nblk = 3;
+        snprintf(k1, sizeof(k1), "predictor.module.%s_proj.weight", H);
+        const float *pw = take(st, k1, -1, &bad);
+        snprintf(k1, sizeof(k1), "predictor.module.%s_proj.bias", H);
+        head.proj_w = pw;
+        head.proj_b = take(st, k1, -1, &bad);
+        if (bad) { fprintf(stderr, "ABORT: %s_proj missing\n", H); return 1; }
+        float *dst = hd ? nout : f0out;
+        kokoro_f0n_head(&head, en, got_frames, style, dst, fscr);
+        /* compare against ref_f0 / ref_n, both [1, 2*frames] */
+        char tag[8];
+        snprintf(tag, sizeof(tag), "%s", H[0] == 'N' ? "n" : "f0");
+        ref_t rr = ref_load(argv[2], tag);
+        if (!rr.d) { printf("  %-11s MISSING ref\n", tag); free(rr.d); continue; }
+        const int N = rr.ch * rr.T;
+        double dt = 0, na = 0, nb2 = 0, md = 0;
+        for (int i = 0; i < N; i++) {
+            double a = dst[i], b2 = rr.d[i];
+            dt += a * b2; na += a * a; nb2 += b2 * b2;
+            double d2 = fabs(a - b2); if (d2 > md) md = d2;
+        }
+        double cs = (na > 0 && nb2 > 0) ? dt / (sqrt(na) * sqrt(nb2)) : 0.0;
+        printf("  %-11s [%4d,%3d]  cos %.9f  max|d| %.3e\n", tag, 1, N, cs, md);
+        free(rr.d);
+    }
+
     /* The reference dumps do NOT share a layout: denc/dur_logits were written transposed [C,T],
      * while pred_tenc/lstm came straight off d[0] and are token-major [T,C]. Comparing them with one
      * assumption produced a fake cos 0.0009 on a block that is actually 0.999999 correct. */
@@ -390,6 +483,7 @@ int main(int argc, char **argv) {
     printf("%s\n", all_ok ? "KOKORO PROSODY: 1:1" : "KOKORO PROSODY: FAIL");
 
     free(en); free(aln);
+    free(fscr); free(f0out); free(nout);
     free(tenc); free(tsch);
     free(denc); free(pscratch); free(ptenc); free(plstm); free(logits); free(sty.d);
     free(tok); free(out); free(scratch); free(r.d);

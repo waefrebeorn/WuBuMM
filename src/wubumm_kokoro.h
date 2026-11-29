@@ -105,6 +105,28 @@ int  kokoro_tenc_scratch(int T);
 /* expand token features to frames; returns frame count (= sum durs) */
 int  kokoro_align(const float *tenc, const int *durs, int T, int C, float *out, int *align);
 
+/* F0 / N heads: AdaIN residual blocks, then a 1x1 conv to one channel */
+typedef struct {
+    int c_in, c_out, upsample;
+    const float *w1_v, *w1_g, *b1, *w2_v, *w2_g, *b2;
+    const float *n1_fc_w, *n1_fc_b, *n2_fc_w, *n2_fc_b;
+    const float *wsc_v, *wsc_g;            /* 1x1 shortcut, NULL when c_in == c_out */
+    const float *pool_v, *pool_g, *pool_b; /* depthwise ConvTranspose, NULL when not upsampling */
+} kokoro_adain_blk_t;
+
+typedef struct {
+    kokoro_bilstm_t lstm;
+    const kokoro_adain_blk_t *blocks;
+    int nblk;
+    const float *proj_w, *proj_b;
+} kokoro_f0n_head_t;
+
+void kokoro_adain_block(const kokoro_adain_blk_t *b, const float *xin, int T,
+                        const float *style, float *xout, float *scratch);
+void kokoro_f0n_head(const kokoro_f0n_head_t *h, const float *en, int F,
+                     const float *style, float *out, float *scratch);
+int  kokoro_f0n_scratch(int F);
+
 /* bert_encoder: Linear(768 -> 512) per token. out is [T,512]. */
 void kokoro_bert_encoder(const float *bert, int T, const float *w, const float *b, float *out);
 
