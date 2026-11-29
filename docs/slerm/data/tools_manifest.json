@@ -1,0 +1,45 @@
+{
+ "note": "production toolset; sizes measured from the Hub at build time",
+ "items": [
+  {
+   "repo_id": "openai/whisper-large-v3-turbo",
+   "filename": "model.safetensors",
+   "size_gb": 1.507,
+   "dest": "audio",
+   "tier": 1,
+   "kind": "asr",
+   "status": "VERIFIED",
+   "note": "lyric timing / forced alignment"
+  },
+  {
+   "repo_id": "depth-anything/Depth-Anything-V2-Small-hf",
+   "filename": "model.safetensors",
+   "size_gb": 0.092,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "depth",
+   "status": "VERIFIED",
+   "note": "Depth-Anything V2 small"
+  },
+  {
+   "repo_id": "depth-anything/Depth-Anything-V2-Base-hf",
+   "filename": "model.safetensors",
+   "size_gb": 0.363,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "depth",
+   "status": "VERIFIED",
+   "note": "Depth-Anything V2 base (sharper)"
+  },
+  {
+   "repo_id": "Comfy-Org/RIFE",
+   "filename": "frame_interpolation/rife_v4.25_heavy.safetensors",
+   "size_gb": 0.081,
+   "dest": "interpolation",
+   "tier": 1,
+   "kind": "interp",
+   "status": "VERIFIED",
+   "note": "RIFE frame interpolation"
+  }
+ ]
+}

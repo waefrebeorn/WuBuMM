@@ -1,0 +1,45 @@
+{
+ "note": "Qwen-Image-Edit complete set; sizes measured from the Hub at build time",
+ "items": [
+  {
+   "repo_id": "Comfy-Org/Qwen-Image-Edit",
+   "filename": "split_files/diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors",
+   "size_gb": 19.091,
+   "dest": "diffusion_models",
+   "tier": 1,
+   "kind": "base",
+   "status": "VERIFIED",
+   "note": "Qwen-Image-Edit 2511, int8_convrot (our verified kernel path)"
+  },
+  {
+   "repo_id": "Comfy-Org/Qwen-Image_ComfyUI",
+   "filename": "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+   "size_gb": 8.74,
+   "dest": "text_encoders",
+   "tier": 1,
+   "kind": "text_encoder",
+   "status": "VERIFIED",
+   "note": "Qwen2.5-VL 7B text encoder, fp8 scaled"
+  },
+  {
+   "repo_id": "Comfy-Org/Qwen-Image_ComfyUI",
+   "filename": "split_files/vae/qwen_image_vae.safetensors",
+   "size_gb": 0.236,
+   "dest": "vae",
+   "tier": 1,
+   "kind": "vae",
+   "status": "VERIFIED",
+   "note": "Qwen-Image VAE"
+  },
+  {
+   "repo_id": "lightx2v/Qwen-Image-Edit-2511-Lightning",
+   "filename": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-fp32.safetensors",
+   "size_gb": 1.582,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "4-step distill LoRA (adapter only, not the 19 GB merged model)"
+  }
+ ]
+}
