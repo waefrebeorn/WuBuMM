@@ -13,6 +13,7 @@ set LIB=%LIB%;C:\VulkanSDK\1.4.357.0\Lib;C:\Program Files\NVIDIA GPU Computing T
    src\h3vk2_f16.c ^
    src\h3vk2_pi3.c ^
    src\h3vk2_wload.c ^
+   src\h3vk2_blockw.c ^
    src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^
