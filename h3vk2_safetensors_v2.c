@@ -20,6 +20,7 @@
 #include "h3vk2_rng.h"     /* spec_rng_* + gauss_rand */
 #include "h3vk2_f16.h"     /* f2h + sim_i8_roundtrip_f16 */
 #include "h3vk2_pi3.h"     /* pi3 adapter key mapping + LoRA application */
+#include "h3vk2_wload.h"    /* weight-store access: dtype checks, typed loads, dequant */
 
 
 #ifdef _WIN32
@@ -138,31 +139,16 @@ static int gpu_widen = 1;
  * different map; the GPU raw-INT8 dequant shader cannot do that, so convrot
  * checkpoints use the host dequant path. */
 static int convrot = 0;
+/* Weight-load context (opaque): carries the INT8 overlay store + the convrot flag into
+ * src/h3vk2_wload.c so the loader never touches file-scope state. Created once, after i8_store
+ * and convrot are final. */
+static h3vk2_wload *gw = NULL;
 
 /* pi3 adapter state + key-dialect mapping + LoRA application moved to src/h3vk2_pi3.c
  * (split out 2026-11-29). pi3_adapter / pi3_scale / pi3_has / pi3_key / pi3_apply_lora are declared
  * in h3vk2_pi3.h, so every call site in this file is unchanged. */
 
-/* Float checkpoints (tools/export_checkpoint_f16.py) carry already dequantised,
- * already un-rotated weights, so the INT8+ConvRot path must be skipped entirely:
- * the C un-rotation disagrees with the reference dequant (block-0 qkv cos 0.785),
- * which showed up as an attention output at ~0.5x the vendor's magnitude. */
-static int st_is_i8(wubumm_st_t *st, const char *name) {
-    const st_tensor_info_t *ti = wubumm_st_find(st, name);
-    return ti && ti->dtype == ST_DTYPE_I8;
-}
-static int load_float_matrix(wubumm_st_t *st, const char *name, float *dst, int64_t rows, int64_t cols) {
-    int64_t cnt = 0;
-    float *w = wubumm_st_get_f32(st, name, &cnt);
-    if (!w || cnt != rows * cols) {
-        fprintf(stderr, "FAIL: %s float load (got %lld want %lld)\n", name, (long long)cnt, (long long)(rows * cols));
-        free(w);
-        return -1;
-    }
-    memcpy(dst, w, sizeof(float) * (size_t)cnt);
-    free(w);
-    return 0;
-}
+/* st_is_i8 + load_float_matrix moved to src/h3vk2_wload.c (2026-11-29). */
 
 /* pi3 LoRA application moved to src/h3vk2_pi3.c (2026-11-29). */
 
@@ -175,29 +161,7 @@ static unsigned int _gauss_seed = 42;
 /* spec_rng_seed / spec_rng_next / spec_gauss / gauss_rand moved to src/h3vk2_rng.c
  * (split out of this 4,015-line file on 2026-11-29 — same code, one module, no duplication). */
 
-/* Load raw int8 data from safetensors */
-static int load_st_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t count) {
-    const st_tensor_info_t *ti = wubumm_st_find(st, name);
-    if (!ti) { fprintf(stderr, "FAIL: tensor not found: %s\n", name); return -1; }
-    if (ti->dtype != ST_DTYPE_I8) { fprintf(stderr, "FAIL: %s is not I8 (dtype=%d)\n", name, ti->dtype); return -2; }
-    int64_t n = ti->size;
-    if (n < count) { fprintf(stderr, "FAIL: %s size %lld < %lld\n", name, (long long)n, (long long)count); return -3; }
-    const uint8_t *src = st->data + st->data_offset + ti->offset;
-    memcpy(dst, src, (size_t)count);
-    return 0;
-}
-
-/* Load a tensor from safetensors as F32 */
-static float *load_st_f32(wubumm_st_t *st, const char *name, int64_t expected_count) {
-    int64_t count;
-    float *data = wubumm_st_get_f32(st, name, &count);
-    if (!data) { fprintf(stderr, "FAIL: cannot load %s\n", name); return NULL; }
-    if (count < expected_count) {
-        fprintf(stderr, "FAIL: %s count %lld < expected %lld\n", name, (long long)count, (long long)expected_count);
-        free(data); return NULL;
-    }
-    return data;
-}
+/* load_st_i8 + load_st_f32 moved to src/h3vk2_wload.c (2026-11-29). */
 typedef struct {
     float *qkv, *out, *fc1, *fc2;  /* Dequantized FP32 weights */
     int8_t *qkv_i8, *out_i8, *fc1_i8, *fc2_i8;  /* raw INT8 when GPU dequant */
@@ -208,36 +172,9 @@ typedef struct {
     float *norm_q, *norm_k; /* QK per-head-dim RMSNorm weights */
 } BlockWeights;
 
-/* ConvRot-aware INT8 -> F32 dequant: w = q * scale[row], then Hadamard
- * un-rotate per 256-feature group (Comfy-Org INT8 ConvRot checkpoints). */
-/* f2h + sim_i8_roundtrip_f16 moved to src/h3vk2_f16.c (split out of this file 2026-11-29). */
+/* dequant_i8_rows moved to src/h3vk2_wload.c (2026-11-29). */
 
-static void dequant_i8_rows(float *dst, const int8_t *src, const float *scale,
-                            int rows, int cols) {
-    int row;
-    #pragma omp parallel for schedule(static)
-    for (row = 0; row < rows; row++) {
-        const float s = scale[row];
-        const int8_t *sr = src + (size_t)row * cols;
-        float *dr = dst + (size_t)row * cols;
-        /* col MUST be declared inside the region. Declared outside, it is a SHARED variable, so
-         * every thread increments the same counter in its inner loop: each row gets written
-         * partially and by whichever thread happened to hold the counter, leaving the rest of the
-         * row untouched. That made the dequantised matrices differ on every run (-216, -542, -654,
-         * -323, +54 for the same block-0 qkv) while the int8 bytes and scales both verified
-         * exactly - the giveaway that the fault was in the write, not the data. Declaring it here
-         * makes it private per iteration. */
-        for (int col = 0; col < cols; col++) dr[col] = (float)sr[col] * s;
-    }
-    if (convrot) wubumm_convrot_rotate_rows(dst, rows, cols);
-}
-
-/* Prefer the INT8 overlay for a tensor when it carries it as I8; otherwise the caller's
- * store is used unchanged, so a partial overlay degrades to the old F16 path per tensor. */
-static wubumm_st_t *i8_src(wubumm_st_t *base, const char *name) {
-    if (i8_store && st_is_i8(i8_store, name)) return i8_store;
-    return base;
-}
+/* i8_src moved to src/h3vk2_wload.c (2026-11-29). */
 
 static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     char name[256];
@@ -280,18 +217,18 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (!sc) return -1;
 
     snprintf(name, 256, "blocks.%d.attn.qkv_proj.weight", bi);
-    wubumm_st_t *st_qkv = i8_src(st, name);
-    if (!st_is_i8(st_qkv, name)) {
+    wubumm_st_t *st_qkv = h3vk2_wload_pick(gw, st, name);
+    if (!h3vk2_wload_is_i8(st_qkv, name)) {
         if (gpu_widen) bw->qkv_f16 = (const uint16_t *)wubumm_st_get_raw(st, name, ST_DTYPE_F16);
-        if (!bw->qkv_f16 && load_float_matrix(st, name, bw->qkv, 3 * IH, H) < 0) return -1;
+        if (!bw->qkv_f16 && h3vk2_wload_float_matrix(st, name, bw->qkv, 3 * IH, H) < 0) return -1;
         if (getenv("H3_SIM_I8") && bw->qkv_f16) {
             uint16_t *sq = sim_i8_roundtrip_f16(bw->qkv_f16, 3 * IH, H);
             if (sq) bw->qkv_f16 = sq;
         }
         free(tmp); tmp = NULL; free(sc); sc = NULL;
     } else {
-    if (load_st_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
-    if (load_st_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
+    if (h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
+    if (h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
     if (getenv("H3_DUMP_W0") && bi == 0) {
         long hs = 0, ts = 0;
         const size_t nq = (size_t)3 * wq_bytes;
@@ -313,7 +250,7 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     if (gpu_dequant) {
         bw->qkv_i8 = tmp;
     } else {
-        dequant_i8_rows(bw->qkv, (const int8_t *)tmp, sc, 3 * IH, H);
+        h3vk2_wload_dequant_rows(gw, bw->qkv, (const int8_t *)tmp, sc, 3 * IH, H);
         if (getenv("H3_DUMP_TMP") && bi == 0) {
         /* FULL checksum of the loaded int8 blob, not just head/tail. The dequantised result varies
          * run to run, which can only come from an input byte that was never written. */
@@ -354,21 +291,21 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     /* Output projection: load INT8, dequantize to FP32 */
     int8_t *tmp_out = malloc(wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
-    wubumm_st_t *st_out = i8_src(pi3_has(name) ? pi3_adapter : st, name);
-    if (!st_is_i8(st_out, name)) {
+    wubumm_st_t *st_out = h3vk2_wload_pick(gw, pi3_has(name) ? pi3_adapter : st, name);
+    if (!h3vk2_wload_is_i8(st_out, name)) {
         if (gpu_widen) bw->out_f16 = (const uint16_t *)wubumm_st_get_raw(st_out, name, ST_DTYPE_F16);
-        if (!bw->out_f16 && load_float_matrix(st_out, name, bw->out, H, IH) < 0) return -1;
+        if (!bw->out_f16 && h3vk2_wload_float_matrix(st_out, name, bw->out, H, IH) < 0) return -1;
         if (getenv("H3_SIM_I8") && bw->out_f16) {
             uint16_t *so = sim_i8_roundtrip_f16(bw->out_f16, H, IH);
             if (so) bw->out_f16 = so;
         }
         free(tmp_out); tmp_out = NULL;
     } else {
-    load_st_i8(st_out, name, tmp_out, wq_bytes);
+    h3vk2_wload_i8(st_out, name, tmp_out, wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st_out, name, bw->out_scale, H);
     if (gpu_dequant) bw->out_i8 = tmp_out;
-    else { dequant_i8_rows(bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
+    else { h3vk2_wload_dequant_rows(gw, bw->out, (const int8_t *)tmp_out, bw->out_scale, H, IH);
         if (getenv("H3_DUMP_W0") && bi == 0) {
             double su = 0, au = 0;
             for (int i = 0; i < 1000; i++) { su += bw->out[i]; au += fabs(bw->out[i]); }
@@ -380,21 +317,21 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     /* FFN fc1: load INT8, dequantize to FP32 */
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
-    wubumm_st_t *st_fc1 = i8_src(pi3_has(name) ? pi3_adapter : st, name);
-    if (!st_is_i8(st_fc1, name)) {
+    wubumm_st_t *st_fc1 = h3vk2_wload_pick(gw, pi3_has(name) ? pi3_adapter : st, name);
+    if (!h3vk2_wload_is_i8(st_fc1, name)) {
         if (gpu_widen) bw->fc1_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc1, name, ST_DTYPE_F16);
-        if (!bw->fc1_f16 && load_float_matrix(st_fc1, name, bw->fc1, 2 * FD, H) < 0) return -1;
+        if (!bw->fc1_f16 && h3vk2_wload_float_matrix(st_fc1, name, bw->fc1, 2 * FD, H) < 0) return -1;
         if (getenv("H3_SIM_I8") && bw->fc1_f16) {
             uint16_t *s1 = sim_i8_roundtrip_f16(bw->fc1_f16, 2 * FD, H);
             if (s1) bw->fc1_f16 = s1;
         }
         free(tmp_fc1); tmp_fc1 = NULL;
     } else {
-    load_st_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
+    h3vk2_wload_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
-    else { dequant_i8_rows(bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
+    else { h3vk2_wload_dequant_rows(gw, bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * FD, H);
         if (getenv("H3_DUMP_W0") && bi == 0) {
             double s1 = 0, a1 = 0;
             for (int i = 0; i < 1000; i++) { s1 += bw->fc1[i]; a1 += fabs(bw->fc1[i]); }
@@ -407,21 +344,21 @@ static int load_block_weights(wubumm_st_t *st, int bi, BlockWeights *bw) {
     /* FFN fc2: load INT8, dequantize to FP32 */
     int8_t *tmp_fc2 = malloc(wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
-    wubumm_st_t *st_fc2 = i8_src(pi3_has(name) ? pi3_adapter : st, name);
-    if (!st_is_i8(st_fc2, name)) {
+    wubumm_st_t *st_fc2 = h3vk2_wload_pick(gw, pi3_has(name) ? pi3_adapter : st, name);
+    if (!h3vk2_wload_is_i8(st_fc2, name)) {
         if (gpu_widen) bw->fc2_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc2, name, ST_DTYPE_F16);
-        if (!bw->fc2_f16 && load_float_matrix(st_fc2, name, bw->fc2, H, FD) < 0) return -1;
+        if (!bw->fc2_f16 && h3vk2_wload_float_matrix(st_fc2, name, bw->fc2, H, FD) < 0) return -1;
         if (getenv("H3_SIM_I8") && bw->fc2_f16) {
             uint16_t *s2 = sim_i8_roundtrip_f16(bw->fc2_f16, H, FD);
             if (s2) bw->fc2_f16 = s2;
         }
         free(tmp_fc2); tmp_fc2 = NULL;
     } else {
-    load_st_i8(st_fc2, name, tmp_fc2, wf_bytes);
+    h3vk2_wload_i8(st_fc2, name, tmp_fc2, wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
-    else { dequant_i8_rows(bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
+    else { h3vk2_wload_dequant_rows(gw, bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, H, FD);
         if (getenv("H3_DUMP_W0") && bi == 0) {
             struct { const char *nm; float *p; size_t n; } mm[4] = {
                 { "qkv", bw->qkv, (size_t)3 * IH * H },
@@ -1214,6 +1151,10 @@ int main(int argc, char **argv) {
                       sp, gpu_dequant ? "ON" : "OFF");
           }
       } }
+
+    /* Both inputs to the weight-load context are final now: create it once. */
+    gw = h3vk2_wload_create(i8_store, convrot);
+    if (!gw) { fprintf(stderr, "FAIL: cannot create weight-load context\n"); return 1; }
 
     /* Create Vulkan context */
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();

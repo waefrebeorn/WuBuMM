@@ -18,6 +18,7 @@ if errorlevel 1 exit /b 1
    src\h3vk2_rng.c ^
    src\h3vk2_f16.c ^
    src\h3vk2_pi3.c ^
+   src\h3vk2_wload.c ^
    src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^

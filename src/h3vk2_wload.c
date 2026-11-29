@@ -1,0 +1,92 @@
+/* h3vk2_wload.c — see h3vk2_wload.h. Split out of h3vk2_safetensors_v2.c. */
+#include "h3vk2_wload.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wubumm_convrot.h"
+
+struct h3vk2_wload {
+    wubumm_st_t *i8_store;
+    int convrot;
+};
+
+h3vk2_wload *h3vk2_wload_create(wubumm_st_t *i8_store, int convrot) {
+    h3vk2_wload *w = (h3vk2_wload *)calloc(1, sizeof *w);
+    if (!w) return NULL;
+    w->i8_store = i8_store;
+    w->convrot = convrot;
+    return w;
+}
+
+void h3vk2_wload_destroy(h3vk2_wload *w) { free(w); }
+
+/* Float checkpoints (tools/export_checkpoint_f16.py) carry already dequantised, already un-rotated
+ * weights, so the INT8+ConvRot path must be skipped entirely: the C un-rotation disagrees with the
+ * reference dequant (block-0 qkv cos 0.785), which showed up as an attention output at ~0.5x the
+ * vendor's magnitude. */
+int h3vk2_wload_is_i8(wubumm_st_t *st, const char *name) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    return ti && ti->dtype == ST_DTYPE_I8;
+}
+
+int h3vk2_wload_float_matrix(wubumm_st_t *st, const char *name, float *dst, int64_t rows, int64_t cols) {
+    int64_t cnt = 0;
+    float *w = wubumm_st_get_f32(st, name, &cnt);
+    if (!w || cnt != rows * cols) {
+        fprintf(stderr, "FAIL: %s float load (got %lld want %lld)\n", name, (long long)cnt, (long long)(rows * cols));
+        free(w);
+        return -1;
+    }
+    memcpy(dst, w, sizeof(float) * (size_t)cnt);
+    free(w);
+    return 0;
+}
+
+int h3vk2_wload_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) { fprintf(stderr, "FAIL: tensor not found: %s\n", name); return -1; }
+    if (ti->dtype != ST_DTYPE_I8) { fprintf(stderr, "FAIL: %s is not I8 (dtype=%d)\n", name, ti->dtype); return -2; }
+    int64_t n = ti->size;
+    if (n < count) { fprintf(stderr, "FAIL: %s size %lld < %lld\n", name, (long long)n, (long long)count); return -3; }
+    const uint8_t *src = st->data + st->data_offset + ti->offset;
+    memcpy(dst, src, (size_t)count);
+    return 0;
+}
+
+float *h3vk2_wload_f32(wubumm_st_t *st, const char *name, int64_t expected_count) {
+    int64_t count;
+    float *data = wubumm_st_get_f32(st, name, &count);
+    if (!data) { fprintf(stderr, "FAIL: cannot load %s\n", name); return NULL; }
+    if (count < expected_count) {
+        fprintf(stderr, "FAIL: %s count %lld < expected %lld\n", name, (long long)count, (long long)expected_count);
+        free(data); return NULL;
+    }
+    return data;
+}
+
+wubumm_st_t *h3vk2_wload_pick(h3vk2_wload *w, wubumm_st_t *base, const char *name) {
+    if (w && w->i8_store && h3vk2_wload_is_i8(w->i8_store, name)) return w->i8_store;
+    return base;
+}
+
+void h3vk2_wload_dequant_rows(h3vk2_wload *w, float *dst, const int8_t *src, const float *scale,
+                              int rows, int cols) {
+    int row;
+    #pragma omp parallel for schedule(static)
+    for (row = 0; row < rows; row++) {
+        const float s = scale[row];
+        const int8_t *sr = src + (size_t)row * cols;
+        float *dr = dst + (size_t)row * cols;
+        /* col MUST be declared inside the region. Declared outside, it is a SHARED variable, so
+         * every thread increments the same counter in its inner loop: each row gets written
+         * partially and by whichever thread happened to hold the counter, leaving the rest of the
+         * row untouched. That made the dequantised matrices differ on every run (-216, -542, -654,
+         * -323, +54 for the same block-0 qkv) while the int8 bytes and scales both verified
+         * exactly - the giveaway that the fault was in the write, not the data. Declaring it here
+         * makes it private per iteration. */
+        for (int col = 0; col < cols; col++) dr[col] = (float)sr[col] * s;
+    }
+    if (w && w->convrot) wubumm_convrot_rotate_rows(dst, rows, cols);
+}
