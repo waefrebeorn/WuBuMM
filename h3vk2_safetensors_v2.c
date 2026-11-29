@@ -3316,6 +3316,18 @@ int main(int argc, char **argv) {
                     for (int i = 0; i < H; i++) acc += (double)audio_out_w[(size_t)j*H+i] * ahn[i];
                     audio[(size_t)q*AUDIO_CH+j] = (float)acc;
                 }
+                if (q == a_count - 1) {
+                    /* Audio head interop: dump the head's input token and its velocity so the
+                     * head math can be checked 1:1 exactly like the video head was. */
+                    FILE *fxi = fopen("build/c_audio_xi_last.bin", "wb");
+                    if (fxi) { fwrite(xi, sizeof(float), H, fxi); fclose(fxi); }
+                    FILE *fav = fopen("build/c_audio_vel_last.bin", "wb");
+                    if (fav) { fwrite(&audio[(size_t)q*AUDIO_CH], sizeof(float), AUDIO_CH, fav); fclose(fav); }
+                    FILE *fall = fopen("build/c_audio_xi_all.bin", "wb");
+                    if (fall) { fwrite(audio_xv, sizeof(float), (size_t)a_count*H, fall); fclose(fall); }
+                    FILE *fva = fopen("build/c_audio_vel_all.bin", "wb");
+                    if (fva) { fwrite(audio, sizeof(float), (size_t)a_count*AUDIO_CH, fva); fclose(fva); }
+                }
             }
             /* Dump the VIDEO rows (the final layer only consumes these); dumping from
              * audio_xv truncated the window and made 1:1 comparisons read the
