@@ -280,13 +280,24 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
                      const kokoro_convspec_t *nconv, const kokoro_resblk_t *nres,
                      const kokoro_convspec_t *post, const float *style,
                      float *audio, float *scratch) {
-    /* worst-case buffers: 128 channels at 12360 frames */
+    /* One allocation PER intermediate. The previous version carved cur/nxt/nsrc/tmp2/blk out of a
+     * single arena with hand-computed offsets, and that produced three separate overlap bugs in this
+     * port (the DurationEncoder overrun, wbuf sizing, and a noise-branch corruption that appeared
+     * only after an unrelated fix changed the write pattern). Separate allocations make an overlap
+     * impossible instead of something to re-audit. */
     const int MAXT = 12361, MAXC = 512;
-    float *cur = scratch;                          /* [MAXC, MAXT] */
-    float *nxt = cur + (size_t)MAXC * MAXT;
-    float *nsrc = nxt + (size_t)MAXC * MAXT;
-    float *tmp2 = nsrc + (size_t)MAXC * MAXT;
-    float *blk = tmp2 + (size_t)MAXC * MAXT;
+    (void)scratch;
+    float *cur = (float *)malloc((size_t)MAXC * MAXT * sizeof(float));
+    float *nxt = (float *)malloc((size_t)MAXC * MAXT * sizeof(float));
+    float *nsrc = (float *)malloc((size_t)MAXC * MAXT * sizeof(float));
+    float *tmp2 = (float *)malloc((size_t)MAXC * MAXT * sizeof(float));
+    /* blk must hold a full resblock: kernel C*C*11 plus three C*T streams */
+    float *blk = (float *)malloc(((size_t)512 * 512 * 11 + 3 * (size_t)512 * MAXT + 4096) * sizeof(float));
+    if (!cur || !nxt || !nsrc || !tmp2 || !blk) {
+        free(cur); free(nxt); free(nsrc); free(tmp2); free(blk);
+        fprintf(stderr, "[gen] allocation failed\n");
+        return -1;
+    }
 
     int C = 512, T = T0;
     memcpy(cur, x0, (size_t)C * T * sizeof(float));
@@ -365,5 +376,6 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
     dbg2("gen_phase", ph, bins, T);
     const int len = kokoro_istft(spec, ph, bins, T, audio);
     free(spec); free(ph);
+    free(cur); free(nxt); free(nsrc); free(tmp2); free(blk);
     return len;
 }
