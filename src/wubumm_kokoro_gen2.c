@@ -210,16 +210,22 @@ int kokoro_istft(const float *spec, const float *phase, int bins, int nf, float 
         const int start = f * hop;
         for (int n = 0; n < nfft; n++) {
             /* irfft of the 11 bins; bin 0 and Nyquist are not doubled */
-            double v = spec[0 * nf + f];
+            /* `spec` is a MAGNITUDE and `phase` a phase ANGLE. torch.istft recombines them as
+             * re = mag*cos(ph), im = mag*sin(ph) before the inverse transform. Using the
+             * magnitude directly as the real part (with sin() as the imaginary part) is wrong. */
+            double v = spec[0 * nf + f] * cos(phase[0 * nf + f]);
             for (int k = 1; k < bins - 1; k++) {
-                const double re = spec[(size_t)k * nf + f];
-                const double im = phase[(size_t)k * nf + f];
+                const double mag = spec[(size_t)k * nf + f];
+                const double ph = phase[(size_t)k * nf + f];
+                const double re = mag * cos(ph);
+                const double im = mag * sin(ph);
                 const double a = 2.0 * M_PI * k * n / nfft;
                 v += 2.0 * (re * cos(a) - im * sin(a));
             }
             {
-                const int k = bins - 1;
-                const double re = spec[(size_t)k * nf + f];
+                const int k = bins - 1;          /* Nyquist: real part only, as irfft discards imag */
+                const double mag = spec[(size_t)k * nf + f];
+                const double re = mag * cos(phase[(size_t)k * nf + f]);
                 const double a = 2.0 * M_PI * k * n / nfft;
                 v += re * cos(a);
             }
