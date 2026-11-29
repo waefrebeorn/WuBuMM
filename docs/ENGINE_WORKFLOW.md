@@ -166,3 +166,29 @@ same text -> a lone backlit figure). That is a sampler/checkpoint interaction, n
 packing or conditioning bug, and the next instrumented experiment is a per-step trace of
 `x0 = x - sigma*v` (rms and low-frequency energy) to see whether the model's implied clean latent
 converges at all.
+
+## The text encoder was wrong, and it explains the "noise dominates" symptom
+
+Reference ground truth, dumped from ComfyUI's own `MiniMaxH3ImageToVideo` CONDITIONING node
+(`custom_nodes/wubumm_save_av` -> `WubummSaveCond`): for
+"a lone guitarist on a rooftop at sunset, wind in long hair, cinematic backlight, slow dolly in,
+film grain" the conditioning is **[1, 24, 5120] with rms 46.157**.
+
+`tools/h3_encode_text.py` produced **43 tokens rms 13.19** for the same prompt because it wrapped
+the prompt in a Qwen chat template (`<|im_start|>system ... <|im_start|>assistant`). With `--raw`
+the token count matches (24) but the *values are uncorrelated with the reference*: best per-row
+cosine over all 24x24 row pairs is 0.022, global cosine 0.0009, rms 13.88 vs 46.16.
+
+So the custom NVFP4-AWQ text encoder is not merely mis-templated, it computes the wrong thing, and
+that is why prompt adherence looked like a step-count phenomenon: the DiT was being conditioned on
+a vector that had nothing to do with the prompt, so the seed's structure survived to the last
+frame. Feeding the engine the reference's own 24-token conditioning, with byte-identical noise,
+moves the 1-step latent from **cos 0.4088 -> 0.7210** and fixes the magnitude (2.2225 vs the
+reference's 2.2295, previously 1.937).
+
+Until the TE is rewritten properly, generating conditionings through ComfyUI is the correct
+front-end: model load ~4 min cold, then ~10 s per prompt.
+
+Remaining gap after the text fix: **0.72, not 1.0**. That residue is inside the forward pass and is
+the next bisect target (block-0 harness at 0.99976 on synthetic input, so start by feeding it the
+real modulated input from this run's dumps).
