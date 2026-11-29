@@ -1,24 +1,20 @@
-# Model inventory and canonical layout
 
-Status 2026-11-29. Written because the bases were scattered across four roots and we were about to
-download adapters for models we do not own. Numbers are measured from disk.
+## PixelMatte — ON DISK, verified 2026-11-29 00:23
 
-## Roots (before consolidation)
+Source `WhiteYC/PixelMatte`, downloaded with `tools/throttled_dl.py` (25 MiB/s cap, sequential).
 
-| root | weights | size |
-|---|---|---|
-| `C:/Users/eman5/WuBuMM/models` | 24 | 2.2 GB |
-| `D:/engines/ComfyUI/models` | 53 | 132.8 GB |
-| `C:/AI_NVMe/models` | 5 | 73.7 GB |
-| `D:/models` | 11 | 79.6 GB |
+| shard | file bytes | GiB | tensors | dtypes |
+|---|---|---|---|---|
+| PRX-7B | 14,012,835,444 | 13.05 | 321 | 284 BF16, 37 F32 |
+| HiDream-8B | 15,218,324,788 | 14.17 | 444 | 407 BF16, 37 F32 |
 
-Total ~288 GB across four roots, with real duplication. `tools/dedupe_models.py` reclaimed
-**26.46 GB** by byte-verifying (three offsets, not names or sizes); files that merely shared a size
-were kept — the `KEPT (differs)` lines in its output are the proof it did not do anything reckless.
+Total **28 GB**. Both files re-opened and their safetensors headers parsed (tensor count + dtype mix
+above), so they are structurally intact — not just present. Effective download rate 4.48 and 4.29 MiB/s
+against the 25 MiB/s cap (server-side limit, not ours).
 
-## Canonical root
-
-**`D:/engines/ComfyUI/models`** is canonical (it is where the acquire script writes, `DEST_ROOT` in
+**Not yet usable on this box:** bf16 weights are ~16–18 GB resident against 8 GB VRAM. Any use needs an
+int8/offload path that has not been built or measured. Do not plan a matting pass until that exists.
+where the acquire script writes, `DEST_ROOT` in
 `tools/slerm_acquire.py`). Everything else is a staging root. Dedupe keeps the canonical copy and
 removes the staging duplicate.
 
