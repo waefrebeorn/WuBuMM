@@ -123,9 +123,27 @@ on ≈ **−155 ms**, i.e. the harness also *detects* a real offset rather than 
 the legacy `wubutv-network` takes are gitignored — so the *pipeline* baseline needs one delivered track
 (or one new take) to measure. The harness is ready for it the moment a track exists.
 
+## Stage B is DONE (2026-11-29) — the contract and the slicer
+
+`tools/timed_plan.py` implements both halves of the Cannon's plan contract:
+
+- **`validate plan.json [--audio lead.wav]`** — schemaVersion 1, contiguous integer-ms scenes, **5,000–15,000 ms**
+  each, ≤512 scenes / ≤9 cast / ≤2,800-char beats, `<d>[Language]…</d>` spans required for any visible sing/rap/
+  whisper verb, **immutable speaker IDs** across the plan, and the **silent-mouth rule** in the exact phrasings the
+  community validator accepts. Duration is checked against the **decoded** audio (±250 ms).
+- **`slice plan.json --track lead.wav --out dir [--seconds N]`** — cuts the lead stem to **24 kHz mono**, exactly
+  `[startMs, endMs)` per scene, **at local zero with silence after** (the shape an audio-conditioned model is given),
+  and writes `MANIFEST.json` with per-scene sample counts and sha256.
+
+Interop proven both ways:
+
+- `python tools/timed_plan.py selftest` → good plan **0 errors**, deliberately-broken plan **exactly the 3 expected
+  failures** (duration, missing `<d>`, contiguity), slices **2/2 exact**.
+- **The community's own published example plan** (lifted verbatim out of
+  `slopcannon-quickstart/.agents/skills/slopcannon-music-video/references/timed-plan.md`) **validates PASS** and slices
+  2/2 at **240,000 samples** each — i.e. our contract accepts their format, so a plan written for the Cannon runs here.
+
 ## Next concrete action
 
-Wire the slicer (`tools/scene_audio.py`, stage B) so that the moment a track lands, each scene has its
-exact 24 kHz slice and its song range; then measure the prompt-steered baseline on the first volley and
-put both numbers in the project record. Stage C (audio-conditioned generation) starts only after that
-baseline exists, so the improvement is a delta, not a claim.
+Feed a real track through `slice` the moment one exists (the slicer emits the per-scene WAVs and the manifest that a
+Ref2VA request needs), then the GPU half: int8 hybrid ref2va + the 32-ch audio latent.
