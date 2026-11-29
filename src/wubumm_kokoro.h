@@ -33,6 +33,8 @@
 #define KOKORO_MAX_DUR      50
 #define KOKORO_LSTM_HID     256
 #define KOKORO_DEN          512   /* bert_encoder out / predictor width */
+#define KOKORO_TENC_CH      512   /* text encoder channels */
+#define KOKORO_NSYM         178
 
 /* Weight pointers for one ALBERT layer group (shared across all LAYERS applications). */
 typedef struct {
@@ -89,6 +91,19 @@ typedef struct {
     kokoro_bilstm_t shared;                       /* ProsodyPredictor.shared: 640 -> 512 (F0/N path) */
     const float *dur_w, *dur_b;                   /* duration_proj: 512 -> 50 */
 } kokoro_dur_enc_t;
+
+/* text encoder (embedding -> 3 x conv1d/LayerNorm/LeakyReLU -> BiLSTM) */
+typedef struct {
+    const float *w_v, *w_g, *bias, *gamma, *beta;   /* weight_norm pair + conv bias + LN affine */
+} kokoro_conv_block_t;
+
+void kokoro_text_encoder(const float *emb, const int *ids, int T,
+                         const kokoro_conv_block_t *blk, int depth,
+                         const kokoro_bilstm_t *lstm,
+                         float *out, float *scratch);
+int  kokoro_tenc_scratch(int T);
+/* expand token features to frames; returns frame count (= sum durs) */
+int  kokoro_align(const float *tenc, const int *durs, int T, int C, float *out, int *align);
 
 /* bert_encoder: Linear(768 -> 512) per token. out is [T,512]. */
 void kokoro_bert_encoder(const float *bert, int T, const float *w, const float *b, float *out);

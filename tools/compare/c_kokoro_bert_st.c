@@ -265,6 +265,77 @@ int main(int argc, char **argv) {
     printf("\n  durations: total frames %d  (80 fps -> %.2fs)\n", total, total / 80.0);
 
     /* --- stage scores against the reference dumps --- */
+    /* ---- text encoder: embedding -> 3 conv blocks -> BiLSTM ---- */
+    kokoro_conv_block_t cb[3];
+    memset(cb, 0, sizeof(cb));
+    for (int d = 0; d < 3; d++) {
+        snprintf(k1, sizeof(k1), "text_encoder.module.cnn.%d.0.weight_v", d);
+        cb[d].w_v = take(st, k1, -1, &bad);
+        snprintf(k1, sizeof(k1), "text_encoder.module.cnn.%d.0.weight_g", d);
+        cb[d].w_g = take(st, k1, KOKORO_TENC_CH, &bad);
+        snprintf(k1, sizeof(k1), "text_encoder.module.cnn.%d.0.bias", d);
+        cb[d].bias = take(st, k1, KOKORO_TENC_CH, &bad);
+        snprintf(k1, sizeof(k1), "text_encoder.module.cnn.%d.1.gamma", d);
+        cb[d].gamma = take(st, k1, KOKORO_TENC_CH, &bad);
+        snprintf(k1, sizeof(k1), "text_encoder.module.cnn.%d.1.beta", d);
+        cb[d].beta = take(st, k1, KOKORO_TENC_CH, &bad);
+    }
+    kokoro_bilstm_t tl;
+    memset(&tl, 0, sizeof(tl));
+#define BTL(field, name) do { snprintf(k1, sizeof(k1), "text_encoder.module.lstm." name); \
+                              tl.field = take(st, k1, -1, &bad); } while (0)
+    BTL(w_ih, "weight_ih_l0");
+    BTL(w_hh, "weight_hh_l0");
+    BTL(b_ih, "bias_ih_l0");
+    BTL(b_hh, "bias_hh_l0");
+    BTL(w_ih_r, "weight_ih_l0_reverse");
+    BTL(w_hh_r, "weight_hh_l0_reverse");
+    BTL(b_ih_r, "bias_ih_l0_reverse");
+    BTL(b_hh_r, "bias_hh_l0_reverse");
+#undef BTL
+    const float *embw = take(st, "text_encoder.module.embedding.weight",
+                             (int64_t)KOKORO_NSYM * KOKORO_TENC_CH, &bad);
+    if (bad) { fprintf(stderr, "ABORT: text encoder weight map incomplete\n"); return 1; }
+    float *tsch = (float *)malloc((size_t)kokoro_tenc_scratch(T) * sizeof(float));
+    float *tenc = (float *)malloc((size_t)T * KOKORO_TENC_CH * sizeof(float));
+    kokoro_text_encoder(embw, tok, T, cb, 3, &tl, tenc, tsch);
+    dump_T(argv[3], "tenc", tenc, T, KOKORO_TENC_CH);
+
+    /* ---- alignment: 36 tokens -> sum(durs) frames ---- */
+    int align_frames = 0;
+    for (int t = 0; t < T; t++) align_frames += durs[t];
+    /* model.py: en = d.transpose(-1,-2) @ pred_aln_trg, where d is the DurationEncoder output (640
+     * wide), NOT the text encoder output. ref_en is [640,103], which is what gives that away. */
+    const int EC = KOKORO_DEN + KOKORO_STYLE_DIM;
+    float *en = (float *)malloc((size_t)align_frames * EC * sizeof(float));
+    int *aln = (int *)malloc((size_t)align_frames * sizeof(int));
+    const int got_frames = kokoro_align(ptenc, durs, T, EC, en, aln);
+    dump_T(argv[3], "en", en, got_frames, EC);
+    {
+        ref_t re = ref_load(argv[2], "en");
+        if (!re.d) { printf("  en          MISSING ref\n"); }
+        else {
+            const int C = EC, F = got_frames;
+            if (re.T != F && re.ch != F)
+                printf("  en          FRAME MISMATCH: c=%d ref=%dx%d\n", F, re.ch, re.T);
+            else {
+                const int ref_tok_major = (re.ch == F);
+                double dt = 0, na = 0, nb = 0, md = 0;
+                for (int c = 0; c < C; c++)
+                    for (int f = 0; f < F; f++) {
+                        double a = en[(size_t)f * C + c];
+                        double b = ref_tok_major ? re.d[(size_t)f * C + c] : re.d[(size_t)c * F + f];
+                        dt += a * b; na += a * a; nb += b * b;
+                        double d2 = fabs(a - b); if (d2 > md) md = d2;
+                    }
+                double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
+                printf("  en          [%4d,%3d]  cos %.9f  max|d| %.3e  frames c=%d ref=%d\n",
+                       C, F, cs, md, F, re.T);
+            }
+            free(re.d);
+        }
+    }
+
     /* The reference dumps do NOT share a layout: denc/dur_logits were written transposed [C,T],
      * while pred_tenc/lstm came straight off d[0] and are token-major [T,C]. Comparing them with one
      * assumption produced a fake cos 0.0009 on a block that is actually 0.999999 correct. */
@@ -273,9 +344,10 @@ int main(int argc, char **argv) {
         {"pred_tenc", ptenc, KOKORO_DEN + KOKORO_STYLE_DIM, 1},
         {"lstm", plstm, KOKORO_DEN, 1},
         {"dur_logits", logits, KOKORO_MAX_DUR, 0},
+        {"tenc", tenc, KOKORO_TENC_CH, 0},
     };
     int all_ok = 1;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         ref_t rr = ref_load(argv[2], stg[i].tag);
         if (!rr.d) { all_ok = 0; continue; }
         const int C = stg[i].C;
@@ -317,6 +389,8 @@ int main(int argc, char **argv) {
 
     printf("%s\n", all_ok ? "KOKORO PROSODY: 1:1" : "KOKORO PROSODY: FAIL");
 
+    free(en); free(aln);
+    free(tenc); free(tsch);
     free(denc); free(pscratch); free(ptenc); free(plstm); free(logits); free(sty.d);
     free(tok); free(out); free(scratch); free(r.d);
     wubumm_st_close(st);
