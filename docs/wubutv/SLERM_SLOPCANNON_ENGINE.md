@@ -1,25 +1,30 @@
-# SLERM SLOPCANNON — the engine we own, mapped stage by stage
 
-**What SlopCannon is** (from `WUBUMV/skills/slopcannon/SKILL.md`, v2, 2026-11-01):
-*song in, music video out.* The song is the timing authority. The track is muxed untouched.
-Word-sync is the assembly itself — "convert, then place": per-word offset against the song's word
-times, per-word time warping of the **picture**, never the song.
+## First end-to-end run of the separator (2026-11-29, measured on this box)
 
-**What this file is:** the ground-up reimplementation plan (a *slerm*, not a re-skin) with every stage
-mapped to a module we own, its contract taken from the reference verbatim, and an honest
-exists/todo/blocked tag. No SlopCannon branding, UI, credit system or prompt text is copied — only the
-workflow shape, which is public and which the reference itself states.
+Compiled with `compile_graph.py <dir>` (de-hardcoded): **173 instructions, 18 slots, arena 546.3 MB,
+weight blob 63.6 MB** → `program.bin` 8,628 B + `prog_weights.bin` 66,697,744 B.
 
----
+```
+sep_main.exe track_44k_stereo.wav vocals_c11.wav --out-inst inst_c11.wav --threads 8
+demix done: 90.3s wall for 59.9s of audio (1.51x realtime); model 88.8s, stft 0.9s; chunks 0-14 of 15
+```
 
-## Stage map
+That is **1.51× realtime on a Ryzen 5 3600 via the AVX2 kernel**, against the blade's 840 s for a ~4 min
+track (≈3.5× realtime). The AVX2 port is not a downgrade in wall-clock terms.
 
-| # | Stage | Reference contract | Our module | State |
-|---|---|---|---|---|
-| 0 | Intake | delivered `track.mp3/.mp4`, md5 fingerprint; a timeline measured against any other file is void | `tools/slerm_intake.py` | TODO |
-| 1 | Timeline | forced word alignment of verbatim lyrics against the vocal (preferred); lyric-video frame sweep (±1 s) only as fallback; beat track for sections; tags `[confirmed]/[inferred]/[assumed]` | `tools/forced_align.py` (exists) + `LYRIC_TIMELINE.md` writer | PARTIAL — measurement fails on a full mix (see Blocker A) |
-| 2 | Plan | scene grid on section/line boundaries, 5–15 s, `<d>` spans for every visible singer, speaker IDs, silent-mouth sentence for non-singers | `tools/timed_plan.py` (exists) | DONE — validates PASS, slices 6/6 exact |
-| 3 | Fire | takes are generated 10 s at a time, full 10 s of motion planned, continuity made at fire time | external (H3 / hosted) — a *supplier*, not the engine | OUT OF SCOPE by design |
+### What the vocal stem then proved
+
+1. **The vocal starts at ~14 s.** Whisper on the isolated stem returns "We need Obama back, We have to
+   find Obama and bring Obama back" at **13.92–20.44 s**. The earlier full-mix alignment (first word
+   14.56 s) was structurally right; my first reading of it as "clearly wrong" was the error.
+2. **The source lyric video's highlight is a timer, not karaoke** — it steps at exactly 2/10/18/26/34/42/50/58 s.
+   Its line grid is therefore void as a measurement, and `LYRICS.md` is now marked accordingly.
+3. **Forced alignment improves but does not pass**: mean token score 0.046 (mix) → **0.102 (vocal stem)**.
+   Gate is 0.30, so the grid is still `[inferred]`.
+4. Whisper (base and small) recovers only the first ~7 s of sung words and then nothing until ~50 s —
+   the mid-song vocal is outside its distribution. **The remaining 20–50 s needs onset/syllable snapping
+   (`c11_superflux`) against the known syllable counts, not a bigger ASR model.**
+planned, continuity made at fire time | external (H3 / hosted) — a *supplier*, not the engine | OUT OF SCOPE by design |
 | 4 | QC | per-take gates before the cut; motion QC is a gate, not a still check; zero-word transcription is not a pass | `tools/slerm_gates.py` | TODO |
 | 5 | **Sync** | **per-word time warping of the picture**; slot alignment ≠ word alignment; mouth-lie cut = G6 FAIL | `tools/slerm_warp.py` (picture PTS remap) + `c11_tsm` for the audio-side measurement | TODO — this is the engine |
 | 6 | Assemble | concatenate trimmed takes in song order; song untouched; captions as a subtitle track, never burned; `~ WuBu ~` bug | `tools/slerm_assemble.py` | TODO |
