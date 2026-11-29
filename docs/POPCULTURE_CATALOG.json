@@ -1,0 +1,4220 @@
+{
+ "catalog": {
+  "cartoon": {
+   "Mickey Mouse": [
+    {
+     "name": "mickey_mouse",
+     "type": "LORA",
+     "downloads": 1192,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/70019",
+     "trained_words": [
+      "mickey_mouse",
+      "mickey"
+     ]
+    },
+    {
+     "name": "Mickey Vicious",
+     "type": "TextualInversion",
+     "downloads": 1134,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/246976",
+     "trained_words": [
+      "DV_Mickey_Vicious"
+     ]
+    },
+    {
+     "name": "Cartoon characters packs commision",
+     "type": "LORA",
+     "downloads": 844,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/420730",
+     "trained_words": [
+      "Woodyy ",
+      "Felixcat ",
+      "Gnom"
+     ]
+    },
+    {
+     "name": "Mickey from Far Cry New Dawn",
+     "type": "LORA",
+     "downloads": 568,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/143423",
+     "trained_words": [
+      "FarCryNewMickey"
+     ]
+    },
+    {
+     "name": "Mickey Mouse",
+     "type": "LORA",
+     "downloads": 478,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/316679",
+     "trained_words": [
+      "t0p0m1k1"
+     ]
+    },
+    {
+     "name": "Mickey Mouse (Mickeyryona)",
+     "type": "LORA",
+     "downloads": 412,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/1958601",
+     "trained_words": [
+      "Mickey Mouse, only his face is a light skin tone and Mickey's skin is a typical dark gray, His black nose and ears are prominent",
+      "He is wearing a blue wizard's hat with a white crescent moon symbol on the front, and a red robe with a gold circular emblem on the chest",
+      "He is wearing his traditional yellow shoes, and red shorts with a white symbol on the front"
+     ]
+    },
+    {
+     "name": "Mickey and Minnie together.",
+     "type": "LORA",
+     "downloads": 366,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1156766",
+     "trained_words": [
+      "micknie, (1boy, mickey_m), break, (1girl, minnie_m, hairbow, dress)"
+     ]
+    }
+   ],
+   "SpongeBob": [
+    {
+     "name": "SpongeBob SquarePants Ultimate (PONY/FLUX/SDXL/SD)",
+     "type": "LORA",
+     "downloads": 3351,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/243812",
+     "trained_words": [
+      "sp0ng380b, blue eyes, brown pants, red tie, white shirt, black shoes, yellow skin, striped white socks",
+      "krusty krab hat"
+     ]
+    },
+    {
+     "name": "Sandy Cheeks (Spongebob)",
+     "type": "LORA",
+     "downloads": 1712,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/115054",
+     "trained_words": [
+      "sandy-cheeks"
+     ]
+    },
+    {
+     "name": "Sandy Cheeks (SpongeBob SquarePants) by YeiyeiArt",
+     "type": "LORA",
+     "downloads": 1667,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/438283",
+     "trained_words": [
+      "SandyXLP",
+      "single hairflower, white bodysuit, white gloves, zipper, space helmet  Outfit 2: single hairflower, purple bikini,,",
+      "single hairflower, purple bikini"
+     ]
+    },
+    {
+     "name": "Gangster SpongeBob Meme [PonyXL] Concept Lora",
+     "type": "LORA",
+     "downloads": 1217,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/397372",
+     "trained_words": [
+      "gangstersb",
+      "thumbs up, one eye closed, grin, smile, money, holding money, portrait, cropped torso",
+      "ring, formal, hat, green headwear, necktie, suit, striped, looking at viewer"
+     ]
+    },
+    {
+     "name": "Sandy Cheeks // Illustrious Character LoRA // Spongebob Squarepants",
+     "type": "LORA",
+     "downloads": 776,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1029753",
+     "trained_words": [
+      "sandycheeks, furry female, brown fur, squirrel girl, squirrel tail",
+      "pink flower, space helmet, white spacesuit, grey boots"
+     ]
+    },
+    {
+     "name": "sandy cheeks (spongebob squarepants)",
+     "type": "LORA",
+     "downloads": 710,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/101322",
+     "trained_words": [
+      "sandy, squirrel girl, furry female, squirrel tail, squirrel ears"
+     ]
+    },
+    {
+     "name": "Imagination Spongebob Meme | Concept LoRA",
+     "type": "LORA",
+     "downloads": 633,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/93285",
+     "trained_words": [
+      "ImaginationSpongebob",
+      "hands up, rainbow"
+     ]
+    },
+    {
+     "name": "Squidward (SpongeBob SquarePants)",
+     "type": "LORA",
+     "downloads": 629,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/101084",
+     "trained_words": [
+      "squidward"
+     ]
+    }
+   ],
+   "Simpsons": [
+    {
+     "name": "Simpsons charakter collection [Pony XL]",
+     "type": "LORA",
+     "downloads": 9790,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/460010",
+     "trained_words": [
+      "Sherri and Terri"
+     ]
+    },
+    {
+     "name": "Marge Simpson (The Simpsons) Pony + Illustrious",
+     "type": "LORA",
+     "downloads": 6146,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/496789",
+     "trained_words": [
+      "marges, blue hair, 1girl, solo, yellow skin, pearl necklace,green dress, smile,red footwear"
+     ]
+    },
+    {
+     "name": "The Simpsons",
+     "type": "Checkpoint",
+     "downloads": 4126,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/1250",
+     "trained_words": [
+      "asim style"
+     ]
+    },
+    {
+     "name": "The Simpsons style PDXL",
+     "type": "LORA",
+     "downloads": 3440,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/443797",
+     "trained_words": [
+      "theSimpsonsstyle"
+     ]
+    },
+    {
+     "name": "SDXL Simpsons Style ",
+     "type": "LORA",
+     "downloads": 3309,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/131753",
+     "trained_words": [
+      "Simpstyle"
+     ]
+    },
+    {
+     "name": "Marge Simpson (The Simpsons) PonyDiffusionXL/illustriousXL",
+     "type": "LORA",
+     "downloads": 3184,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/542239",
+     "trained_words": [
+      "m_s, 1girl, yellow skin, colored skin, round eyes with black pupils, black eyes, long lashes, long nose, blue hair, tall beehive hairstyle, pearl necklace"
+     ]
+    },
+    {
+     "name": "Simpsons 8-in-1 LoRA",
+     "type": "LORA",
+     "downloads": 2890,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/1257887",
+     "trained_words": [
+      "Bart Simpson",
+      "Homer Simpson",
+      "Lisa Simpson"
+     ]
+    },
+    {
+     "name": "Lisa Simpson (The Simpsons) - pony",
+     "type": "LORA",
+     "downloads": 2403,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/506048",
+     "trained_words": [
+      "1girl, lisa_simpson, \\(The Simpsons\\)/,(ultra HD quality details), colored skin, (yellow skin:1.6), ",
+      "black pupils, detailed eyes, pupils in eyes, black bead eyes, pupil, black iris",
+      "orange dress, orange shoes,"
+     ]
+    }
+   ],
+   "Rick and Morty": [
+    {
+     "name": "Summer Smith (Rick&Morty) Pony +Illustrious + SD1.5",
+     "type": "LORA",
+     "downloads": 8390,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/280616",
+     "trained_words": [
+      "summer.smith, orange hair, 1girl, ponytail, solo, pink tank top, white pants"
+     ]
+    },
+    {
+     "name": "Rick and Morty Characters and Style LoRA",
+     "type": "LORA",
+     "downloads": 4774,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/43318",
+     "trained_words": [
+      "rm_style",
+      "beth_smith",
+      "morty_smith"
+     ]
+    },
+    {
+     "name": "Beth Smith (Rick and Morty) PonyDiffusionXL/illustriousXL",
+     "type": "LORA",
+     "downloads": 4732,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/364803",
+     "trained_words": [
+      "b_s, 1girl, blonde hair, pupils black dots, red lips, black eyes"
+     ]
+    },
+    {
+     "name": "Jessica W (Rick and Morty) Pony + Illustrious",
+     "type": "LORA",
+     "downloads": 3786,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/503788",
+     "trained_words": [
+      "Jessica, 1girl, solo, skirt, hairband, orange hair, short hair, green socks, shirt"
+     ]
+    },
+    {
+     "name": "Beth Smith (Rick & Morty)Pony + Illustrious",
+     "type": "LORA",
+     "downloads": 3756,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/554941",
+     "trained_words": [
+      "beth, 1girl, blonde hair, solo, red shirt, blue pants, "
+     ]
+    },
+    {
+     "name": "Rick and Morty (Style and Characters)",
+     "type": "LORA",
+     "downloads": 3755,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/438872",
+     "trained_words": [
+      "summer smith",
+      "beth smith",
+      "morticia smith"
+     ]
+    },
+    {
+     "name": "Elle (based on Rick & Morty Anime) - Illustrious",
+     "type": "LORA",
+     "downloads": 3449,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2032463",
+     "trained_words": [
+      "Elle"
+     ]
+    }
+   ],
+   "South Park": [
+    {
+     "name": "Life Like Diffusion (Ethnicities supported - Native American, Desi Indian, Arab, Hispanic, Latino, South Asian, Black / African, Turkish, Korean & Chinese )",
+     "type": "Checkpoint",
+     "downloads": 27839,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/16804",
+     "trained_words": []
+    },
+    {
+     "name": "South of the Border Style",
+     "type": "TextualInversion",
+     "downloads": 3801,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/25749",
+     "trained_words": [
+      "southofthebordersd15"
+     ]
+    },
+    {
+     "name": "Syahnk -  South east Asian male",
+     "type": "LORA",
+     "downloads": 3212,
+     "base_model": "Flux.1 S",
+     "url": "https://civitai.com/models/83062",
+     "trained_words": [
+      "Syahnk"
+     ]
+    },
+    {
+     "name": "Korean [Ultra Realistic - Asian South Korean Girl ] Qwen LORA",
+     "type": "LORA",
+     "downloads": 2862,
+     "base_model": "Qwen",
+     "url": "https://civitai.com/models/2167563",
+     "trained_words": [
+      "y0un6"
+     ]
+    },
+    {
+     "name": "South Park Style (LORA)",
+     "type": "LORA",
+     "downloads": 2817,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/86453",
+     "trained_words": [
+      "south park style"
+     ]
+    },
+    {
+     "name": "Desi Tadka - SD1.5 Checkpoint for Indian/ South Asian Faces",
+     "type": "Checkpoint",
+     "downloads": 2796,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/227126",
+     "trained_words": [
+      "desi",
+      "desilatte",
+      "desimocha"
+     ]
+    },
+    {
+     "name": "Simple Wildcards Vision Background Around the World Continents",
+     "type": "Wildcards",
+     "downloads": 2613,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/934903",
+     "trained_words": [
+      "Vision/Background/Landscapes/Oceania/*",
+      "Vision/Background/Landscapes/Oceania/Melanesia",
+      "Vision/Background/Landscapes/Oceania/Micronesia"
+     ]
+    }
+   ],
+   "Family Guy": [
+    {
+     "name": "Yor Briar (Spy x Family) LoRA",
+     "type": "LORA",
+     "downloads": 27578,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/7256",
+     "trained_words": [
+      "yor briar"
+     ]
+    },
+    {
+     "name": "Yor Forger (Yor Briar) \u30e8\u30eb\u30fb\u30d5\u30a9\u30fc\u30b8\u30e3\u30fc (\u30e8\u30eb\u30fb\u30d6\u30e9\u30a4\u30a2) / SPY \u00d7 FAMILY",
+     "type": "LORA",
+     "downloads": 15180,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/117073",
+     "trained_words": [
+      "aayorf, sidelocks, gold hairband, hair ornament, red eyes, gold earring, large breasts, choker, bare shoulders, black dress, two-sided dress, fingerless gloves, thigh boots",
+      "bbyorf, short hair with long locks, white hairband, red eyes, gold earrings, large breasts, jewelry, off shoulder, red sweater, sweater dress, long sleeves, black pantyhose"
+     ]
+    },
+    {
+     "name": "Yor Briar (\u30e8\u30eb\u30fb\u30d6\u30e9\u30a4\u30a2) / Yor Forger (\u30e8\u30eb\u30fb\u30d5\u30a9\u30fc\u30b8\u30e3\u30fc) - Spy x Family (\u30b9\u30d1\u30a4\u30d5\u30a1\u30df\u30ea\u30fc)",
+     "type": "LORA",
+     "downloads": 13016,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/342830",
+     "trained_words": [
+      "yor briar, black hair, red eyes, earrings, white hairband, hairband, long hair, sidelocks,",
+      "bare shoulders, collarbone, dress, long sleeves, off shoulder, off-shoulder dress, off-shoulder sweater, pantyhose, red sweater, sweater, sweater dress, thighs,",
+      "skirt, shirt, long sleeves, white shirt, earrings, collared shirt, vest, green skirt, pencil skirt, office lady, green vest,"
+     ]
+    },
+    {
+     "name": "Yor Briar | SPY x FAMILY | \u30b9\u30d1\u30a4\u30d5\u30a1\u30df\u30ea\u30fc",
+     "type": "LORA",
+     "downloads": 11970,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1022054",
+     "trained_words": [
+      "yor briar"
+     ]
+    },
+    {
+     "name": "Spy x Family - Yor Forger / Yor Briar [1.5 + Pony + Illustrious]",
+     "type": "LORA",
+     "downloads": 9557,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/159553",
+     "trained_words": [
+      "<lora:YorForger-IL-v1-08:0.9>, ChopioYor, black hair, red eyes, gold earrings, looking at viewer, anime coloring, ",
+      "short hair with long locks, sidelocks, white hairband, hair ribbon, long hair, straight hair, white hairband, short hair with long locks, sidelocks, hair ornament, gold hairband,",
+      "outfit_1, office lady, collared shirt, white shirt, green vest, breast pocket, long sleeves, black buttons, green skirt, pencil skirt, flats, green footwear,"
+     ]
+    },
+    {
+     "name": "Lois Griffin (Family guy) Pony +Illustrious + SD1.5",
+     "type": "LORA",
+     "downloads": 9290,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/291088",
+     "trained_words": [
+      "lois, dot pupils, 1girl, blue earrings, jewelry, short hair, solo, lipstick, orange hair, aqua shirt, beige pants, breasts, sleeves rolled up, pumps"
+     ]
+    },
+    {
+     "name": "Yor Briar (\u30e8\u30eb\u30fb\u30d6\u30e9\u30a4\u30a2) / Yor Forger (\u30e8\u30eb\u30fb\u30d5\u30a9\u30fc\u30b8\u30e3\u30fc) - Spy x Family (\u30b9\u30d1\u30a4\u30d5\u30a1\u30df\u30ea\u30fc) - COMMISSION W/ DATASET",
+     "type": "LORA",
+     "downloads": 8825,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/99975",
+     "trained_words": [
+      "yor briar, black hair, (red eyes:1.5), earrings, white hairband, hairband, long hair, sidelocks,",
+      "bare shoulders, collarbone, dress, long sleeves, off shoulder, off-shoulder dress, off-shoulder sweater, pantyhose, red sweater, sweater, sweater dress, thighs,",
+      "skirt, shirt, long sleeves, white shirt, earrings, collared shirt, vest, green skirt, pencil skirt, office lady, (green vest:1.5),"
+     ]
+    },
+    {
+     "name": "Meg Griffin (Family guy)",
+     "type": "LORA",
+     "downloads": 8110,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/232802",
+     "trained_words": [
+      "meg, 1girl, solo, short hair, brown hair, breasts, glasses, blue pants, pink shirt, pink beanie, thick lips,white footwear"
+     ]
+    }
+   ],
+   "Adventure Time": [
+    {
+     "name": "Adventure Diffusion",
+     "type": "TextualInversion",
+     "downloads": 19398,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/6841",
+     "trained_words": [
+      "advntr"
+     ]
+    },
+    {
+     "name": "Pulp",
+     "type": "LORA",
+     "downloads": 4579,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/32902",
+     "trained_words": [
+      "sd-pulp",
+      "dime mystery",
+      "horror stories"
+     ]
+    },
+    {
+     "name": "\"LucasArts Style\" (1990s PC Adventure Games) - SDXL LoRA - (Dreambooth Trained)",
+     "type": "LORA",
+     "downloads": 3761,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/151539",
+     "trained_words": [
+      "lcas artstyle"
+     ]
+    },
+    {
+     "name": "Maam/\u30de\u30a1\u30e0 (Dragon Quest: The Adventure of Dai) SDXL LoRA | 4 Outfits [Illustrious]",
+     "type": "LORA",
+     "downloads": 3429,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1522039",
+     "trained_words": [
+      "priestmm, pink hair, amber eyes, long hair, large breasts, circlet, blue scarf, black dress, short dress, long sleeves, pink tabard, pink gloves, yellow belt, pink boots, knee boots ",
+      "martmm, pink hair, amber eyes, single hair bun, bun cover, short hair, large breasts, blue ribbon, pink dress, china dress, short sleeves, blue sash, single shoulder pad, black bracers, pink gloves, fingerless gloves, pink shoes",
+      "gamrmm, pink hair, amber eyes, high ponytail, long hair, large breasts, circlet, pink armor, shoulder armor, pink tunic, blue sash, single gauntlet, pink gloves, fingerless gloves, blue leotard, leotard under clothes, black pantyhose, armored legwear, asymmetrical legwear, armored boots"
+     ]
+    },
+    {
+     "name": "Tensei Kizoku no Isekai Boukenroku: Jichou wo Shiranai Kamigami no Shito | Character Pack | The Aristocrat's Otherworldly Adventure: Serving Gods Who Go Too Far",
+     "type": "LORA",
+     "downloads": 2637,
+     "base_model": "Other",
+     "url": "https://civitai.com/models/113351",
+     "trained_words": [
+      "Reine"
+     ]
+    },
+    {
+     "name": "JoJo's Bizarre Adventure pose pack (Concept) for Illustrious / Anima",
+     "type": "LORA",
+     "downloads": 2571,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1426225",
+     "trained_words": [
+      "j0t4r0, pointing, from side, looking at viewer, jojo pose, ",
+      "g10rn0, pulling own clothes, jojo pose, ",
+      "qu33n, hand up, \\n/, jojo pose, pose, "
+     ]
+    },
+    {
+     "name": "Digimon Adventure Style Pack",
+     "type": "LORA",
+     "downloads": 2499,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/374410",
+     "trained_words": [
+      "digimon"
+     ]
+    },
+    {
+     "name": "Jolyne - JoJo's Bizarre Adventure",
+     "type": "LORA",
+     "downloads": 2351,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/47341",
+     "trained_words": [
+      "Jolyne_Anime"
+     ]
+    }
+   ],
+   "Tom and Jerry": [
+    {
+     "name": "Tom Fischbach (Twokinds) PDXL & IL Artist Style",
+     "type": "LORA",
+     "downloads": 2353,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/179487",
+     "trained_words": [
+      "tomfischbachcolour",
+      "tomfischbachsketch"
+     ]
+    },
+    {
+     "name": "Flux AIL Styles (Artists I Like)",
+     "type": "LORA",
+     "downloads": 1900,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/696404",
+     "trained_words": [
+      "by Tom Lovell"
+     ]
+    },
+    {
+     "name": "Tom Reading The Newspaper Meme | Concept LoRA",
+     "type": "LORA",
+     "downloads": 1718,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/103078",
+     "trained_words": [
+      "TomReadingTheNewspaper"
+     ]
+    }
+   ],
+   "Scooby Doo": [
+    {
+     "name": "Pony XL & 1.5 velma scooby doo",
+     "type": "LORA",
+     "downloads": 13104,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/117520",
+     "trained_words": [
+      "velma"
+     ]
+    },
+    {
+     "name": "Daphne Blake (Scooby Doo Mystery Incorporated) Pony + Illustrious",
+     "type": "LORA",
+     "downloads": 6279,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/464423",
+     "trained_words": [
+      "daphneb, 1girl, solo, long hair, hairband, orange hair, purple dress, purple eyes, green scarf, smile, pink pantyhose, purple_footwear"
+     ]
+    },
+    {
+     "name": "Velma Dinkley (Scooby Doo Mystery Incorporated) Pony + Illustrious",
+     "type": "LORA",
+     "downloads": 5476,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/464413",
+     "trained_words": [
+      "velmad, 1girl, short hair, black eyes, orange turtleneck, black-framed eyewear, brown hair, solo, hair bow, red skirt, freckles, orange socks, red footwear"
+     ]
+    },
+    {
+     "name": "Scooby-Doo 1999 style Illustrious& Flux & Pony",
+     "type": "LORA",
+     "downloads": 4281,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/503849",
+     "trained_words": [
+      "SD90style, retro artstyle, source_cartoon, 2D"
+     ]
+    },
+    {
+     "name": "Velma Dinkley Scooby-Doo! Mystery Incorporated (2010)",
+     "type": "LORA",
+     "downloads": 3281,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/80251",
+     "trained_words": [
+      "velmadinkley",
+      "glasses"
+     ]
+    },
+    {
+     "name": "Daphne Blake Scooby-Doo (2010)",
+     "type": "LORA",
+     "downloads": 3134,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/54925",
+     "trained_words": [
+      "daphneblake"
+     ]
+    },
+    {
+     "name": "Daphne Blake | Velma Dinkley (Scooby-Doo)",
+     "type": "LORA",
+     "downloads": 2318,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/93860",
+     "trained_words": [
+      "xyzdaphne",
+      "xyzvelma"
+     ]
+    },
+    {
+     "name": "Vixon's Pony Toon Styles - Scooby-Doo",
+     "type": "LORA",
+     "downloads": 2018,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/888449",
+     "trained_words": [
+      "sc00by"
+     ]
+    }
+   ],
+   "Looney Tunes": [
+    {
+     "name": "Cartoon Style Classic",
+     "type": "Checkpoint",
+     "downloads": 7999,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/33030",
+     "trained_words": [
+      "looney tunes style",
+      "disney style",
+      "classic animation style"
+     ]
+    },
+    {
+     "name": "Lola Bunny (Looney Toons/Space Jam) Character Lora",
+     "type": "LORA",
+     "downloads": 3720,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/18494",
+     "trained_words": [
+      "lolabunny",
+      "furry, white shorts, white gloves, tank top, sportswear",
+      "animal nose"
+     ]
+    },
+    {
+     "name": "Lola Bunny (Looney Tunes)",
+     "type": "LORA",
+     "downloads": 2697,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/114434",
+     "trained_words": [
+      "lolabunny"
+     ]
+    },
+    {
+     "name": "Lola Bunny - The Looney Tunes Show [Anima/Illustrious/PonyXL/SD 1.5]",
+     "type": "LORA",
+     "downloads": 1346,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/263249",
+     "trained_words": [
+      "LBTLTSANI"
+     ]
+    },
+    {
+     "name": "Bugs Bunny (Looney Tunes)",
+     "type": "LORA",
+     "downloads": 1339,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/89736",
+     "trained_words": [
+      "bugs bunny"
+     ]
+    },
+    {
+     "name": "Tina Russo - The Looney Tunes Show [Anima/Illustrious/PonyXL/SD 1.5]",
+     "type": "LORA",
+     "downloads": 1090,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/168155",
+     "trained_words": [
+      "TRTLTSANI"
+     ]
+    },
+    {
+     "name": "Wile e. Coyote (Looney Tunes)",
+     "type": "LORA",
+     "downloads": 627,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/86736",
+     "trained_words": [
+      "wile e. coyote"
+     ]
+    },
+    {
+     "name": "Bugs Bunny (Looney Tunes)",
+     "type": "LORA",
+     "downloads": 604,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/598674",
+     "trained_words": [
+      "bgs_bny, furry, rabbit, rabbit ears, buck teeth, whiskers, gloves, tail"
+     ]
+    }
+   ]
+  },
+  "anime": {
+   "Naruto": [
+    {
+     "name": "Sakura / Sakura Haruno (\u6625\u91ce \u30b5\u30af\u30e9) /  [Boruto: Naruto Next Generations]",
+     "type": "LORA",
+     "downloads": 18230,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/53464",
+     "trained_words": [
+      "haruno sakura",
+      "red sleeveless dress",
+      "white pants"
+     ]
+    },
+    {
+     "name": "Hinata / Hinata Hy\u016bga (\u65e5\u5411 \u30d2\u30ca\u30bf) /  [Boruto: Naruto Next Generations]",
+     "type": "LORA",
+     "downloads": 16760,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/58066",
+     "trained_words": [
+      "hinata\\(boruto\\)",
+      "purple hoodie",
+      "brown pants"
+     ]
+    },
+    {
+     "name": "Tsunade - {Naruto",
+     "type": "LORA",
+     "downloads": 13380,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/94793",
+     "trained_words": [
+      "Tsunade, blonde hair, large breasts, mature female, blue pants, green coat, chest bandage"
+     ]
+    },
+    {
+     "name": "Naruto Shippuden - Hinata Hyuga [SD1.5 + Pony + Illustrious]",
+     "type": "LORA",
+     "downloads": 10845,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/91861",
+     "trained_words": [
+      "<lora:HinataShippuden-IL-v1-08:0.85>, ChopioHinata, purple hair, long hair, straight hair, shiny hair, blunt bangs, sidelocks, no pupils, white eyes, looking at viewer, medium breasts, mature female,",
+      "outfit_1, two-tone jacket, purple jacket, zipper, hooded jacket, hood down, forehead protector, fishnet top, long sleeves, sleeves past wrists, blue pants, bandaged leg, sandals, black footwear, konohagakure symbol,",
+      "outfit_2, green vest, black shirt, pouch, long sleeves, black pants, bandaged leg,"
+     ]
+    },
+    {
+     "name": "Haruno Sakura (Naruto) LoRA",
+     "type": "LORA",
+     "downloads": 10670,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/6905",
+     "trained_words": [
+      "haruno sakura"
+     ]
+    },
+    {
+     "name": "Hinata Hyuga (Naruto) || Leti",
+     "type": "LORA",
+     "downloads": 10162,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/302838",
+     "trained_words": [
+      "(hinata, hyuuga hinata, purple eyes, blunt bangs, black hair, white eyes, no pupils"
+     ]
+    },
+    {
+     "name": "Tsunade (Naruto) LoRA",
+     "type": "LORA",
+     "downloads": 9620,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/21630",
+     "trained_words": [
+      "tsunadens"
+     ]
+    },
+    {
+     "name": "Hinata (boruto naruto next generations)",
+     "type": "LORA",
+     "downloads": 9242,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/396328",
+     "trained_words": [
+      "uzumaki hinata, byakugan eyes, no pupils, black hair, bob cut, short hair, blunt bangs,",
+      "hooded jacket, layered sleeves, brown shorts, knee boots, open-toe boots,",
+      "uzumaki naruto, blonde hair, blue eyes, facial mark,  orange jacket, black pants,"
+     ]
+    }
+   ],
+   "Goku Dragon Ball": [
+    {
+     "name": "HellKaiza's Dragon Ball characters",
+     "type": "LORA",
+     "downloads": 10652,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/889138",
+     "trained_words": [
+      "Cheelai"
+     ]
+    },
+    {
+     "name": "Son Goku (Dragon Ball - All Series) LoRA",
+     "type": "LORA",
+     "downloads": 7604,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/18279",
+     "trained_words": [
+      "son goku"
+     ]
+    },
+    {
+     "name": "Son Goku - Dragon Ball Z / Super (LoRA)",
+     "type": "LORA",
+     "downloads": 5597,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/8888",
+     "trained_words": [
+      "son_goku",
+      "super_saiyan",
+      "ultra_instinct"
+     ]
+    },
+    {
+     "name": "Dragon Ball Backgrounds (Update Time Chamber) | Pony",
+     "type": "LORA",
+     "downloads": 3897,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/419686",
+     "trained_words": [
+      "time chamber,hourglass, lamppost,outdoors, building,pillar, round roof,clock, platform, white sky, horizon",
+      "time chamber, indoors, table, shelf, jar, purple courtains, canopy bed, tile floor, brown door",
+      "retro artstyle"
+     ]
+    },
+    {
+     "name": "Son Goku Pony  XL",
+     "type": "LORA",
+     "downloads": 2603,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/297347",
+     "trained_words": [
+      "Goku",
+      "Serious",
+      "Sayan1"
+     ]
+    },
+    {
+     "name": "Son Goku's \"Turtle School Uniform\" Outfit or Default | Clothing LoRA",
+     "type": "LORA",
+     "downloads": 1961,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/79775",
+     "trained_words": [
+      "TurtleSchoolUniform",
+      "dougi, belt, orange pants, blue footwear"
+     ]
+    },
+    {
+     "name": "[XL] Akira Toriyama/\u9e1f\u5c71\u660e \u300aDragon Ball\u300b/\u300a\u4e03\u9f99\u73e0\u300b \u6df7\u5408\u6c34\u58a8\u5143\u7d20\u7684\u9f99\u73e0\u5927\u6742\u70e9- Artist Style",
+     "type": "LORA",
+     "downloads": 1879,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/404867",
+     "trained_words": [
+      "son goku",
+      "piccolo",
+      "vegeta"
+     ]
+    },
+    {
+     "name": "Goku (Dragon Ball)",
+     "type": "LORA",
+     "downloads": 1779,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/528244",
+     "trained_words": [
+      "gokuill"
+     ]
+    }
+   ],
+   "Luffy One Piece": [
+    {
+     "name": "One Piece (Wano Saga) Style LoRA",
+     "type": "LORA",
+     "downloads": 39364,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4219",
+     "trained_words": [
+      "wanostyle"
+     ]
+    },
+    {
+     "name": "Nigi3D",
+     "type": "Checkpoint",
+     "downloads": 6876,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/44329",
+     "trained_words": [
+      "<niji-se-3d>"
+     ]
+    },
+    {
+     "name": "[illustrious XL] Manga- Eiichiro Oda/\u5c3e\u7530\u8363\u4e00\u90ce\u300aONE PIECE\u300b/\u300a\u6d77\u8d3c\u738b\u300b- Artist Style",
+     "type": "LORA",
+     "downloads": 5382,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1676280",
+     "trained_words": [
+      "monkey d. luffy",
+      "roronoa zoro",
+      "sanji (one piece)"
+     ]
+    },
+    {
+     "name": "Monkey D. Luffy (Multiple Outfits) - One Piece - (Anima) / (Pony) / (Illustrious) [Commission]",
+     "type": "LORA",
+     "downloads": 2322,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/574110",
+     "trained_words": [
+      "luf, black hair, black eyes, scar on face,"
+     ]
+    },
+    {
+     "name": "[SPOILER] Gear Fifth Luffy (One Piece) LoRA",
+     "type": "LORA",
+     "downloads": 2298,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/53393",
+     "trained_words": [
+      "gear fifth"
+     ]
+    },
+    {
+     "name": "Monkey Di Luffy XL",
+     "type": "LORA",
+     "downloads": 2059,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/289980",
+     "trained_words": [
+      "Luffy",
+      "gearseconds ",
+      "Gearfour"
+     ]
+    },
+    {
+     "name": "One Piece",
+     "type": "Checkpoint",
+     "downloads": 1767,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/1121",
+     "trained_words": [
+      "luffy man",
+      "zoro man",
+      "nami woman"
+     ]
+    },
+    {
+     "name": "Monkey D. Luffy\uff08\u30e2\u30f3\u30ad\u30fc\u30fbD\u30fb\u30eb\u30d5\u30a3\uff09\u8499\u5947\u00b7D\u00b7\u8def\u98de LoRa",
+     "type": "LORA",
+     "downloads": 1753,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/53056",
+     "trained_words": [
+      "Luffy"
+     ]
+    }
+   ],
+   "Sailor Moon": [
+    {
+     "name": "CAT - Citron Styles",
+     "type": "LORA",
+     "downloads": 109802,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/362745",
+     "trained_words": [
+      "c1tr0nCh0s,",
+      "spot color, greyscale, monochrome,",
+      "foreshortening, dynamic pose,"
+     ]
+    },
+    {
+     "name": "School Dress Collection By Stable Yogi",
+     "type": "LORA",
+     "downloads": 38225,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/201305",
+     "trained_words": [
+      "school uniform, bowtie, sailor collar, pleated skirt"
+     ]
+    },
+    {
+     "name": "JK uniform",
+     "type": "LORA",
+     "downloads": 34902,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/44907",
+     "trained_words": [
+      "JK_style",
+      "short-sleeved JK_shirt ",
+      "short-sleeved JK_sailor"
+     ]
+    },
+    {
+     "name": "Idol costume | \u5076\u50cf\u6253\u6b4c\u670d | \u30a2\u30a4\u30c9\u30eb\u8863\u88c5",
+     "type": "LORA",
+     "downloads": 29617,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/66527",
+     "trained_words": [
+      "idol clothes,dress,collared dress,jacket,cropped jacket,short sleeves,bowtie,bow,buttons,hat,beret"
+     ]
+    },
+    {
+     "name": "Sailor Venus \u30bb\u30fc\u30e9\u30fc\u30f4\u30a3\u30fc\u30ca\u30b9 / Sailor Moon",
+     "type": "LORA",
+     "downloads": 27673,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/33470",
+     "trained_words": [
+      "sv1, sailor senshi uniform, orange skirt, elbow gloves, tiara, orange sailor collar, red bow, orange choker, white gloves, jewelry"
+     ]
+    },
+    {
+     "name": "Ore no Imouto ga Konnani Kawaii Wake ga Nai / \u4ffa\u306e\u59b9\u304c\u3053\u3093\u306a\u306b\u53ef\u611b\u3044\u308f\u3051\u304c\u306a\u3044 (complete pack)",
+     "type": "LORA",
+     "downloads": 24081,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/84893",
+     "trained_words": [
+      "kousaka kirino, hair clip, hair ornament"
+     ]
+    },
+    {
+     "name": "Sailor Mercury \u30bb\u30fc\u30e9\u30fc\u30de\u30fc\u30ad\u30e5\u30ea\u30fc / Sailor Moon",
+     "type": "LORA",
+     "downloads": 21696,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/55320",
+     "trained_words": [
+      "mer1, tiara, sailor senshi uniform, blue sailor collar, bow, knee boots, choker, white gloves, blue choker, elbow gloves, jewelry, earrings, blue skirt"
+     ]
+    },
+    {
+     "name": "\u5b66\u751f\u670d/serafuku",
+     "type": "LoCon",
+     "downloads": 16398,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/498018",
+     "trained_words": [
+      "serafuku",
+      "white shirt",
+      "blue shirt"
+     ]
+    }
+   ],
+   "Ghibli": [
+    {
+     "name": "Ultimate Text Embeddings SDXL Pack (Styles + Negative)",
+     "type": "TextualInversion",
+     "downloads": 134519,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/148131",
+     "trained_words": [
+      "ac_neg1"
+     ]
+    },
+    {
+     "name": "Babes",
+     "type": "Checkpoint",
+     "downloads": 130508,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2220",
+     "trained_words": [
+      "baniteny style"
+     ]
+    },
+    {
+     "name": "DucHaiten-Pony-XL (no-score)",
+     "type": "Checkpoint",
+     "downloads": 113103,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/376450",
+     "trained_words": [
+      "Arcane",
+      "ttguweiz",
+      "carmesjocelin"
+     ]
+    },
+    {
+     "name": "Studio Ghibli Style LoRA",
+     "type": "LORA",
+     "downloads": 110093,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/6526",
+     "trained_words": [
+      "ghibli style"
+     ]
+    },
+    {
+     "name": "GHIBLI_Background",
+     "type": "LORA",
+     "downloads": 88565,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/54233",
+     "trained_words": []
+    },
+    {
+     "name": "Howls Moving Castle , Interior / Scenery LoRA ( Ghibli Style ) v3",
+     "type": "LORA",
+     "downloads": 36495,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/14605",
+     "trained_words": []
+    },
+    {
+     "name": "Dark Ghibli Fairytales",
+     "type": "LORA",
+     "downloads": 27781,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/1349631",
+     "trained_words": [
+      "Studio Ghibli Dark Fairytale,"
+     ]
+    },
+    {
+     "name": "Ghibli style Illustrious & Flux & PDXL",
+     "type": "LORA",
+     "downloads": 24712,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/433138",
+     "trained_words": [
+      "Ghiblistyle"
+     ]
+    }
+   ],
+   "Pokemon": [
+    {
+     "name": "Pokemon LoRA (Ken Sugimori Style for Fakemon and Characters)",
+     "type": "LORA",
+     "downloads": 24061,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/5115",
+     "trained_words": []
+    },
+    {
+     "name": "[PonyXL + 1.5] Pokemon - Lillie",
+     "type": "LORA",
+     "downloads": 23827,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/56025",
+     "trained_words": [
+      "1lillie1, blonde hair, long hair, green eyes",
+      "2default2, twin braids, white sunhat, white dress, sleeveless dress, kneehighs, blue footwear",
+      "3anniversary3, twin braids, blue dress, purple dress, white gloves, elbow gloves, blue footwear"
+     ]
+    },
+    {
+     "name": "Misty (Pokemon) LoRA [8 MB]",
+     "type": "LORA",
+     "downloads": 19355,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/8243",
+     "trained_words": []
+    },
+    {
+     "name": "Pokemon Trainer Sprite PixelArt",
+     "type": "LORA",
+     "downloads": 18391,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/159333",
+     "trained_words": []
+    },
+    {
+     "name": "Misty: Tomboyish Mermaid | \u30ab\u30b9\u30df (Pokemon) [ZIT & IL & Pony]",
+     "type": "LORA",
+     "downloads": 16579,
+     "base_model": "ZImageTurbo",
+     "url": "https://civitai.com/models/131452",
+     "trained_words": [
+      "Misty, green eyes, orange hair, short hair, side ponytail,",
+      "Misty, green eyes, orange hair, short hair, side ponytail,    shorts, suspenders, midriff, yellow crop top, navel, denim shorts,"
+     ]
+    },
+    {
+     "name": "Rosa \u30e1\u30a4 / Pokemon",
+     "type": "LORA",
+     "downloads": 16236,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/78033",
+     "trained_words": [
+      "ro1, hair bun, blue eyes, twintails, visor cap",
+      "ro1, hair bun, blue eyes, twintails, visor cap, pantyhose, raglan sleeves, yellow shorts, shirt, pink bow, wristwatch"
+     ]
+    },
+    {
+     "name": "Misty \u30ab\u30b9\u30df / Pokemon",
+     "type": "LORA",
+     "downloads": 14253,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/19980",
+     "trained_words": [
+      "1girl, misty (pokemon), orange hair, solo, shorts, suspenders, side ponytail, orange hair, midriff, yellow crop top, navel, short hair, denim, denim shorts"
+     ]
+    },
+    {
+     "name": "Jessie pokemon | Goofy Ai",
+     "type": "LORA",
+     "downloads": 13908,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/20648",
+     "trained_words": [
+      "jessie pokemon",
+      "hair slicked back, long hair,purple hair,blue eyes",
+      "team rocket ,team rocket uniform ,white skirt,crop top,thighhighs,elbow gloves"
+     ]
+    }
+   ]
+  },
+  "videogame": {
+   "Mario": [
+    {
+     "name": "[Community] LoRA extract",
+     "type": "LORA",
+     "downloads": 24758,
+     "base_model": "SD 1.4",
+     "url": "https://civitai.com/models/20237",
+     "trained_words": []
+    },
+    {
+     "name": "Protogen Infinity Official Release",
+     "type": "Checkpoint",
+     "downloads": 10013,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4398",
+     "trained_words": [
+      "modelshoot style",
+      "mdjrny-v4 style",
+      "nousr robot"
+     ]
+    },
+    {
+     "name": "Princess Peach (\u30d4\u30fc\u30c1\u59eb) - Super Mario Bros - COMMISSION",
+     "type": "LORA",
+     "downloads": 9851,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/371282",
+     "trained_words": [
+      "princess peach, blonde hair, blue eyes, long hair,",
+      "crown, dress, gem, gloves, pink dress, puffy short sleeves, puffy sleeves, short sleeves, white gloves,",
+      "detached collar, pendant, gem, chest jewel, "
+     ]
+    },
+    {
+     "name": "Princess Peach (Mario Movie)",
+     "type": "LORA",
+     "downloads": 9389,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/39424",
+     "trained_words": []
+    },
+    {
+     "name": "Comic Diffusion",
+     "type": "Checkpoint",
+     "downloads": 8762,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/13",
+     "trained_words": [
+      "charliebo artstyle",
+      "holliemengert artstyle",
+      "marioalberti artstyle"
+     ]
+    },
+    {
+     "name": "[PonyXL + Illustrious + 1.5] Style - Paper Mario",
+     "type": "LORA",
+     "downloads": 7627,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/82038",
+     "trained_words": [
+      "Chibi, solid oval eyes",
+      "Outline"
+     ]
+    },
+    {
+     "name": "Princess Peach - Nintendo The Super Mario Bros. Movie (Illumination Entertainment Animation Style)",
+     "type": "LORA",
+     "downloads": 5956,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/74119",
+     "trained_words": [
+      "PrincessPeach",
+      "WeddingDress",
+      "Jumpsuit"
+     ]
+    },
+    {
+     "name": "Princess Peach | Super mario",
+     "type": "LORA",
+     "downloads": 4241,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/151748",
+     "trained_words": [
+      "Peach_SMP"
+     ]
+    }
+   ],
+   "Sonic": [
+    {
+     "name": "SonicDiffusion",
+     "type": "Checkpoint",
+     "downloads": 18831,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/1493",
+     "trained_words": [
+      "Sonic character name or mobian"
+     ]
+    },
+    {
+     "name": "Sonic Characters Pony+Ilustrious Edition",
+     "type": "LORA",
+     "downloads": 16140,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/503140",
+     "trained_words": [
+      "Honey The Cat",
+      "Sonic_The_Hedgehog_(series),Yellow Fur,Black Eyes,Black Hair,Pointy Ears,Thin Cat Tail,Black Tipped Tail,voluminous pigtails"
+     ]
+    },
+    {
+     "name": "Sonic Channel Style (ANIMA / IL)  - Yui Karasuno (Uno Yuuji)",
+     "type": "LORA",
+     "downloads": 12072,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/639124",
+     "trained_words": [
+      "@sonicchannel"
+     ]
+    },
+    {
+     "name": "Rouge the Bat (\u30eb\u30fc\u30b8\u30e5\u30fb\u30b6\u30fb\u30d0\u30c3\u30c8) - Sonic the Hedgehog (\u30bd\u30cb\u30c3\u30af\u30fb\u30b6\u30fb\u30d8\u30c3\u30b8\u30db\u30c3\u30b0) - COMMISSION",
+     "type": "LORA",
+     "downloads": 4414,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/409725",
+     "trained_words": [
+      "rouge, animal ears, bat ears, bat girl, bat tail, bat wings, eyeliner, furry, furry female, green eyes, makeup, tail, white hair, wings, eyeshadow,",
+      "bare shoulders, boots, elbow gloves, gloves, heart, knee boots, white footwear, white gloves,"
+     ]
+    },
+    {
+     "name": "Sonic Cast Character Pack (Illustrious)",
+     "type": "LORA",
+     "downloads": 4389,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1837810",
+     "trained_words": [
+      "Sonic The Hedgehog, blue fur, green eyes, white gloves, red shoes",
+      "Riders Outfit, Sonic The Hedgehog, blue fur, green eyes, green sunglasses on head, white gloves, red shoes, holding blue hoverboard",
+      "Slugger Outfit, Sonic The Hedgehog, blue fur, green eyes, black sports markings under eyes, dark blue baseball cap, light blue baseball jersey, blue socks, white and blue gloves, dark blue shoes"
+     ]
+    },
+    {
+     "name": "Sonic IDW Style (Evan Stanley)",
+     "type": "LORA",
+     "downloads": 4238,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/596723",
+     "trained_words": [
+      "@evnstnly"
+     ]
+    },
+    {
+     "name": "SAGE (Sonic The Hedgehog) | Anima / NAI v-pred / Illustrious / SD1.5",
+     "type": "LORA",
+     "downloads": 3794,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/42487",
+     "trained_words": [
+      "redsage"
+     ]
+    },
+    {
+     "name": "Accurate Anatomy for Sonic Characters (Mobian Anatomy)",
+     "type": "LORA",
+     "downloads": 3767,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/903251",
+     "trained_words": [
+      "onmodelblobian",
+      "sonic (series)"
+     ]
+    }
+   ],
+   "Zelda": [
+    {
+     "name": "Princess Zelda LoRA",
+     "type": "LORA",
+     "downloads": 23536,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4959",
+     "trained_words": [
+      "princess zelda"
+     ]
+    },
+    {
+     "name": "Purah (The Legend of Zelda: Tears of the Kingdom) LoRA",
+     "type": "LORA",
+     "downloads": 21792,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/66030",
+     "trained_words": [
+      "purah",
+      "red glasses, hair ornament, hair stick, red headband, white shirt, bare shoulders, white jacket, black skirt, orange leggings, high heels",
+      "red glasses, hair ornament, hair stick, red headband, white shirt, bare shoulders, sleeveless, black skirt, orange leggings, high heels"
+     ]
+    },
+    {
+     "name": "The Legend of Zelda: Breath of the Wild Style LoRA",
+     "type": "LORA",
+     "downloads": 18927,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/54079",
+     "trained_words": [
+      "botw style"
+     ]
+    },
+    {
+     "name": "Tears of the Kingdom - Princess Zelda",
+     "type": "LORA",
+     "downloads": 12018,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/70192",
+     "trained_words": [
+      "zelda\\(princess\\)"
+     ]
+    },
+    {
+     "name": "Breath of the Wild - Zelda [1.5 + Pony + Illustrious]",
+     "type": "LORA",
+     "downloads": 11134,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/91825",
+     "trained_words": [
+      "<lora:Zelda-IL-v2-07:0.8>, ChopioZelda, blonde hair, pointy ears, looking at viewer,  medium breasts,",
+      "long hair, crown braid, sidelocks, parted bangs, hairclip, outfit_1, blue crop top, gold trim, white undershirt, breastplate, layered sleeves, brown sash, black gloves, fingerless gloves, black pants, knee boots, brown footwear, pouch,",
+      "short hair, crown braid, sidelocks, parted bangs, hairclip, outfit_1, blue crop top, gold trim, white undershirt, breastplate, layered sleeves, brown sash, black gloves, fingerless gloves, black pants, knee boots, brown footwear, black cape, hooded cape,"
+     ]
+    },
+    {
+     "name": "Riju Makeela: Gerudo Princess (The Legend Of Zelda: Tears of the Kingdom) [ANIMA & IL & NoobAI]",
+     "type": "LORA",
+     "downloads": 8040,
+     "base_model": "MOSS Image",
+     "url": "https://civitai.com/models/128919",
+     "trained_words": [
+      "R1juC1tr0n, green eyes, red hair, pointy ears, dark skin, hair tubes,",
+      "R1juC1tr0n, green eyes, red hair, pointy ears, dark skin, hair tubes,  midriff, crop top, headpiece, black skirt,"
+     ]
+    },
+    {
+     "name": "Princess Zelda (NSFW/SFW) SDXL LORA (PONY)",
+     "type": "LORA",
+     "downloads": 7443,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/356229",
+     "trained_words": [
+      "ZeldaSDXL"
+     ]
+    },
+    {
+     "name": "Low Poly Zelda 64: Ocarina of Time Style + Characters / Nintendo N64 Style",
+     "type": "LORA",
+     "downloads": 7404,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/573101",
+     "trained_words": [
+      "@lowpolyN64OOT, 3d,"
+     ]
+    }
+   ],
+   "Fortnite": [
+    {
+     "name": "FURRY BABES [Pony & illustrious LoRAs]",
+     "type": "LORA",
+     "downloads": 97116,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1057628",
+     "trained_words": [
+      "temmie_undertale"
+     ]
+    },
+    {
+     "name": "Fortnite Style | Fort Sketcher | LoRA",
+     "type": "LORA",
+     "downloads": 4172,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/72270",
+     "trained_words": [
+      "fortnite",
+      "blue background",
+      "portrait"
+     ]
+    },
+    {
+     "name": "Feral Raptors XL",
+     "type": "LORA",
+     "downloads": 3169,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/487485",
+     "trained_words": [
+      "fraptorill",
+      "blue (jurassic park)",
+      "riptor (killer instinct)"
+     ]
+    },
+    {
+     "name": "Fortnite Style LoRA/LoCon | Style | SDXL Pony",
+     "type": "LORA",
+     "downloads": 2633,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/332614",
+     "trained_words": []
+    },
+    {
+     "name": "Raven Team Leader | Character LoRA (Fortnite) | Pony & 1.5",
+     "type": "LORA",
+     "downloads": 2167,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/230055",
+     "trained_words": [
+      "Raven Team Leader, 1girl, masterpiece, best quality, purple hood, faceless, shaded face, animal ears, dark skin, purple skin, scar on eye, (furry), (body fur:1.2), purple fur, belt, straps, :3, torso symbol, metal gloves",
+      "metal boots"
+     ]
+    },
+    {
+     "name": "Helsie - Video Game (Fortnite)",
+     "type": "LORA",
+     "downloads": 2151,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/29513",
+     "trained_words": [
+      "xyzhelsie"
+     ]
+    },
+    {
+     "name": "Meow skulls - (Fortnite) - Character LoRA - [Pony/Illu]",
+     "type": "LORA",
+     "downloads": 1850,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/652326",
+     "trained_words": [
+      "1girl, Meowskullsxl, furry female, cat girl, animal ears, multicolored fur, black fur, orange fur, orange eyes",
+      "beanie, printed hoodie, striped sleeves, torn jeans"
+     ]
+    },
+    {
+     "name": "Skye (Fortnite)",
+     "type": "LORA",
+     "downloads": 1778,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/29345",
+     "trained_words": [
+      "xyzskye"
+     ]
+    }
+   ],
+   "Five Nights at Freddy": [
+    {
+     "name": "2D Pixel Toolkit (2D\u50cf\u7d20\u5de5\u5177\u5305)",
+     "type": "LORA",
+     "downloads": 54362,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/165876",
+     "trained_words": [
+      "pixel,pixel art,pixelart,xiangsu,xiang su"
+     ]
+    },
+    {
+     "name": "Five Stars Illustrious \u2b50\u2b50\u2b50\u2b50\u2b50",
+     "type": "Checkpoint",
+     "downloads": 6881,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1240873",
+     "trained_words": []
+    },
+    {
+     "name": "[illustrious XL] Yuuki Nobuteru/\u7ed3\u57ce\u4fe1\u8f89 \u300aRecord of Lodoss War\u300b/\u300a\u7f57\u5fb7\u5c9b\u6218\u8bb0\u300b \u300aThe Five Star Stories\u300b/\u300a\u4e94\u661f\u7269\u8bed\u300b-Deedlit -Artist Style",
+     "type": "LORA",
+     "downloads": 5054,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/907234",
+     "trained_words": [
+      "Deedlit",
+      "Pirotess",
+      "Parn"
+     ]
+    },
+    {
+     "name": "Five Nuts Mixed \u4e94\u4ec1\u6708\u997cMix",
+     "type": "Checkpoint",
+     "downloads": 4655,
+     "base_model": "Other",
+     "url": "https://civitai.com/models/21409",
+     "trained_words": []
+    },
+    {
+     "name": "\u4e7e\u7f61\u4e94\u795e\u96f7\u51b3 \u70bc\u96f7 Dry gang five gods thunder and thunder",
+     "type": "LORA",
+     "downloads": 3500,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/80547",
+     "trained_words": [
+      "leilinggeng,lightning,,Lots of lightning,drawing,lightning elemental energy towards himself,<lora:leilinggeng:0.8>,Beautiful girl,(The body is wrapped in lightning:1.3),"
+     ]
+    },
+    {
+     "name": "\u4e50\u7ae0\u4e94\u90e8\u66f2-\u51b0 Five movements - Ice",
+     "type": "LORA",
+     "downloads": 3337,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/100388",
+     "trained_words": [
+      "dutch angle,zhui,",
+      "falling,glass,broken "
+     ]
+    },
+    {
+     "name": "Five Star Wars Outfits (Deathtrooper, Stormtrooper, Sith, Jedi, Rebel Pilot)",
+     "type": "LORA",
+     "downloads": 3008,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/955568",
+     "trained_words": [
+      "sith robe"
+     ]
+    },
+    {
+     "name": "\u4e50\u7ae0\u4e94\u90e8\u66f2-\u68ee Five movements. - Sen",
+     "type": "LORA",
+     "downloads": 2652,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/103491",
+     "trained_words": [
+      "sen",
+      "nature,dress,plan",
+      "flowers"
+     ]
+    }
+   ],
+   "Grand Theft Auto": [
+    {
+     "name": "Minamoto no Raikou (Yorimitsu) \u6e90\u983c\u5149 / Fate/Grand Order",
+     "type": "LORA",
+     "downloads": 11071,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/80237",
+     "trained_words": [
+      "hmmr1, minamoto no raikou (fate)",
+      "hmmr1, minamoto no raikou (fate), high collar, gloves, loincloth, ribbed sleeves, rope, (bodysuit:1.2)"
+     ]
+    },
+    {
+     "name": "Shuten Douji (Fate Grand Order)",
+     "type": "LORA",
+     "downloads": 9968,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/43696",
+     "trained_words": [
+      "shuten douji"
+     ]
+    },
+    {
+     "name": "Luviagelita Edelfelt-Astraea lora fate Grand Order Lora",
+     "type": "LORA",
+     "downloads": 7110,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/94821",
+     "trained_words": [
+      "astraea",
+      "a woman in dress, 1girl, drill hair, long hair, blonde hair, gradient hair, yellow eyes, solo, breasts, big hair, blue hair, outdoors, city background,"
+     ]
+    },
+    {
+     "name": "Mash Kyrielight | Fate/Grand Order",
+     "type": "LORA",
+     "downloads": 5777,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/47325",
+     "trained_words": [
+      "kyriedef, hair over one eye, glasses, jacket, black dress, red necktie, pantyhose",
+      "kyrieshielder, hair over one eye, armored dress, thighhighs, boots, elbow gloves, bare shoulers",
+      "kyrieswim, hair over one eye, glasses, white dress, dress swimsuit, bare shoulders"
+     ]
+    },
+    {
+     "name": "Abigail Williams \u30a2\u30d3\u30b2\u30a4\u30eb\u30fb\u30a6\u30a3\u30ea\u30a2\u30e0\u30ba / Fate/Grand Order",
+     "type": "LORA",
+     "downloads": 5651,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/81269",
+     "trained_words": [
+      "hmaw1, long hair, hat, black dress, long sleeve, black sleeves, white bloomers",
+      "hmaw2, long hair, red eyes, witch hat, revealing clothes, underwear,  single thighhigh, bare arms",
+      "hmaw3, short hair, bow, single hair bun, (black jacket:1.2), skirt"
+     ]
+    },
+    {
+     "name": "Miyamoto Musashi All Outfit 10in1 (Fate Grand Order) \u5bab\u672c\u6b66\u85cf \u5168\u5916\u89c2",
+     "type": "LORA",
+     "downloads": 5530,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/46881",
+     "trained_words": [
+      "Saber1,\u00a0detached\u00a0sleeves, Default\u00a0Kimono",
+      "Saber2,\u00a0Advanced\u00a0Clothing,\u00a0handguard",
+      "Saber3,\u00a0Final\u00a0Costume"
+     ]
+    },
+    {
+     "name": "Jeanne d'Arc Alter 12 outfits (Fate Grand Order) \u9ed1\u8d1e 12\u5957\u5916\u89c2 FGO",
+     "type": "LORA",
+     "downloads": 4996,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/96884",
+     "trained_words": [
+      "A1st, DefaultOutfit",
+      "A2nd, 1.1Clothing",
+      "A3rd, FinalAscension"
+     ]
+    },
+    {
+     "name": "Florence Nightingale \u30d5\u30ed\u30fc\u30ec\u30f3\u30b9\u30fb\u30ca\u30a4\u30c1\u30f3\u30b2\u30fc\u30eb / Fate/Grand Order",
+     "type": "LORA",
+     "downloads": 4990,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/114180",
+     "trained_words": [
+      "aafng, braid, large breasts, military uniform, red jacket, strap between breasts, white gloves, belt, pleated skirt, black skirt, white pantyhose",
+      "bbfng, long hair, large breasts, bandage over one eye, black coat, coat on shoulders, military uniform, red jacket, long sleeves, white gloves, belt, pleated skirt, black skirt, white pantyhose",
+      "ccfng, braid, large breasts, nurse cap, revealing clothes, shrug (clothing), short sleeves, layered bikini, purple bikini, green bikini, green gloves, elbow gloves, pink belt, black skirt, microskirt, green thighhighs, garter straps"
+     ]
+    }
+   ],
+   "Resident Evil": [
+    {
+     "name": "Sherry Birkin - Resident Evil 2 Remake [IL/Pony]",
+     "type": "LORA",
+     "downloads": 6329,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/504783",
+     "trained_words": [
+      "shrvilf, blue eyes, blonde hair, vest, hairband, bow, pendant, shorts"
+     ]
+    },
+    {
+     "name": "Eveline - Resident Evil 7 [IL/Pony]",
+     "type": "LORA",
+     "downloads": 4949,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/495482",
+     "trained_words": [
+      "3vilf",
+      "1girl",
+      "long hair"
+     ]
+    },
+    {
+     "name": "Resident Evil - Jill Valentine l PonyXL (3 Outfits)",
+     "type": "LORA",
+     "downloads": 4653,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/435001",
+     "trained_words": [
+      "JillRE3, brown hair, tube top, bob cut, short hair, suspenders, pencil skirt, clothes around waist, boots",
+      " JillSTARS, brown hair, bob cut, short hair,beret, shoulder holster, police uniform, fingerless gloves",
+      "Jillrev, ponytail, cleavage, wetsuit, bodysuit, harness, utility belt, thigh holster, bracelet"
+     ]
+    },
+    {
+     "name": "Ada Wong (Resident Evil) SDXL LoRA [Pony]",
+     "type": "LORA",
+     "downloads": 3937,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/354374",
+     "trained_words": [
+      "adasweater, black hair, short hair, black eyes, red sweater, turtleneck, harness, pantyhose, black gloves, belt",
+      "adadress, black hair, short hair, black eyes, red dress, short dress, sleeveless dress, cleavage, choker, pantyhose",
+      "adashirt, black hair, short hair, black eyes, red shirt, cross necklace, cleavage, black gloves, partially unbuttoned, black pants"
+     ]
+    }
+   ],
+   "Overwatch": [
+    {
+     "name": "Corneo's D.va (Overwatch) Embedding",
+     "type": "TextualInversion",
+     "downloads": 19509,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4434",
+     "trained_words": [
+      "corneo_dva"
+     ]
+    },
+    {
+     "name": " d.va (overwatch) d.va \u5b88\u671b\u5148\u950b",
+     "type": "LORA",
+     "downloads": 12161,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/9727",
+     "trained_words": [
+      "1girl, d.va (overwatch), solo, long hair, whisker markings, bodysuit, brown hair, facial mark, gloves, breasts, brown eyes, pilot suit, cowboy shot, headphones, white gloves, medium breasts, swept bangs, skin tight, animal print, bangs, bunny print, ribbed bodysuit, facepaint, pink lips"
+     ]
+    },
+    {
+     "name": "Tracer (Overwatch) LORA",
+     "type": "LORA",
+     "downloads": 11760,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/22574",
+     "trained_words": [
+      "tracer",
+      "bomber jacket",
+      "orange leggings"
+     ]
+    },
+    {
+     "name": "Mercy (Overwatch) LORA",
+     "type": "LORA",
+     "downloads": 11231,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/20465",
+     "trained_words": [
+      "mercy",
+      "high ponytail",
+      "bodysuit"
+     ]
+    },
+    {
+     "name": "Overwatch Cinematic [PonyXL] Style Lora",
+     "type": "LORA",
+     "downloads": 10789,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/401139",
+     "trained_words": []
+    },
+    {
+     "name": "Widowmaker (Overwatch) LORA",
+     "type": "LORA",
+     "downloads": 10743,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/11989",
+     "trained_words": [
+      "widowmaker",
+      "purple skin",
+      "visor"
+     ]
+    },
+    {
+     "name": "overwatch style - overwatch makeup - Pony/Illustrious",
+     "type": "LORA",
+     "downloads": 8611,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/403065",
+     "trained_words": []
+    },
+    {
+     "name": "D.va (Song Hana) \uc1a1\ud558\ub098 / Overwatch",
+     "type": "LORA",
+     "downloads": 8460,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/141046",
+     "trained_words": [
+      "aahana, long hair, brown hair, headphones, whisker markings, shoulder pads, blue bodysuit, ribbed bodysuit, animal print, clothes writing, long sleeves, white gloves",
+      "bbhana, long hair, brown hair, single braid, hair ornament, whisker markings, korean clothes, hanbok, long sleeves, striped sleeves, pink skirt",
+      "cchana, long hair, brown hair, whisker markings, police hat, white headwear, police uniform, striped necktie, blue shirt, collared shirt, breast pocket, long sleeves, white gloves, belt, black pants"
+     ]
+    }
+   ],
+   "League of Legends": [
+    {
+     "name": "Jinx League of legends",
+     "type": "LORA",
+     "downloads": 35478,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/11457",
+     "trained_words": [
+      "jinxlol"
+     ]
+    },
+    {
+     "name": "Ahri (League of Legends) LoRA",
+     "type": "LORA",
+     "downloads": 21094,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4789",
+     "trained_words": [
+      "ahri",
+      "ahri \\(league of legends\\)",
+      "k/da \\(league of legends\\)"
+     ]
+    },
+    {
+     "name": "Ahri | League of Legends | All 20+ Skins | Character Pack LoRA XL",
+     "type": "LORA",
+     "downloads": 13866,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/586908",
+     "trained_words": []
+    },
+    {
+     "name": "Gwen from League of Legends",
+     "type": "LORA",
+     "downloads": 9892,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/5025",
+     "trained_words": [
+      "gwen \\(league of legends\\)"
+     ]
+    },
+    {
+     "name": "[Illustrious, SD1.5] Lux / League of Legends",
+     "type": "LORA",
+     "downloads": 7705,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/34317",
+     "trained_words": [
+      "aalux, long hair, blonde hair, black hairband, blue eyes, shoulder armor, blue bodysuit, skin tight, boobplate, long sleeves, arm guards, white gloves, faulds",
+      "aalux, long hair, blonde hair, black hairband, blue eyes, collarbone, blue bodysuit, skin tight",
+      "bblux, pink hair, twintails, ahoge, tiara, purple eyes, purple choker, white sailor collar, purple bowtie, pink shirt, armlet, elbow gloves, white gloves, purple skirt, back bow, white thighhighs, thigh boots"
+     ]
+    },
+    {
+     "name": "Riot Diffusion XL | League of Legends Splash Art, Arcane, Valorant, Runeterra, Wild Rift, Mobile Legends, Artstation, Pixiv",
+     "type": "Checkpoint",
+     "downloads": 7530,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/125151",
+     "trained_words": [
+      "lolsplashart",
+      "arcane",
+      "league of legends"
+     ]
+    },
+    {
+     "name": "League Of Legends Style",
+     "type": "LORA",
+     "downloads": 7519,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/395796",
+     "trained_words": []
+    },
+    {
+     "name": "Neeko (League of Legends) LoRA",
+     "type": "LORA",
+     "downloads": 6964,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/52525",
+     "trained_words": [
+      "neeko",
+      "facial marks, hair ornaments, hair flower, necklace, brown shorts, crop top, lizard tail"
+     ]
+    }
+   ]
+  },
+  "film_tv": {
+   "Star Wars": [
+    {
+     "name": "MIHOYO Collection \u7c73\u5bb6\u5168\u5bb6\u6876 (Honkai Impact 3rd | Honkai Star Rail | Genshin Impact | Zenless Zone Zero)",
+     "type": "LORA",
+     "downloads": 114411,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/95243",
+     "trained_words": [
+      "kiana zhongyan, 1st clothes, clothes: zhongyan white High-Low Dress, purple cross-shaped pupils, 1girl, black gloves, purple eyes, white hair, tiara - style ponytail band,",
+      "kiana swzy, 2nd clothes, clothes: swzy Long-skirted swimwear with black bra, purple cross-shaped pupils, long skirt, 1girl, animal ears, long hair,",
+      "kiana jixing, 3rd clothes, clothes: jixing chinese clothes, purple cross-shaped pupils, 1girl, single black fingerless glove, purple eyes, white hair,"
+     ]
+    },
+    {
+     "name": "FURRY BABES [Pony & illustrious LoRAs]",
+     "type": "LORA",
+     "downloads": 97116,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1057628",
+     "trained_words": [
+      "temmie_undertale"
+     ]
+    },
+    {
+     "name": "Honkai: Star Rail Girls [Pony]",
+     "type": "LORA",
+     "downloads": 48004,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/348561",
+     "trained_words": [
+      "the herta \\(honkai: star rail\\)"
+     ]
+    },
+    {
+     "name": "Liberty",
+     "type": "Checkpoint",
+     "downloads": 40272,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/5935",
+     "trained_words": [
+      "erect penis",
+      "flaccid penis",
+      "wa-vy style"
+     ]
+    },
+    {
+     "name": "\uff08SDXL: Pony\uff09MIHOYO Collection \u7c73\u5bb6\u5168\u5bb6\u6876 (Honkai Impact 3rd | Honkai Star Rail | Genshin Impact | Zenless Zone Zero)",
+     "type": "LORA",
+     "downloads": 33859,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/393901",
+     "trained_words": [
+      "anby demara, clothes: def green jacket with black pleated skirt, def clothes, 1girl, black fingerless gloves, black thighhighs, orange eyes, silver hair,headphones,",
+      "anby demara \\(silver soldier\\), clothes: silver soldier black and white short dress, silver soldier clothes, 1girl, black knee boots, fingerless gloves, hairband, silver hair,anby demara \\(silver soldier\\), clothes: silver soldier black and white short dress, silver soldier clothes, 1girl, black knee boots, fingerless gloves, hairband, silver hair,"
+     ]
+    },
+    {
+     "name": "Light and Shadow",
+     "type": "LORA",
+     "downloads": 25604,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/13239",
+     "trained_words": [
+      "starry,strry light,night,colorful,cloud,star \\(sky\\),"
+     ]
+    },
+    {
+     "name": "Backgrounds For Pony",
+     "type": "LORA",
+     "downloads": 25213,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/454079",
+     "trained_words": [
+      " l4undrym4t, washing machine, scenery, indoors, tiles"
+     ]
+    },
+    {
+     "name": "Sci-Fi Diffusion v1.0",
+     "type": "Checkpoint",
+     "downloads": 20638,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4404",
+     "trained_words": [
+      "sci-fi",
+      "caspian sci-fi",
+      "star atlas"
+     ]
+    }
+   ],
+   "Batman": [
+    {
+     "name": "Batman Animated (choose from characters list) XL",
+     "type": "LORA",
+     "downloads": 6378,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/220784",
+     "trained_words": [
+      "Red Hood"
+     ]
+    },
+    {
+     "name": "Harley Quinn - Batman: The Animated Series - Character LORA",
+     "type": "LORA",
+     "downloads": 3378,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/60891",
+     "trained_words": [
+      "hq1992"
+     ]
+    },
+    {
+     "name": "Batman/Superman: The animated series (Bruce Timm)",
+     "type": "LORA",
+     "downloads": 3070,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/581527",
+     "trained_words": [
+      "batsup90xl, flat color, cartoon style,"
+     ]
+    },
+    {
+     "name": "Batgirl/Barbara Gordon (cartoon character) | (Batman: The Killing Joke) | ownwaifu",
+     "type": "LORA",
+     "downloads": 2787,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/143821",
+     "trained_words": [
+      "CARTOON_barbara_ownwaifu,www.ownwaifu.com,long hair,shirt,glasses,red hair,collared shirt,blue eyes,black-framed eyewear,bangs,breasts,under-rim eyewear,semi-rimless eyewear, curvy, toned, large breasts, narrow waist, ",
+      "CARTOON_batgirl_ownwaifu,www.ownwaifu.com,mask,long hair,blue eyes,bodysuit,breasts,cape,domino mask,belt,medium breasts,superhero,gloves,lips,black bodysuit,helmet,belt buckle,horns,bat_print,pouch, curvy, toned, large breasts, narrow waist, "
+     ]
+    },
+    {
+     "name": "KreaFlux",
+     "type": "Checkpoint",
+     "downloads": 2763,
+     "base_model": "Flux.1 Krea",
+     "url": "https://civitai.com/models/1844469",
+     "trained_words": []
+    },
+    {
+     "name": "Harley Quinn - Batman: The Animated Series (1992) PonyDiffusion XL",
+     "type": "LORA",
+     "downloads": 2500,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/385485",
+     "trained_words": [
+      "1girl, jester cap, black mask, pale white skin, black lips, white collar, har1992, black and red suit, blue eyes without pupils"
+     ]
+    },
+    {
+     "name": "Harley Quinn (Batman: Arkham City) Character Lora",
+     "type": "LORA",
+     "downloads": 2263,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/46189",
+     "trained_words": [
+      "harley quinn (batman arkham city)"
+     ]
+    },
+    {
+     "name": "Dee Dees  (Batman Beyond) commission Pony + Illustrious",
+     "type": "LORA",
+     "downloads": 2121,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/397246",
+     "trained_words": [
+      "deedees, short hair, white cabbie hat, orange hair, clown makeup, red tube top, midriff, white shorts, red boots, blush stickers, white belt, navel, bare shoulders, choker, freckles"
+     ]
+    }
+   ],
+   "Marvel Avengers": [
+    {
+     "name": "Jim Lee (DC Comics / Marvel) Style LoRA",
+     "type": "LORA",
+     "downloads": 34775,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/8949",
+     "trained_words": [
+      "jim lee"
+     ]
+    },
+    {
+     "name": "Marvel Rivals - GAME STYLE - | PONY XL | Illustrious XL |- by YeiyeiArt",
+     "type": "LORA",
+     "downloads": 9561,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1013509",
+     "trained_words": [
+      "MarvelRivals,,",
+      "semi realistic, cartoon,,"
+     ]
+    },
+    {
+     "name": "Emma Frost (Marvel Rivals) [Illustrious] Character Lora",
+     "type": "LORA",
+     "downloads": 7994,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1431314",
+     "trained_words": [
+      "tsinne",
+      "blonde hair, short hair, blue eyes, blue lips, earrings",
+      "choker, white leotard, shoulder armor, crystal, long sleeves, cleavage, coattails, knee boots"
+     ]
+    },
+    {
+     "name": "Black Widow (Marvel Comics) LoRA",
+     "type": "LORA",
+     "downloads": 5077,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/190506",
+     "trained_words": [
+      "blkwidow",
+      "black bodysuit, cleavage, black belt, bracelet, black gloves"
+     ]
+    },
+    {
+     "name": "Marvel Rivals style",
+     "type": "LORA",
+     "downloads": 4652,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/518105",
+     "trained_words": [
+      "marvelrivals"
+     ]
+    },
+    {
+     "name": "Sue Storm - Marvel Rivals - | XL PONY | - by YeiyeiArt",
+     "type": "LORA",
+     "downloads": 4481,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1122684",
+     "trained_words": [
+      "SueStormXL,,",
+      "blonde hair, blue eyes,,",
+      "earrings, bodysuit, gloves,,"
+     ]
+    }
+   ],
+   "Harry Potter": [
+    {
+     "name": "Draco \"Malfoid\" Malfoy Redteneri Genderswap (FemDraco) | Harry Potter",
+     "type": "LORA",
+     "downloads": 6342,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/2967285",
+     "trained_words": [
+      "femdraco, 1girl, blonde hair, long hair, asymmetrical bangs, parted hair, hair intakes, hair behind ear, light-blue eyes, ringed eyes, pale skin, black hoop earrings, small breasts",
+      "hogwarts school uniform, black robe, grey sweater, collared shirt, green necktie, black pleated skirt, pantyhose, black loafers"
+     ]
+    },
+    {
+     "name": "Hermione Granger ( Harry Potter series )",
+     "type": "LORA",
+     "downloads": 5706,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/1282238",
+     "trained_words": [
+      "hermione_hp,",
+      "brown hair, long hair, curly hair, hair intakes, brown eyes, small breasts,",
+      "gryffindor uniform, gryffindor emblem, hogwarts school uniform, grey vest, open cloak, black cloak, wide sleeves, white shirt, long sleeves, collared shirt, pleated skirt, grey skirt, diagonal-striped necktie, red with yellow diagonal stripes necktie,  black pantyhose,  black knee high socks, black shoes,"
+     ]
+    },
+    {
+     "name": "gmic icon_ harry potter bottle",
+     "type": "LORA",
+     "downloads": 2680,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/102881",
+     "trained_words": [
+      "game icon institute"
+     ]
+    },
+    {
+     "name": "Malfoid/\u2640\u30c9\u30e9\u30b3/Draco Malfoy - Harry Potter | Illus Character",
+     "type": "LORA",
+     "downloads": 2454,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2982296",
+     "trained_words": [
+      "malfoid, 1girl, blonde hair, green ringed eyes, hair behind ear, parted hair, long hair, asymmetrical bangs",
+      "hogsly uniform, grey sweater vest, white collared shirt, diagonal-striped necktie, green necktie, white necktie, two-sided robe, hooded robe, hood down, black robe, green robe, black pleated skirt, black hoop earrings, upper body, long sleeves, open robe, black pantyhose, black mary janes"
+     ]
+    },
+    {
+     "name": "Draconia Malfoy (Malfoid - Female Draco) from Harry Potter",
+     "type": "LORA",
+     "downloads": 1623,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2979332",
+     "trained_words": [
+      "DraconiaHP",
+      "DraconiaDef,  blonde hair, long hair, curtained hair, forehead, hair between eyes, swept bangs, parted bangs,  green eyes, light-blue eyes, ringed eyes,  slytherin clothes \\(harry potter\\), school uniform,  collared shirt, white shirt,  sweater vest, gray sweater,  green necktie, striped necktie,  black robe, open robe, green lining,  black skirt, gray skirt, pleated skirt,  black pantyhose,  black footwear, loafers,  gold hoop earrings,"
+     ]
+    },
+    {
+     "name": "Hermione Granger - Harry Potter (Anima)",
+     "type": "LORA",
+     "downloads": 1541,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/2794329",
+     "trained_words": [
+      "hermioneg, long hair, brown hair, wavy hair, brown eyes, gryffindor uniform, gryffindor emblem, hogwarts school uniform, grey vest, open cloak, black cloak, white shirt, long sleeves, collared shirt, pleated skirt, grey skirt, black pantyhose, black knee high socks,"
+     ]
+    }
+   ],
+   "Shrek": [
+    {
+     "name": "Non-Artists Styles for IL&NoobAI by Shrekman - Part 1",
+     "type": "LORA",
+     "downloads": 9315,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1472756",
+     "trained_words": [
+      "GOTPV1.0",
+      "oil painting (medium), "
+     ]
+    },
+    {
+     "name": "Tartarus [Versions 1-11] - Comic Style Mix IL&FLUX&Chroma | Shrekman Style Mix",
+     "type": "LORA",
+     "downloads": 7389,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/1304386",
+     "trained_words": [
+      "TARV1"
+     ]
+    },
+    {
+     "name": "Shrekman Style MIX",
+     "type": "LORA",
+     "downloads": 5655,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/707010",
+     "trained_words": [
+      "PaintedComicstyleV1"
+     ]
+    },
+    {
+     "name": "Shrek Diffusion\u300cLoRa\u300d",
+     "type": "LORA",
+     "downloads": 5088,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/20683",
+     "trained_words": [
+      "shrex"
+     ]
+    },
+    {
+     "name": "Princess Fiona (human) -Shrek- DreamWorks - | SD 1.5 | XL PONY - by YeiyeiArt",
+     "type": "LORA",
+     "downloads": 4219,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/105555",
+     "trained_words": [
+      "FionnaXLP,",
+      "brown hair, blue eyes, single braid, tiara, green dress, cleavage, freckles,,"
+     ]
+    },
+    {
+     "name": "Ugly Bastard IL | Shrekman Hentai Loras",
+     "type": "LORA",
+     "downloads": 3637,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1865181",
+     "trained_words": [
+      "UBV1 ",
+      "ugly bastard,"
+     ]
+    },
+    {
+     "name": "Punching Poses Pack IL&NAI",
+     "type": "LORA",
+     "downloads": 3628,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1493620",
+     "trained_words": [
+      "INCPUV1.0, punching, incoming attack, incoming punch,"
+     ]
+    },
+    {
+     "name": "Anime Expressions Collection",
+     "type": "LORA",
+     "downloads": 3537,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/791586",
+     "trained_words": [
+      "SanijSimpface, heart shaped eyes, ",
+      "hair over one eye,",
+      "eye-pop-out, popping eyes, eye popping out"
+     ]
+    }
+   ],
+   "Lord of the Rings": [
+    {
+     "name": "The Lord of the Rings Style LoRA",
+     "type": "LORA",
+     "downloads": 3571,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/103975",
+     "trained_words": [
+      "lord of the rings (but careful with the word \"lord\")",
+      "lotr (alternatively)"
+     ]
+    },
+    {
+     "name": "Mash Kyrielight [2 outfits] | Illustrious | Fate/Grand Order: Zettai Majuu Sensen Babylonia",
+     "type": "LORA",
+     "downloads": 2817,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1331055",
+     "trained_words": [
+      "hair over one eye, short hair, pink hair, purple eyes",
+      "bare shoulders, armored leotard, elbow gloves, purple gloves, thigh strap, thigh boots, greaves",
+      "animal on shoulder, fou (fate)"
+     ]
+    },
+    {
+     "name": "Better Hobbit House - fantasy cottage in the style of Lord of The Rings",
+     "type": "TextualInversion",
+     "downloads": 2433,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/18978",
+     "trained_words": [
+      "hobbithouse"
+     ]
+    },
+    {
+     "name": "How Not to Summon a Demon Lord - Girlpack LoRA",
+     "type": "LORA",
+     "downloads": 2394,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/37598",
+     "trained_words": [
+      "alicia",
+      "celestine",
+      "edelgard"
+     ]
+    },
+    {
+     "name": "Yu-Gi-Oh! - Laundry Dragonmaid (\u30c9\u30e9\u30b4\u30f3\u30e1\u30a4\u30c9\u30fb\u30e9\u30c9\u30ea\u30fc) illus/PonyXL",
+     "type": "LORA",
+     "downloads": 2260,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/486964",
+     "trained_words": []
+    },
+    {
+     "name": "Reines El-Melloi Archisorte [2 outfits] | Illustrious | Fate Series: Lord El-Melloi II-sei no Jikenbo: Rail Zeppelin Grace Note",
+     "type": "LORA",
+     "downloads": 1767,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1384828",
+     "trained_words": [
+      "swept bangs, blunt bangs, long hair, blonde hair, blue eyes,  black beret, hari flower, hair ribbon, fur collar, blue scarf, blue capelet, blue dress, long sleeves, black arm warmers, black pantyhose",
+      "asymmetrical hair, braided bun, short hair, blonde hair, blue eyes, pink lips, stud earrings,  criss-cross halter, sleeveless dress, red dress"
+     ]
+    }
+   ],
+   "Pirates of the Caribbean": [
+    {
+     "name": "Mast (NIKKE) LoRA | 2 Outfits (A Pirate's Heart Swimsuit and Default)",
+     "type": "LORA",
+     "downloads": 2945,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/110387",
+     "trained_words": [
+      "mastdef, hat, white coat, belt, epaulettes, shorts, cleavage, choker, black gloves, jacket on shoulders",
+      "mastswim, pink bikini, hair ornament, hairclip, choker"
+     ]
+    },
+    {
+     "name": "Shantae and the Pirates Curse Style [Anima/Illustrious]",
+     "type": "LORA",
+     "downloads": 2031,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1267774",
+     "trained_words": [
+      "satpcstyle"
+     ]
+    },
+    {
+     "name": "Pirates of the Caribbean Style LoRA",
+     "type": "LORA",
+     "downloads": 1884,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/106249",
+     "trained_words": [
+      "Pirates of the Caribbean"
+     ]
+    },
+    {
+     "name": "Dynamic Wildcard - pirates unleashed",
+     "type": "Wildcards",
+     "downloads": 1618,
+     "base_model": "Other",
+     "url": "https://civitai.com/models/413944",
+     "trained_words": [
+      "__cf-pirate/prompt-costume__",
+      "__cf-pirate/prompt-full__"
+     ]
+    },
+    {
+     "name": "Shantae and the Pirate's Curse (Style)",
+     "type": "LORA",
+     "downloads": 1517,
+     "base_model": "Other",
+     "url": "https://civitai.com/models/59815",
+     "trained_words": []
+    },
+    {
+     "name": "Tales Of Pirates - By HailoKnight",
+     "type": "LORA",
+     "downloads": 1400,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/631237",
+     "trained_words": [
+      "hkpirate"
+     ]
+    },
+    {
+     "name": "Fur Pirates [FLUX+SDXL+1.5]",
+     "type": "LORA",
+     "downloads": 1376,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/190176",
+     "trained_words": [
+      "ral-furpirates"
+     ]
+    },
+    {
+     "name": "Ley von Crimson River - GrandChase Dimensional Chaser",
+     "type": "LORA",
+     "downloads": 1305,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1661998",
+     "trained_words": [
+      "gc_leysimp, colored skin, single horn, hair ornament, pointy ears, green eyes, slit pupils, pearl necklace, sleeveless, side boobs purple long dress, purple shoulder gloves, pelvic curtain, thigh, high heels",
+      "white fur trim, black split cape"
+     ]
+    }
+   ],
+   "Stranger Things": [
+    {
+     "name": "\u7d50\u57ce\u30ab\u30ca\u30f3 Kanan Yuki\uff08Collection of 6 attires\uff09 - \u300aDigimon Story Time Stranger\u300b/ \u5973\u73a9\u5bb6 \u6570\u7801\u5b9d\u8d1d\u7269\u8bed \u65f6\u7a7a\u5f02\u5ba2",
+     "type": "LORA",
+     "downloads": 1169,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1250117",
+     "trained_words": [
+      "Yuki Kanan",
+      "Yuki Kanan,1girl,solo,black eyes,black hair,elbow gloves,thighhighs,hat,belt,white gloves,dress,breasts,short hair,white thighhighs,scarf,medium breasts,"
+     ]
+    },
+    {
+     "name": "Fay Stranger",
+     "type": "TextualInversion",
+     "downloads": 979,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/59356",
+     "trained_words": [
+      "f4ystr4ng3r"
+     ]
+    },
+    {
+     "name": "\u30c7\u30b8\u30e2\u30f3\u30b9\u30c8\u30fc\u30ea\u30fc\u30bf\u30a4\u30e0\u30b9\u30c8\u30ec\u30f3\u30b8\u30e3\u30fc(Digimon Story: Time Stranger) \u7d50\u57ce\u30ab\u30ca\u30f3/\u5fa1\u5712\u30a4\u30ce\u30ea/\u5fa1\u795e\u697d\u30df\u30ec\u30a4",
+     "type": "LORA",
+     "downloads": 679,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2011662",
+     "trained_words": []
+    },
+    {
+     "name": "Shun Hashimoto | Umibe no \u00c9tranger / The Stranger by the Shore",
+     "type": "LORA",
+     "downloads": 595,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/455318",
+     "trained_words": [
+      "shun_hashimoto, brown hair, brown eyes, short hair"
+     ]
+    },
+    {
+     "name": "Mio Chibana | Umibe no \u00c9tranger / The Stranger by the Shore",
+     "type": "LORA",
+     "downloads": 520,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/455317",
+     "trained_words": [
+      "mio_chibana, black hair, black eyes, short hair, hair between eyes",
+      "short ponytail"
+     ]
+    },
+    {
+     "name": "The Demogorgon - Stranger Things - Flux1.D & SDXL",
+     "type": "LORA",
+     "downloads": 507,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/194756",
+     "trained_words": [
+      "demogorgon, a creature with a very large flower head and a creepy body"
+     ]
+    },
+    {
+     "name": "Demogorgon - Stranger Things",
+     "type": "LORA",
+     "downloads": 441,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/209454",
+     "trained_words": [
+      "d3m0g"
+     ]
+    }
+   ],
+   "Breaking Bad": [
+    {
+     "name": "Flux hyperkraximalism | breaking boundaries",
+     "type": "LORA",
+     "downloads": 3356,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/896472",
+     "trained_words": []
+    },
+    {
+     "name": "Broken Glass (Breaking Glass) | Concept LoRA XL",
+     "type": "LORA",
+     "downloads": 1891,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/332691",
+     "trained_words": [
+      "IncrsXLBrknGls",
+      "broken glass, reflection, upper body"
+     ]
+    },
+    {
+     "name": "breakdance / breaking / \u30d6\u30ec\u30a4\u30af\u30c0\u30f3\u30b9 / \u30d6\u30ec\u30a4\u30ad\u30f3",
+     "type": "LORA",
+     "downloads": 1310,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/851015",
+     "trained_words": [
+      "breakdance"
+     ]
+    },
+    {
+     "name": "\u3010Art Style\u3011Breaking A Romantic Fantasy Villain Pornhwa style",
+     "type": "LORA",
+     "downloads": 1213,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/91192",
+     "trained_words": []
+    },
+    {
+     "name": "Newscaster - \u5973\u5b50\u30a2\u30ca - News - Female Announcer - Broadcast",
+     "type": "LORA",
+     "downloads": 1190,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1559550",
+     "trained_words": [
+      "nwscstr, newscaster, announcer, female announcer, news, breaking news, studio, <lora:newscaster_illustrious:0.8>"
+     ]
+    },
+    {
+     "name": "escape on Bridge",
+     "type": "LORA",
+     "downloads": 755,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/197358",
+     "trained_words": [
+      "fleeingBridge,fleeing on bridge,cracked floor,bridge,breaking,crack,debris,destruction,fleeing,motion lines,motion blur,speed lines,riding,riding on motorcycle,",
+      "fleeingBridge,fleeing on bridge,bridge,breaking,crack,debris,destruction,fleeing,motion lines,motion blur,speed lines,running,railing,railroad tracks,train,",
+      "fleeingBridge,fleeing on bridge,bridge,breaking,crack,debris,destruction,fleeing,motion lines,motion blur,speed lines,riding,riding on motorcycle,railing,(((railroad tracks,train))),"
+     ]
+    },
+    {
+     "name": "Frostleaf (Arknights) | Illustrious/PDXL [2 Outfits]",
+     "type": "LORA",
+     "downloads": 751,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/699351",
+     "trained_words": [
+      "frostleaf_(arknights)",
+      "frostleaf_(breaking_the_ice)"
+     ]
+    },
+    {
+     "name": "\ud83d\udcfaNews - \u30cb\u30e5\u30fc\u30b9 - \u5973\u5b50\u30a2\u30ca",
+     "type": "LORA",
+     "downloads": 663,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1697413",
+     "trained_words": [
+      "news",
+      "nws",
+      "announcer"
+     ]
+    }
+   ],
+   "Game of Thrones": [
+    {
+     "name": "AlbedoBase XL",
+     "type": "Checkpoint",
+     "downloads": 137777,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/140737",
+     "trained_words": []
+    },
+    {
+     "name": "Game icon Institute_mode",
+     "type": "Checkpoint",
+     "downloads": 78787,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/47800",
+     "trained_words": []
+    },
+    {
+     "name": "Game icon",
+     "type": "LORA",
+     "downloads": 16165,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/141066",
+     "trained_words": [
+      "icon"
+     ]
+    },
+    {
+     "name": "Retro Game (CPS II) - Pixel Art - STYLE - | Illustrious XL | Pony XL | - By YeiyeiArt",
+     "type": "LORA",
+     "downloads": 11835,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/620687",
+     "trained_words": [
+      "Csp2Pixel,,",
+      "fighting stance, from side, open legs, detailed background, dynamic pose, full body, portrait, dynamic pose,,"
+     ]
+    },
+    {
+     "name": "[SDXL] Artist Style: Gyokai / Game: Dohna Dohna",
+     "type": "LoCon",
+     "downloads": 11166,
+     "base_model": "NoobAI",
+     "url": "https://civitai.com/models/292553",
+     "trained_words": []
+    },
+    {
+     "name": "game icon institute_\u5361\u901a\u8868\u60c5\u5305",
+     "type": "LORA",
+     "downloads": 9928,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/114761",
+     "trained_words": [
+      "game icon, game icon institute"
+     ]
+    },
+    {
+     "name": "Genshin Impact In-game Style (Illustrious and Pony)",
+     "type": "LORA",
+     "downloads": 9606,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/721863",
+     "trained_words": [
+      "(G3NSHIN:1.2)",
+      "3D"
+     ]
+    }
+   ]
+  },
+  "internet_brainrot": {
+   "brainrot": [
+    {
+     "name": "Brainrot",
+     "type": "LORA",
+     "downloads": 365,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1288524",
+     "trained_words": [
+      "brot"
+     ]
+    },
+    {
+     "name": "Brainrot Style",
+     "type": "LORA",
+     "downloads": 237,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/1791203",
+     "trained_words": [
+      "br41nr0t"
+     ]
+    },
+    {
+     "name": "Ballerina Cappuccina (Italian Brainrot)",
+     "type": "LORA",
+     "downloads": 198,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1804155",
+     "trained_words": [
+      "ballerina cappuccina, object_head, white coffee cup head, makeup, mascara, eyelashes, pink blush, detailed lips, light pink lipstick, ballerina, pink ballerina dress, bare shoulders, pink tutu, light pink pantyhose, pink ballet slippers"
+     ]
+    },
+    {
+     "name": "Expressona Signora (Italian Brainrot)",
+     "type": "LORA",
+     "downloads": 146,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1804207",
+     "trained_words": [
+      "expressona signora, object_head, white coffee cup head, heavy dark makeup, eye makeup, eyeliner, mascara, dark smoky brown eyeshadow, long eyelashes, detailed lips, dark brown lipstick, eyebrows, dark brown strapless sleeveless evening gown, dark brown elbow gloves, dark brown heels"
+     ]
+    },
+    {
+     "name": "Max (Max design pro) (youtube brainrot)",
+     "type": "LORA",
+     "downloads": 128,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/778971",
+     "trained_words": []
+    },
+    {
+     "name": "Kina's Brainrot",
+     "type": "LORA",
+     "downloads": 123,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2195908",
+     "trained_words": [
+      "pxvstyl"
+     ]
+    },
+    {
+     "name": "Tung Tung Tung Sahur/Triple T (Italian Brainrot/Brainrot Toons/Fabian Mosele/Triple T Adventures)",
+     "type": "LORA",
+     "downloads": 54,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/2710335",
+     "trained_words": [
+      "bt1riplet, 1boy, wooden log, brown rectangular block body, skinny dark brown arms, skinny dark brown legs, large expressive black eyes, thick dark brown eyebrows"
+     ]
+    },
+    {
+     "name": "Sammy | Roblox Steal a Brainrot",
+     "type": "LORA",
+     "downloads": 37,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2280997",
+     "trained_words": [
+      "anthro, cartoony, yellow skin, red top hat, all red outfit, silver chain necklace, spider pendant"
+     ]
+    }
+   ],
+   "meme": [
+    {
+     "name": "Incursio's Meme Diffusion (SDXL, Pony)",
+     "type": "Checkpoint",
+     "downloads": 30064,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/314404",
+     "trained_words": [
+      "score_9, score_8_up, score_7_up"
+     ]
+    },
+    {
+     "name": "Piper Perri Meme - concept",
+     "type": "LORA",
+     "downloads": 14338,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/37131",
+     "trained_words": [
+      "1girl",
+      "multiple boys",
+      "sitting"
+     ]
+    },
+    {
+     "name": "Incursio's Meme Diffusion",
+     "type": "Checkpoint",
+     "downloads": 11009,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/100402",
+     "trained_words": []
+    },
+    {
+     "name": "Blue Archive Cute Chibi Style Meme",
+     "type": "LORA",
+     "downloads": 9837,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/144777",
+     "trained_words": [
+      "ba_chibi"
+     ]
+    },
+    {
+     "name": "meme_collection[noob\\illu]",
+     "type": "LORA",
+     "downloads": 6491,
+     "base_model": "NoobAI",
+     "url": "https://civitai.com/models/880643",
+     "trained_words": [
+      "chibi, close-up, a stunning glimpse, portrait, "
+     ]
+    },
+    {
+     "name": "Yamcha Pose | Meme",
+     "type": "LORA",
+     "downloads": 5657,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/49709",
+     "trained_words": [
+      "yamchapose",
+      "lying",
+      "on side"
+     ]
+    },
+    {
+     "name": "Pregnancy test [meme]",
+     "type": "LORA",
+     "downloads": 5551,
+     "base_model": "Other",
+     "url": "https://civitai.com/models/25521",
+     "trained_words": [
+      "pregnancy test",
+      "portrait"
+     ]
+    },
+    {
+     "name": "Aqua crying/begging anime meme | Kono Subarashii Sekai ni Bakuen wo! | KonoSuba",
+     "type": "LORA",
+     "downloads": 5463,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/74379",
+     "trained_words": []
+    }
+   ],
+   "Skibidi": [
+    {
+     "name": "SkibidiMix",
+     "type": "Checkpoint",
+     "downloads": 4348,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/452757",
+     "trained_words": []
+    },
+    {
+     "name": "Skibidi",
+     "type": "LORA",
+     "downloads": 530,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/141167",
+     "trained_words": [
+      "Skibidi",
+      "male head in toilet",
+      "female head in toilet"
+     ]
+    },
+    {
+     "name": "Skibidi Toilet (Basic)",
+     "type": "LORA",
+     "downloads": 405,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/247833",
+     "trained_words": [
+      "skibiditoilet",
+      "gman",
+      "cybernetic"
+     ]
+    },
+    {
+     "name": "awintermoose",
+     "type": "LORA",
+     "downloads": 100,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2228279",
+     "trained_words": []
+    },
+    {
+     "name": "TV Woman - Skibidi Toilet",
+     "type": "LORA",
+     "downloads": 69,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2525672",
+     "trained_words": [
+      "TV Woman, TV head, >W< emoticon on screen, light purple screen, TV antennae, black skin, black trench coat, black belt, black pants, black boots"
+     ]
+    },
+    {
+     "name": "Astro Juggernaut - Skibidi Toilet",
+     "type": "LORA",
+     "downloads": 59,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2340986",
+     "trained_words": [
+      "Astro Juggernaut, robot, black metal skin, helmet with three spikes protruding out, gas mask, glowing red eyes, long mechanical arms, cannon replacing right hand, no legs"
+     ]
+    },
+    {
+     "name": "Titan TV Man - Skibidi Toilet",
+     "type": "LORA",
+     "downloads": 55,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2335862",
+     "trained_words": [
+      "Titan TV Man, robot, black metal skin, TV head, TV screen for face, triple-bladed claws on shoulders, black trench coat, purple core in chest, black pants, black boots, holding glowing purple sword, TV screens on sides of arms, TV screen on belt"
+     ]
+    }
+   ],
+   "Trollface": [
+    {
+     "name": "Put Anyone in TROLL FACE - the model you didn't know you needed (2) - MEME",
+     "type": "LORA",
+     "downloads": 1340,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/121094",
+     "trained_words": [
+      "tr0ll face"
+     ]
+    },
+    {
+     "name": "evil grin",
+     "type": "LORA",
+     "downloads": 1138,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/241396",
+     "trained_words": [
+      "evil grin,evil smile,looking down,troll face,"
+     ]
+    },
+    {
+     "name": "TROLLface",
+     "type": "LORA",
+     "downloads": 814,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/559451",
+     "trained_words": [
+      "trollface",
+      "teeth",
+      "grin"
+     ]
+    },
+    {
+     "name": "FLUX MEME Machine / FUUUU Rage - Trololo Troll Face / Weird Drawing/Sketch Filter",
+     "type": "LORA",
+     "downloads": 266,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/686011",
+     "trained_words": [
+      "aidmafuuragecomic"
+     ]
+    },
+    {
+     "name": "Trollface",
+     "type": "LORA",
+     "downloads": 184,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/2803668",
+     "trained_words": [
+      "tr011"
+     ]
+    }
+   ],
+   "Pepe": [
+    {
+     "name": "[Community] LoRA extract",
+     "type": "LORA",
+     "downloads": 24758,
+     "base_model": "SD 1.4",
+     "url": "https://civitai.com/models/20237",
+     "trained_words": []
+    },
+    {
+     "name": "Protogen Infinity Official Release",
+     "type": "Checkpoint",
+     "downloads": 10013,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4398",
+     "trained_words": [
+      "modelshoot style",
+      "mdjrny-v4 style",
+      "nousr robot"
+     ]
+    },
+    {
+     "name": "pepe_frog",
+     "type": "LORA",
+     "downloads": 9423,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/19006",
+     "trained_words": [
+      "pepe_frog"
+     ]
+    },
+    {
+     "name": "Comic Diffusion",
+     "type": "Checkpoint",
+     "downloads": 8762,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/13",
+     "trained_words": [
+      "charliebo artstyle",
+      "holliemengert artstyle",
+      "marioalberti artstyle"
+     ]
+    },
+    {
+     "name": "Pepe Punch Meme | Concept LoRA",
+     "type": "LORA",
+     "downloads": 5340,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/93308",
+     "trained_words": [
+      "IncrsPunchMeme",
+      "incoming punch, simple background"
+     ]
+    },
+    {
+     "name": "Pepe Punch Meme | Concept LoRA XL",
+     "type": "LORA",
+     "downloads": 3385,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/358141",
+     "trained_words": [
+      "IncrsPunchMeme",
+      "incoming punch"
+     ]
+    },
+    {
+     "name": "OpenGen",
+     "type": "Checkpoint",
+     "downloads": 2347,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/58844",
+     "trained_words": [
+      "modelshoot style",
+      "mdjrny-v4 style",
+      "nousr robot"
+     ]
+    },
+    {
+     "name": "CCDHT - Concept Character Designer - Oriental",
+     "type": "Checkpoint",
+     "downloads": 2305,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/7105",
+     "trained_words": [
+      "ccdht artstyle"
+     ]
+    }
+   ],
+   "Doggo": [
+    {
+     "name": "Charming Doggo - Wildcards",
+     "type": "Wildcards",
+     "downloads": 1203,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/145677",
+     "trained_words": []
+    },
+    {
+     "name": "kenough LORA",
+     "type": "LORA",
+     "downloads": 171,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/130148",
+     "trained_words": [
+      "kenough shirt"
+     ]
+    },
+    {
+     "name": "Doggo",
+     "type": "LORA",
+     "downloads": 132,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1995918",
+     "trained_words": [
+      "DoggoUT"
+     ]
+    },
+    {
+     "name": "Lizard Doggo (Satisfactory) [Commission]",
+     "type": "LORA",
+     "downloads": 127,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2053416",
+     "trained_words": [
+      "lizarddoggo, lizard, feral, four eyes, lobster tail, orange and white body, orange eyes,  no humans, sitting, looking at viewer, blue tongue, tongue out"
+     ]
+    },
+    {
+     "name": "DJZ Big Doggo",
+     "type": "LORA",
+     "downloads": 83,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/930495",
+     "trained_words": [
+      "gdg dog",
+      "mastiff",
+      "dog"
+     ]
+    }
+   ],
+   "Italian brainrot": [
+    {
+     "name": "Italian Style",
+     "type": "TextualInversion",
+     "downloads": 4309,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/5131",
+     "trained_words": [
+      "Style-Italy"
+     ]
+    },
+    {
+     "name": "designPixar",
+     "type": "LORA",
+     "downloads": 3124,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/734883",
+     "trained_words": [
+      "A stunning young woman with tanned, glowing skin, bright brown eyes, and long, wavy honey blonde hair that cascades down her back. She has a radiant smile and delicate facial features, including high cheekbones and full lips. She is wearing a modern bikini with tropical prints and a straw hat. She is at the beach, with the blue sea in the background. The scene includes palm trees and white sand, creating a relaxing and sunny atmosphere. She is also wearing stylish earrings. Later, she changes into a casual outfit consisting of a stylish blouse and jeans, paired with comfortable sneakers. She is in a cozy coffee shop, with a warm and inviting atmosphere. Expressive eyes, realistic, Disney Pixar style, 3D rendering, Instagram photo, big nipples, nude",
+      "A beautiful young woman with fair, flawless skin, expressive green eyes, and short, straight black hair cut in an Italian bob style. Her face is elegantly shaped with a defined jawline and soft, rosy cheeks. She is wearing a casual summer dress with floral prints and comfortable sandals. She is walking down a busy city street, with cafes and shops in the background. The environment is urban and vibrant, with people passing by and cars around. She is also wearing chic earrings. In the evening, she transforms into a stunning figure in an elegant evening gown made of satin, with intricate lace details and a flowing skirt. She is standing in a grand ballroom, with chandeliers and a luxurious ambiance. She is also wearing sparkling earrings and a matching necklace. Expressive eyes, realistic, Disney Pixar style, 3D rendering, Instagram photo, medium breasts, big pussy",
+      "A gorgeous young woman with smooth brown skin, deep blue eyes, and curly dark brown hair cut in a shaggy style that frames her face beautifully. She has a warm smile and striking facial features, including arched eyebrows and a well-defined nose. She is wearing a comfortable set of sweatpants and fluffy socks. She is in her living room, sitting on a sofa with a cup of tea in her hand. The scene includes cozy decor, with plants, colorful cushions, and a window with a view of the garden. Later, she appears as a hero in a futuristic setting, with a sleek, high-tech outfit featuring neon accents, tall boots, and an augmented reality visor. She is in a futuristic cityscape with towering skyscrapers, flying vehicles, and holographic advertisements. Expressive eyes, realistic, Disney Pixar style, 3D rendering, Instagram photo, big breasts"
+     ]
+    },
+    {
+     "name": "Italian Comic Illustration Style (Milo Manara)",
+     "type": "LORA",
+     "downloads": 2468,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/985379",
+     "trained_words": [
+      "itacomic1 illustration"
+     ]
+    },
+    {
+     "name": "Italian Retro Horror - Dario Argento",
+     "type": "LORA",
+     "downloads": 1637,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/2087990",
+     "trained_words": []
+    },
+    {
+     "name": "Italian Instagram LORA - ZImage Realism Enhancer",
+     "type": "LORA",
+     "downloads": 1486,
+     "base_model": "ZImageBase",
+     "url": "https://civitai.com/models/2314349",
+     "trained_words": []
+    },
+    {
+     "name": "Matera city of Sassi - Italian ancient town",
+     "type": "LORA",
+     "downloads": 1058,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/146990",
+     "trained_words": [
+      "matera",
+      "sassi",
+      "sassi_di_matera"
+     ]
+    },
+    {
+     "name": "Girly-Next-Door Beauties - Italian Lili",
+     "type": "LORA",
+     "downloads": 1054,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/3029506",
+     "trained_words": [
+      "Lili_Italian"
+     ]
+    },
+    {
+     "name": "Joschek's Artstyles: Agostino Carracci (16th Century Italian Engravings)",
+     "type": "LORA",
+     "downloads": 1026,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/172757",
+     "trained_words": [
+      "carraggiengraving"
+     ]
+    }
+   ]
+  },
+  "political": {
+   "Donald Trump": [
+    {
+     "name": "Invincible Characters From TV SERIES (Choose From List) XL + F1D",
+     "type": "LORA",
+     "downloads": 4806,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/445658",
+     "trained_words": [
+      "Anissa ",
+      "cartoon",
+      "comic"
+     ]
+    },
+    {
+     "name": "Donald Duck",
+     "type": "LORA",
+     "downloads": 1083,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/91846",
+     "trained_words": [
+      "D0nald"
+     ]
+    },
+    {
+     "name": "Mickey Mouse (Mickeyryona)",
+     "type": "LORA",
+     "downloads": 412,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/1958601",
+     "trained_words": [
+      "Mickey Mouse, only his face is a light skin tone and Mickey's skin is a typical dark gray, His black nose and ears are prominent",
+      "He is wearing a blue wizard's hat with a white crescent moon symbol on the front, and a red robe with a gold circular emblem on the chest",
+      "He is wearing his traditional yellow shoes, and red shorts with a white symbol on the front"
+     ]
+    }
+   ],
+   "Joe Biden": [
+    {
+     "name": "MIHOYO Collection \u7c73\u5bb6\u5168\u5bb6\u6876 (Honkai Impact 3rd | Honkai Star Rail | Genshin Impact | Zenless Zone Zero)",
+     "type": "LORA",
+     "downloads": 114411,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/95243",
+     "trained_words": [
+      "kiana zhongyan, 1st clothes, clothes: zhongyan white High-Low Dress, purple cross-shaped pupils, 1girl, black gloves, purple eyes, white hair, tiara - style ponytail band,",
+      "kiana swzy, 2nd clothes, clothes: swzy Long-skirted swimwear with black bra, purple cross-shaped pupils, long skirt, 1girl, animal ears, long hair,",
+      "kiana jixing, 3rd clothes, clothes: jixing chinese clothes, purple cross-shaped pupils, 1girl, single black fingerless glove, purple eyes, white hair,"
+     ]
+    },
+    {
+     "name": "\uff08SDXL: Pony\uff09MIHOYO Collection \u7c73\u5bb6\u5168\u5bb6\u6876 (Honkai Impact 3rd | Honkai Star Rail | Genshin Impact | Zenless Zone Zero)",
+     "type": "LORA",
+     "downloads": 33859,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/393901",
+     "trained_words": [
+      "anby demara, clothes: def green jacket with black pleated skirt, def clothes, 1girl, black fingerless gloves, black thighhighs, orange eyes, silver hair,headphones,",
+      "anby demara \\(silver soldier\\), clothes: silver soldier black and white short dress, silver soldier clothes, 1girl, black knee boots, fingerless gloves, hairband, silver hair,anby demara \\(silver soldier\\), clothes: silver soldier black and white short dress, silver soldier clothes, 1girl, black knee boots, fingerless gloves, hairband, silver hair,"
+     ]
+    },
+    {
+     "name": "\uff08SDXL: A3\uff09MIHOYO Collection \u7c73\u5bb6\u5168\u5bb6\u6876 (Honkai Impact 3rd | Honkai Star Rail | Genshin Impact | Zenless Zone Zero)",
+     "type": "LORA",
+     "downloads": 10985,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/398750",
+     "trained_words": [
+      "rappa, def-rappa clothes, baseball cap, 1girl, green eyes, shorts, navel, midriff, pink hair, horns, belt, multicolored hair, shirt,"
+     ]
+    },
+    {
+     "name": "\uff08SDXL: ArtiWaifu\uff09MIHOYO Collection \u7c73\u5bb6\u5168\u5bb6\u6876 (Honkai Impact 3rd | Honkai Star Rail | Genshin Impact | Zenless Zone Zero)",
+     "type": "LORA",
+     "downloads": 9933,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/410667",
+     "trained_words": [
+      "rappa, def-rappa clothes, baseball cap, 1girl, green eyes, shorts, navel, midriff, pink hair, horns, belt, multicolored hair, shirt,"
+     ]
+    },
+    {
+     "name": "Ellen Joe Zenless Zone Zero    \u827e\u83b2\u00b7\u4e54  \u7edd\u533a\u96f6",
+     "type": "LORA",
+     "downloads": 7889,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/386683",
+     "trained_words": [
+      "1girl,ellen_joe,maid_headdress,black_dress,wrist_cuffs,puffy_short_sleeves,mole_under_eye,large_breasts,frilled_dress,black_pantyhose,medium_breasts,"
+     ]
+    },
+    {
+     "name": "Nature SDXL/\u5927\u81ea\u7136\u7684\u9b3c\u5320\u795e\u5de5",
+     "type": "LORA",
+     "downloads": 6580,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/128755",
+     "trained_words": [
+      "realistic"
+     ]
+    },
+    {
+     "name": "Animation landscape/\u52a8\u6f2b\u98ce\u666f",
+     "type": "LORA",
+     "downloads": 5013,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/103811",
+     "trained_words": []
+    }
+   ],
+   "Vladimir Putin": [
+    {
+     "name": "New Year and Christmas greeting cards in style of Vladimir Zarubin / \u041d\u043e\u0432\u043e\u0433\u043e\u0434\u043d\u0438\u0435 \u043e\u0442\u043a\u0440\u044b\u0442\u043a\u0438 \u0432 \u0441\u0442\u0438\u043b\u0435 \u0412\u043b\u0430\u0434\u0438\u043c\u0438\u0440\u0430 \u0417\u0430\u0440\u0443\u0431\u0438\u043d\u0430",
+     "type": "LORA",
+     "downloads": 731,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/248413",
+     "trained_words": [
+      "zarubin",
+      "hare",
+      "bear"
+     ]
+    },
+    {
+     "name": "Vladimir Motsar",
+     "type": "LORA",
+     "downloads": 695,
+     "base_model": "ZImageTurbo",
+     "url": "https://civitai.com/models/1980784",
+     "trained_words": [
+      "Movlatsardim art style"
+     ]
+    },
+    {
+     "name": "Vladimir Zarubin \u2014 The Master of the Soviet Greeting Postcard | The Whole Holiday Calendar in Gouache | LoRA (Krea2 Turbo)",
+     "type": "LORA",
+     "downloads": 475,
+     "base_model": "MOSS Image",
+     "url": "https://civitai.com/models/2922621",
+     "trained_words": []
+    }
+   ],
+   "political figure": [
+    {
+     "name": "Wizard's Vintage Golden Age Illustration",
+     "type": "LORA",
+     "downloads": 2343,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/427306",
+     "trained_words": [
+      "vintage political cartoon illustration"
+     ]
+    },
+    {
+     "name": "Otohime - \u30aa\u30c8\u30d2\u30e1 - Political Activist/Queen of Ryugu Kingdom - Fish-Man Island Arc Flashback (One Piece)",
+     "type": "LORA",
+     "downloads": 115,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2521603",
+     "trained_words": [
+      "otohime, 1girl, blonde hair, hair rings, hair ornament, blue eyes, pink lips, hagoromo, kimono, wide sleeves, sash"
+     ]
+    }
+   ]
+  },
+  "places_sets": {
+   "backrooms": [
+    {
+     "name": "Backrooms - Level 2: \" Pipe Dreams \"",
+     "type": "LORA",
+     "downloads": 2969,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/64323",
+     "trained_words": []
+    },
+    {
+     "name": "Backrooms - Level 0 : \"The Lobby\"  ",
+     "type": "LORA",
+     "downloads": 2472,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/61883",
+     "trained_words": []
+    },
+    {
+     "name": "Backrooms + POOLROOMS ",
+     "type": "Checkpoint",
+     "downloads": 1507,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4153",
+     "trained_words": [
+      "scrpoolrooms",
+      "scrbackrooms"
+     ]
+    },
+    {
+     "name": "[PonyV6 XL DoRA] Backrooms / Poolrooms / Liminal Spaces | Background",
+     "type": "DoRA",
+     "downloads": 1328,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/483980",
+     "trained_words": [
+      "backrooms, realistic, no humans, indoors, ceiling light",
+      "poolrooms, 3d, no humans, indoors, scenery, water, tile floor, tile wall",
+      "liminalspace, realistic, no humans"
+     ]
+    },
+    {
+     "name": "[LuisaP] \ud83c\udfc3Vhs for Backrooms LORA",
+     "type": "LORA",
+     "downloads": 1298,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/5125",
+     "trained_words": [
+      "bckrshot"
+     ]
+    },
+    {
+     "name": "The Backrooms - Level 94 - \"Movimiento\" - {Untagged} -  [ Generator of routes and rural roads ]",
+     "type": "LORA",
+     "downloads": 1248,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/67640",
+     "trained_words": []
+    },
+    {
+     "name": "Backrooms - Level 37: \"Sublimity\" / \"Poolrooms\"",
+     "type": "LORA",
+     "downloads": 1079,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/64335",
+     "trained_words": []
+    },
+    {
+     "name": "The Backrooms",
+     "type": "LORA",
+     "downloads": 1016,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/332478",
+     "trained_words": []
+    }
+   ],
+   "liminal space": [
+    {
+     "name": "Liminal Space LoRA",
+     "type": "LORA",
+     "downloads": 11832,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/16728",
+     "trained_words": [
+      "backroom",
+      "liminal space"
+     ]
+    },
+    {
+     "name": "Liminal Space | Wide Angle Background SDXL ",
+     "type": "LORA",
+     "downloads": 3898,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/130393",
+     "trained_words": [
+      "wide angle exterior background",
+      "wide angle interior background"
+     ]
+    },
+    {
+     "name": "Liminal Space",
+     "type": "LORA",
+     "downloads": 3456,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/24778",
+     "trained_words": [
+      "liminalspaces"
+     ]
+    },
+    {
+     "name": "Liminal Suburbs 2 Electric Boogaloo",
+     "type": "LORA",
+     "downloads": 1998,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/1357899",
+     "trained_words": [
+      "liminal",
+      "suburban liminal",
+      "suburban"
+     ]
+    },
+    {
+     "name": "Liminal Space Style",
+     "type": "LORA",
+     "downloads": 1831,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/190243",
+     "trained_words": [
+      "LiminalSpace"
+     ]
+    },
+    {
+     "name": "Liminal Spaces Flux",
+     "type": "LORA",
+     "downloads": 1411,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/658134",
+     "trained_words": [
+      "limspace, liminal"
+     ]
+    },
+    {
+     "name": "[PonyV6 XL DoRA] Backrooms / Poolrooms / Liminal Spaces | Background",
+     "type": "DoRA",
+     "downloads": 1328,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/483980",
+     "trained_words": [
+      "backrooms, realistic, no humans, indoors, ceiling light",
+      "poolrooms, 3d, no humans, indoors, scenery, water, tile floor, tile wall",
+      "liminalspace, realistic, no humans"
+     ]
+    },
+    {
+     "name": "DC Liminal Dreamcore",
+     "type": "LORA",
+     "downloads": 1289,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/2214362",
+     "trained_words": [
+      "DCL1M1NAL."
+     ]
+    }
+   ],
+   "Springfield": [
+    {
+     "name": "Hunter Springfield | Camp Buddy (Pony XL / Illustrious)",
+     "type": "LORA",
+     "downloads": 1308,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/435265",
+     "trained_words": [
+      "Hunter",
+      "slim",
+      "blonde hair"
+     ]
+    },
+    {
+     "name": "Springfield (Girls' Frontline) | 3 outfits [NoobAI EPS v1.1]",
+     "type": "LORA",
+     "downloads": 710,
+     "base_model": "NoobAI",
+     "url": "https://civitai.com/models/1580548",
+     "trained_words": [
+      "jelosgfddef, green eyes, brown hair, sidelocks, hair rings, hair between eyes, twintails, long hair, american flag hair ribbon, collared shirt, white shirt, neck ribbon, red ribbon, blue blazer, long sleeves, gold trim, white gloves, shoulder sash, white sash, waist ribbon, long skirt, white skirt, brown footwear, lace-up boots"
+     ]
+    },
+    {
+     "name": "Hunter Springfield | Camp Buddy",
+     "type": "LORA",
+     "downloads": 373,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/994730",
+     "trained_words": [
+      "hunter_springfield, blonde hair, blue eyes",
+      "uniform"
+     ]
+    },
+    {
+     "name": "GF2 Springfield like in game style",
+     "type": "LORA",
+     "downloads": 361,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1674508",
+     "trained_words": [
+      "springfield \\(girls' frontline\\)",
+      "gf2sp"
+     ]
+    },
+    {
+     "name": "Springfield Girls'Frontline 2:Exilium \u5c11\u5973\u524d\u7ebf2\uff1a\u8ffd\u653e \u6625\u7530",
+     "type": "LORA",
+     "downloads": 278,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1642489",
+     "trained_words": [
+      "springfield \\gfl2exilium\\,official alternate costume,springfield purple off-shoulder dress,evening gown,springfield  gloves,springfield's purple high heels, 1girl,  solo, springfield's gun, alternate hairstyle,brown hair, bangs,  green eyes, gloves,  large breasts,breasts, cleavage,legs,bare shoulders,  collarbone,hair ornament,  white background, smile, full body, simple background, holding, standing,  closed mouth, looking at viewer,springfield's gun, holding weapon,  holding gun,  alternate costume, "
+     ]
+    },
+    {
+     "name": "Yuna Springfield Counter side",
+     "type": "LORA",
+     "downloads": 245,
+     "base_model": "Other",
+     "url": "https://civitai.com/models/255612",
+     "trained_words": []
+    },
+    {
+     "name": "Hunter Springfield XL / Camp Buddy",
+     "type": "LORA",
+     "downloads": 167,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/754254",
+     "trained_words": [
+      "hunter springfield,blonde hair,green eyes"
+     ]
+    },
+    {
+     "name": "\u6625\u7530\u592a\u592a springfield",
+     "type": "LORA",
+     "downloads": 157,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/384965",
+     "trained_words": [
+      "m1903 springfield, springfield \\(girls' frontline\\), ",
+      "military uniform,  white gloves, coat, collared jacket, collared shirt, neck ribbon, sash, "
+     ]
+    }
+   ],
+   "Gotham": [
+    {
+     "name": "Gotham City XL + SD1.5 + F1D",
+     "type": "LORA",
+     "downloads": 2393,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/200217",
+     "trained_words": [
+      "Gotham City style",
+      "Gotham City",
+      "cartoon"
+     ]
+    },
+    {
+     "name": "Harley Quinn [Classic] (DC Comics | Suicide Squad | Gotham City Sirens)",
+     "type": "LORA",
+     "downloads": 1362,
+     "base_model": "MOSS Image",
+     "url": "https://civitai.com/models/582890",
+     "trained_words": [
+      "DC_Comics_Harley_Quinn_v1"
+     ]
+    },
+    {
+     "name": "Batman Animated + Cinematic Style XL + F1D",
+     "type": "LORA",
+     "downloads": 856,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/220776",
+     "trained_words": [
+      "cartoon",
+      "cinematic",
+      "drawing"
+     ]
+    },
+    {
+     "name": "Batgirl - Gotham Knights",
+     "type": "LORA",
+     "downloads": 719,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/939590",
+     "trained_words": [
+      "BatgirlGK, long hair, blue eyes, brown hair, standing, bodysuit, wavy hair, superhero, yellow gloves, domino mask, utility belt, yellow cape, new guard outfit, new guard hair, batgirl",
+      "BatgirlGK, long hair, green eyes, brown hair, bodysuit, black bodysuit, superhero, utility belt, knightwatch outfit, knightwatch hair, batgirl, cape, glove",
+      "BatgirlGK, Barbara Gordon, short hair, hair slicked back, hair pulled back, ponytail, green eyes, brown hair, black hair, black-framed eyewear, hoop earrings, glasses, freckles, multicolored shirt, two-tone shirt, blue and yellow shirt, raglan sleeves, long sleeves, black jeans, black denim pants"
+     ]
+    },
+    {
+     "name": "Batgirl | Gotham Knights | Blue Costume |  ownwaifu",
+     "type": "LORA",
+     "downloads": 671,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/214663",
+     "trained_words": [
+      "GAME_GothamKnights_Batgirl_ownwaifu, www.ownwaifu.com,"
+     ]
+    },
+    {
+     "name": "Gotham City - Batman Arkham Knight [FLUX] LoRA Background",
+     "type": "LORA",
+     "downloads": 574,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/734822",
+     "trained_words": [
+      "Gotham City"
+     ]
+    },
+    {
+     "name": "Batgirl (Barbara Gordon) - Gotham Knights [FLUX] LoRA",
+     "type": "LORA",
+     "downloads": 481,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/724952",
+     "trained_words": [
+      "Batgirl"
+     ]
+    }
+   ],
+   "Hogwarts": [
+    {
+     "name": "Draco \"Malfoid\" Malfoy Redteneri Genderswap (FemDraco) | Harry Potter",
+     "type": "LORA",
+     "downloads": 6342,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/2967285",
+     "trained_words": [
+      "femdraco, 1girl, blonde hair, long hair, asymmetrical bangs, parted hair, hair intakes, hair behind ear, light-blue eyes, ringed eyes, pale skin, black hoop earrings, small breasts",
+      "hogwarts school uniform, black robe, grey sweater, collared shirt, green necktie, black pleated skirt, pantyhose, black loafers"
+     ]
+    },
+    {
+     "name": "Hermione Granger ( Harry Potter series )",
+     "type": "LORA",
+     "downloads": 5706,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/1282238",
+     "trained_words": [
+      "hermione_hp,",
+      "brown hair, long hair, curly hair, hair intakes, brown eyes, small breasts,",
+      "gryffindor uniform, gryffindor emblem, hogwarts school uniform, grey vest, open cloak, black cloak, wide sleeves, white shirt, long sleeves, collared shirt, pleated skirt, grey skirt, diagonal-striped necktie, red with yellow diagonal stripes necktie,  black pantyhose,  black knee high socks, black shoes,"
+     ]
+    },
+    {
+     "name": "Malfoid | Draco Malfoy | Meme | Illustrious XL",
+     "type": "LORA",
+     "downloads": 3923,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2981000",
+     "trained_words": [
+      "shimalfoidef, hogwarts school uniform, green eyes, blonde hair, long hair, ringed eyes, parted bangs, black eyeliner, hoop earrings, jewelry, white shirt, collared shirt, long sleeves, green necktie, diagonal-striped necktie, grey sweater, sweater vest, black robe, open robe, black skirt, pleated skirt, black thighhighs,"
+     ]
+    },
+    {
+     "name": "Hogwarts Uniform Lora",
+     "type": "LORA",
+     "downloads": 3825,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/8156",
+     "trained_words": [
+      "hogsks"
+     ]
+    },
+    {
+     "name": "[Y5] Hogwarts school uniform \u970d\u683c\u6c83\u5179\u6821\u670d",
+     "type": "LORA",
+     "downloads": 2839,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/121960",
+     "trained_words": [
+      "HP robe",
+      "outfit"
+     ]
+    },
+    {
+     "name": "Hogwarts Legacy embedding",
+     "type": "TextualInversion",
+     "downloads": 2676,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/4932",
+     "trained_words": [
+      "H0GLEGACYv2"
+     ]
+    },
+    {
+     "name": "Dark Academia Styles",
+     "type": "DoRA",
+     "downloads": 2252,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/2378533",
+     "trained_words": [
+      "asdxohnxs. cinematic film still highly detailed",
+      "asdxohnxs. cinematography",
+      "asdxohnxs."
+     ]
+    }
+   ],
+   "cyberpunk city": [
+    {
+     "name": "Ultimate Text Embeddings SDXL Pack (Styles + Negative)",
+     "type": "TextualInversion",
+     "downloads": 134519,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/148131",
+     "trained_words": [
+      "ac_neg1"
+     ]
+    },
+    {
+     "name": "Lucy (Cyberpunk Edgerunners) LoRA",
+     "type": "LORA",
+     "downloads": 56948,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/5477",
+     "trained_words": [
+      "lucy \\(cyberpunk\\)"
+     ]
+    },
+    {
+     "name": "[Lah] Mysterious | Qwen update",
+     "type": "Checkpoint",
+     "downloads": 51438,
+     "base_model": "Qwen",
+     "url": "https://civitai.com/models/118441",
+     "trained_words": [
+      "mysterious"
+     ]
+    },
+    {
+     "name": "Cyberpunk Anime Style",
+     "type": "LORA",
+     "downloads": 45869,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/128568",
+     "trained_words": [
+      "cyberpunk anime"
+     ]
+    },
+    {
+     "name": "Dynamic Shots: Collection of 60 Effects for Dramatic Photography",
+     "type": "LORA",
+     "downloads": 40878,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/361847",
+     "trained_words": [
+      "rim light",
+      "black background"
+     ]
+    },
+    {
+     "name": "Retro Sci-fi 90's anime style IllustriousXL/Moss/Krea2/Anima/ZImageTurbo/Flux/Chroma",
+     "type": "LORA",
+     "downloads": 28694,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/912942",
+     "trained_words": [
+      "retro_artstyle, retro, cyberpunk"
+     ]
+    },
+    {
+     "name": "Location Wilcards",
+     "type": "Wildcards",
+     "downloads": 15605,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/99047",
+     "trained_words": [
+      "locations_post-apocalyptic"
+     ]
+    },
+    {
+     "name": "wowifier",
+     "type": "LORA",
+     "downloads": 15012,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/24542",
+     "trained_words": [
+      "by mooncryptowow",
+      "halo",
+      "psychedelic"
+     ]
+    }
+   ],
+   "post apocalyptic": [
+    {
+     "name": "Nami (One Piece) Pre and Post Timeskip LoRA",
+     "type": "LORA",
+     "downloads": 38483,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/15431",
+     "trained_words": [
+      "nami \\(one piece\\)"
+     ]
+    },
+    {
+     "name": "ACEStep LoRAs",
+     "type": "LORA",
+     "downloads": 27287,
+     "base_model": "ACE Audio",
+     "url": "https://civitai.com/models/2416425",
+     "trained_words": [
+      "uk garage"
+     ]
+    },
+    {
+     "name": "Nico Robin (One Piece) Pre and Post Timeskip LoRA",
+     "type": "LORA",
+     "downloads": 22684,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/18008",
+     "trained_words": [
+      "nico robin"
+     ]
+    },
+    {
+     "name": "Location Wilcards",
+     "type": "Wildcards",
+     "downloads": 15605,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/99047",
+     "trained_words": [
+      "locations_post-apocalyptic"
+     ]
+    },
+    {
+     "name": "Marinette Dupain-Cheng Mega Post | 16 Outfits | Miraculous Ladybug",
+     "type": "LORA",
+     "downloads": 13090,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/555084",
+     "trained_words": [
+      "imtdmaridupacheng, blue eyes, blue hair, short twintails, white shirt, pink pants, jacket, hair bun, low twintails, swept bangs, capri pants, sleeves rolled up"
+     ]
+    },
+    {
+     "name": "ANIMA Pro Grade workflow | \u4e8c\u6b21\u5143\u4e13\u4e1a\u7ea7\u5de5\u4f5c\u6d41 with speed boost \ud83d\ude80, controlnet, regional prompt, detailers, upscalers, & post process",
+     "type": "Workflows",
+     "downloads": 13035,
+     "base_model": "Anima",
+     "url": "https://civitai.com/models/2382239",
+     "trained_words": []
+    },
+    {
+     "name": "Old Time Post Apocalyptic Enviroment",
+     "type": "LORA",
+     "downloads": 9912,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/109703",
+     "trained_words": [
+      "SZ_4po enviroment"
+     ]
+    }
+   ],
+   "abandoned mall": [
+    {
+     "name": "Simple Wildcards Vision Background",
+     "type": "Wildcards",
+     "downloads": 25406,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/823376",
+     "trained_words": [
+      "Vision/Background/Beaches-Day&Night"
+     ]
+    },
+    {
+     "name": "Abandoned Style",
+     "type": "LORA",
+     "downloads": 7800,
+     "base_model": "Krea 2",
+     "url": "https://civitai.com/models/118103",
+     "trained_words": []
+    },
+    {
+     "name": "0056 abandoned school\uff08 pony and 1.5\uff09",
+     "type": "LORA",
+     "downloads": 4932,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/247248",
+     "trained_words": [
+      "ruanyi0056,book,book stack,bottle,box,brick wall,broken,broken glass,broken window,bucket,building,cardboard box,chair,chalkboard,classroom,curtains,debris,desk,door,glass,grass,indoors,industrial pipe,messy room,pillar,plant,rock,rubble,ruins,school,school desk,shelf,stone wall,stool,table,trash can,wall,water,window,dirty,condom wrapper,used condom,multiple condoms,water,reflection,dirt,dust,no humans,"
+     ]
+    },
+    {
+     "name": "0060 abandoned hospital",
+     "type": "LORA",
+     "downloads": 3655,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/247284",
+     "trained_words": [
+      "ruanyi0060,blinds,cracked wall,no humans,dirty,box,brick wall,broken,broken glass,broken window,building,cable,cardboard box,chair,cracked wall,curtains,desk,door,glass,graffiti,hospital bed,indoors,industrial pipe,pillow,railing,ruins,shelf,tile floor,tile wall,tiles,wall,water,window,"
+     ]
+    },
+    {
+     "name": "Realistic Horror #style one",
+     "type": "LORA",
+     "downloads": 3594,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/466266",
+     "trained_words": [
+      "horror scene",
+      "horror scene, knife, dark hospital room, evil, mystic, gore, attractive naked female, undead ,glowing eyes, evil demon, abandoned hospital, gore, chiaroscuro, cinematic lighting, ray tracing, Ultra-Wide Angle, UHD, masterpiece, textured skin, super detail, best quality, highres, 4K, photorealism",
+      "horror scene, knife, dark hospital room, evil, mystic, gore, attractive naked female,open legs, seductive, undead ,glowing eyes, evil demon, abandoned hospital, gore, chiaroscuro, cinematic lighting, ray tracing, Ultra-Wide Angle, UHD, masterpiece, textured skin, super detail, best quality, highres, 4K, photorealism"
+     ]
+    },
+    {
+     "name": "Abandoned SDXL",
+     "type": "LORA",
+     "downloads": 2793,
+     "base_model": "SDXL 1.0",
+     "url": "https://civitai.com/models/296682",
+     "trained_words": [
+      "ais-abandz"
+     ]
+    },
+    {
+     "name": "0678 abandoned factory",
+     "type": "LORA",
+     "downloads": 2133,
+     "base_model": "Pony",
+     "url": "https://civitai.com/models/519060",
+     "trained_words": [
+      ",ruanyi0678,brick wall,broken window,crack,overgrown,railing,rubble,ruins,stairs"
+     ]
+    },
+    {
+     "name": "Abandoned Settings",
+     "type": "LORA",
+     "downloads": 1881,
+     "base_model": "Illustrious",
+     "url": "https://civitai.com/models/1094572",
+     "trained_words": [
+      "abandoned, ruins,"
+     ]
+    }
+   ]
+  },
+  "real_figures": {
+   "Elon Musk": [
+    {
+     "name": "Elon-chan | Merryweather",
+     "type": "LORA",
+     "downloads": 395,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/76362",
+     "trained_words": [
+      "elon-chan",
+      "jacket, shirt, red skirt, black thighhighs"
+     ]
+    }
+   ],
+   "celebrity": [
+    {
+     "name": "\u7f51\u7ea2\u4fee\u5973\u670d|online celebrity women's clothing repair",
+     "type": "LORA",
+     "downloads": 2553,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/121007",
+     "trained_words": [
+      "Nun skirt"
+     ]
+    }
+   ],
+   "Kanye West": [
+    {
+     "name": "Murakami Bear [Kanye Graduation Album]",
+     "type": "LORA",
+     "downloads": 129,
+     "base_model": "Flux.1 D",
+     "url": "https://civitai.com/models/862976",
+     "trained_words": [
+      "Murakam!"
+     ]
+    }
+   ],
+   "Taylor Swift": [
+    {
+     "name": "\u3010Lovelive!\u3011Character + Official Art Style LoRA\uff08\u5b98\u65b9\u756b\u98a8\u6a21\u7d44\uff09",
+     "type": "LORA",
+     "downloads": 5428,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/15752",
+     "trained_words": [
+      "Kousaka Honoka",
+      "Sonoda Umi",
+      "Minami Kotori"
+     ]
+    },
+    {
+     "name": "Chinese girls in wedding dress or hakama or hanfu in marvellous scene \u7d20\u6674\u3089\u3057\u3044\u30b7\u30fc\u30f3\u306e\u30a6\u30a7\u30c7\u30a3\u30f3\u30b0\u30c9\u30ec\u30b9\u3092\u7740\u305f\u5973\u306e\u5b50 \u8eab\u7740\u5a5a\u7eb1\u6216\u6c49\u670d\u7684\u5973\u5b69\u5728\u4f18\u7f8e\u7684\u573a\u666f\u91cc",
+     "type": "LORA",
+     "downloads": 3962,
+     "base_model": "SD 1.5",
+     "url": "https://civitai.com/models/17132",
+     "trained_words": []
+    }
+   ]
+  }
+ },
+ "empty": [
+  [
+   "political",
+   "Barack Obama"
+  ],
+  [
+   "real_figures",
+   "Cristiano Ronaldo"
+  ]
+ ],
+ "errors": [
+  [
+   "videogame",
+   "Minecraft",
+   "The read operation timed out"
+  ]
+ ]
+}
