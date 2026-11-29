@@ -49,7 +49,11 @@ def main():
     miss, unexp = ref.load_state_dict(sd, strict=False)
     print(f"  token_refiner: {len(sd)} tensors, missing {len(miss)} unexpected {len(unexp)}")
 
-    raw = np.fromfile("build/text_embeds_raw.bin", dtype=np.float32).reshape(76, 5120)
+    import os
+    src = os.environ.get("TEXT_RAW", "build/text_embeds_raw.bin")
+    flat = np.fromfile(src, dtype=np.float32)
+    raw = flat.reshape(-1, 5120)
+    print(f"  raw {src}: {raw.shape[0]} tokens")
     x = torch.from_numpy(raw)
     proj = get("condition_proj.weight")
     bias = get("condition_proj.bias")

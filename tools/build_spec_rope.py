@@ -43,9 +43,12 @@ def main():
         return 2
     tbl = np.fromfile(src, dtype=np.float32)
     total = tbl.size // 96
-    print(f"  existing table: {total} tokens x 96")
-    if total < TEXT_LEN + AUDIO_ROWS:
-        print("  table too short for text+audio rows")
+    # derive the text length from the table the engine just wrote, so a different prompt
+    # length needs no edits: total = text + audio + video
+    text_len = total - AUDIO_ROWS - 784
+    print(f"  existing table: {total} tokens x 96 -> text_len {text_len}")
+    if text_len < 0:
+        print("  table too short for audio+video rows")
         return 2
 
     frame, w_grid = _frame_grid(LATENT_H, LATENT_W)
@@ -53,18 +56,18 @@ def main():
     print(f"  w_grid extremes: {w_lo} / {w_hi}")
 
     inv_freq = np.array([1.0 / (10000.0 ** (i / 16.0)) for i in range(16)], dtype=np.float64)
-    base = float(TEXT_LEN)
+    base = float(text_len)
     for q in range(AUDIO_ROWS):
         ch = 0 if q < AUDIO_FRAMES else 1
         frame_i = q % AUDIO_FRAMES
         pos = np.array([base + frame_i, 0.0, w_lo if ch == 0 else w_hi], dtype=np.float64)
         ang = (pos[:, None] * inv_freq[None, :]).reshape(-1)   # [48] = axis*16 + f
-        tbl[(TEXT_LEN + q) * 96:(TEXT_LEN + q) * 96 + 48] = np.cos(ang)
-        tbl[(TEXT_LEN + q) * 96 + 48:(TEXT_LEN + q) * 96 + 96] = np.sin(ang)
+        tbl[(text_len + q) * 96:(text_len + q) * 96 + 48] = np.cos(ang)
+        tbl[(text_len + q) * 96 + 48:(text_len + q) * 96 + 96] = np.sin(ang)
 
     out = os.path.join(REPO, "build", "c_cos_sin_spec.bin")
     tbl.tofile(out)
-    print(f"  wrote {out} ({tbl.size} floats), audio rows {TEXT_LEN}..{TEXT_LEN + AUDIO_ROWS - 1} rewritten")
+    print(f"  wrote {out} ({tbl.size} floats), audio rows {text_len}..{text_len + AUDIO_ROWS - 1} rewritten")
     return 0
 
 
