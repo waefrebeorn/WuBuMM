@@ -93,3 +93,15 @@ Remaining v1 duplication is only its `BlockWeights` record + `load_block_weights
 and that record is a *superset* of the v2 one (it carries `q_norm`/`k_norm`). Merging means the shared
 record grows those two fields and `h3vk2_blockw_load` learns the optional per-head norm tensors — do that
 before either file is deleted, or the fields get re-invented a fourth time.
+
+## Next target measured: `src/wubumm_vk2.c` (3,613 lines, 107 top-level functions)
+
+Split plan written to `docs/SPLIT_PLAN_wubumm_vk2.md`: ten modules with exact line ranges, ordered
+bottom-up (arena first at 59 self-contained lines, device constructor last because it assembles the
+other nine). Two duplications are named there for the extraction to resolve: the **triple upload API**
+(`upload_batch`, `upload_batch2`, `upload_add`) and the **six coopmat GEMM variants** plus **six TAE conv
+entry points**, all of which should collapse to one entry point with a variant/tiling parameter.
+
+Blocker to note for whoever starts it: `wubumm_vk2.c` is compiled into **15 build scripts**, so every
+extraction has to add its new .c to all of them or those targets silently keep linking the old object —
+the same failure mode that left four binaries stale since September.
