@@ -50,6 +50,27 @@ Measured on the 2080 SUPER / 64 GB box, 2026-11-29:
 - VAE decode: 28 s/block × 36 = ~17 min, CPU. This is the 15-minute step that has to go.
 - Frame plan: instant; 28 raw → 22 frames on the 17n+5 lattice.
 
+## convrot checkpoints are rotated, and the decoder was not rotating
+
+`minimax_h3_video_vae_int8_convrot.safetensors` stores every quantised weight with
+`comfy_quant = {"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}`. "convrot" is a
+256-wide orthogonal rotation folded into the weight at quantise time; a decoder that dequantises and
+multiplies without undoing it computes a different operator that still *looks* like an image.
+
+Measured against the fp16 reference weight (`decoder.transformer_blocks.0.attn.to_out.weight`):
+
+| decode | cosine vs fp16 weight |
+|---|---|
+| int8 dequant, no rotation | **0.061** |
+| blockwise H256 along the input dim | 0.004 |
+
+So the int8 VAE weights are ~6 % correlated with the truth and the naive WHT guess is worse. Two
+consequences: (1) any "int8 convrot" decode is wrong until the sd-cpp kernel's radix-4 butterfly
+(`reference/sd-cpp/src/core/cuda/convrot_kernel.h`, strides 1/4/16 + 16-way split, 1/16
+normalisation) is ported exactly; (2) the fast correct path today is
+`minimax_h3_video_vae_fp16.safetensors` (5.21 GB, no rotation, no scales) through the same tiled
+GEMM. Never gate a "done" on an int8 decode that has not been compared to fp16.
+
 ## The rule this file exists for
 
 Known-fast paths are the only paths. If a number is slow, first check **which binary** produced
