@@ -71,6 +71,33 @@ normalisation) is ported exactly; (2) the fast correct path today is
 `minimax_h3_video_vae_fp16.safetensors` (5.21 GB, no rotation, no scales) through the same tiled
 GEMM. Never gate a "done" on an int8 decode that has not been compared to fp16.
 
+## Three decoders, one bad latent — how the VAE got wrongly accused
+
+The video VAE was suspected for a whole session because the frames came out tiled. They came out
+tiled from **every** decoder:
+
+| decoder | input as fed | result |
+|---|---|---|
+| `h3_vae_st.exe` (C, CPU) | engine's `[3136,24]` file | face-like, 16 px tile grid |
+| `h3_vae_gpu_v3.exe` (C, Vulkan) | same file | same content, cos 0.79 vs CPU |
+| `comfy/ldm/minimax/vae.py:ViT3DDecoder` (torch reference) | same file, un-permuted correctly | green block noise |
+
+First lesson: **our engine writes `{seq=3136, 24}` with `x*std+mean` already applied**
+(`h3vk2_safetensors_v2.c`, end of main). `784*96 == 3136*24`, so interpreting that file as the
+patchified 784x96 form "fits" and silently permutes it — which is exactly how a checkerboard is
+manufactured. When a latent file's byte count matches two different shapes, the shape is not a
+guess: read the producer.
+
+Second lesson: the reference VAE **denormalises internally** (`z = z*latents_std + latents_mean` in
+`decode`), so it wants the *normalised* DiT output. The engine had already denormalised before
+saving, so the reference received denormalised-twice input. Feeding
+`(saved - mean)/std` is the correct inversion.
+
+Third lesson, and the one that matters: with both of those corrected the reference still returns
+block noise from this latent. **The defect is upstream in the DiT sample, not in any VAE.** Do not
+"fix" a decoder until a reference decoder has produced a good frame from the same latent file.
+Three implementations agreeing on garbage is evidence about the input, not about the code.
+
 ## The rule this file exists for
 
 Known-fast paths are the only paths. If a number is slow, first check **which binary** produced

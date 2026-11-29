@@ -163,8 +163,10 @@ static int vae_load(VAE *v, const char *safetensors_path) {
         if (rc != 0) { fprintf(stderr, "  FAILED to load '%s' (rc=%d)\n", name, rc); return -1; } \
     } while(0)
 
+    /* F32/F16/BF16/I8+scale all resolve through one owner: the fp16 release of the video VAE stores
+     * latents_mean/std as F16, so a strict F32 loader refused a perfectly good checkpoint. */
     #define LOAD_F32(name, dst, cnt) do { \
-        int rc = wubumm_st_get_f32_direct(v->st, name, dst, (int64_t)(cnt)); \
+        int rc = vae_load_auto(v->st, name, dst, (int64_t)(cnt)); \
         if (rc != 0) { fprintf(stderr, "  FAILED to load '%s' (rc=%d)\n", name, rc); return -1; } \
     } while(0)
 
