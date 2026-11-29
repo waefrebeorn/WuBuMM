@@ -1051,3 +1051,26 @@ This is the third time tonight that a bug survived because a *statistical* check
 tensors disagreed in arrangement -- and the first time the culprit was the port itself rather than the
 format. Lesson for the tool: any numpy permutation ported to torch gets `.permute`, never `.transpose`,
 and the ported function needs its own unit check against the original before it is trusted.
+
+### Block-0 attention: 3.3 % off after every projection is exact
+
+With the port fixed, all block-0 projections match the reference to five significant figures, but the
+attention output does not:
+
+    attn_term (after o_proj, with pqs_o)   rms 0.122477   ref 0.128671   cos 0.966624917
+    post_attention_layernorm               rms 0.01222    ref 0.01267
+    after_attn_residual                    rms 0.12698
+
+Everything feeding attention is correct (q 0.999998215, q_norm 1.78077 vs 1.78089, k_norm 6.58469 vs
+6.58416, v 0.03866 vs 0.03865), so the remaining 3.3 % direction error is inside the attention
+computation itself. Candidates, in order of likelihood given a 0.967 (not 0.03) cosine:
+
+1. **RoPE tables** -- a half-split vs interleaved pairing error degrades smoothly rather than destroying
+   the result, which matches a 0.967 cosine far better than a wrong GQA repeat would;
+2. **GQA** `repeat_interleave(NH // NKV)` -- if NKV == NH this is a no-op and would not matter, so this
+   is only live if the checkpoint has grouped heads;
+3. **softmax precision** -- we compute in fp32 and cast back; the reference may stay bf16 throughout.
+
+Next measurement: dump the post-RoPE `q` and `k` for token 0 and compare against the same tensors hooked
+inside the live server (they can be added to `WubummTELayers` the same way q_proj was). Whichever of
+q/k after RoPE stops matching 1.0 names the bug, and it is the last stage before softmax.

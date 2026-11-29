@@ -228,6 +228,10 @@ def main():
         att = torch.softmax(scores.float(), dim=-1).to(dtype)
         o = torch.einsum('hts,shd->thd', att, vt).reshape(T, NH * HD)
         _attn_term = (o * pqs_o) @ Wo.T
+        if L == 0:
+            import numpy as _n2
+            _n2.asarray(_attn_term.float().detach().cpu().numpy(), dtype=_n2.float32).tofile('build/our_te_attn_term.bin')
+            _n2.asarray(o.float().detach().cpu().numpy(), dtype=_n2.float32).tofile('build/our_te_attn_o.bin')
         if L == 0: print('  [L0] attn_term rms %.5f  (o rms %.5f)'
                          % (float(_attn_term.float().pow(2).mean().sqrt()),
                             float(o.float().pow(2).mean().sqrt())), flush=True)
