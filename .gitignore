@@ -38,3 +38,8 @@ research/TA-OPD/
 tools/__pycache__/
 nul/
 *.obj
+
+# Mind-palace generated index + nested clones + shell-mishap dirs (not source)
+INDEX.md
+research_notes/
+/~

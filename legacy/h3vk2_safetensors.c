@@ -35,19 +35,58 @@
 #define LATENT_W    28
 #define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* 784 */
 
-/* Shader IDs from wubumm_vk2.c registry */
-#define SHADER_GEMM_SIMPLE  20
-#define SHADER_SWIGLU       21
-#define SHADER_H3_ATTN_V6   24
-#define SHADER_GEMM_OLD_I8  27   /* INT8 GEMM with scale: C = A * (float(int8)*scale) */
-#define SHADER_QK_NORM_ROPE 31   /* GPU QK norm + 3D RoPE: in-place on Q, K buffers */
-#define SHADER_GEMM_FP16_TC  35   /* FP16 tiled GEMM: C = A * B^T, 16x16 tile */
-#define SHADER_GEMM_I8_TILED 36   /* INT8 tiled GEMM with shared memory */
-#define SHADER_SLA_ATTN     34   /* SLA: sparse top-k + linear attention */
-#define SHADER_ADALN_MOD    17
-#define SHADER_ELEMWISE_MUL  8
-#define SHADER_ELEMWISE_ADD  9
-#define SHADER_RMSNORM_V2   18
+/* Shader IDs from wubumm_vk2.c registry — the id is the registration ORDER in that file's
+ * wubumm_vk2_create(). These drifted: 36 used to be the int8 tiled GEMM and is now the 7-buffer
+ * SLA attention, so `wubumm_vk_dispatch(..., 36, bufs, 4, ...)` was rejected every block and the
+ * DiT ran on stale buffers while still printing DONE. verify_shaders() below gates every id
+ * against its registered buffer count at startup. */
+#define SHADER_ADALN_MOD     17
+#define SHADER_RMSNORM_V2    18
+#define SHADER_GEMM_SIMPLE   20
+#define SHADER_SWIGLU        21
+#define SHADER_H3_ATTN_V6    24
+#define SHADER_GEMM_OLD_I8   27   /* INT8 GEMM with scale: C = A * (float(int8)*scale) */
+#define SHADER_QK_NORM_ROPE  31   /* GPU QK norm + 3D RoPE: in-place on Q, K buffers */
+#define SHADER_SLA_ATTN      36   /* SLA: sparse top-k + linear attention (7 buffers) */
+#define SHADER_GEMM_FP16_TC  37   /* FP16 tiled GEMM: C = A * B^T, 16x16 tile */
+#define SHADER_GEMM_I8_TILED 38   /* INT8 tiled GEMM with shared memory */
+#define SHADER_ELEMWISE_MUL   8
+#define SHADER_ELEMWISE_ADD   9
+
+typedef struct { int id; int bufs; const char *name; } shader_expect_t;
+static const shader_expect_t g_shader_expect[] = {
+    {SHADER_ELEMWISE_MUL,  3, "elementwise_mul"},
+    {SHADER_ELEMWISE_ADD,  3, "elementwise_add"},
+    {SHADER_ADALN_MOD,     3, "adaln_modulate"},
+    {SHADER_RMSNORM_V2,    2, "rmsnorm_v2"},
+    {SHADER_GEMM_SIMPLE,   3, "gemm_simple"},
+    {SHADER_SWIGLU,        3, "swiglu"},
+    {SHADER_H3_ATTN_V6,    4, "h3_attention_v6"},
+    {SHADER_GEMM_OLD_I8,   4, "gemm_i8"},
+    {SHADER_QK_NORM_ROPE,  3, "h3_qknorm_rope_v6"},
+    {SHADER_SLA_ATTN,      7, "h3_sla_attention"},
+    {SHADER_GEMM_FP16_TC,  3, "gemm_fp16_tc"},
+    {SHADER_GEMM_I8_TILED, 3, "gemm_i8_tiled"},
+};
+
+static int verify_shaders(wubumm_vk_ctx_t *vk) {
+    int bad = 0;
+    size_t n = sizeof(g_shader_expect) / sizeof(g_shader_expect[0]);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t got = wubumm_vk_shader_buffers(vk, g_shader_expect[i].id);
+        int ok = (got == (uint32_t)g_shader_expect[i].bufs);
+        fprintf(stderr, "SHADER-ID %-20s id=%2d bufs=%u expect=%d %s\n",
+                g_shader_expect[i].name, g_shader_expect[i].id, got,
+                g_shader_expect[i].bufs, ok ? "OK" : "MISMATCH");
+        if (!ok) bad++;
+    }
+    if (bad) {
+        fprintf(stderr, "FATAL: %d shader id(s) do not match the registry; refusing to run a "
+                        "block loop that would dispatch into the wrong kernel\n", bad);
+        return -1;
+    }
+    return 0;
+}
 
 /* Box-Muller Gaussian PRNG moved to src/h3vk2_rng.c (gauss_seed_set / gauss_next /
  * gauss_rand_lcg) on 2026-11-29: the same 15-bit LCG was copy-pasted into three files. */
@@ -216,6 +255,7 @@ int main(int argc, char **argv) {
     if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); wubumm_st_close(st); return 1; }
     fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
     fflush(stderr);
+    if (verify_shaders(vk) != 0) { wubumm_st_close(st); return 1; }
 
     /* Load text embeddings BEFORE buffer allocation */
     int text_len = 1;
@@ -475,13 +515,15 @@ int main(int argc, char **argv) {
     for (int bl = 0; bl < LAYERS; bl++) {
         LARGE_INTEGER block_start;
         QueryPerformanceCounter(&block_start);
-        fprintf(stderr, "  Block %d: loading weights...\\n", bl); fflush(stderr);
+        fprintf(stderr, "  Block %d: loading weights...\n", bl); fflush(stderr);
 
         /* Load block weights from safetensors ONCE per block */
         BlockWeights bw;
         if (load_block_weights(st, bl, &bw) < 0) {
-            fprintf(stderr, "  ERROR: failed to load block %d\\n", bl);
-            break;
+            /* A missing/short block used to `break` and the engine then wrote the un-run latent
+             * out as if it were a result. A wrong video is worse than no video. */
+            fprintf(stderr, "  FATAL: block %d failed to load; refusing to emit an output\n", bl);
+            return 1;
         }
 
         /* Upload block weight buffers ONCE per block (INT8 weights + scales) */

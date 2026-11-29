@@ -19,11 +19,13 @@ import json
 # framing table: crop is x:y:w:h into the source still, chosen so no meme caption text is ever in frame
 VARIANTS = [
     ("img_0b43e3d50348.jpg", "800:400:0:150", 1500, "in"),
-    ("img_92bd9e570ec8.jpg", "520:380:0:140", 1000, "out"),
-    ("img_caa1b63171e3.jpg", "1280:300:0:60", 1300, "in"),
     ("img_f4f6705cb2ad.jpg", "800:300:0:30", 1300, "in"),
-    ("img_0b43e3d50348.jpg", "480:260:160:230", 1300, "out"),
-    ("img_92bd9e570ec8.jpg", "400:300:40:150", 1000, "in"),
+    ("img_caa1b63171e3.jpg", "1280:300:0:60", 1300, "out"),
+    ("img_0b43e3d50348.jpg", "700:350:0:170", 1500, "out"),
+    ("img_f4f6705cb2ad.jpg", "700:260:0:60", 1300, "in"),
+    ("img_92bd9e570ec8.jpg", "520:380:0:140", 1000, "out"),
+    ("img_caa1b63171e3.jpg", "1100:260:90:70", 1200, "in"),
+    ("img_0b43e3d50348.jpg", "600:300:100:200", 1400, "out"),
 ]
 
 
