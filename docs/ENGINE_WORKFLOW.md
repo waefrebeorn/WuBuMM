@@ -345,3 +345,21 @@ and `c_res1.bin` are written at *different points* of the run (and the last of t
 step that was), so the harness compares tensors from different steps. Any block-level conclusion
 needs all four written in the same step, with the step index in the filename; only then does a 0.5 %
 per-block number mean anything.
+
+### Block-0 harness: third bug found, and why it still cannot be trusted
+
+`DiTBlock.forward` unpacks `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp)` while
+the engine's dump is ordered `(gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp, shift_mlp)`.
+The harness passed the dump order straight through, so every parameter landed in the wrong slot
+(fixed with `DUMP_TO_BLOCK = (2, 1, 0, 5, 4, 3)`).
+
+After that fix it still disagrees in a way that is clearly a dump-semantics problem, not a model one:
+the harness's block input `c_block_input_full.bin[24:24+784]` has rms ~2.8 while the engine's own
+`c_res1` (x + gate*attn_post over the same rows) is 9.14, and `attn_post` alone is 15.14. With a gate
+near 0.02 the engine's number is consistent; the harness's input slice is not the tensor the engine
+actually fed to block 0. So the block-level parity number is still not evidence -- three harness bugs
+have been removed (eps, gate index, parameter order) and the remaining gap is in what the dump
+contains, not in what the block computes.
+
+Until that is resolved, the only trustworthy parity figures are the end-to-end ones against the
+reference latents (1-step 0.995228 vs fp32 reference, 2-step video 0.9764, audio 0.9827).

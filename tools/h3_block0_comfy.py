@@ -74,9 +74,15 @@ def main():
     # adaLN: DiTBlock.forward calls adaln_proj(t_emb) -> (shift_msa, scale_msa, gate_msa,
     # shift_mlp, scale_mlp, gate_mlp), each [3, H] indexed by modality row (visual 0, text 1,
     # audio 2). The dump is [modality][6][H], so param i of modality m is p[m*6+i].
+    # DiTBlock.forward unpacks (shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp),
+    # while the engine's dump is ordered (gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp,
+    # shift_mlp). Handing the dump order straight through assigned every parameter to the wrong
+    # slot -- that is why the harness reported x_after_attn rms 2.80 against the engine's 9.14.
+    DUMP_TO_BLOCK = (2, 1, 0, 5, 4, 3)
+
     def fake_adaln(t_emb):
         out = []
-        for i in range(6):
+        for i in DUMP_TO_BLOCK:
             rows = np.stack([p[m * 6 + i] for m in range(3)])  # [3, H]
             out.append(torch.from_numpy(rows.copy()))
         return tuple(out)

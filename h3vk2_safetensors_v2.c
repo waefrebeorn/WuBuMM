@@ -2204,9 +2204,10 @@ int main(int argc, char **argv) {
                       for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)xin[ii]*xin[ii]; if (fabsf(xin[ii])>amx) amx=xin[ii]; }
                       fprintf(stderr, "BLOCK0 INPUT: text rows rms=%.4f absmax=%.2f (text_len=%d video_start=%d total=%d)\n",
                               sqrt(acc/((double)text_len*H)), amx, text_len, video_start, total_tokens); }
-                    FILE *fx = fopen("build/c_block_input_full.bin", "wb");
-                    fwrite(xin, 1, x_bytes, fx);
-                    fclose(fx);
+                    if (step == 0 && bl_logical == 0) {
+                        FILE *fx = fopen("build/c_block_input_full.bin", "wb");
+                        if (fx) { fwrite(xin, 1, x_bytes, fx); fclose(fx); }
+                    }
                     free(xin);
                 }
                 { const char *db = getenv("H3_DUMP_BLOCKS");
@@ -2486,7 +2487,7 @@ int main(int argc, char **argv) {
             if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
-                FILE *f = fopen("build/c_modulated.bin", "wb");
+                FILE *f = (step == 0 && bl_logical == 0) ? fopen("build/c_modulated.bin", "wb") : NULL;
                 /* video rows start at video_start; the buffer also holds text+audio */
                 fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, f);
                 fclose(f);
@@ -2905,7 +2906,7 @@ int main(int argc, char **argv) {
                 /* video rows start at video_start; dumping from offset 0 mixes text rows into the
                  * file, which compares as cos 0.42 against a correctly-sliced reference and looks
                  * exactly like an attention bug. c_modulated already offsets this way. */
-                FILE *fr = fopen("build/c_res1.bin", "wb");
+                FILE *fr = (step == 0 && bl_logical == 0) ? fopen("build/c_res1.bin", "wb") : NULL;
                 fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, fr); fclose(fr);
                 free(dbg);
             }
