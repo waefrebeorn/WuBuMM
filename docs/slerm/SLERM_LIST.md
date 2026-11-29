@@ -181,8 +181,12 @@ Our `tools/brainrot_timeline.py` already emits exactly this shape.
 
 ## 8. Open questions left honestly open
 
-- No audience-facing "wubutv" style list exists online (searches returned unrelated Tubi results);
-  the format guidance in this repo is our own research, not a copied spec.
+- ~~No audience-facing "wubutv" style list exists online~~ **RESOLVED 2026-11-28:** the
+  format lanes now have a real, link-checked reference list — `docs/wubutv/LINKS_AND_SAUCE.md`
+  (SLOPCANNON / brainrot / fruit soap opera / forehead-numbers, 20/20 URLs HTTP 200 on
+  2026-11-28) plus `docs/wubutv/GAP_REGISTER.md` for what each lane still needs. The format
+  guidance in *this* file remains our own research, not a copied spec — the new list is
+  reference and sauce, not a template to clone.
 - Word-level timings from Kokoro need G2P→word mapping; not yet measured end-to-end.
 - MOSS-Image's bbox layout prompts look like the right API for meme captions — needs a real test.
 - RelayVSR/Real-ESRGAN VRAM on this exact card is 🟡, not measured.

@@ -82,6 +82,21 @@ sm_75, **PCIe Gen3 x16 in the CPU slot since 2026-11-26**), checkpoints on C: NV
 - Bills-of-materials style claims need the file, flags and machine recorded, or they
   get re-litigated next session (see `docs/LEDGER.md`).
 
+## Content lanes — the WuBuTV aggregation (2026-11-28)
+
+Four lanes decide what the engine is *for*: **SLOPCANNON** (music video), **brainrot**
+(volume), **fruit soap opera** (serial), **forehead numbers / "number on head"**
+(one-rule story series). Aggregated links + measured sauce:
+`docs/wubutv/LINKS_AND_SAUCE.md`. Gap register with named gates:
+`docs/wubutv/GAP_REGISTER.md`. Both written 2026-11-28 after a hard freeze; every link in
+the list returned HTTP 200 on that date, and the SLOPCANNON contract figures were pulled
+live from `api.slop.cc/v1/capabilities` (they rent **H3**, 5–15 s scenes at 2K, 24 kHz mono
+scene audio, 8 credits/output second).
+
+The single biggest content blocker is not a model: **Kokoro parity is 1:1 but the C11
+engine has no G2P and no `voice/*.pt` loader**, so it cannot narrate arbitrary text yet
+(`GAP_REGISTER.md` §B1). That gate is first in the action list.
+
 ## Serving (new objective, 2026-11-26)
 
 WuBuMM is to become an HTTP inference endpoint for other agents (shitpost clips,
