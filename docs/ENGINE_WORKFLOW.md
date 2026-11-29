@@ -914,3 +914,24 @@ five-line change once the permutation is read off this comparison (it is directl
 
 This supersedes the earlier "permutation of elements" reading: the elements are in the right order, the
 *scales* are not.
+
+### Recovering the tile permutation by value-matching does NOT work (ambiguous)
+
+Attempted the obvious recovery: for each (row, block) compute the implied scale `median(Wr/code)` and
+look up which stored scale equals it. Result for the first 12 blocks:
+
+    row0 -> stored idx [0, 1, 2, 3, 69, 10, 2, 2, 0, 82, 69, 3]
+    row1 -> [8, 8, 5, 0, 21, 51, 8, 8, 1, 1, 0, 2]
+    row2 -> [15, 10, 15, 0, 19, 19, 15, 11, 10, 24, 15, 2]
+
+Many blocks map to the *same* stored index (row 0 blocks 2, 6, 7 all match index 2). That is genuine
+ambiguity rather than a bug in the probe: an E4M3 scale tensor has few distinct values and they repeat,
+so value-matching cannot identify a position. Note row 0 blocks 0-3 map to 0,1,2,3 -- consistent with
+the exact 64-column match measured earlier -- but everything past that is unresolved by this method.
+
+Next approach (not yet run): **brute-force the layout on cosines instead of matching values.** Candidate
+indexings of the block-scale tensor, each scored against `build/ref_te_q_proj_W.pt` in one pass:
+row-major `repeat_interleave(16)`; tile-major in 64-column chunks (K split into 80 chunks of 4 blocks,
+scale index = chunk*4 + block); transpose of the [rows, K/16] grid; and per-chunk reversal. The correct
+one will show as an exact 1.000000 match over whole 64-column tiles, which is unambiguous in a way that
+value-matching is not.
