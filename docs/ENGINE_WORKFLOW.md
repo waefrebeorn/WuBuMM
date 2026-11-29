@@ -272,3 +272,22 @@ So the row choice is *not* the audio defect -- it is worth +0.002 and leaves the
 untouched. The flag stays opt-in and the audio gap is still open: the audio stream tracks the
 reference to 0.98 after one step and 0.784 after two, while video holds 0.9754, so the loss appears
 in the second evaluation of the audio velocity.
+
+### Audio: the loss is localised to the second velocity evaluation
+
+Using the reference's own one-step and two-step audio latents, the reference's step-2 audio velocity
+is recoverable exactly: `v2 = (a1 - a2) / sa1` with `sa1 = 3*0.86534/(12-9*0.86534) = 0.61634`.
+
+| quantity | cos vs reference | rms (ours / ref) |
+|---|---|---|
+| audio latent after 1 step | 0.9809 | 0.2854 / 0.3080 |
+| audio latent after 2 steps | 0.7840 | 0.4755 / 0.3920 |
+| **audio velocity at step 2** | **0.3736** | 0.5234 / 0.3566 |
+
+So the audio rows are right at the first evaluation and the second evaluation is wrong: the velocity
+is 47 % too large and only 37 % aligned. Ruled out on the way: the audio update using the video step
+size (`H3_AUDIO_SAMESTEP=1`) gives cos 0.3130 with rms 1.5465 -- four times too big, so the shift-3
+advance is correct; and the final-layer audio modulation row is worth +0.002 (see above). The
+remaining suspects are the audio rows' adaLN *block* modulation at t_a = 0.3837 (row 393) or the
+audio rows' residual bookkeeping between steps -- the instrument for both is already dumped
+(`c_audio_vel_all.bin`, `c_audio_xi_all.bin`) next to the reference tensors in `custom_nodes/output/`.
