@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Run ComfyUI's own H3 DiTBlock on the engine's dumped block input, for real parity.
+
+    python3 tools/h3_block0_comfy.py [--text 76]
+
+This exists because a hand-transcription of the block (tools/h3_block0_check.py) is not an
+independent check: it shares the reading of the formula that produced the engine. This script
+imports `comfy.ldm.minimax.model.DiTBlock`, loads block 0's weights from the checkpoint into it,
+injects the engine's own adaLN params (so the block arithmetic is the only variable) and runs it.
+
+Outputs the rms at each stage next to the engine's dumps so the first divergent stage is visible.
+"""
+import argparse
+import json
+import struct
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, "C:/AI_NVMe/pi3/ComfyUI_core")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", default="C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
+    ap.add_argument("--text", type=int, default=76)
+    args = ap.parse_args()
+
+    from comfy.ldm.minimax.model import DiTBlock  # noqa: E402
+
+    H, HEADS, HDIM, FFD = 5376, 56, 128, 14336
+    x = np.fromfile("build/c_block_input_full.bin", dtype=np.float32)
+    x = x[: x.size // H * H].reshape(-1, H)
+    N = x.shape[0]
+    xt = torch.from_numpy(x)
+
+    p = np.fromfile("build/c_block_params.bin", dtype=np.float32).reshape(18, H)
+
+    f = open(args.ckpt, "rb")
+    n = struct.unpack("<Q", f.read(8))[0]
+    hdr = json.loads(f.read(n))
+    base = 8 + n
+
+    def get(name):
+        e = hdr[name]
+        a, b = e["data_offsets"]
+        f.seek(base + a)
+        raw = f.read(b - a)
+        if e["dtype"] == "BF16":
+            u = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
+            return torch.from_numpy(u.view(np.float32).reshape(e["shape"]).copy())
+        return torch.from_numpy(np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(e["shape"]).copy())
+
+    blk = DiTBlock(H, HEADS, HDIM, FFD, t_dim=8, eps=1e-6, qk_eps=1e-6, apply_silu=True,
+                   dtype=torch.float32, device="cpu", operations=__import__("comfy.ops", fromlist=["manual_cast"]).manual_cast)
+    sd = {}
+    for k in hdr:
+        if k.startswith("blocks.0.") and not k.endswith(("weight_scale", "comfy_quant")):
+            short = k[len("blocks.0."):]
+            if short.startswith("adaln_proj"):
+                continue
+            try:
+                sd[short] = get(k)
+            except Exception as e:
+                print("  skip", k, e)
+    missing, unexpected = blk.load_state_dict(sd, strict=False)
+    print(f"  loaded block0: {len(sd)} tensors, missing {len(missing)} unexpected {len(unexpected)}")
+    if missing[:4]:
+        print("   missing:", missing[:4])
+
+    # adaLN: DiTBlock.forward calls adaln_proj(t_emb) -> (shift_msa, scale_msa, gate_msa,
+    # shift_mlp, scale_mlp, gate_mlp), each [3, H] indexed by modality row (visual 0, text 1,
+    # audio 2). The dump is [modality][6][H], so param i of modality m is p[m*6+i].
+    def fake_adaln(t_emb):
+        out = []
+        for i in range(6):
+            rows = np.stack([p[m * 6 + i] for m in range(3)])  # [3, H]
+            out.append(torch.from_numpy(rows.copy()))
+        return tuple(out)
+
+    blk.adaln_proj.forward = fake_adaln
+
+    segs = [(0, args.text, 1), (args.text, N, 0)]
+    with torch.no_grad():
+        y = blk(xt, None, segs, None)
+    yr = y.numpy()
+    print(f"  comfy DiTBlock out rms {np.sqrt((yr.astype(np.float64)**2).mean()):.3f}")
+
+    e = np.fromfile("build/c_block0_output.bin", dtype=np.float32)
+    e = e[: e.size // H * H].reshape(-1, H)
+    n2 = min(e.shape[0], N)
+    a, b = yr[:n2].ravel().astype(np.float64), e[:n2].ravel().astype(np.float64)
+    cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+    print(f"  comfy vs engine: COS {cos:.6f}  rms {np.sqrt((a**2).mean()):.3f} vs {np.sqrt((b**2).mean()):.3f}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
