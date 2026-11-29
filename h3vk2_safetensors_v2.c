@@ -66,7 +66,13 @@
 #define VIDEO_CH (LATENT_C * 1 * 2 * 2)  /* = 96 */
 #define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* = 784 */
 #define AUDIO_CH 32
-#define AUDIO_LATENTS (6 * LATENT_T)   /* 6 audio latents per video latent frame */
+/* Audio latent count is not a function of LATENT_T alone: ComfyUI derives it as
+ * audio_t = round(frame_count / FPS * AUDIO_LATENT_FPS) with FPS=24, AUDIO_LATENT_FPS=40
+ * (comfy_extras/nodes_minimax_h3.py::temporal_shape). For the 7-latent / 22-frame clip that is
+ * round(22/24*40) = round(36.67) = 37 per channel, i.e. 74 rows -- the old 6*LATENT_T = 42 was
+ * wrong and stretched every audio rotary position we ever generated. */
+#define AUDIO_LATENTS 37
+
 #define AUDIO_ROWS (2 * AUDIO_LATENTS)  /* = 84, channel-major stereo */
 
 /* ---- Shader IDs ---- */
@@ -1500,6 +1506,16 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++) an[i] = spec_gauss();
                 fprintf(stderr, "Spec noise: single generator -> audio %d rows after video\n", audio_rows);
             } else {
+                FILE *f_an = fopen("build/c_noise_audio.bin", "rb");
+                if (f_an) {
+                    if (fread(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f_an)
+                        == (size_t)audio_rows * AUDIO_CH)
+                        fprintf(stderr,
+                                "Loaded audio noise from build/c_noise_audio.bin (%d rows)\n",
+                                audio_rows);
+                    fclose(f_an);
+                    goto audio_noise_done;
+                }
                 uint32_t seed = 1234;
                 for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i += 2) {
                     seed = seed * 1664525u + 1013904223u;
@@ -1512,6 +1528,7 @@ int main(int argc, char **argv) {
                         an[i+1] = (float)(mag * sin(2.0 * 3.141592653589793 * u2));
                 }
             }
+        audio_noise_done:
             { FILE *f = fopen("build/audio_noise.bin", "wb");
               fwrite(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f); fclose(f); }
             float *ae = calloc((size_t)audio_rows * H, sizeof(float));
