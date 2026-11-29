@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 ROOT = r"C:/Users/eman5/WuBuMM"
 KOK = os.path.join(ROOT, "models", "kokoro")
-OUT = os.path.join(ROOT, "build", "kokoro")
+OUT = os.environ.get("KOKORO_OUT", os.path.join(ROOT, "build", "kokoro"))
 
 
 def load(tag):
@@ -163,6 +163,8 @@ def main():
         for i in range(g.num_upsamples):
             xx = F.leaky_relu(xx, negative_slope=0.1)
             xs_ = g.noise_convs[i](har)
+            if i == 0:
+                dump("gen_nconv0", xs_[0])
             xs_ = g.noise_res[i](xs_, s)
             if i == 0:
                 dump("gen_noise0", xs_[0])

@@ -70,7 +70,7 @@ def main() -> int:
         # A caption may never run into the next phrase: two captions were on screen at once at 23.3 s
         # ("WHY DID OBAMA GO" under "WE NEED TO GET HIM OUT OF HIS OBAMA HIDING HOLE").
         nxt = words[wi]["start"] if wi < len(words) else a.end
-        cap_end = min(chunk[-1]["end"] + 0.15, nxt - 0.02)
+        cap_end = min(chunk[-1]["end"] + 0.15, nxt - 0.02, a.end - 1.7)
         out.append(f"Dialogue: 0,{ts(chunk[0]['start'])},{ts(cap_end)},Sub,,0,0,0,,{cap}")
         for k, o in enumerate(chunk):
             st = o["start"]

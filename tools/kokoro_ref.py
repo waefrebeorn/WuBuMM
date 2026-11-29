@@ -31,9 +31,10 @@ sys.path.insert(0, r"C:/Users/eman5/WuBuMM/tools")
 from kokoro_rng import make_stream   # deterministic noise stream, mirrored in C
 
 ROOT = r"C:/Users/eman5/WuBuMM"
-OUT = os.path.join(ROOT, "build", "kokoro")
+OUT = os.environ.get("KOKORO_OUT", os.path.join(ROOT, "build", "kokoro"))
 KOK = os.path.join(ROOT, "models", "kokoro")
-PHONEMES = "həlˈoʊ ðɪs ɪz ɐ tˈɛst ʌv kˈoʊkɚɹoʊ"   # fixed string: parity must not depend on G2P
+DEFAULT_PHONEMES = "həlˈoʊ ðɪs ɪz ɐ tˈɛst ʌv kˈoʊkɚɹoʊ"
+PHONEMES = os.environ.get("KOKORO_PHONEMES", DEFAULT_PHONEMES)
 
 
 def dump(tag, arr, as_int=False):
