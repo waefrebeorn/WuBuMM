@@ -388,3 +388,30 @@ Next: make the engine assert its own identity at dump time (`c_res1 == x + gate*
 separate `c_res2 == res1 + gate_mlp*mlp(norm2)`) and abort if it does not, rather than trusting a
 filename. Until a dump can be proven to be what it says, no per-block parity number from this
 harness should be quoted.
+
+### `c_res1.bin` is proven to be a different tensor (no gate reproduces it)
+
+Direct arithmetic on one run's dumps (block 0, step 0, video rows 98..882):
+
+| | value |
+|---|---|
+| rms(x) from `c_block_input_full` | 2.174 |
+| rms(o) from `c_out_proj` (attn_post) | 17.353 |
+| rms(`c_res1`) | 9.135 |
+| best-fit gate k minimising `|res - (x + k*o)|` | 0.0765 -> rms 2.548 |
+
+No single adaLN row reproduces the file: `x + p*o` gives 3.264 / 12.989 / 8.611 / 7.078 / 13.785 /
+8.437 for rows 0..5, and the best cosine against `c_res1` is 0.6697 (row 2, shift_msa). A global
+best-fit gate lands at rms 2.548 against the 9.135 actually stored. So `c_res1.bin` is **not**
+`x + gate_msa * attn_post`, whatever the code path appears to say -- it is some other tensor (rms
+9.1, cosine 0.265 with the block input), most likely captured from a buffer that has already been
+overwritten by a later dispatch because the residual is written into `gpu_res`/`gpu_x` in place and
+the debug download races the copy.
+
+Also fixed while reading that path: `fclose(fr)` was called unconditionally after the dump was
+guarded, so every block other than 0 on step 0 called `fclose(NULL)` -- undefined behaviour that
+happened to survive.
+
+Conclusion: no per-block parity figure from this harness means anything until the debug download is
+taken from a dedicated buffer that nothing else writes. The end-to-end reference comparison
+(1-step 0.995228, 2-step video 0.9764, audio 0.9827) is unaffected and remains the measure to trust.

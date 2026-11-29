@@ -2907,7 +2907,10 @@ int main(int argc, char **argv) {
                  * file, which compares as cos 0.42 against a correctly-sliced reference and looks
                  * exactly like an attention bug. c_modulated already offsets this way. */
                 FILE *fr = (step == 0 && bl_logical == 0) ? fopen("build/c_res1.bin", "wb") : NULL;
-                fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, fr); fclose(fr);
+                if (fr) {
+                    fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, fr);
+                    fclose(fr);
+                }
                 free(dbg);
             }
 
