@@ -36,6 +36,14 @@
 static int g_sh_gemm_simple = -1, g_sh_gemm_tiled = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
 static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1;
 
+/* gemm_tiled's workgroup grid is (ceil(N/64), ceil(M/64)) -- a 2D tiling convention. The naive
+ * kernel took a flat (M,N,1) grid, so swapping the kernel without swapping the grid made a block
+ * cost 444 s instead of 17 s. p = {M, N, K, 0, 0, 0}. */
+static void vae_gemm(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t **b, const uint32_t *p) {
+    wubumm_vk_dispatch(vk, g_sh_gemm_tiled, b, 3, p, 6,
+                       (p[1] + 63) / 64, (p[0] + 63) / 64, 1);
+}
+
 static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
     struct { const char *name; int *slot; int want_bufs; } tbl[] = {
         {"gemm_simple_shader",            &g_sh_gemm_simple,  3},
@@ -61,7 +69,7 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
 
 /* gemm_simple is the naive kernel: ~31 GFLOPS on this box, which is what made a VAE block
  * cost 17 s. gemm_tiled has the same contract (3 buffers, push{6}) and is the tiled path. */
-#define SHADER_GEMM_SIMPLE    (g_sh_gemm_simple)
+#define SHADER_GEMM_SIMPLE    (g_sh_gemm_tiled)  /* resolved by name; grid via vae_gemm */
 #define SHADER_SWIGLU         (g_sh_swiglu)
 #define SHADER_ADD_BIAS       (g_sh_add_bias)
 #define SHADER_VAE_ATTN_GPU   (g_sh_vae_attn)
@@ -318,7 +326,7 @@ int main(int argc, char **argv) {
     free(latents_pq);
     { uint32_t p[]={(uint32_t)num_patches,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_LATENT,0,0,0};
       wubumm_vk_buf_t *b[]={gpu_lat,gpu_xew,gpu_x};
-      wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,num_patches,VAE_HIDDEN,1); }
+      vae_gemm(vk,b,p); }
 
     /* Bias + reg/cls on CPU (one-time) */
     float *cpu=x_bytes > qkv_bytes ? malloc(x_bytes) : malloc(qkv_bytes);
@@ -364,7 +372,7 @@ int main(int argc, char **argv) {
         /* QKV GEMM */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)(3*VAE_HIDDEN),(uint32_t)VAE_HIDDEN,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_norm1,gpu_bqkv_w,gpu_qkv};
-          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,3*VAE_HIDDEN,1); }
+          vae_gemm(vk,b,p); }
 
         /* Bias add on GPU */
         { uint32_t p[]={(uint32_t)seq_full*3*VAE_HIDDEN,(uint32_t)(3*VAE_HIDDEN),0,0};
@@ -393,7 +401,7 @@ int main(int argc, char **argv) {
         /* Output proj */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
-          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_HIDDEN,1); }
+          vae_gemm(vk,b,p); }
 
         /* Bias add */
         { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
@@ -413,7 +421,7 @@ int main(int argc, char **argv) {
         /* FFN w1 */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_FF_OUT,(uint32_t)VAE_HIDDEN,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_norm2,gpu_bw1_w,gpu_ff1};
-          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_FF_OUT,1); }
+          vae_gemm(vk,b,p); }
 
         /* Bias add */
         { uint32_t p[]={(uint32_t)seq_full*VAE_FF_OUT,(uint32_t)VAE_FF_OUT,0,0};
@@ -430,7 +438,7 @@ int main(int argc, char **argv) {
         /* FFN w2 */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_FF_HID,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_ff2,gpu_bw2_w,gpu_tmp};
-          wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_HIDDEN,1); }
+          vae_gemm(vk,b,p); }
 
         /* Bias add */
         { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
@@ -463,7 +471,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_out=wubumm_vk_buf_create(vk,out_bytes,0);
     { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_OUT,(uint32_t)VAE_HIDDEN,0,0,0};
       wubumm_vk_buf_t *b[]={gpu_norm1,gpu_pow,gpu_out};
-      wubumm_vk_dispatch(vk,SHADER_GEMM_SIMPLE,b,3,p,6,seq_full,VAE_OUT,1); }
+      vae_gemm(vk,b,p); }
 
     float *output=malloc(out_bytes);
     wubumm_vk_buf_download(vk,gpu_out,output,out_bytes);
