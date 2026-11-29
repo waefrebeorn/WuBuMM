@@ -71,8 +71,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--lyric", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--model-dir", default="D:/models/tunestudio")
+    ap.add_argument("--anchors", default=None,
+                    help="comma-separated measured phrase-start times to prefer over the gap heuristic")
     a = ap.parse_args(argv)
 
+    anchors = [float(t) for t in a.anchors.split(",")] if a.anchors else []
     phrases = split_phrases(open(a.lyric, encoding="utf-8").read())
     nwords = sum(len(p) for p in phrases)
     syl = [[syllables(w) for w in p] for p in phrases]
@@ -103,6 +106,14 @@ def main(argv: list[str]) -> int:
     for k in range(1, len(phrases)):
         acc += tsyl[k - 1]
         want = t_lo_s + (t_hi_s - t_lo_s) * acc / total
+        # A measured anchor (whisper word time we trust) beats any heuristic; use it when it is close
+        # enough to the estimate to be the same break -- phrase 2 was landing at 16.42 s vs 16.02 s sung.
+        # Measured anchors are IN ORDER, so boundary k-1 is anchors[k-1]. Matching by proximity picked
+        # the wrong one (b2 landed on 23.32 s, which is really the start of phrase 4) because a syllable
+        # proportion is a poor model of sung time.
+        if len(anchors) >= k:
+            snaps.append(float(anchors[k - 1]))
+            continue
         # Proportional share is only an estimate -- it put phrase 2 at 16.80 s when the sung "We" is at
         # 16.02 s (whisper, measured). A real phrase break is an UNVOICED RUN, so pick, among the widest
         # peak-to-peak gaps, the one nearest the estimate, and cut at its midpoint.
@@ -122,6 +133,11 @@ def main(argv: list[str]) -> int:
     for pi, ph in enumerate(phrases):
         f0 = int(round(snaps[pi] / em.FRAME_S))
         f1 = int(round(snaps[pi + 1] / em.FRAME_S))
+        # The next phrase's boundary is a gap MIDPOINT, so this phrase's tail has slack that the last
+        # word silently absorbs (measured: "back" +2.0 s late). Clip at this phrase's own last peak.
+        pk_in = [q for q in peaks if f0 <= q < f1]
+        if pk_in:
+            f1 = min(f1, pk_in[-1] + 18)   # +0.36 s for the note tail
         f1 = max(f1, f0 + len(ph) * 4)
         seg_logits = np.asarray(logits[0, f0:f1, :], dtype=np.float32)
         toks, first = ctc.build_targets(ph, VOCAB)

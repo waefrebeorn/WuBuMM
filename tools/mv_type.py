@@ -67,14 +67,21 @@ def main() -> int:
         if not chunk:
             continue
         cap = re.sub(r"[^A-Za-z' ]", "", ph).strip().upper()
-        out.append(f"Dialogue: 0,{ts(chunk[0]['start'])},{ts(chunk[-1]['end'] + 0.15)},Sub,,0,0,0,,{cap}")
+        # A caption may never run into the next phrase: two captions were on screen at once at 23.3 s
+        # ("WHY DID OBAMA GO" under "WE NEED TO GET HIM OUT OF HIS OBAMA HIDING HOLE").
+        nxt = words[wi]["start"] if wi < len(words) else a.end
+        cap_end = min(chunk[-1]["end"] + 0.15, nxt - 0.02)
+        out.append(f"Dialogue: 0,{ts(chunk[0]['start'])},{ts(cap_end)},Sub,,0,0,0,,{cap}")
         for k, o in enumerate(chunk):
             st = o["start"]
             en = chunk[k + 1]["start"] if k + 1 < len(chunk) else o["end"]
             en = max(en, st + 0.12)
-            out.append(f"Dialogue: 1,{ts(st)},{ts(en)},Word,,0,0,0,,{{\\fad(50,70)}}{o['w'].upper()}")
+            out.append(f"Dialogue: 1,{ts(st)},{ts(en)},Word,,0,0,0,,{{\\fscx112\\fscy112\\t(0,80,\\fscx100\\fscy100)}}{o['w'].upper()}")
 
-    out.append(f"Dialogue: 0,{ts(a.end - 5.0)},{ts(a.end - 0.12)},Card,,0,0,0,,{{\\fad(300,500)\\fs150}}FOUND")
+    # the end card used to start at end-5.0 and collided with the final word event (measured: "FOUND"
+    # and the last word on screen together at 55 s). Start it after the last word has finished.
+    last_end = max((o["end"] or 0) for o in words)
+    out.append(f"Dialogue: 0,{ts(min(last_end + 0.05, a.end - 1.2))},{ts(a.end - 0.10)},Card,,0,0,0,,{{\\fad(250,400)\\fs150}}FOUND")
     open(a.out, "w", encoding="utf-8", newline="\r\n").write("\n".join(out) + "\n")
     print(f"wrote {a.out}: {len(words)} word events, {len(phrases)} phrase captions")
     return 0
