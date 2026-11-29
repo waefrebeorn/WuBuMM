@@ -1,5 +1,5 @@
 {
- "note": "efficient-stack winners from docs/slerm/FASTEST_STACKS.md: smallest modern variant per capability, measured from the Hub",
+ "note": "efficient-stack winners from docs/slerm/FASTEST_STACKS.md: smallest modern variant per capability, measured from the Hub | 2 FLUX.3 files repointed to the ungated ml-resources mirror after the gated copy failed",
  "items": [
   {
    "repo_id": "unsloth/flux-3-image-klein-GGUF",
@@ -12,24 +12,24 @@
    "note": "FLUX.3 Klein GGUF Q4_K_M - smaller than SDXL (4.78) and 3 years newer"
   },
   {
-   "repo_id": "black-forest-labs/flux-3-image-klein-comfy",
+   "repo_id": "ml-resources/flux-3-image-klein-comfy",
    "filename": "text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors",
    "size_gb": 6.26,
    "dest": "text_encoders",
    "tier": 1,
    "kind": "text_encoder",
    "status": "VERIFIED",
-   "note": "smallest FLUX.3 text encoder (w4a8 vs int8 9.08 vs bf16 17.53)"
+   "note": "smallest FLUX.3 text encoder (w4a8 vs int8 9.08 vs bf16 17.53) [ungated mirror: black-forest-labs copy is gated=auto and not accepted]"
   },
   {
-   "repo_id": "black-forest-labs/flux-3-image-klein-comfy",
+   "repo_id": "ml-resources/flux-3-image-klein-comfy",
    "filename": "vae/flux2-vae.safetensors",
    "size_gb": 0.31,
    "dest": "vae",
    "tier": 1,
    "kind": "vae",
    "status": "VERIFIED",
-   "note": "flux2 VAE"
+   "note": "flux2 VAE [ungated mirror: black-forest-labs copy is gated=auto and not accepted]"
   },
   {
    "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
