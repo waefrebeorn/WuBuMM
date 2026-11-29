@@ -500,3 +500,31 @@ process to prompt. Findings so far:
 Next step for the rewrite: have ComfyUI print the token ids it feeds the encoder (a two-line node
 addition), then compare them against `reference/qwen3vl_tok/tokenizer.json` for the same prompt. If
 the ids differ the tokenizer is the whole story; if they match, the transformer path is.
+
+### MiniMax H3 text encoder: the released tokenizer is not stock Qwen
+
+From `comfy/text_encoders/minimax.py`, which is the authority for what the reference feeds the
+encoder:
+
+- `MINIMAX_EXTRA_TOKENS` fixes seven extra specials **at explicit ids**: `<d>` 151669, `</d>`
+  151670, `<|cutoff|>` 151671, `<|lyrics_start|>` 151672, `<|lyrics_end|>` 151673,
+  `<|caption_start|>` 151674, `<|caption_end|>` 151675. `VISION_START` 151652, `VISION_END` 151653.
+- The class is `MiniMaxQwenSDTokenizer(..., embedding_size=5120, embedding_key="qwen3vl_32b")`, and
+  it calls `tokenizer.add_special_tokens({"additional_special_tokens": ...})` before building
+  `inv_vocab`.
+- `PH3_IMAGE_HIDDEN_STATES = [13, 19, 25, 31, 36]` with `PH3_IMAGE_TEXT_DIM = 5120` for the 4B image
+  path -- i.e. the small model taps five layers. For the 32B text model the tap is a single layer,
+  which is what we assumed.
+
+Ordinary prompt text tokenizes to the same ids as stock Qwen (the extra ids sit above the base
+vocab), so the extra specials alone cannot explain a 0.0009 cosine on a plain prompt. The remaining
+candidates, in order of cheapness to test:
+
+1. the chat template (`<|im_start|>system ... <|im_start|>user ... <|im_start|>assistant`) -- a wrong
+   or missing wrap changes every token position and would give exactly this uncorrelated result;
+2. the tap layer index for the 32B model;
+3. the final RMSNorm (we currently emit the layer-49 output unnormalised, rms 13.88 against the
+   reference's 46.16 -- a norm *removes* scale, so the reference is unlikely to be normed either).
+
+Probe to run next: print `input_ids` from ComfyUI for one prompt and diff against our tokenizer on
+the same string. Same ids => transformer path; different ids => template/wrap, which is a config fix.
