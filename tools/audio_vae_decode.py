@@ -31,7 +31,19 @@ def main():
     dtype = torch.float32
 
     f = safe_open(vae_path, framework="pt")
-    meta = json.loads(f.metadata()["minimax_h3_audio_vae"])
+    md = f.metadata() or {}
+    if "minimax_h3_audio_vae" in md:
+        meta = json.loads(md["minimax_h3_audio_vae"])
+    else:
+        # Wan2GP repack drops the metadata; fall back to the vendor defaults and read
+        # latents_mean/std as tensors (they are present in this checkpoint).
+        print("  checkpoint has no minimax_h3_audio_vae metadata - using vendor defaults")
+        keys = set(f.keys())
+        # derived from the Wan2GP repack tensors: dec_in_proj [2048,32,1] -> latent_dim 2048,
+        # vae_latent_channels 32; decoder.conv_pre.weight_v [1024,2048,7] -> decoder_dim 1024;
+        # bigvgan 32 kHz branch is the one with 7 upsample stages.
+        meta = {"kwargs": {"vae_latent_channels": 32, "decoder_dim": 1024, "latent_dim": 2048, "sample_rate": 32000},
+                "latents_mean": None, "latents_std": None}
     kw = dict(meta["kwargs"])
     print("audio VAE kwargs:", kw)
     model = DacAudioVAE(**kw).to(device, dtype).eval()
@@ -67,6 +79,14 @@ def main():
     if missing:
         print("MISSING:", missing[:8])
 
+    if meta.get("latents_mean") is None and "latents_mean" in f.keys():
+        meta["latents_mean"] = f.get_tensor("latents_mean").float().tolist()
+        meta["latents_std"] = f.get_tensor("latents_std").float().tolist()
+    if meta.get("latents_mean") is None:
+        n = 32
+        meta["latents_mean"] = [0.0] * n
+        meta["latents_std"] = [1.0] * n
+        print("  WARNING: no latents_mean/std anywhere - decoding without denormalisation")
     mean = torch.tensor(meta["latents_mean"], device=device).view(1, -1, 1)
     std = torch.tensor(meta["latents_std"], device=device).view(1, -1, 1)
 
@@ -87,7 +107,7 @@ def main():
             out = model.decode(zt)
             w = out.reshape(-1).float().cpu().numpy()
             waves.append(w)
-            print("ch%d: %d samples (%.2fs) rms %.4f" % (c, w.size, w.size / meta["sample_rate"], float(np.sqrt((w ** 2).mean()))))
+            print("ch%d: %d samples (%.2fs) rms %.4f" % (c, w.size, w.size / meta.get("sample_rate", kw.get("sample_rate", 32000)), float(np.sqrt((w ** 2).mean()))))
 
     n = min(w.size for w in waves)
     stereo = np.stack([w[:n] for w in waves], axis=1)
@@ -98,9 +118,9 @@ def main():
     with wave.open(out_wav, "wb") as w:
         w.setnchannels(stereo.shape[1])
         w.setsampwidth(2)
-        w.setframerate(int(meta["sample_rate"]))
+        w.setframerate(int(meta.get("sample_rate", kw.get("sample_rate", 32000))))
         w.writeframes(pcm.tobytes())
-    print("wrote %s (%d samples @ %d Hz)" % (out_wav, n, meta["sample_rate"]))
+    print("wrote %s (%d samples @ %d Hz)" % (out_wav, n, meta.get("sample_rate", kw.get("sample_rate", 32000))))
 
 
 if __name__ == "__main__":
