@@ -146,3 +146,23 @@ When changing LATENT_T, three things must move together:
 2. `tools/build_spec_rope.py` needs `H3_VIDEO_PATCHES = LATENT_T*8*14` to derive `text_len =
    total - AUDIO_ROWS - VIDEO`; the wrong value silently rotates the audio rows from a shifted base.
 3. `tools/make_take.py` infers `t_lat = (rows - 2) / (16*28*24)` from the file, so it needs no edit.
+
+## Ruled out on the way to a converged sample (2026-11-29)
+
+Each of these was measured and is **not** the reason the 2-step path produces streaks.
+
+| Hypothesis | Measurement | Verdict |
+|---|---|---|
+| adaLN uses nearest row instead of `torch.lerp` between curve rows | `cos(params_round, params_lerp)` = 0.9999999 at sigma 0.99377, max relative error 9.6e-04; 1.0000000 at 0.86534 / 0.4874 / 0.308 | negligible, not the cause |
+| Audio rows pollute the video residual | 2 steps with `H3_AUDIO_ROWS=0` (827 tokens) still decodes to symmetric black/yellow streaked corridors | not the cause |
+| `t_idx` convention (1-sigma vs sigma) | `sigma_v = timestep/1000; t_v = 1.0 - sigma_v` at `model.py:741`, so `(1-sigma)*1024` is right | already correct |
+| Text token count from a stale meta | engine now prefers the file size (`TEXT_EMBED: meta says 34 tokens but the file holds 43`) | fixed |
+| Longer clip via `LATENT_T=13` | audio rows 156, 1646 tokens: the same prompt+seed decodes to a coherent ANIME PORTRAIT instead of the prompted car | out of distribution, reverted |
+
+The remaining symptom is that the seed's structure survives to the last frame at every step count
+tried (4/8/16/24): prompt changes move the latent by cos 0.956 at 4 steps, and at 16 steps the
+subject class follows only when the seed is also changed (seed 42 + "guitarist" -> a car; seed 7 +
+same text -> a lone backlit figure). That is a sampler/checkpoint interaction, not a
+packing or conditioning bug, and the next instrumented experiment is a per-step trace of
+`x0 = x - sigma*v` (rms and low-frequency energy) to see whether the model's implied clean latent
+converges at all.
