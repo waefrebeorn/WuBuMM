@@ -564,3 +564,24 @@ probe is the per-layer rms diff against the reference, which needs a hook inside
 forward hook on every module whose name matches `.layers.N.` in the loaded TE, print the output rms,
 and run one prompt). First diverging layer names the bug; if layer 0 already differs while the
 embedding dequant is right, the fault is in `input_layernorm` or the RoPE application order.
+
+### Encoder RoPE checked: form and theta are both right
+
+`tools/h3_encode_text.py` uses the standard HF half-split rotation
+(`rotate_half` = `cat([-x[..., h:], x[..., :h]])`, cos/sin duplicated across both halves) with
+`THETA = 5_000_000.0`, which is Qwen3's `rope_theta`. So the rotation is not an interleaved/GPT-NeoX
+variant, the theta is not a Qwen2-era 1e6, and qk-norm+RoPE were already verified to relL2 1.17e-06
+on the DiT.
+
+Everything a static read can check is now correct: token ids (match, no template), 50 layers (tap 49),
+int8 per-row embedding dequantisation, RoPE form and theta, qk-norm presence. The remaining difference
+is dynamic, so only a per-layer comparison can find it -- hook every `.layers.N.` module in ComfyUI's
+loaded TE, print output rms per layer for one prompt, and diff against the 24 lines our encoder
+already prints. First diverging layer names the bug.
+
+Worth flagging as a live possibility before that run: the reference tensor may not be a plain encoder
+output at all. `gtr_cond.pt` is rms 46.16 while an encoder's last hidden state is typically O(10) --
+our own is 13.88 -- and ComfyUI builds conditioning through a model-specific wrapper
+(`MiniMaxH3TEModel_`). If the hook shows the reference's layer-49 rms near 13.9, then the 46.16 is a
+*wrapper* output (a projection or a scale applied after the encoder) and the encoder itself may
+already be correct.
