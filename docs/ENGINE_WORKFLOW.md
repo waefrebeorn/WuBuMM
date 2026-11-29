@@ -871,3 +871,24 @@ stochastic rounding; a single clean value gives the exact replacement table.
 
 This is the last measurement needed for the encoder: with the code table corrected, `q_proj` should hit
 1.000000, and the 50-layer stack either follows or exposes one more layer-level bug.
+
+### Per-element ratios say: a permutation, not a codebook difference
+
+Measurement against the materialised reference weight:
+
+- only **8.97 %** of nonzero elements have `Wr / (code * block_scale * ts)` within 1 % of 1
+- the **median is exactly 1.0000** and the per-code medians are clean (1.0, 1.5, 2.0, 3.0 for codes 2-5)
+- shifting the block-scale grid by +-1 block, or reversing it, changes nothing (8.92-8.96 %)
+
+A distribution that is *exactly right in aggregate* while being scattered per element is the signature of
+a **permutation**: every code, every scale and every value is correct, but the elements are not in the
+same order in the two matrices. Our dequantisation reconstructs the right multiset of weights in the
+wrong arrangement, which is precisely why cosines stay near 0.9 while every aggregate statistic matches.
+
+The obvious candidate is the output-channel order (row permutation), e.g. a fused-QKV or head-interleaved
+layout in the reference. Test: per-row rms of `Wr` and of our `W`; if they are permutations of each
+other the multisets are identical, and matching a handful of distinctive rows gives the permutation
+directly. Column (input-channel) permutation is the alternative and is tested the same way along axis 1.
+
+This replaces "find the codebook difference" with "find the permutation", which is a finite,
+enumerable search instead of an inference.
