@@ -1,0 +1,225 @@
+{
+ "note": "control/reference/identity/preprocessor stack; sizes measured from the Hub at build time",
+ "items": [
+  {
+   "repo_id": "alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0",
+   "filename": "MiniMax-H3-Fun-Controlnet-Union-2.0.safetensors",
+   "size_gb": 12.621,
+   "dest": "controlnet",
+   "tier": 1,
+   "kind": "controlnet",
+   "status": "VERIFIED",
+   "note": "H3 union control v2: 10 blocks, 8 conditions"
+  },
+  {
+   "repo_id": "berryber09/MiniMax-H3-Fun-Controlnet-Union-2.0-pruned-w4a8",
+   "filename": "minimax_h3_fun_controlnet_union_2.0_pruned_w4a8.safetensors",
+   "size_gb": 2.65,
+   "dest": "controlnet",
+   "tier": 1,
+   "kind": "controlnet",
+   "status": "VERIFIED",
+   "note": "same branch, w4a8 pruned - 8GB-card path"
+  },
+  {
+   "repo_id": "Comfy-Org/SDPose",
+   "filename": "checkpoints/sdpose_wholebody_fp16.safetensors",
+   "size_gb": 1.785,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "preprocessor",
+   "status": "VERIFIED",
+   "note": "DWPose/SDPose wholebody pose estimator"
+  },
+  {
+   "repo_id": "lllyasviel/Annotators",
+   "filename": "ControlNetHED.pth",
+   "size_gb": 0.027,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "preprocessor",
+   "status": "VERIFIED",
+   "note": "HED edges, openpose body, Real-ESRGAN x4, ZoeD depth"
+  },
+  {
+   "repo_id": "lllyasviel/Annotators",
+   "filename": "RealESRGAN_x4plus.pth",
+   "size_gb": 0.062,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "preprocessor",
+   "status": "VERIFIED",
+   "note": "HED edges, openpose body, Real-ESRGAN x4, ZoeD depth"
+  },
+  {
+   "repo_id": "lllyasviel/Annotators",
+   "filename": "ZoeD_M12_N.pt",
+   "size_gb": 1.344,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "preprocessor",
+   "status": "VERIFIED",
+   "note": "HED edges, openpose body, Real-ESRGAN x4, ZoeD depth"
+  },
+  {
+   "repo_id": "lllyasviel/Annotators",
+   "filename": "body_pose_model.pth",
+   "size_gb": 0.195,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "preprocessor",
+   "status": "VERIFIED",
+   "note": "HED edges, openpose body, Real-ESRGAN x4, ZoeD depth"
+  },
+  {
+   "repo_id": "lllyasviel/Annotators",
+   "filename": "mlsd_large_512_fp32.pth",
+   "size_gb": 0.006,
+   "dest": "controlnet_aux",
+   "tier": 1,
+   "kind": "preprocessor",
+   "status": "VERIFIED",
+   "note": "MLSD straight-line detector (if published here)"
+  },
+  {
+   "repo_id": "madebyollin/taef2",
+   "filename": "taef2.safetensors",
+   "size_gb": 0.01,
+   "dest": "vae_tae",
+   "tier": 1,
+   "kind": "tae",
+   "status": "VERIFIED",
+   "note": "FLUX.2 tiny AE: 8.7x decode, SSIM 0.96"
+  },
+  {
+   "repo_id": "madebyollin/taef1",
+   "filename": "diffusion_pytorch_model.safetensors",
+   "size_gb": 0.009,
+   "dest": "vae_tae",
+   "tier": 1,
+   "kind": "tae",
+   "status": "VERIFIED",
+   "note": "FLUX.1 tiny AE ~10x decode"
+  },
+  {
+   "repo_id": "madebyollin/taesd",
+   "filename": "taesd_decoder.safetensors",
+   "size_gb": 0.005,
+   "dest": "vae_tae",
+   "tier": 1,
+   "kind": "tae",
+   "status": "VERIFIED",
+   "note": "SD1.x tiny AE"
+  },
+  {
+   "repo_id": "madebyollin/taesd",
+   "filename": "taesd_encoder.safetensors",
+   "size_gb": 0.005,
+   "dest": "vae_tae",
+   "tier": 1,
+   "kind": "tae",
+   "status": "VERIFIED",
+   "note": "SD1.x tiny AE"
+  },
+  {
+   "repo_id": "h94/IP-Adapter-FaceID",
+   "filename": "ip-adapter-faceid-plusv2_sdxl.bin",
+   "size_gb": 1.385,
+   "dest": "ipadapter",
+   "tier": 1,
+   "kind": "identity",
+   "status": "VERIFIED",
+   "note": "ArcFace identity injection for SDXL"
+  },
+  {
+   "repo_id": "h94/IP-Adapter-FaceID",
+   "filename": "ip-adapter-faceid-plusv2_sdxl_lora.safetensors",
+   "size_gb": 0.346,
+   "dest": "ipadapter",
+   "tier": 1,
+   "kind": "identity",
+   "status": "VERIFIED",
+   "note": "ArcFace identity injection for SDXL"
+  },
+  {
+   "repo_id": "InstantX/InstantID",
+   "filename": "ip-adapter.bin",
+   "size_gb": 1.575,
+   "dest": "instantid",
+   "tier": 1,
+   "kind": "identity",
+   "status": "VERIFIED",
+   "note": "identity projection only - the keypoint ControlNet is ALREADY on disk (2.33 GB)"
+  },
+  {
+   "repo_id": "lightx2v/Wan2.2-Distill-Loras",
+   "filename": "wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors",
+   "size_gb": 0.591,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "Wan2.2 4-step distill, complete set (i2v+t2v, high+low noise)"
+  },
+  {
+   "repo_id": "lightx2v/Wan2.2-Distill-Loras",
+   "filename": "wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors",
+   "size_gb": 0.689,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "Wan2.2 4-step distill, complete set (i2v+t2v, high+low noise)"
+  },
+  {
+   "repo_id": "lightx2v/Wan2.2-Distill-Loras",
+   "filename": "wan2.2_t2v_A14b_high_noise_lora_rank64_lightx2v_4step_1217.safetensors",
+   "size_gb": 0.571,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "Wan2.2 4-step distill, complete set (i2v+t2v, high+low noise)"
+  },
+  {
+   "repo_id": "lightx2v/Wan2.2-Distill-Loras",
+   "filename": "wan2.2_t2v_A14b_low_noise_lora_rank64_lightx2v_4step_1217.safetensors",
+   "size_gb": 0.571,
+   "dest": "loras",
+   "tier": 1,
+   "kind": "lora",
+   "status": "VERIFIED",
+   "note": "Wan2.2 4-step distill, complete set (i2v+t2v, high+low noise)"
+  },
+  {
+   "repo_id": "QuantStack/Wan2.1_14B_VACE-GGUF",
+   "filename": "Wan2.1_14B_VACE-Q6_K.gguf",
+   "size_gb": 13.525,
+   "dest": "diffusion_models",
+   "tier": 1,
+   "kind": "vace",
+   "status": "VERIFIED",
+   "note": "VACE V2V/transfer/inpaint, Q6_K (13.5 GB)"
+  },
+  {
+   "repo_id": "Comfy-Org/MiniMax-H3",
+   "filename": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+   "size_gb": 19.53,
+   "dest": "diffusion_models",
+   "tier": 1,
+   "kind": "base",
+   "status": "VERIFIED",
+   "note": "BASE GAP: we hold fl2va + pi variants but NO ref2va; int8_convrot matches our verified path"
+  },
+  {
+   "repo_id": "Comfy-Org/MiniMax-H3",
+   "filename": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+   "size_gb": 19.53,
+   "dest": "diffusion_models",
+   "tier": 1,
+   "kind": "base",
+   "status": "VERIFIED",
+   "note": "fl2va pruned int8_convrot (complements the fp8 Q4_0 gguf we already run)"
+  }
+ ]
+}

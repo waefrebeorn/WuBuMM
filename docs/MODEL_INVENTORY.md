@@ -1,0 +1,76 @@
+# Model inventory and canonical layout
+
+Status 2026-11-29. Written because the bases were scattered across four roots and we were about to
+download adapters for models we do not own. Numbers are measured from disk.
+
+## Roots (before consolidation)
+
+| root | weights | size |
+|---|---|---|
+| `C:/Users/eman5/WuBuMM/models` | 24 | 2.2 GB |
+| `D:/engines/ComfyUI/models` | 53 | 132.8 GB |
+| `C:/AI_NVMe/models` | 5 | 73.7 GB |
+| `D:/models` | 11 | 79.6 GB |
+
+Total ~288 GB across four roots, with real duplication. `tools/dedupe_models.py` reclaimed
+**26.46 GB** by byte-verifying (three offsets, not names or sizes); files that merely shared a size
+were kept — the `KEPT (differs)` lines in its output are the proof it did not do anything reckless.
+
+## Canonical root
+
+**`D:/engines/ComfyUI/models`** is canonical (it is where the acquire script writes, `DEST_ROOT` in
+`tools/slerm_acquire.py`). Everything else is a staging root. Dedupe keeps the canonical copy and
+removes the staging duplicate.
+
+Layout by role:
+
+```
+diffusion_models/   base DiT weights (H3 fl2va/ref2va, Wan, FLUX, VACE)
+unet/               single-file quants of the same (fp8 Q4_0 gguf etc.)
+text_encoders/      Qwen3-VL for H3, T5/umT5 for Wan, CLIP for SD
+vae/                full VAEs (H3 video VAE fp16, flux2-vae, wan VAE)
+vae_tae/            tiny autoencoders (TAEF1/TAEF2/TAESD) - preview decoders
+controlnet/         spatial control branches (H3 union, SD ControlNets)
+controlnet_aux/     preprocessors (SDPose, HED, MLSD, ZoeD depth, Real-ESRGAN)
+loras/              step/CFG distill LoRAs (lightx2v, H3 turbo, DMD, taomate)
+ipadapter/          IP-Adapter / FaceID
+instantid/          InstantID identity + keypoint ControlNet
+```
+
+## H3: what we actually hold (the important part)
+
+| item | files | note |
+|---|---|---|
+| fl2va base | `unet/minimax_h3_fl2va_pruned_fp8_Q4_0.gguf` (10.60 GB) | the one we run today |
+| pi variants | `pi2step_f16` (37.48 GB), `pi4step_f16` (37.47 GB), `pi2step_i8` (19.55 GB) | distilled pi* family |
+| text encoder | `qwen3vl_32b_minimax_h3_nvfp4_awq` (14.61 GB) | nvfp4 quant |
+| video VAE | `minimax_h3_video_vae_fp16` (4.85 GB) | verified 0.999618 |
+
+**GAP THAT MATTERED: no `ref2va` base existed at all.** Every H3 base on disk was `fl2va` or `pi*`,
+while the published recipe that reaches a finished cut uses **Ref2VA**. That is why the control stack
+could not have run end-to-end regardless of how many adapters were downloaded.
+
+## Acquired in this pass (`docs/slerm/data/control_manifest.json`, 22 files, 77.03 GB)
+
+- **Bases (the gap):** `minimax_h3_ref2va_pruned_int8_convrot` 19.53 GB, `minimax_h3_fl2va_pruned_int8_convrot` 19.53 GB — int8 convrot is the format our engine already has a green gate for.
+- **Control branch:** `MiniMax-H3-Fun-Controlnet-Union-2.0` 12.62 GB + w4a8 pruned 2.65 GB (8 GB-card path).
+- **Transfer:** `Wan2.1_14B_VACE-Q6_K.gguf` 13.53 GB.
+- **Preprocessors:** SDPose wholebody 1.79, HED 0.027, MLSD 0.006, openpose body 0.195, ZoeD depth 1.34, Real-ESRGAN x4 0.062.
+- **Tiny AEs:** TAEF2, TAEF1, TAESD decoder+encoder (~0.03 GB total).
+- **Identity:** IP-Adapter-FaceID plusv2 SDXL 1.39 + LoRA 0.35, InstantID `ip-adapter.bin` 1.58.
+- **Speed LoRAs:** Wan2.2 4-step distill, complete set (i2v+t2v, high+low) 2.42.
+
+Skipped deliberately: the Qwen-Image-Edit Lightning LoRA (19 GB of per-block fragments) — we do not
+own the Qwen-Image-Edit base, so an adapter for it is dead weight. InstantID's keypoint ControlNet
+(2.33 GB) was already on disk and is not re-downloaded.
+
+## Rules that prevented waste
+
+1. **Never acquire an adapter before its base.** Check the base first; a LoRA with nothing to attach
+   to is a 19 GB mistake.
+2. **Build manifests from live listings**, never from remembered filenames — `build_control_manifest.py`
+   measures every size at build time, so a moved file fails before a 12 GB transfer, and a filter
+   matching nothing prints `NO MATCH` instead of silently shipping guesses.
+3. **Dedupe by content, never by name or size.** 26.46 GB reclaimed without deleting one file that
+   merely looked similar.
+4. **One canonical root.** Staging roots get cleaned into it.
