@@ -528,3 +528,20 @@ candidates, in order of cheapness to test:
 
 Probe to run next: print `input_ids` from ComfyUI for one prompt and diff against our tokenizer on
 the same string. Same ids => transformer path; different ids => template/wrap, which is a config fix.
+
+### Tokenizer exonerated: ids match ComfyUI exactly, so the text bug is in the transformer
+
+Ran both tokenizers on `"a lone guitarist on a rooftop at sunset, cinematic"`:
+
+    ours  [64, 46666, 61640, 389, 264, 66192, 518, 42984, 11, 64665]   (10 tokens)
+    comfy [64, 46666, 61640, 389, 264, 66192, 518, 42984, 11, 64665]   (10 tokens)   -> MATCH
+
+And ComfyUI's tokenizer applies **no chat-template wrap** for this model -- the ids are the raw
+prompt, no `<|im_start|>` (151644) anywhere. Both of my top-two candidates are therefore dead:
+the tokenizer is right and there is no template to get wrong.
+
+So the 0.0009 cosine (ours rms 13.88, reference 46.16) is produced by the transformer path itself:
+attention, RoPE, or the tap layer. The next probe is per-layer: have the reference print the hidden
+state rms after each of its 50 layers for one prompt and diff against the layer-by-layer rms our
+`tools/h3_encode_text.py` already prints -- the first layer where the two diverge is the bug, and
+if layer 0 already diverges the fault is in the embedding lookup or the first LayerNorm.
