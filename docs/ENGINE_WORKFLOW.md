@@ -795,3 +795,28 @@ Decisive next test: have `WubummTELayers` save the reference's **dequantised wei
 element-wise against our dequantised `W`. That removes every inference about layout and codebook: a
 per-element ratio map either shows a clean block pattern (scale grid bug) or a scattered pattern (code
 mapping bug).
+
+### comfy's own fp4 packing confirms our table and order; the 8 % is elsewhere
+
+`comfy/float.py:90` `stochastic_float_to_fp4_e2m1` ends with
+
+    packed = (fp4_flat[0::2] << 4) | fp4_flat[1::2]
+
+i.e. **even element in the high nibble** -- exactly the order we switched to -- and it builds codes as
+`fp4 = (sign << 3) | (exp << 1) | mantissa`, which enumerates to `[0, 0.5, 1, 1.5, 2, 3, 4, 6]` with
+sign in bit 3, matching our `F4` table element for element. `stochastic_round_quantize_nvfp4_block`
+computes the block scale as `(amax(|x|, dim=-1) / 6.0) / per_tensor_scale`, which is the same
+`code * block_scale * tensor_scale` we use.
+
+So the packing, codebook and scale formula are all confirmed against ComfyUI's own source. Two further
+hypotheses tested and **rejected** against the saved reference `q_proj` tensor:
+
+- emulating an fp4 quantisation of the *activation* (block-16, nearest e2m1): cos 0.919437, no better
+  than full-precision activations at 0.919569, so the reference is not quantising the activations;
+- transposing the block-scale grid: identical 0.919569.
+
+The 8 % therefore lives in the weight rows themselves and is per-output-channel (k_i 0.632-1.235,
+mean 1.0019). Every convention reading of the file has now been checked against the source that wrote
+it; the next step is a convolutional one -- dump one output channel's packed bytes plus its 320 block
+scales, dequantise by hand, and compare against the reference's dot product on a single token, which
+removes all remaining inference.
