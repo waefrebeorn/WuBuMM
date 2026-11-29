@@ -309,3 +309,24 @@ table is a mixed selection (video/text at their timestep, audio at t_a) -- preci
 reference does. The 0.3736 audio velocity at step 2 therefore does NOT come from the modulation;
 the remaining candidates are the audio rows' re-packing into the residual stream between steps, or
 an amplification of the (already 2 % off) step-1 audio latent by the audio branch.
+
+### The residual 0.5 % is NOT a precision floor (measured, refutes the earlier claim)
+
+Running the reference twice, once in its default mixed precision and once with `--fp32-unet`, and
+comparing the two 1-step latents gives the *model's own* precision spread:
+
+| comparison | cos |
+|---|---|
+| reference f16 vs reference f32 (same weights, same noise) | **0.999692** |
+| our engine f32 kernels vs reference f32 | 0.995228 |
+| our engine f32 kernels vs reference f16 | 0.995350 |
+
+So bf16-vs-fp32 accounts for only 3e-4 of the difference, while our engine is 4.8e-3 away: a real
+implementation difference ~14x larger than the precision noise floor, not float noise to be excused
+(`H3_VK_F16=0` was already known to be marginally *worse* than the f16 path, 0.995350 vs 0.995538).
+
+Next bisect, now that the reference can be pinned to fp32: the block-0 harness against a *real*
+injected input, with the two harness bugs fixed -- it constructs `DiTBlock(..., eps=1e-6, qk_eps=1e-6)`
+while the checkpoint config uses `norm_eps = qk_norm_eps = final_norm_eps = 1e-5`, and it reads
+`p[2]` as `gate_msa` although the dump layout is `[modality][6][H]` with `gate_msa` at index 0
+(so it has been comparing against `shift_msa`).
