@@ -696,3 +696,31 @@ Two things fall out, and the second is a correction to my own assumption:
 The valid signal is the block output: **0.0436 ours vs 0.42409 reference**, a ~10x deficit starting in
 block 0. The next probe is therefore the attention and MLP outputs themselves (`o @ Wo.T` and the
 `silu(gate)*up @ down` term) on both sides, not the norms.
+
+### Block-0 term-by-term: reference vs ours (all rms, 10-token prompt)
+
+| term | reference | ours | ratio |
+|---|---|---|---|
+| `input_layernorm` out | 0.00557 | 0.00557 | 1.00 |
+| `q_proj` out | 0.05294 | -- | -- |
+| `v_proj` out | 0.03865 | 0.01861 | **2.08x** |
+| `o_proj` out (= attention term) | 0.12867 | 0.02055 | **6.26x** |
+| `gate_proj` out | 0.22486 | -- | -- |
+| `down_proj` out (= MLP term) | 0.33621 | 0.03207 | **10.48x** |
+| block 0 out | 0.42409 | 0.0436 | 9.7x |
+| FINAL | 71.32688 | 13.8795 | 5.1x |
+
+Dequantisation independently re-derived in numpy for `v_proj` (nvfp4: U8 [1024, 2560] packed
+nibbles, F8_E4M3 block-16 scales [1024, 320], `weight_scale_2` fp32 5.958e-4) gives weight rms
+**0.04646**, and my manual e4m3 decode matches `torch.float8_e4m3fn` bit-for-bit (both rms 27.020506
+on the scale tensor), so the reader and the e4m3 decode are right. The reference's `v_proj` output
+implies a weight rms near **0.097** -- a uniform **2.08x** factor.
+
+Important: a *uniform* scale factor cannot explain cos 0.005, because scaling every weight scales every
+linear output uniformly and norms renormalise. So there are two defects, not one: a magnitude factor
+(~2.08 on the nvfp4 linears) plus a structural difference.
+
+Next probe must compare **content, not rms**: have `WubummTELayers` `torch.save` the hooked tensors
+(`q_proj`, `v_proj`, `o_proj`, `gate_proj`, `down_proj`, `layers.0`) and compute cos against ours for
+each one. The first term with cos well below 1 names the structural bug; the residual magnitude gap is
+then a separate, easily-bisected factor.
