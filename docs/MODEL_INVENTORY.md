@@ -91,3 +91,41 @@ with community Hub mirrors (`public-data/insightface`, `MonsterMMORPG/tools`).
 3. **Dedupe by content, never by name or size.** 26.46 GB reclaimed without deleting one file that
    merely looked similar.
 4. **One canonical root.** Staging roots get cleaned into it.
+
+## PixelMatte (White-YC) — high-fidelity matting, acquired 2026-11-28
+
+Source: `github.com/White-YC/pixelmatte` ("High-Fidelity Image Matting with Pixel-Space Diffusion
+Transformers", arXiv 2611.34929), weights at `WhiteYC/PixelMatte`. **Apache-2.0 for both code and
+weights** (the vendored `pixelmatte/third_party/hidream` keeps MIT). Announced by
+@Machinedelusion 2026-11-28 01:07Z: "Detailed cutouts at 2048 px, in one pass… no VAE", with a
+Hugging Face Space demo.
+
+Two checkpoints in one repo, both bf16, **no VAE and no text encoder**, one network evaluation,
+each folder = `config.json` + `model.safetensors`:
+
+| folder | backbone | input | patch | noise_scale | bytes |
+|---|---|---|---|---|---|
+| `PRX-7B` | PRX pixel transformer, depth 24, hidden 3584, 28 heads | short side **1024** | 16 | 2.0 | **14,012.8 MB** |
+| `HiDream-8B` | HiDream-O1 (`Qwen3VLForConditionalGeneration` backbone) | short side **2048** | 32 | 8.0 | **15,218.3 MB** |
+
+Both add the same **High-Pass Refiner** at full resolution: 96 channels, dilations
+`1,2,4,8,1,2,4,8`, `sigma 24.0`, `amplitude 0.5`. Total on the Hub: **29.23 GB**.
+
+**Destination:** `D:/models/pixelmatte/{PRX-7B,HiDream-8B}/` — `D:` (704 GB free), never `C:`.
+
+**VRAM verdict — it does not fit this card as shipped.** Upstream states ~**18 GB** for a
+2048×2048 input with HiDream-8B and ~**16 GB** for 1024×1024 with PRX-7B; we have **8 GB**. So it is
+a *reference/offload* target, not a drop-in: usable only via sequential block offload, a 4-bit
+quantization of the backbone (bf16 14–15 GB → ~4 GB, with the full-res refiner kept small), or CPU
+(untested, expected slow). **The matte path we can actually run today stays BiRefNet**
+(`segmentation/model.safetensors`, 0.414 GB, MIT).
+
+Where it earns its place once it runs: 2048 cutouts for brainrot reaction inserts and character-PNG
+isolation, and fine hair/edge mattes on H3 renders where BiRefNet's edges fail.
+
+**Transfer discipline:** `tools/throttled_dl.py` (25 MiB/s cap, sequential, size-checked, sha256
+sidecar). Measured HF CDN throughput **5.45 MiB/s** — the cap never binds here, the CDN is the
+limiter, so this pull cannot saturate the house the way the 2026-11-28 full-speed pull did.
+
+**Status:** 🟡 in flight (2026-11-28 22:37 EST). Promote to ✅ only when both sidecar `size` checks
+pass against the Hub listing above.
