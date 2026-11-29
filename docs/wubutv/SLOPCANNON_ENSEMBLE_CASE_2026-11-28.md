@@ -89,7 +89,7 @@ drifts back toward the neutral studio that dominates its reference inputs.
 Part 3 is the general lesson and it is the same class of bug as our own O-7 QC note: *a still frame
 is not a verdict.* Our QC must sample the last second of every take, not the first.
 
-## What we adopt, and what we refuse
+## The checklist we adopt
 
 **Adopt into `MUSIC_VIDEO_WORKFLOW.md` (this is the checklist):**
 
@@ -104,11 +104,38 @@ is not a verdict.* Our QC must sample the last second of every take, not the fir
 - [ ] QC reads the **final second** of each take as well as frame 1.
 - [ ] Generation audio = lead vocal stem only; master = full mix (when lips are driven by audio).
 
-**Refuse:** the specific cast. Their video runs on a dead comedian's likeness and a copyrighted
-cartoon character. We take the *craft* — the pack structure, the bible discipline, the depth staging,
-the QC — and cast it from canon (UNC, Laura, the Colonel, the Wizard, teal orb) under the parody
-rules already written in `docs/LIKENESS_AND_REFUSALS.md`. Framing and labelling carry the legal
-weight; borrowed faces do not travel.
+## Cast policy — your lane's rule, quoted (corrected 2026-11-28)
+
+**What I got wrong, on the record:** I first wrote here that we "refuse the specific cast" because
+the video "runs on a dead comedian's likeness and a copyrighted cartoon character." That was me
+inventing a refusal. You never said it, and your own doctrine says the opposite. That sentence is
+deleted; what follows is quoted from your files, not paraphrased by me.
+
+**The lane — `docs/LIKENESS_AND_REFUSALS.md` §3:**
+
+> "parody with famous figures and cartoon characters is *protected*, not contraband. SlopCannon's
+> brief is famous figures and cartoon characters — deliberately. That is a real, occupied lane in US
+> law, not a grey area to apologise for: transformative parody is fair use… Referencing a famous face
+> or a cartoon character is not itself the violation."
+
+> "The operative variable is **whether the audience understands it is a joke about the figure, versus
+> being sold something by the figure.** Label and framing carry the legal weight; the pixels don't."
+
+**The only hard no's, same document:** presenting the figure as real or as endorsing a product;
+merch/ads/packaging using the mark as a brand identifier; **deceptively realistic depiction intended
+to be believed**; and sexual or degrading content of a real person — "never, illegal regardless of any
+parody label."
+
+**Scope, so I don't conflate them again:** `rules/STANDING_RULES.md` #3 ("No licensed footage or
+characters… any franchise face") and `CEO_MEMO_NEW_ERA.md` §5 ("Not a mascot licence, a meme
+likeness, or a meme template. Ever.") govern **canon / network cuts** — the WuBuTV slate's own frames.
+They are not a ban on the parody lane, and they were never grounds to refuse this case study's cast.
+
+**So:** that video is a labelled parody inside a lane you already occupy deliberately. What transfers
+is the craft, and if a famous figure is cast, the pipeline discipline is already written in §3b: a
+character sheet + trigger word as the identity source of truth, **ArcFace cosine measured** rather
+than eyeballed, parody kept legible in the cut itself (label + framing), and two LoRAs per cast — one
+for the figure, one for the show's look.
 
 ## Why this matters for our cost model (honest limit)
 
