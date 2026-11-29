@@ -415,3 +415,26 @@ happened to survive.
 Conclusion: no per-block parity figure from this harness means anything until the debug download is
 taken from a dedicated buffer that nothing else writes. The end-to-end reference comparison
 (1-step 0.995228, 2-step video 0.9764, audio 0.9827) is unaffected and remains the measure to trust.
+
+### Correction: the adaLN dump order IS DiTBlock's order, and the block closes at 1.000000
+
+My previous claim in this file (dump = gate, scale, shift) was wrong. With every block-0 dump keyed
+to `step == 0 && bl_logical == 0` -- `c_block_input_full`, `c_out_proj`, `c_block_params`, `c_res1`
+-- the engine's attention residual satisfies
+
+    c_res1 == x + p[2] * out_proj
+
+at **cos 1.000000, rms 9.135 both sides** (x = video rows 98..882 of `c_block_input_full`, o =
+`c_out_proj`, p = `c_block_params` tag 0). So `p[2]` is the gate, the dump is already in
+`DiTBlock`'s unpack order `(shift, scale, gate, shift_mlp, scale_mlp, gate_mlp)`, and the harness
+must pass it through unchanged. The earlier "every parameter in the wrong slot" diagnosis came from
+comparing block 0's input against block *49*'s attention output, because `c_out_proj.bin` had no
+step/block guard -- mixing blocks made a correct block look broken.
+
+With that fixed the harness reports `x_after_attn vs engine c_res1: cos 0.980961` (rms 8.3873 vs
+9.1353). The remaining 1.9 % is inside the harness's own attention reimplementation (it recomputes
+softmax from injected q/k), not in the engine, whose identity closes exactly.
+
+Lesson: **guard every debug dump by step and block, and offset it to the rows being compared.** An
+unguarded dump from a different block silently converts a correct implementation into an apparent
+bug -- and did, twice.

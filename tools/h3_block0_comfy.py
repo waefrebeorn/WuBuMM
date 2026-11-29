@@ -83,7 +83,11 @@ def main():
     # while the engine's dump is ordered (gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp,
     # shift_mlp). Handing the dump order straight through assigned every parameter to the wrong
     # slot -- that is why the harness reported x_after_attn rms 2.80 against the engine's 9.14.
-    DUMP_TO_BLOCK = (2, 1, 0, 5, 4, 3)
+    # MEASURED, not guessed: with all dumps keyed to block 0 / step 0, the engine's c_res1 equals
+    # x + p[2]*o at cos 1.000000 (rms 9.135 both sides). So p[2] is the attention gate, i.e. the
+    # dump is already in DiTBlock's unpack order (shift, scale, gate, shift_mlp, scale_mlp,
+    # gate_mlp) and must be passed through unchanged.
+    DUMP_TO_BLOCK = (0, 1, 2, 3, 4, 5)
 
     def fake_adaln(t_emb):
         out = []
@@ -118,7 +122,7 @@ def main():
         # x after the attention residual gate, before norm2/MLP - compare against c_res1.bin
         # dump layout is [modality][6][H] with order gate_msa, scale_msa, shift_msa,
         # gate_mlp, scale_mlp, shift_mlp -- gate_msa is index 0, not 2.
-        gate_msa_v = p[0]
+        gate_msa_v = p[2]
         x2 = xt.numpy() + gate_msa_v[None, :] * attn_post
         print(f"  attn_post rms {np.sqrt((attn_post.astype(np.float64)**2).mean()):.4f} "
               f"x_after_attn rms {np.sqrt((x2.astype(np.float64)**2).mean()):.4f}")

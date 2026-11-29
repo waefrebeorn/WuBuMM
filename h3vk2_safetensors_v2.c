@@ -2874,13 +2874,13 @@ int main(int argc, char **argv) {
             if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_o, dbg, x_bytes);
-                { FILE *fd = fopen("build/c_outproj_full.bin", "wb");
-                  fwrite(dbg, 1, x_bytes, fd); fclose(fd); }
+                if (step == 0 && bl_logical == 0) { FILE *fd = fopen("build/c_outproj_full.bin", "wb");
+                  if (fd) { fwrite(dbg, 1, x_bytes, fd); fclose(fd); } }
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After out_proj: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
-                FILE *fo = fopen("build/c_out_proj.bin", "wb");
-                fwrite(dbg, sizeof(float), NUM_PATCHES * H, fo); fclose(fo);
+                if (step == 0 && bl_logical == 0) { FILE *fo = fopen("build/c_out_proj.bin", "wb");
+                  if (fo) { fwrite(dbg + (size_t)video_start * H, sizeof(float), (size_t)NUM_PATCHES * H, fo); fclose(fo); } }
                 free(dbg);
             }
 
