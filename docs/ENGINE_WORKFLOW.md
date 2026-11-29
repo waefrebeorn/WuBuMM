@@ -291,3 +291,21 @@ advance is correct; and the final-layer audio modulation row is worth +0.002 (se
 remaining suspects are the audio rows' adaLN *block* modulation at t_a = 0.3837 (row 393) or the
 audio rows' residual bookkeeping between steps -- the instrument for both is already dumped
 (`c_audio_vel_all.bin`, `c_audio_xi_all.bin`) next to the reference tensors in `custom_nodes/output/`.
+
+### Audio adaLN params at step 2: exact (modulation ruled out)
+
+`build/c_block_params.bin` (18 x 5376) is block 0's dump for the **last** step of a run. For the
+2-step run at sigma 0.86534 that means tag 0/1 on curve row 138 (t = 0.1347) and tag 2 on row 393
+(t_a = 0.3837). Recomputing both from the checkpoint:
+
+| rows compared | cos | max rel |
+|---|---|---|
+| row 138, tag 0 (video) | 1.00000000 | 1.9e-07 |
+| row 138, tag 1 (text) | 1.00000000 | 7.5e-08 |
+| row 393, tag 2 (audio) | 1.00000000 | 2.2e-07 |
+
+So the audio rows receive exactly the modulation the checkpoint implies, and the first row of the
+table is a mixed selection (video/text at their timestep, audio at t_a) -- precisely what the
+reference does. The 0.3736 audio velocity at step 2 therefore does NOT come from the modulation;
+the remaining candidates are the audio rows' re-packing into the residual stream between steps, or
+an amplification of the (already 2 % off) step-1 audio latent by the audio branch.
