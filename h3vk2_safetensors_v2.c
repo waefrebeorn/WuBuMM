@@ -57,13 +57,13 @@
 
 /* ---- Video latent dimensions ---- */
 #define LATENT_C 24
-#define LATENT_T 7
+#define LATENT_T 13   /* 7 -> 22 pixel frames; 13 -> 40. Longer clip for the same weight traffic. */
 #define LATENT_H 16
 #define LATENT_W 28
 #define VIDEO_CH (LATENT_C * 1 * 2 * 2)  /* = 96 */
 #define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* = 784 */
 #define AUDIO_CH 32
-#define AUDIO_LATENTS 42
+#define AUDIO_LATENTS (6 * LATENT_T)   /* 6 audio latents per video latent frame */
 #define AUDIO_ROWS (2 * AUDIO_LATENTS)  /* = 84, channel-major stereo */
 
 /* ---- Shader IDs ---- */
@@ -3351,8 +3351,16 @@ int main(int argc, char **argv) {
                  * directly from sigma_audio to sigma_audio_next. Applying
                  * d(sigma_audio)/d(sigma_video) here double-converts the
                  * velocity (mlx-h3 docs/porting.md, pitfall 7). */
+                /* A/B: the audio rows may be stepped with the VIDEO sigma like every other
+                 * token (the audio shift then only affects the adaLN timestep), instead of
+                 * with its own warped sigma. Evidence for testing it: with the audio sigma
+                 * the latent keeps its temporal structure for one step and loses it as steps
+                 * accumulate (autocorr 0.68 -> 0.16 -> 0.06 at 1/2/4 steps). */
+                float a_step = (sa - san);
+                if (getenv("H3_AUDIO_SAMESTEP")) a_step = sigma_next - sigma;
+                if (getenv("H3_AUDIO_FLIP")) a_step = -a_step;
                 for (size_t i = 0; i < (size_t)audio_rows * AUDIO_CH; i++)
-                    audio_latents[i] += audio[i] * (sa - san);
+                    audio_latents[i] += audio[i] * a_step;
             }
             FILE *fa = fopen("build/h3_dit_audio_latent.bin", "wb");
             if (fa) { int hd[2] = {audio_rows > 0 ? audio_rows : NUM_PATCHES, AUDIO_CH};

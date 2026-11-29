@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
 TEXT_LEN = 76
-AUDIO_ROWS = 84
+AUDIO_ROWS = int(os.environ.get("H3_AUDIO_ROWS", "84"))
 AUDIO_FRAMES = AUDIO_ROWS // 2
 LATENT_H, LATENT_W = 16, 28
 
@@ -45,7 +45,8 @@ def main():
     total = tbl.size // 96
     # derive the text length from the table the engine just wrote, so a different prompt
     # length needs no edits: total = text + audio + video
-    text_len = total - AUDIO_ROWS - 784
+    video = int(os.environ.get("H3_VIDEO_PATCHES", "784"))
+    text_len = total - AUDIO_ROWS - video
     print(f"  existing table: {total} tokens x 96 -> text_len {text_len}")
     if text_len < 0:
         print("  table too short for audio+video rows")

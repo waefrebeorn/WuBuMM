@@ -126,3 +126,23 @@ without timing it: `gemm_tiled` looked like the obvious upgrade and was 26× slo
   free and is the system drive. Nothing big gets written to C: — staging and downloads go to D:.
 - pi-H3 stack (read-only use): `C:/AI_NVMe/models/h3/minimax_h3_pi2step_{f16,i8}.safetensors`,
   `C:/AI_NVMe/pi3/models/{vae,text_encoders,loras}`.
+
+## Clip length is a compile-time constant (LATENT_T)
+
+`h3vk2_safetensors_v2.c` defines `LATENT_T` (video latent frames) and derives `NUM_PATCHES` and
+`AUDIO_ROWS = 2 * 6 * LATENT_T` from it. The pixel frame count is `3 * LATENT_T + 1`
+(7 -> 22, 13 -> 40).
+
+Weight streaming dominates a step: the f16 checkpoint is **40.2 GB** and 8 GB of VRAM cannot hold
+it, so every step re-reads every block. A step therefore costs roughly the same at 902 tokens as at
+1646 -- measured 60 s/step at LATENT_T=7 vs 80 s/step at LATENT_T=13, i.e. 1.75x the video for 1.33x
+the time. Longer clips are *cheaper per second of video*, which matters more than absolute step time
+for music-video work where shots are 1-3 s anyway.
+
+When changing LATENT_T, three things must move together:
+
+1. `AUDIO_ROWS` for the engine (`H3_AUDIO_ROWS=2*6*LATENT_T`), for `tools/build_spec_rope.py`
+   (same env var) and for the decode split (derived from the file, so automatic).
+2. `tools/build_spec_rope.py` needs `H3_VIDEO_PATCHES = LATENT_T*8*14` to derive `text_len =
+   total - AUDIO_ROWS - VIDEO`; the wrong value silently rotates the audio rows from a shifted base.
+3. `tools/make_take.py` infers `t_lat = (rows - 2) / (16*28*24)` from the file, so it needs no edit.

@@ -82,7 +82,9 @@ def main():
 
     mean, std = vae_stats()
     raw = np.fromfile(args.latent, dtype=np.float32)
-    body = raw[2:].reshape(LATENT_T, LATENT_H, LATENT_W, LATENT_C)
+    rows = raw.size - 2
+    t_lat = rows // (LATENT_H * LATENT_W * LATENT_C)
+    body = raw[2:].reshape(t_lat, LATENT_H, LATENT_W, LATENT_C)
     # engine file is denormalised; undo it so the wrapper's internal denorm is applied once
     norm = (body - mean.reshape(1, 1, 1, -1)) / std.reshape(1, 1, 1, -1)
     print(f"  latent {args.latent}: normalised rms {np.sqrt((norm ** 2).mean()):.4f}")
