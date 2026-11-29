@@ -1079,6 +1079,9 @@ int main(int argc, char **argv) {
     if (audio_rows != 0 && audio_rows != AUDIO_ROWS) audio_rows = AUDIO_ROWS;
     int video_start = text_len + audio_rows;
     float *audio_latents = NULL;  /* [AUDIO_ROWS,AUDIO_CH], Euler-updated */
+    /* audio_patch_proj kept alive: the audio rows must be re-projected into the residual
+     * stream every step, see the REPACK block in the step loop. */
+    float *audio_pw = NULL, *audio_pb = NULL;
     fprintf(stderr, "DEBUG: text_len=%d, audio_rows=%d, total_tokens will be %d\n", text_len, audio_rows, NUM_PATCHES + video_start);
     fflush(stderr);
 
@@ -1550,7 +1553,7 @@ int main(int argc, char **argv) {
             free(cpu_x); free(ae);
             fprintf(stderr, "Added %d audio rows (audio_patch_proj)\n", audio_rows);
         } else fprintf(stderr, "WARNING: audio_patch_proj weights missing\n");
-        free(aw); free(ab);
+        audio_pw = aw; audio_pb = ab;   /* kept: re-packed each step */
     }
 
     /* Debug: check x after text upload */
@@ -2026,6 +2029,37 @@ int main(int argc, char **argv) {
          * sampled on t in [0,1] (adaln_curve.py). The old code indexed a
          * hardcoded 4-entry table by step number — inverted, and out of bounds
          * for any step count > 4. */
+        /* REPACK the audio rows: they sit in the residual stream between audio_patch_proj and the
+         * audio head, but they were written once before the loop from the initial noise. Their
+         * latent is Euler-updated at the end of each step (audio_latents), so without this the model
+         * re-reads the *initial* noise on every step after the first. Evidence: audio latent cos
+         * 0.9809 after one step, 0.7840 after two, and the step-2 velocity at 0.3736 with rms 47 %
+         * too high -- while every piece of arithmetic that produces it (head 1.0, adaLN rows
+         * 1.00000000 at row 393, shift-3 schedule) checks out. Video is unaffected because
+         * patches_cpu -> gpu_patches is re-uploaded each step. */
+        if (audio_rows > 0 && audio_latents && audio_pw && audio_pb && step > 0) {
+            float *ae = calloc((size_t)audio_rows * H, sizeof(float));
+            for (int r = 0; r < audio_rows; r++)
+                for (int c = 0; c < AUDIO_CH; c++) {
+                    const float v = audio_latents[(size_t)r * AUDIO_CH + c];
+                    for (int i = 0; i < H; i++)
+                        ae[(size_t)r * H + i] += v * audio_pw[(size_t)i * AUDIO_CH + c];
+                }
+            for (int r = 0; r < audio_rows; r++)
+                for (int i = 0; i < H; i++) ae[(size_t)r * H + i] += audio_pb[i];
+            float *cx2 = malloc(x_bytes);
+            wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+            memcpy(cx2, gpu_x_staging->mapped, x_bytes);
+            for (int r = 0; r < audio_rows; r++)
+                memcpy(cx2 + (size_t)(text_len + r) * H, ae + (size_t)r * H, H * sizeof(float));
+            memcpy(gpu_x_staging->mapped, cx2, x_bytes);
+            wubumm_vk_buf_flush(vk, gpu_x_staging);
+            wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+            free(cx2); free(ae);
+            if (getenv("H3_AUDIO_REPACK_DEBUG"))
+                fprintf(stderr, "    AUDIO-REPACK step %d: rows %d..%d re-projected\n",
+                        step, text_len, text_len + audio_rows - 1);
+        }
         float t_norm = 1.0f - sigma;
         if (t_norm < 0.0f) t_norm = 0.0f;
         if (t_norm > 1.0f) t_norm = 1.0f;
