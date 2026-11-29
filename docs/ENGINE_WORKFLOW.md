@@ -935,3 +935,29 @@ row-major `repeat_interleave(16)`; tile-major in 64-column chunks (K split into 
 scale index = chunk*4 + block); transpose of the [rows, K/16] grid; and per-chunk reversal. The correct
 one will show as an exact 1.000000 match over whole 64-column tiles, which is unambiguous in a way that
 value-matching is not.
+
+### All scale-layout candidates rejected -- the weight is right, the assembly is not
+
+Brute-forced four block-scale indexings against the reference's matrix (first 256 rows):
+
+| indexing | cos |
+|---|---|
+| row-major `k//16` | 0.920478 |
+| `block*80 + chunk` (chunk-major) | 0.920138 |
+| `chunk*4 + block%4` (identical to row-major) | 0.920478 |
+| block reversed within chunk | 0.919860 |
+
+No layout improves on row-major, so the tile-major hypothesis is **rejected**.
+
+That leaves a consistent picture that constrains what can still be wrong: the dequantisation reproduces
+**64 consecutive columns of row 0 bit-exactly** (formula, codebook, nibble order, block size and
+`weight_scale_2` all right), no scale permutation explains the rest, and the ratio distribution is
+correct in aggregate (median 1.0000) while scattered per element. Those three facts together mean the
+reference's matrix is not simply "the file, dequantised" -- it has been assembled or transformed
+(head/fused-QKV interleaving, or a load-time transformation inside `comfy.ops`) before
+`cast_bias_weight` returned it.
+
+So the next move is not another layout guess. It is to read how ComfyUI *builds* that matrix:
+`comfy/ops.py:1380-1410` (`quant_format == "nvfp4"` handling) and whatever consumes
+`scales = {"scale": ts, "block_scale": bs}` -- that path, not the file format, is where the remaining
+ordering lives. Until that is read, any further dequantisation variant is a guess.
