@@ -64,6 +64,23 @@ Skipped deliberately: the Qwen-Image-Edit Lightning LoRA (19 GB of per-block fra
 own the Qwen-Image-Edit base, so an adapter for it is dead weight. InstantID's keypoint ControlNet
 (2.33 GB) was already on disk and is not re-downloaded.
 
+## Non-Hub sources (the acquire tool is HF-only)
+
+Some of the toolset does not live on the Hub at all, which is why repo lookups returned 404. Verified
+by HEAD before download, and recorded here so nobody re-searches them:
+
+| item | real source | size | note |
+|---|---|---|---|
+| `GFPGANv1.4.pth` | github.com/TencentARC/GFPGAN releases `v1.3.4` | 0.32 GB | pickle `params_ema`; GitHub CDN throttles to ~190 KB/s while HF jobs run |
+| `codeformer.pth` | github.com/sczhou/CodeFormer releases `v0.1.0` | 0.35 GB | original torch checkpoint (the HF `janpase97/codeformer-pretrained` is a 1.42 GB HF-format port, not the same thing) |
+| `buffalo_l` (ArcFace) | **huggingface.co/public-data/insightface** → `models/buffalo_l.zip` | 0.269 GB | HF mirror is far faster than the GitHub release; unzips to `det_10g.onnx` + `w600k_r50.onnx` |
+| `RealESRGAN_x4plus.pth` | already held (from `lllyasviel/Annotators`) | 0.062 GB | do not re-download |
+| `hoseins77/gfpgan` | `gfpgan.mlmodel` | 0.31 GB | **CoreML — useless to us**, only worth noting to avoid a repeat lookup |
+
+Lesson recorded: a Hub search returning nothing means "look elsewhere", not "this does not exist". Both
+GFPGAN and CodeFormer publish weights as GitHub release assets, and insightface's models are GitHub-first
+with community Hub mirrors (`public-data/insightface`, `MonsterMMORPG/tools`).
+
 ## Rules that prevented waste
 
 1. **Never acquire an adapter before its base.** Check the base first; a LoRA with nothing to attach
