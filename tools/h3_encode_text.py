@@ -78,13 +78,17 @@ def dequant_linear(r, base, dev, dtype):
     q = torch.frombuffer(bytearray(r.raw(base + '.weight')), dtype=torch.uint8)
     shp = r.hdr[base + '.weight']['shape']
     q = q.reshape(shp[0], shp[1])
+    # MEASURED: the high nibble is the FIRST element of each pair, not the second. With lo-first the
+    # q_proj output had cos 0.0287 against the reference; with hi-first it is 0.9196 on the same
+    # input. Swapping changes every weight column in pairs, which is why the old order produced the
+    # right magnitude and a zero cosine.
     lo = FP4[(q & 0x0F).long()]
     hi = FP4[(q >> 4).long()]
     n, k2 = q.shape
     k = k2 * 2
     w = torch.empty((n, k), dtype=torch.float32)
-    w[:, 0::2] = lo
-    w[:, 1::2] = hi
+    w[:, 0::2] = hi
+    w[:, 1::2] = lo
     sc = r.fp8(base + '.weight_scale')
     w *= sc.repeat_interleave(16, dim=1)[:, :k]
     if base + '.weight_scale_2' in r.hdr:
@@ -174,6 +178,9 @@ def main():
         qn = rmsnorm(q, w_qn)
         kn = rmsnorm(k, w_kn)
         if L == 0:
+            import numpy as _np
+            _np.asarray(q.float().detach().cpu().numpy(), dtype=_np.float32).tofile('build/our_te_q_proj.bin')
+            _np.asarray(v.float().detach().cpu().numpy(), dtype=_np.float32).tofile('build/our_te_v_proj.bin')
             print('  [L0] q_norm rms %.5f  k_norm rms %.5f  v rms %.5f'
                   % (float(qn.float().pow(2).mean().sqrt()),
                      float(kn.float().pow(2).mean().sqrt()),
@@ -185,13 +192,20 @@ def main():
         scores = torch.einsum('thd,shd->hts', q, k) * (HD ** -0.5)
         att = torch.softmax(scores.float(), dim=-1).to(dtype)
         o = torch.einsum('hts,shd->thd', att, vt).reshape(T, NH * HD)
-        h = h + o @ Wo.T
+        _attn_term = o @ Wo.T
+        if L == 0: print('  [L0] attn_term rms %.5f  (o rms %.5f)'
+                         % (float(_attn_term.float().pow(2).mean().sqrt()),
+                            float(o.float().pow(2).mean().sqrt())), flush=True)
+        h = h + _attn_term
 
         x = rmsnorm(h, w_pa)
         if L == 0: print('  [L0] post_attention_layernorm rms %.5f  after_attn_residual rms %.5f'
                          % (float(x.float().pow(2).mean().sqrt()),
                             float(h.float().pow(2).mean().sqrt())), flush=True)
-        h = h + ((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) @ Wd.T
+        _mlp_term = ((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) @ Wd.T
+        if L == 0: print('  [L0] mlp_term rms %.5f'
+                         % float(_mlp_term.float().pow(2).mean().sqrt()), flush=True)
+        h = h + _mlp_term
 
         if L < 8 or L % 10 == 9 or L == 49:
             print('layer %2d done  hidden rms %.4f  (%.0fs)' %

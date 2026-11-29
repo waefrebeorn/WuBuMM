@@ -724,3 +724,26 @@ Next probe must compare **content, not rms**: have `WubummTELayers` `torch.save`
 (`q_proj`, `v_proj`, `o_proj`, `gate_proj`, `down_proj`, `layers.0`) and compute cos against ours for
 each one. The first term with cos well below 1 names the structural bug; the residual magnitude gap is
 then a separate, easily-bisected factor.
+
+### REAL BUG FOUND: NVFP4 nibble order is high-nibble-first
+
+Decisive test, no model run needed: take the reference's own `input_layernorm` output and `q_proj`
+output (both saved by `WubummTELayers`), dequantise `q_proj.weight` both ways in numpy, and dot:
+
+| nibble order | W rms | out rms | cos vs reference `q_proj` |
+|---|---|---|---|
+| low nibble -> even index (what we had) | 0.04319 | 0.01716 | **0.028695** |
+| high nibble -> even index | 0.04319 | 0.04283 | **0.919569** |
+
+Both orders give identical weight rms -- which is exactly why this hid for so long: swapping nibbles
+within each pair permutes every weight column in pairs, so magnitudes look right and only the
+*direction* is destroyed. Our tool reproduced 0.028751 against the reference and 0.919552 after the
+swap, confirming the fix is the one the numpy test found.
+
+`tools/h3_encode_text.py` now unpacks high-nibble-first.
+
+After the fix, block 0: q_norm 1.92 (ref 1.78), k_norm 5.37 (ref 6.58), v 0.03696 (ref 0.03865 --
+was 0.01861), block out 0.2490 (ref 0.424), final 11.04 (ref 71.33). First linear now agrees at 0.92,
+so the remaining divergence over 50 layers is at least one more defect -- the 8 % residual at the very
+first linear is the next target, since 50 layers of a 0.92-per-layer error compounds to the 0.014 final
+cosine we measure.
