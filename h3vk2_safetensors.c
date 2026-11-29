@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "h3vk2_rng.h"
 #include <stdint.h>
 #include <Windows.h>
 #include "wubumm_vk2.h"
@@ -48,18 +49,8 @@
 #define SHADER_ELEMWISE_ADD  9
 #define SHADER_RMSNORM_V2   18
 
-/* Box-Muller Gaussian PRNG */
-static unsigned int _gauss_seed;
-static unsigned int _gauss_next(void) {
-    _gauss_seed = _gauss_seed * 1103515245u + 12345u;
-    return (_gauss_seed >> 16) & 0x7FFF;
-}
-static float gauss_rand(void) {
-    float u1, u2;
-    do { u1 = (float)_gauss_next() / 32768.0f; } while (u1 <= 0.0001f);
-    u2 = (float)_gauss_next() / 32768.0f;
-    return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * 3.14159265f * u2);
-}
+/* Box-Muller Gaussian PRNG moved to src/h3vk2_rng.c (gauss_seed_set / gauss_next /
+ * gauss_rand_lcg) on 2026-11-29: the same 15-bit LCG was copy-pasted into three files. */
 
 /* Load a tensor from safetensors as F32 */
 static float *load_st_f32(wubumm_st_t *st, const char *name, int64_t expected_count) {
@@ -403,9 +394,9 @@ int main(int argc, char **argv) {
     /* ===== Initialize video latent with Gaussian noise ===== */
     size_t latent_elems = LATENT_C * LATENT_T * LATENT_H * LATENT_W;
     float *latent = (float*)malloc(latent_elems * sizeof(float));
-    _gauss_seed = 42;
+    gauss_seed_set(42);
     for (size_t i = 0; i < latent_elems; i++)
-        latent[i] = gauss_rand();  /* sigma[0]=1.0, no scaling */
+        latent[i] = gauss_rand_lcg();  /* sigma[0]=1.0, no scaling */
 
     /* Patchify: [24,7,16,28] -> [784, 96] */
     float *patches = (float*)malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));

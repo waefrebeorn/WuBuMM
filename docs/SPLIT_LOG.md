@@ -64,3 +64,21 @@ bodies** — i.e. they are a fork, not a superset. v1 carried its own copies of 
 
 Rule this establishes: a helper exists in exactly one module; a second file includes it or the helper
 moves to the module. Two copies of a dequant path is how the block-0 qkv cosine bug survived a week.
+
+## De-duplication 2: the 15-bit LCG was in three files
+
+Same body (`_gauss_seed * 1103515245 + 12345`, `>>16 & 0x7FFF`, Box-Muller /32768) was copy-pasted into
+`h3vk2_safetensors.c`, `h3vk2_video.c` and `h3vk2_video_conditioned.c`. It now exists once in
+`src/h3vk2_rng.c` as `gauss_seed_set` / `gauss_next` / `gauss_rand_lcg`, and all three call it.
+
+The build caught the second-order dependency: the files also *seeded* the deleted static
+(`_gauss_seed = 42;`), so the rename had to become `gauss_seed_set(42);` in three places.
+
+**Three targets rebuilt and verified in the same minute (00:43):**
+| target | exe | before | after |
+|---|---|---|---|
+| `build_h3vk2_st.bat` | `h3vk2_safetensors.exe` | 355,328 B, Sep 7 (stale) | **604,160 B, Nov 29** |
+| `build_h3vk2_video_only.bat` | `h3vk2_video.exe` | 290,304 B, Sep 3 (stale) | **598,016 B, Nov 29** |
+| `build_h3vk2_cond.bat` | `h3vk2_video_cond.exe` | 328,704 B, Sep 6 (stale) | **601,088 B, Nov 29** |
+
+Three experimental targets had been silently reusing September binaries. They compile today.

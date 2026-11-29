@@ -17,4 +17,11 @@ float    spec_gauss(void);   /* N(0,1) via Box-Muller on the spec generator */
 /* Legacy rand()-based N(0,1) (Marsaglia polar). Kept because older paths still call it. */
 float    gauss_rand(void);
 
+/* The third generator that had been copy-pasted into three files: a 15-bit LCG (1103515245/12345)
+ * feeding Box-Muller. Seed it with gauss_seed_set(); gauss_next() is exposed for kernels that want
+ * the raw draw. */
+void         gauss_seed_set(unsigned int seed);
+unsigned int gauss_next(void);
+float        gauss_rand_lcg(void);
+
 #endif /* H3VK2_RNG_H */

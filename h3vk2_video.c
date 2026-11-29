@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "h3vk2_rng.h"
 #include <stdint.h>
 #include <Windows.h>
 #include "wubumm_vk2.h"
@@ -38,18 +39,8 @@
 #define LATENT_W    28
 #define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* 784 */
 
-/* Box-Muller Gaussian PRNG (seedable, matches np.random.randn with same seed concept) */
-static unsigned int _gauss_seed;
-static unsigned int _gauss_next(void) {
-    _gauss_seed = _gauss_seed * 1103515245u + 12345u;
-    return (_gauss_seed >> 16) & 0x7FFF;
-}
-static float gauss_rand(void) {
-    float u1, u2;
-    do { u1 = (float)_gauss_next() / 32768.0f; } while (u1 <= 0.0001f);
-    u2 = (float)_gauss_next() / 32768.0f;
-    return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * 3.14159265f * u2);
-}
+/* Box-Muller Gaussian PRNG moved to src/h3vk2_rng.c (gauss_seed_set / gauss_next /
+ * gauss_rand_lcg) on 2026-11-29: the same 15-bit LCG was copy-pasted into three files. */
 
 static void load_f32(const char *dir, const char *name, float *dst, size_t n) {
     char path[1024]; snprintf(path, 1024, "%s/%s", dir, name);
@@ -154,9 +145,9 @@ int main(int argc, char **argv) {
     /* Matching reference: np.random.randn * 14.6 */
     size_t latent_elems = LATENT_C * LATENT_T * LATENT_H * LATENT_W;
     float *latent = (float*)malloc(latent_elems * sizeof(float));
-    _gauss_seed = 42;
+    gauss_seed_set(42);
     for (size_t i = 0; i < latent_elems; i++)
-        latent[i] = gauss_rand() * 14.6f;
+        latent[i] = gauss_rand_lcg() * 14.6f;
     // Write raw noise to file for verification
     { FILE *fn = fopen("build/noise_debug.bin", "wb");
       if (fn) { fwrite(latent, sizeof(float), 100, fn); fclose(fn); } }
