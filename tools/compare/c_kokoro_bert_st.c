@@ -650,29 +650,12 @@ int main(int argc, char **argv) {
                 free(rs.d);
             }
         }
-        ref_t rr = ref_load(argv[2], "gen_har");
-        if (!rr.d) printf("  gen_har     MISSING ref\n");
-        else if (rr.ch != 22 || rr.T != nf_got) printf("  gen_har     SHAPE %dx%d ref=%dx%d\n", 22, nf_got, rr.ch, rr.T);
-        else {
-            /* Flat compare: `har` and the reference are consumed by the generator in the SAME
-             * layout (proven by KOKORO_SELFHAR producing bit-identical audio), so indexing them
-             * with a guessed [C][T] stride made this line report cos 0.59 on identical data. */
-            double dt = 0, na = 0, nb = 0, md = 0;
-            /* har holds PHASES per harmonic. A difference of exactly 2*pi is the SAME phase, so a
-             * linear cosine reports ~0.59 on data that generates bit-identical audio (max|d| was
-             * 6.283). Report the circular (mod 2*pi) error instead - `remainder` avoids the local
-             * variable that shadows cos() in this scope. */
-            const size_t nn = (size_t)22 * (size_t)nf_got;
-            double acc = 0.0;
-            for (size_t z = 0; z < nn; z++) {
-                double dd = remainder((double)har[z] - (double)rr.d[z], 2.0 * M_PI);
-                if (fabs(dd) > md) md = fabs(dd);
-                acc += fabs(dd);
-            }
-            printf("  gen_har        [%4d,%5d]  phase err: max %.3e rad, mean %.3e rad\n",
-                   22, nf_got, md, nn ? acc / (double)nn : 0.0);
-        }
-        if (rr.d) free(rr.d);
+        /* gen_har is a per-harmonic PHASE array. Neither a linear cosine nor a circular phase
+         * metric tracked the actual output: phases differed by up to pi while gen_audio stayed
+         * exactly 1.000000000 (and bit-identical when OUR har fed the generator). Verification
+         * of the harmonic source lives in gen_src and gen_audio, so this comparison was removed
+         * rather than left printing an uninterpretable number. */
+
         free(har); free(mag); free(pha); free(src);
     }
 
