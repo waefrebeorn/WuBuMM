@@ -58,12 +58,22 @@ the gate, produced on this machine, and quoted here with its path.
   (`kokoro-82m-c11-verified-2026-11`).
 
 **Missing**
-1. 🔴 **Kokoro cannot narrate arbitrary text yet.** The verified path consumes
-   reference-computed phonemes/style/F0; it has no G2P and no `voice/*.pt` loader.
-   This is the single blocker between "parity proven" and "any script speaks".
-   *Gate:* `--text "..."` → WAV in the C11 CLI, with `pred_dur` word timings emitted as a
-   sidecar the timeline reads. Acceptance: a 20-word sentence whose caption events start
-   within ±1 frame of the reference PyTorch alignment.
+1. 🟡 **Kokoro voices now load in C11 (verified 2026-11-28); G2P still missing.**
+   - ✅ **Style-table reader, byte-exact:** `src/wubumm_kokoro_voice.{c,h}` +
+     `tools/kokoro_voice_dump.py` + gate `tools/compare/c_kokoro_voice_st.c`.
+     `models/kokoro/voices/{af_heart,am_michael}.pt` → raw F32 `[510,256]` (522,240 B,
+     `af_heart` bin sha256 `d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b`).
+     Gate output: `bytes_equal=YES max_abs=0`, `ptr_delta=1024 B (expect 1024)`,
+     bounds 0 / −3 / 510 / 560 → NULL, 1 / 509 → row, **GATE PASS on both voices**.
+   - 🔴 **Still missing: text → phoneme ids.** The verified path consumes
+     reference-computed phonemes. There is no G2P in the repo and none installed in
+     `.venv_wubumm` (`misaki`, `phonemizer`, `espeakng_loader`, `num2words` all
+     `ModuleNotFoundError`). Kokoro's vocab is **IPA** (`models/kokoro/vocab.json`,
+     178 tokens), so the honest C11 route is a vendored lexicon + ARPAbet→IPA map +
+     number expansion — not a Python dependency.
+   *Gate:* `--text "..."` in the C11 CLI emits phoneme ids **and** a `pred_dur` word-timing
+   sidecar. Acceptance: a 20-word sentence whose caption events start within ±1 frame of the
+   reference PyTorch alignment.
 2. 🔴 **No published brainrot test video.** No 1080×1920 MP4 exists anywhere in the repo
    (the only brainrot artefact is `build/acquire_brainrot.log`).
    *Gate:* one 22–45 s 1080×1920 @ 30 fps video, muted gameplay bed 1.25×, captions burned
