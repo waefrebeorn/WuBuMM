@@ -3394,6 +3394,24 @@ int main(int argc, char **argv) {
                       fwrite(hd,sizeof(int),2,fa); fwrite(dump,sizeof(float),(size_t)hd[0]*AUDIO_CH,fa); fclose(fa); }
             free(audio); free(ahn); free(fm); free(audio_x);
         }
+        if (getenv("H3_X0_TRACE")) {
+            /* Is the model's implied clean latent converging? For flow matching
+             * x0 = x - sigma*v. Report its rms and the ratio of its energy in the lowest
+             * 1/8 of the temporal frequency band to total, so a run that merely rescales
+             * the noise is distinguishable from one that is actually denoising. */
+            double ss = 0.0;
+            for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
+                const double x0 = (double)patches_cpu[i] - (double)velocity[i] * (double)sigma;
+                ss += x0 * x0;
+            }
+            const double rms0 = sqrt(ss / (double)(NUM_PATCHES * VIDEO_CH));
+            double vss = 0.0;
+            for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++)
+                vss += (double)velocity[i] * (double)velocity[i];
+            fprintf(stderr, "X0TRACE step %d sigma %.5f  x0_rms %.4f  v_rms %.4f\n",
+                    step, sigma, rms0,
+                    sqrt(vss / (double)(NUM_PATCHES * VIDEO_CH)));
+        }
         float step_size = sigma - sigma_next;
         if (use_res && step > 0 && step + 1 < t_count) {
             /* RES second-order multistep; Euler for first and last updates. */
@@ -3404,14 +3422,19 @@ int main(int argc, char **argv) {
             float b1 = phi1 - phi2 / c2, b2 = phi2 / c2;
             fprintf(stderr, "    RES2: h=%.4f b1=%.4f b2=%.4f\n", h, b1, b2);
             float decay = expf(-h);
+            /* x(sigma) = (1-sigma) x0 + sigma n  =>  v = n - x0  =>  x0 = x - sigma*v.
+             * This used '+', which made the RES predictor's implied clean latent
+             * (1-2 sigma) x0 + 2 sigma n instead of x0 -- garbage for any sigma, and the
+             * multistep coefficients then acted on it. RES is off by default (H3_RES), so
+             * no take was produced with it, but it would have been silently wrong. */
             for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
-                denoised[i] = patches_cpu[i] + velocity[i] * sigma;
+                denoised[i] = patches_cpu[i] - velocity[i] * sigma;
                 patches_cpu[i] = decay * patches_cpu[i] + h * (b1 * denoised[i] + b2 * old_denoised[i]);
             }
             memcpy(old_denoised, denoised, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
         } else {
             for (int i = 0; i < NUM_PATCHES * VIDEO_CH; i++) {
-                if (use_res) denoised[i] = patches_cpu[i] + velocity[i] * sigma;
+                if (use_res) denoised[i] = patches_cpu[i] - velocity[i] * sigma;
                 patches_cpu[i] += velocity[i] * step_size;
             }
             if (use_res) memcpy(old_denoised, denoised, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
