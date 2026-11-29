@@ -85,10 +85,12 @@ def _from_blocked(bm, num_rows, num_cols):
     nrb = -(-num_rows // 128)
     ncb = -(-num_cols // 4)
     bm = bm.reshape(-1, 32, 16)
-    bm = bm.reshape(-1, 32, 4, 4).transpose(0, 2)
+    bm = bm.reshape(-1, 32, 4, 4).permute(0, 2, 1, 3)   # NOT transpose(0, 2): that swaps two axes only
     bm = bm.reshape(nrb, ncb, 4, 32, 4)
     bm = bm.reshape(nrb, ncb, 128, 4)
-    bm = bm.transpose(0, 2)
+    # numpy's transpose(0, 2, 1, 3) is torch's **permute**, not torch's transpose(0, 2) which only
+    # swaps two axes. Using transpose(0, 2) here left the scales scrambled and kept q_proj at 0.9118.
+    bm = bm.permute(0, 2, 1, 3)
     return bm.reshape(nrb * 128, ncb * 4)[:num_rows, :num_cols]
 
 
@@ -201,7 +203,10 @@ def main():
         pqs_d = torch.from_numpy(r.f32(pre + 'mlp.down_proj.pre_quant_scale')).to(dev, dtype)
 
         x = rmsnorm(h, w_in)
-        if L == 0: print('  [L0] input_layernorm rms %.5f' % float(x.float().pow(2).mean().sqrt()), flush=True)
+        if L == 0:
+            print('  [L0] input_layernorm rms %.5f' % float(x.float().pow(2).mean().sqrt()), flush=True)
+            import numpy as _n
+            _n.asarray(x.float().detach().cpu().numpy(), dtype=_n.float32).tofile('build/our_te_ln.bin')
         q = (x @ Wq.T).view(T, NH, HD)
         k = (x @ Wk.T).view(T, NKV, HD)
         v = (x @ Wv.T).view(T, NKV, HD)

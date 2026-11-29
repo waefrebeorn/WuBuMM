@@ -1027,3 +1027,27 @@ Two remaining problems, both structural:
    expose.
 
 Nothing about quantisation is left to find; both remaining defects are in how the layer is assembled.
+
+### The numpy->torch port bug: `transpose(0, 2, 1, 3)` became `transpose(0, 2)`
+
+`from_blocked` was ported from numpy, where the step is `.transpose(0, 2, 1, 3)` -- a full permutation
+of four axes. In torch, `.transpose(0, 2)` **swaps exactly two axes** and leaves the rest where they
+are; the four-axis equivalent is `.permute(0, 2, 1, 3)`. Both middle transposes in the port were written
+as `transpose(0, 2)`, so the scales stayed scrambled and the fix appeared not to work: q_proj measured
+cos 0.911751 before the port and 0.920698 after it, when the numpy original had already proven
+1.000000000 against comfy's own weight.
+
+After replacing both with `.permute(0, 2, 1, 3)`, block-0 attention inputs match the reference:
+
+| tensor | ours | reference |
+|---|---|---|
+| input_layernorm rms | 0.005573 | 0.005572 (cos 0.999997353) |
+| q_proj | 0.052941 | 0.052940 (cos **0.999998215**) |
+| q_norm rms | 1.78077 | 1.78089 |
+| k_norm rms | 6.58469 | 6.58416 |
+| v_proj rms | 0.03866 | 0.03865 |
+
+This is the third time tonight that a bug survived because a *statistical* check passed while the
+tensors disagreed in arrangement -- and the first time the culprit was the port itself rather than the
+format. Lesson for the tool: any numpy permutation ported to torch gets `.permute`, never `.transpose`,
+and the ported function needs its own unit check against the original before it is trusted.
