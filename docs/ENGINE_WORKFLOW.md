@@ -1124,3 +1124,21 @@ Closing it fully is now a precision question, not a correctness one.
 3. missing AWQ `pre_quant_scale` on o_proj/down_proj inputs
 4. block scales in cuBLAS's swizzled 128x4 tile -- plus my own numpy->torch `transpose`/`permute` port bug
 5. bidirectional attention where the reference is causal (0.9666 -> 0.9999976 at block 0)
+
+## First fully self-contained take: prompt -> mp4 with NO ComfyUI
+
+`tools/make_h3_take.py --local-te` runs the whole pipeline on our own encoder:
+
+    /c/AI_NVMe/pi3/venv/Scripts/python.exe tools/make_h3_take.py \
+        "a lone guitarist on a rooftop at sunset, cinematic" --local-te --out build/take_local
+
+Result: `build/take_local.mp4` -- 448x256, 22 frames, 0.917 s at 24 fps, muxed with 0.93 s of audio
+(`build/take_local.wav`, 29600 samples @ 32 kHz, rms 0.2879). Engine timing for the 2-step sample:
+blocks 92.69 s cumulative.
+
+Frame 12 shows a lone silhouette holding a guitar against an amber sunset sky with utility poles on the
+horizon -- the prompt is actually steering the picture, which it could not do while the encoder was
+broken (prompt-swap sensitivity was 0.956063 then, i.e. barely distinguishable).
+
+This is the milestone the encoder hunt was for: SlopCannon can now prompt MiniMax-H3 from its own
+weights with no ComfyUI server on :8189, no 15-minute round trip, and no external text stack.

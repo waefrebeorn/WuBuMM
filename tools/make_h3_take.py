@@ -48,10 +48,19 @@ def main():
     ap.add_argument("--steps", type=int, default=2)
     ap.add_argument("--out", default="build/take")
     ap.add_argument("--skip-te", action="store_true", help="reuse build/text_embeds_raw.bin")
+    ap.add_argument("--local-te", action="store_true",
+                    help="use our own C11-side encoder instead of ComfyUI (verified cos 0.999988044)")
     args = ap.parse_args()
 
     if not args.skip_te:
-        run([PY, "tools/h3_te_server.py", args.prompt], label="1/4 text conditioning")
+        if args.local_te:
+            # Our encoder, not ComfyUI's. Verified against the reference conditioning at
+            # cos 0.999988044 (build/text_probe_causal.bin vs ref_cond_raw.pt), so the pipeline no
+            # longer needs a ComfyUI server on :8189 to prompt.
+            _te = "build/text_embeds_raw.bin"
+            run([PY, "tools/h3_encode_text.py", args.prompt, _te], label="1/4 text conditioning (local)")
+        else:
+            run([PY, "tools/h3_te_server.py", args.prompt], label="1/4 text conditioning")
 
     probe = "build/out_probe_auto.bin"
     run([ENGINE, CKPT, "1", probe], env={"H3_AUDIO_ROWS": AUDIO_ROWS},
