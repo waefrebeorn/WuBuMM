@@ -192,3 +192,33 @@ front-end: model load ~4 min cold, then ~10 s per prompt.
 Remaining gap after the text fix: **0.72, not 1.0**. That residue is inside the forward pass and is
 the next bisect target (block-0 harness at 0.99976 on synthetic input, so start by feeding it the
 real modulated input from this run's dumps).
+
+## Matched-noise parity against the reference (the number that matters)
+
+With the reference's own text conditioning ([24,5120] rms 46.157) and byte-identical noise, the
+engine reproduces ComfyUI step for step:
+
+| check | cos | rms (engine / reference) |
+|---|---|---|
+| 1 step, video latent | **0.995538** | 2.2470 / 2.2295 |
+| 2 steps, video latent | **0.975397** | 1.5793 / 1.5507 |
+| 1 step, audio latent | 0.9809 | 0.2854 / 0.3080 |
+| 2 steps, audio latent | 0.7840 | 0.4755 / 0.3920 |
+
+Two traps that cost the parity, both now pinned:
+
+1. **The noise file is [C][T][H][W]**, matching `latent[(c*T + t)*H*W + h*W + w]` at
+   `h3vk2_safetensors_v2.c:1219`, *not* the [T][H][W][C] layout the *save* path writes
+   (`vae_input[full_token*24 + c]`, line ~3495). Feeding the save layout as input scrambled the
+   sample and read as a model bug.
+2. A stale `build/text_embeds_raw.bin` (our broken 24-token encoder output) silently replaced the
+   reference conditioning between runs, which is why one measurement read 0.415 instead of 0.9955.
+   Always confirm `TEXT_EMBED: N tokens, rms X` in the log before comparing.
+
+`H3_VK_F16=0` gives 0.995350 -- marginally *worse* than the f16 kernels (0.995538) -- so the
+residual 0.45 % per pass is a precision-class difference (the reference runs the DiT in bf16 with
+manual fp32 casts), not a wrong kernel.
+
+Visual confirmation: the 2-step take (0.9754) decodes to a lone guitarist silhouetted against a
+sunset on a rooftop with railings, long hair blowing, slow push-in -- the same shot the reference
+produces, from our own engine.
