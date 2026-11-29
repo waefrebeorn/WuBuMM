@@ -45,3 +45,22 @@ cannot fail silently is worth more than the split that exposed it.
 - `src/wubumm_vk2.c` — 3,612 lines.
 - `code/WUBUMV/tools/c11_mir/c11_mir.c` 1,248 · `c11_voice/c11_voice.c` 1,118 · `c11_mir/json.c` 948 ·
   `c11_tsm/c11_tsm.c` 898 · `c11_flow/c11_flow.c` 799 · `c11_mir/hpss.c` 511.
+
+## De-duplication: `h3vk2_safetensors.c` (v1) vs `h3vk2_safetensors_v2.c`
+
+Measured on 2026-11-29: the two files share **9 top-level functions each, 1 shared NAME, 0 byte-identical
+bodies** — i.e. they are a fork, not a superset. v1 carried its own copies of `load_st_i8`, `load_st_f32`,
+`load_st_f32_direct`, `load_st_bf16_f32`, `load_block_weights`, `free_block_weights`, `gauss_rand`,
+`_gauss_next`.
+
+- **Done:** `load_st_f32_direct` and `load_st_bf16_f32` now live only in `h3vk2_wload`
+  (`h3vk2_wload_f32_direct`, `h3vk2_wload_bf16_f32`); v1 includes the module and calls them (8 sites).
+  `build_h3vk2_st.bat` needed `src\h3vk2_wload.c`, `src\wubumm_convrot.c`, `/Iinclude`.
+  **That target had not built since 7 Sep (exe 355,328 B, Sep 7). It builds now: 604,160 B, 29 Nov 00:42.**
+- **Still duplicated, queue:** v1's own `load_st_i8` / `load_st_f32` / `load_block_weights` /
+  `free_block_weights` / `gauss_rand` / `_gauss_next` (the latter two are also referenced by
+  `h3vk2_video.c` and `h3vk2_video_conditioned.c`, so `h3vk2_rng` needs a `gauss_next()` entry point
+  before v1 can drop its copy).
+
+Rule this establishes: a helper exists in exactly one module; a second file includes it or the helper
+moves to the module. Two copies of a dequant path is how the block-0 qkv cosine bug survived a week.

@@ -29,6 +29,12 @@ int h3vk2_wload_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t coun
 /* Loads a tensor as F32; returns an owned buffer, or NULL when it is missing/short. */
 float *h3vk2_wload_f32(wubumm_st_t *st, const char *name, int64_t expected_count);
 
+/* Load an F32 tensor straight into the caller's buffer (no intermediate copy). */
+int h3vk2_wload_f32_direct(wubumm_st_t *st, const char *name, float *dst, int64_t count);
+
+/* Load a BF16 tensor, converted to F32, into the caller's buffer. */
+int h3vk2_wload_bf16_f32(wubumm_st_t *st, const char *name, float *dst, int64_t count);
+
 /* Prefer the INT8 overlay for this tensor when it carries it as I8; otherwise return `base`. */
 wubumm_st_t *h3vk2_wload_pick(h3vk2_wload *w, wubumm_st_t *base, const char *name);
 

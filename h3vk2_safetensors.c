@@ -16,6 +16,7 @@
 #include <Windows.h>
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
+#include "h3vk2_wload.h"
 
 #define H       5376
 #define IH      7168
@@ -84,19 +85,8 @@ static int load_st_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t c
     return 0;
 }
 
-/* Load FP32 directly */
-static int load_st_f32_direct(wubumm_st_t *st, const char *name, float *dst, int64_t count) {
-    int rc = wubumm_st_get_f32_direct(st, name, dst, count);
-    if (rc < 0) { fprintf(stderr, "FAIL: load %s (rc=%d)\n", name, rc); return rc; }
-    return 0;
-}
-
-/* Load BF16 and convert to F32 */
-static int load_st_bf16_f32(wubumm_st_t *st, const char *name, float *dst, int64_t count) {
-    int rc = wubumm_st_get_bf16_as_f32(st, name, dst, count);
-    if (rc < 0) { fprintf(stderr, "FAIL: load %s (rc=%d)\n", name, rc); return rc; }
-    return 0;
-}
+/* load_st_f32_direct + load_st_bf16_f32 moved to src/h3vk2_wload.c (2026-11-29) so this file
+ * and the v2 pipeline share one implementation instead of two. */
 
 /*
  * Per-block weight structure.
@@ -179,29 +169,29 @@ static int load_block_weights(wubumm_st_t *st, int block_idx, BlockWeights *bw) 
     /* QK norm: BF16 [128] -> F32 */
     snprintf(name, 256, "blocks.%d.attn.q_norm.weight", block_idx);
     bw->q_norm = (float*)malloc(HDIM * sizeof(float));
-    if (load_st_bf16_f32(st, name, bw->q_norm, HDIM) < 0) return -1;
+    if (h3vk2_wload_bf16_f32(st, name, bw->q_norm, HDIM) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.attn.k_norm.weight", block_idx);
     bw->k_norm = (float*)malloc(HDIM * sizeof(float));
-    if (load_st_bf16_f32(st, name, bw->k_norm, HDIM) < 0) return -1;
+    if (h3vk2_wload_bf16_f32(st, name, bw->k_norm, HDIM) < 0) return -1;
 
     /* norm1, norm2: BF16 [5376] -> F32 */
     snprintf(name, 256, "blocks.%d.norm1.weight", block_idx);
     bw->norm1 = (float*)malloc(H * sizeof(float));
-    if (load_st_bf16_f32(st, name, bw->norm1, H) < 0) return -1;
+    if (h3vk2_wload_bf16_f32(st, name, bw->norm1, H) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.norm2.weight", block_idx);
     bw->norm2 = (float*)malloc(H * sizeof(float));
-    if (load_st_bf16_f32(st, name, bw->norm2, H) < 0) return -1;
+    if (h3vk2_wload_bf16_f32(st, name, bw->norm2, H) < 0) return -1;
 
     /* AdaLN proj: FP32 [96768, 8] and bias [96768] */
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", block_idx);
     bw->adaln_w = (float*)malloc(ADALN_SZ * TE * sizeof(float));
-    if (load_st_f32_direct(st, name, bw->adaln_w, ADALN_SZ * TE) < 0) return -1;
+    if (h3vk2_wload_f32_direct(st, name, bw->adaln_w, ADALN_SZ * TE) < 0) return -1;
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.bias", block_idx);
     bw->adaln_b = (float*)malloc(ADALN_SZ * sizeof(float));
-    if (load_st_f32_direct(st, name, bw->adaln_b, ADALN_SZ) < 0) return -1;
+    if (h3vk2_wload_f32_direct(st, name, bw->adaln_b, ADALN_SZ) < 0) return -1;
 
     /* MLP fc1: INT8 [28672, 5376] + scale [28672, 1] */
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", block_idx);
@@ -358,12 +348,12 @@ int main(int argc, char **argv) {
     /* video_patch_proj: FP32 [5376, 96], bias [5376] */
     float *patch_w = (float*)malloc(H * VIDEO_CH * sizeof(float));
     float *patch_b = (float*)malloc(H * sizeof(float));
-    if (load_st_f32_direct(st, "video_patch_proj.weight", patch_w, H * VIDEO_CH) < 0) {
+    if (h3vk2_wload_f32_direct(st, "video_patch_proj.weight", patch_w, H * VIDEO_CH) < 0) {
         fprintf(stderr, "  WARNING: video_patch_proj not found, using zeros\n");
         memset(patch_w, 0, H * VIDEO_CH * sizeof(float));
         memset(patch_b, 0, H * sizeof(float));
     } else {
-        load_st_f32_direct(st, "video_patch_proj.bias", patch_b, H);
+        h3vk2_wload_f32_direct(st, "video_patch_proj.bias", patch_b, H);
     }
     wubumm_vk_buf_upload(vk, gpu_patch_w, patch_w, H * VIDEO_CH * sizeof(float));
     wubumm_vk_buf_upload(vk, gpu_patch_b, patch_b, H * sizeof(float));
@@ -374,10 +364,10 @@ int main(int argc, char **argv) {
     float *final_w = (float*)malloc(VIDEO_CH * H * sizeof(float));
     float *final_b = (float*)malloc(VIDEO_CH * sizeof(float));
     float *final_n = (float*)malloc(H * sizeof(float));
-    int has_final = (load_st_f32_direct(st, "final_layer.video_out.weight", final_w, VIDEO_CH * H) == 0);
+    int has_final = (h3vk2_wload_f32_direct(st, "final_layer.video_out.weight", final_w, VIDEO_CH * H) == 0);
     if (has_final) {
-        load_st_f32_direct(st, "final_layer.video_out.bias", final_b, VIDEO_CH);
-        load_st_bf16_f32(st, "final_layer.norm.weight", final_n, H);
+        h3vk2_wload_f32_direct(st, "final_layer.video_out.bias", final_b, VIDEO_CH);
+        h3vk2_wload_bf16_f32(st, "final_layer.norm.weight", final_n, H);
     }
     wubumm_vk_buf_t *gpu_fn = NULL, *gpu_fw = NULL;
     if (has_final) {
@@ -393,7 +383,7 @@ int main(int argc, char **argv) {
 
     /* adaln_t_table: FP32 [1025, 8] */
     float *adaln_table = (float*)malloc(1025 * TE * sizeof(float));
-    if (load_st_f32_direct(st, "adaln_t_table", adaln_table, 1025 * TE) < 0) {
+    if (h3vk2_wload_f32_direct(st, "adaln_t_table", adaln_table, 1025 * TE) < 0) {
         fprintf(stderr, "  WARNING: adaln_t_table not found, computing sinusoidal\n");
         for (int i = 0; i < 1025; i++)
             for (int j = 0; j < TE; j++)
@@ -403,7 +393,7 @@ int main(int argc, char **argv) {
 
     /* rope.inv_freq: FP32 [16] */
     float rope_inv_freq[16];
-    if (load_st_f32_direct(st, "rope.inv_freq", rope_inv_freq, 16) < 0) {
+    if (h3vk2_wload_f32_direct(st, "rope.inv_freq", rope_inv_freq, 16) < 0) {
         fprintf(stderr, "  WARNING: rope.inv_freq not found, computing\n");
         for (int i = 0; i < 16; i++)
             rope_inv_freq[i] = 1.0f / powf(10000.0f, (2.0f * i) / 96.0f);
@@ -714,7 +704,7 @@ int main(int argc, char **argv) {
             float *cpu_fo = (float*)malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
             wubumm_vk_buf_download(vk, gpu_fo, cpu_fo, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
             float fb[VIDEO_CH];
-            load_st_f32_direct(st, "final_layer.video_out.bias", fb, VIDEO_CH);
+            h3vk2_wload_f32_direct(st, "final_layer.video_out.bias", fb, VIDEO_CH);
             for (int i = 0; i < NUM_PATCHES; i++)
                 for (int j = 0; j < VIDEO_CH; j++)
                     cpu_fo[i * VIDEO_CH + j] += fb[j];

@@ -66,6 +66,18 @@ float *h3vk2_wload_f32(wubumm_st_t *st, const char *name, int64_t expected_count
     return data;
 }
 
+int h3vk2_wload_f32_direct(wubumm_st_t *st, const char *name, float *dst, int64_t count) {
+    int rc = wubumm_st_get_f32_direct(st, name, dst, count);
+    if (rc < 0) { fprintf(stderr, "FAIL: load %s (rc=%d)\n", name, rc); return rc; }
+    return 0;
+}
+
+int h3vk2_wload_bf16_f32(wubumm_st_t *st, const char *name, float *dst, int64_t count) {
+    int rc = wubumm_st_get_bf16_as_f32(st, name, dst, count);
+    if (rc < 0) { fprintf(stderr, "FAIL: load %s (rc=%d)\n", name, rc); return rc; }
+    return 0;
+}
+
 wubumm_st_t *h3vk2_wload_pick(h3vk2_wload *w, wubumm_st_t *base, const char *name) {
     if (w && w->i8_store && h3vk2_wload_is_i8(w->i8_store, name)) return w->i8_store;
     return base;
