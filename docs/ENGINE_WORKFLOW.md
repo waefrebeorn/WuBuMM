@@ -363,3 +363,28 @@ contains, not in what the block computes.
 
 Until that is resolved, the only trustworthy parity figures are the end-to-end ones against the
 reference latents (1-step 0.995228 vs fp32 reference, 2-step video 0.9764, audio 0.9827).
+
+### The engine's block dumps are mislabelled -- arithmetic that does not close
+
+With the block-0 dumps now step- and block-keyed and the harness taking `--video-start 98` (audio
+rows sit between text and video, so video does not begin at `--text`), the numbers still do not
+reconcile, and this time the engine's own tensors are the thing that fails:
+
+| quantity | rms |
+|---|---|
+| `c_block_input_full.bin` video rows (98..882) | 2.174 |
+| `attn_post` (out_proj of attention) | 15.81 |
+| gate_msa (dump row 0, tag 0) | 0.1444 |
+| `c_res1.bin` | **9.135** |
+
+`x_after_attn = x + gate_msa * attn_post` would be about **3.2**, not 9.1. So `c_res1.bin` is not the
+tensor its name claims: it is most likely taken after the MLP residual (or from a later point in the
+block), which is exactly why the harness has been reporting nonsense cosines. The adaLN order is now
+confirmed from the data itself -- tag 0 rows are `[0.144, 0.839, 0.145, 0.065, 0.821, 0.197]`, i.e.
+`[gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp, shift_mlp]` with the two scales large and
+gates small -- matching the documented order rather than `DiTBlock`'s unpack order.
+
+Next: make the engine assert its own identity at dump time (`c_res1 == x + gate*attn_post`, and a
+separate `c_res2 == res1 + gate_mlp*mlp(norm2)`) and abort if it does not, rather than trusting a
+filename. Until a dump can be proven to be what it says, no per-block parity number from this
+harness should be quoted.

@@ -26,7 +26,12 @@ def main():
     ap.add_argument("--ckpt", default="C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors")
     ap.add_argument("--text", type=int, default=76)
     ap.add_argument("--inject", action="store_true")
+    # audio rows sit BETWEEN text and video, so the video block does not start at --text.
+    # video_start = text_len + audio_rows (24 + 74 = 98 for a 22-frame AV clip).
+    ap.add_argument("--video-start", type=int, default=None)
     args = ap.parse_args()
+    if args.video_start is None:
+        args.video_start = args.text
 
     from comfy.ldm.minimax.model import DiTBlock  # noqa: E402
 
@@ -96,11 +101,11 @@ def main():
     if args.inject:
         xm = np.fromfile("build/c_modulated.bin", dtype=np.float32).reshape(-1, H)
         Nv = xm.shape[0]
-        xt = xt[args.text:args.text + Nv]
+        xt = xt[args.video_start:args.video_start + Nv]
         w_v = get("blocks.0.attn.qkv_proj.weight")[2 * 7168:, :].numpy()
         v_ = (xm @ w_v.T).reshape(Nv, HEADS, HD).astype(np.float32)
-        q_ = np.fromfile("build/c_cuda_q.bin", dtype=np.float32).reshape(-1, HEADS, HD)[args.text:args.text + Nv]
-        k_ = np.fromfile("build/c_cuda_k.bin", dtype=np.float32).reshape(-1, HEADS, HD)[args.text:args.text + Nv]
+        q_ = np.fromfile("build/c_cuda_q.bin", dtype=np.float32).reshape(-1, HEADS, HD)[args.video_start:args.video_start + Nv]
+        k_ = np.fromfile("build/c_cuda_k.bin", dtype=np.float32).reshape(-1, HEADS, HD)[args.video_start:args.video_start + Nv]
         sc = np.einsum("ihd,jhd->hij", q_, k_, dtype=np.float32)
         sc = np.multiply(sc, np.float32(1.0 / np.sqrt(HD)), dtype=np.float32)
         sc = sc - sc.max(-1, keepdims=True)
