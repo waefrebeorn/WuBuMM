@@ -83,8 +83,10 @@ static void convt(const float *x, int C, int T, const float *w, const float *b,
         const float bv = b ? b[o] : 0.0f;
         for (int t = 0; t < Tout; t++) yo[t] = bv;
         for (int i = 0; i < C; i++) {
-            /* ConvTranspose1d weights are [in, out, K]: index (i*O + o)*K, not (o*C + i)*K */
-            const float *wr = w + ((size_t)i * O + o) * K;
+            /* plain Conv1d weights are [out, in, K]: (o*C + i)*K.
+             * Do NOT copy the ConvTranspose indexing here - a blind string replace once applied
+             * the transposed layout to this function and silently broke the noise branch. */
+            const float *wr = w + ((size_t)o * C + i) * K;
             const float *xi = x + (size_t)i * T;
             for (int t = 0; t < T; t++) {
                 const float xv = xi[t];
@@ -245,8 +247,10 @@ static void convs2(const float *x, int C, int T, const float *w, const float *b,
         const float bv = b ? b[o] : 0.0f;
         for (int t = 0; t < Tout; t++) yo[t] = bv;
         for (int i = 0; i < C; i++) {
-            /* ConvTranspose1d weights are [in, out, K]: index (i*O + o)*K, not (o*C + i)*K */
-            const float *wr = w + ((size_t)i * O + o) * K;
+            /* plain Conv1d weights are [out, in, K]: (o*C + i)*K.
+             * Do NOT copy the ConvTranspose indexing here - a blind string replace once applied
+             * the transposed layout to this function and silently broke the noise branch. */
+            const float *wr = w + ((size_t)o * C + i) * K;
             const float *xi = x + (size_t)i * T;
             for (int t = 0; t < Tout; t++) {
                 const int base = t * stride - pad;
@@ -316,6 +320,7 @@ int kokoro_generator(const float *har, int nf, const float *x0, int T0,
             convs2(har, 22, nf, wk, nconv[i].b, nconv[i].co, nconv[i].k,
                    nconv[i].stride, nconv[i].pad, nT, nsrc);
             free(wk);
+            if (i == 0) dbg2("gen_nconv0", nsrc, nconv[i].co, nT);
             kokoro_resblock(&nres[i], nsrc, nT, style, tmp2, blk);
             memcpy(nsrc, tmp2, (size_t)nconv[i].co * nT * sizeof(float));
             if (i == 0) dbg2("gen_noise0", nsrc, nconv[i].co, nT);
