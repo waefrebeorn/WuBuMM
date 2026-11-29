@@ -45,6 +45,14 @@ Companions: `docs/brainrot/BRAINROT_FORMAT_2026.md` (retention spec),
 | `https://api.slop.cc/v1/capabilities` | live machine contract: endpoints, limits, prices, MCP tool names | 200 `[live]` |
 | `https://sloptoberfest.slop.cc/` | their film contest (the market signal, not a route for us) | 200 |
 | `https://starbelo.com/use-case/ai-music-video-slopcannon-alexandr-wang/` | third-party case: 35 scene prompts + one still + a song = finished video | 200 |
+| `https://x.com/airbudddwyer/status/2125693905689825491` | **"How to Make a SlopCannon Music Video"** — 3 components, 4 instruction layers, 22 scenes / 0 rerolls | login-walled; body retrieved via `api.fxtwitter.com` → `docs/wubutv/cases/slopcannon_2125693905689825491.md` |
+| `https://x.com/airbudddwyer/status/2125706963908542960` | **"SlopCannon Video Pitfalls"** — the 75-video "never again" file | login-walled; archived as `docs/wubutv/cases/slopcannon_2125706963908542960.md` |
+| `https://x.com/airbudddwyer/status/2126696198840992074` | **ensemble-cast case study** (29 scenes, 26 stills, grey-studio dissolve fix) | login-walled; `docs/wubutv/SLOPCANNON_ENSEMBLE_CASE_2026-11-28.md` |
+
+**Reading X articles without an account:** the page itself redirects to login, but
+`https://api.fxtwitter.com/<user>/status/<id>` returns the full long-form body in
+`article.content.blocks` (plus `article.title`). That is how every article above was archived
+verbatim; the block list is printed in order and keeps the original heading/bullet types.
 
 ### The sauce (what the live contract actually says) `[live]`
 
