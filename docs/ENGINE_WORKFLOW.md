@@ -838,3 +838,36 @@ State of the text path at handoff: tokenizer exact, embedding exact (cos 0.99999
 fixed, nibble order fixed (proven by numpy: 0.0287 -> 0.9196), AWQ `pre_quant_scale` fixed (attention
 term 6.26x -> 1.70x, MLP 10.48x -> 1.36x of reference), dequantisation ceiling measured at 0.930 with
 every layout variant enumerated. Remaining: 7 % directional error inside the weight rows.
+
+### The reference's own dequantised weight, measured per code
+
+`cast_bias_weight(mod, None, dtype=torch.float32)` did materialise the matrix: `ref_te_q_proj_W.pt`
+is 167,773,793 bytes = 8192x5120 float32. Against our dequantisation (hi-first, repeat-16, *ts):
+
+    ref W rms 0.040015   our W rms 0.043188   cos 0.892649   exact-match 15.63 %
+    ratio Wr/W: median 1.000000, p1 0.333, p99 2.933
+
+Grouping by our 4-bit code and taking the median of `Wr / scale` gives the reference's effective value
+for every code:
+
+| code | implied value | our table | | code | implied value | our table |
+|---|---|---|---|---|---|---|
+| 0 | 0.000000 | 0.0 | | 8 | 0.000000 | 0.0 |
+| 1 | **0.535714** | 0.5 | | 9 | -0.535714 | -0.5 |
+| 2 | 1.000000 | 1.0 | | 10 | -1.000000 | -1.0 |
+| 3 | 1.500000 | 1.5 | | 11 | -1.500000 | -1.5 |
+| 4 | 2.000000 | 2.0 | | 12 | -2.000000 | -2.0 |
+| 5 | 3.000000 | 3.0 | | 13 | -3.000000 | -3.0 |
+| 6 | **3.666667** | 4.0 | | 14 | -3.666667 | -4.0 |
+| 7 | **5.571429** | 6.0 | | 15 | -5.571429 | -6.0 |
+
+Codes 2-5 agree *exactly*, so the scale grid, the nibble order and the block size are all confirmed
+correct. Codes 1, 6 and 7 are off by factors 1.0714, 0.9167 and 0.9286 respectively -- not a constant,
+and not a lottery, but three specific codes. That pattern (extremes distorted, middle exact) is what a
+*stochastic rounding of the stored codes at load* produces, or what a codebook whose extremes are
+clipped differently produces; either way the next test is to tabulate `Wr/scale` histograms for codes 1,
+6 and 7 to see whether each is a clean single value or a two-value mixture. A mixture confirms
+stochastic rounding; a single clean value gives the exact replacement table.
+
+This is the last measurement needed for the encoder: with the code table corrected, `q_proj` should hit
+1.000000, and the 50-layer stack either follows or exposes one more layer-level bug.
