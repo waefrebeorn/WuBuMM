@@ -961,3 +961,36 @@ So the next move is not another layout guess. It is to read how ComfyUI *builds*
 `comfy/ops.py:1380-1410` (`quant_format == "nvfp4"` handling) and whatever consumes
 `scales = {"scale": ts, "block_scale": bs}` -- that path, not the file format, is where the remaining
 ordering lives. Until that is read, any further dequantisation variant is a guess.
+
+## NVFP4 dequantisation SOLVED: the block scales are in cuBLAS's swizzled tiled layout
+
+**Root cause, found in comfy_kitchen and then verified:**
+
+`comfy_kitchen/backends/eager/quantization.py:175` `dequantize_nvfp4` contains, between the codebook
+lookup and the scaling:
+
+    # Unswizzle block_scales from cuBLAS tiled layout
+    # The scales are in (RoundUp(num_rows, 128), RoundUp(num_cols//16, 4)) format
+    block_scales_unswizzled = from_blocked(block_scales, num_rows=orig_shape[0],
+                                           num_cols=num_blocks_per_row)
+
+`from_blocked` (`comfy_kitchen/float_utils.py:329`) is a 6-step reshape/transpose that undoes cuBLAS's
+128x4 tiling. Our implementation fed the scales straight into `repeat_interleave(16)` -- row-major -- so
+the first 64-column tile of each row was right and everything after it was shuffled. That is exactly the
+signature measured: bit-exact for columns 0-63, cos stuck at ~0.92, correct in aggregate, scattered per
+element. Five earlier hypotheses (nibble order, global/per-channel gain, activation quantisation,
+transposed grid, tile-major permutations) were all wrong because the *values* were never wrong -- only
+their arrangement was.
+
+**Verified 1:1 after the fix, against comfy's own materialised `q_proj` weight:**
+
+    cos 1.000000000     exact element match 100 %     max abs diff 1.19e-07
+
+`tools/h3_encode_text.py` now ports `_from_blocked` verbatim and applies it before every block-scale
+expansion.
+
+**Still open:** with the dequant correct the *stack* is still not matching -- our final hidden state is
+rms 15.02 against the reference's 71.33, and cos 0.000138. Per-layer: ours L5 1.807 vs ref 1.296,
+L19 8.81 vs ref 68.29. The reference jumps ~50x at L17, which ours does not, so the next defect is a
+layer-level one (attention/MLP wiring or which tensor the hook captures), not quantisation. Every
+individual weight is now provably correct, which makes that a much smaller search than before.

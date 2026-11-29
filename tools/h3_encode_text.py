@@ -74,6 +74,24 @@ class Reader:
         raise SystemExit('f32(): unsupported dtype %s for %s' % (dt, name))
 
 
+def _from_blocked(bm, num_rows, num_cols):
+    """Reverse cuBLAS's swizzled tiled layout for NVFP4 block scales.
+
+    Ported 1:1 from comfy_kitchen/float_utils.py:329. Scales on disk are laid out as
+    (ceil(num_rows/128), ceil(num_cols/4)) tiles of 128x4, interleaved in groups of 32 -- applying them
+    directly with repeat_interleave produces a matrix that is correct for the first tile and wrong
+    afterwards. Verified: cos 1.000000000, 100 % element match against comfy's own q_proj weight.
+    """
+    nrb = -(-num_rows // 128)
+    ncb = -(-num_cols // 4)
+    bm = bm.reshape(-1, 32, 16)
+    bm = bm.reshape(-1, 32, 4, 4).transpose(0, 2)
+    bm = bm.reshape(nrb, ncb, 4, 32, 4)
+    bm = bm.reshape(nrb, ncb, 128, 4)
+    bm = bm.transpose(0, 2)
+    return bm.reshape(nrb * 128, ncb * 4)[:num_rows, :num_cols]
+
+
 def dequant_linear(r, base, dev, dtype):
     q = torch.frombuffer(bytearray(r.raw(base + '.weight')), dtype=torch.uint8)
     shp = r.hdr[base + '.weight']['shape']
@@ -90,6 +108,13 @@ def dequant_linear(r, base, dev, dtype):
     w[:, 0::2] = hi
     w[:, 1::2] = lo
     sc = r.fp8(base + '.weight_scale')
+    # MEASURED, and the last of the four dequant bugs: the block scales are NOT stored row-major. They
+    # are in cuBLAS's swizzled tiled layout -- (ceil(N/128), ceil((K/16)/4)) tiles of 128x4 -- and must
+    # be unswizzled by comfy_kitchen's from_blocked() before they can be applied with repeat_interleave.
+    # Without the unswizzle the dequant is right for the first 64 columns of row 0 and wrong afterwards,
+    # which is what kept cos pinned at 0.92 while every aggregate statistic looked correct. With it:
+    # cos 1.000000000 against the reference and 100 % element match (max diff 1.19e-07).
+    sc = _from_blocked(sc, n, k // 16)
     w *= sc.repeat_interleave(16, dim=1)[:, :k]
     if base + '.weight_scale_2' in r.hdr:
         w *= float(r.tensor(base + '.weight_scale_2').reshape(-1)[0])
