@@ -3268,13 +3268,31 @@ int main(int argc, char **argv) {
             fprintf(stderr, "XFINAL: dumped post-block residual -> build/x_final.bin (%zu floats)\n", _nf);
             free(_xf);
         }
-        /* CPU spec-exact audio head: RMSNorm -> AdaLN(video row) -> audio_out[32] */
+        /* CPU spec-exact audio head: RMSNorm -> AdaLN(audio row) -> audio_out[32] */
         if (fl_norm_w && fl_adaln_w && fl_adaln_b && audio_out_w && audio_out_b) {
             float *fm = (float*)calloc((size_t)2 * H, sizeof(float));
             for (int j = 0; j < 2 * H; j++) {
                 double acc = fl_adaln_b[j];
                 for (int t = 0; t < TE; t++) acc += (double)emb[t] * fl_adaln_w[(size_t)j * TE + t];
                 fm[j] = (float)acc;
+            }
+            /* The audio rows run on their own timestep, so the final layer must modulate them with
+             * the AUDIO row of the curve, not the video one. Reference: FinalLayer.forward does
+             * `shift, scale = self.adaln_proj(t_emb)` on a *per-segment* t_emb, and
+             * `rows_to_mod_index(audio_rows_t, tag) // 3` selects the row for t_a. Using the video
+             * row instead is invisible at the first step (t_v = 0.0062 vs t_a = 0.0240, neighbouring
+             * curve rows) and only shows up from the second step on -- measured audio latent cos
+             * 0.9809 after one step but 0.7840 after two, while video degraded only 0.9955 -> 0.9754. */
+            float *fm_a = NULL;
+            if (audio_rows > 0 && getenv("H3_FINAL_AUDIO_ROW")) {
+                fm_a = (float*)calloc((size_t)2 * H, sizeof(float));
+                for (int j = 0; j < 2 * H; j++) {
+                    double acc = fl_adaln_b[j];
+                    for (int t = 0; t < TE; t++) acc += (double)emb_a[t] * fl_adaln_w[(size_t)j * TE + t];
+                    fm_a[j] = (float)acc;
+                }
+                fprintf(stderr, "    FINAL-AUDIO: using audio timestep row (fm_a[H-1]=%.5f vm=%.5f)\n",
+                        fm_a[H - 1], fm[H - 1]);
             }
             float *ahn = (float*)malloc(H * sizeof(float));
             float *audio = (float*)malloc((size_t)(audio_rows > 0 ? audio_rows : NUM_PATCHES) * AUDIO_CH * sizeof(float));
@@ -3353,7 +3371,8 @@ int main(int argc, char **argv) {
                 const float *xi = audio_xv + (size_t)q * H;
                 double ss = 0; for (int i = 0; i < H; i++) ss += (double)xi[i]*xi[i];
                 float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
-                for (int i = 0; i < H; i++) ahn[i] = xi[i] * inv * fl_norm_w[i] * (1.0f + fm[H+i]) + fm[i];
+            const float *fma = fm_a ? fm_a : fm;
+                for (int i = 0; i < H; i++) ahn[i] = xi[i] * inv * fl_norm_w[i] * (1.0f + fma[H+i]) + fma[i];
                 for (int j = 0; j < AUDIO_CH; j++) {
                     double acc = audio_out_b[j];
                     for (int i = 0; i < H; i++) acc += (double)audio_out_w[(size_t)j*H+i] * ahn[i];
@@ -3409,7 +3428,7 @@ int main(int argc, char **argv) {
             if (fa) { int hd[2] = {audio_rows > 0 ? audio_rows : NUM_PATCHES, AUDIO_CH};
                       const float *dump = audio_rows > 0 ? audio_latents : audio;
                       fwrite(hd,sizeof(int),2,fa); fwrite(dump,sizeof(float),(size_t)hd[0]*AUDIO_CH,fa); fclose(fa); }
-            free(audio); free(ahn); free(fm); free(audio_x);
+            free(audio); free(ahn); free(fm); free(fm_a); free(audio_x);
         }
         if (getenv("H3_X0_TRACE")) {
             /* Is the model's implied clean latent converging? For flow matching

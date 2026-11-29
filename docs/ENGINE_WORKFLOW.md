@@ -247,3 +247,28 @@ python tools/make_take.py out.bin --audio build/h3_dit_audio_latent.bin --fps 24
 
 The intermediate 1-step probe exists only to make the engine emit `c_cos_sin.bin` so the spec
 rotary builder can patch the audio rows; it costs one extra forward pass.
+
+### The spec rotary table must be rebuilt after every text change
+
+`build/c_cos_sin_spec.bin` is derived from the token count of the last run, so if the text changes
+and the table is not rebuilt the engine still loads it (it only checks the row count against the
+file size, not the text length baked into the audio offsets) and every audio row rotates from the
+wrong base. Symptom: identical-looking logs ("Loaded spec rotary table (882 tokens)") with the video
+parity collapsing from 0.9754 to 0.7284. Always run the 1-step probe -> `build_spec_rope.py` ->
+sampling, in that order, after changing the prompt.
+
+### Final-layer audio modulation row: measured, no effect
+
+The reference picks the final layer's shift/scale per segment (`rows_to_mod_index(audio_rows_t, tag)
+// 3` selects the audio stream's own timestep row), so the engine can do the same behind
+`H3_FINAL_AUDIO_ROW=1`. Measured over two steps with everything else fixed:
+
+| | audio cos | audio rms (ours / ref) | video cos |
+|---|---|---|---|
+| video row (default) | 0.7840 | 0.4755 / 0.3920 | 0.975397 |
+| `H3_FINAL_AUDIO_ROW=1` | 0.7859 | 0.4771 / 0.3920 | 0.975397 |
+
+So the row choice is *not* the audio defect -- it is worth +0.002 and leaves the 22 % audio overshoot
+untouched. The flag stays opt-in and the audio gap is still open: the audio stream tracks the
+reference to 0.98 after one step and 0.784 after two, while video holds 0.9754, so the loss appears
+in the second evaluation of the audio velocity.
