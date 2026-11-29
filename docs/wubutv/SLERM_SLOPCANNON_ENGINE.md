@@ -77,6 +77,12 @@ constants, and produced `weights.bin` (66.7 MB) + `weights_index.json` (25 KB) i
 Remaining: `sep_main` loads a *compiled program* (`prog.bin` + `prog_weights.bin`), so `compile_graph.py`
 must be run and its output renamed/copied into the program dir before the first separation.
 
+**C2. Launch `sep_main.exe` in the foreground, not as a background job.** The same binary returns
+exit 127 with empty output when a `terminal(background=true)` session starts it, and runs normally
+(usage line, and a full 59.9 s demix) when started from a foreground call in the same shell. Cause not
+identified; treat foreground as the supported path and check `ls -la` for the output wav before
+believing a background run.
+
 **C. `make` in this MSYS shell cannot create temp files** ("Cannot create temporary file in C:\WINDOWS"),
 so every `make` target has to be invoked as a direct `gcc` line, or with a repaired TEMP for native
 processes. Recorded here so it is not rediscovered each session.
