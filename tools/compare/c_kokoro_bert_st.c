@@ -35,6 +35,35 @@ static float *take(wubumm_st_t *st, const char *name, int64_t expect, int *bad) 
 
 typedef struct { int ch, T; float *d; } ref_t;
 
+static void load_adain(wubumm_st_t *st, const char *prefix, int ci, int co, int up,
+                       kokoro_adain_blk_t *b, int *bad) {
+    char k[512];
+    memset(b, 0, sizeof(*b));
+    b->c_in = ci; b->c_out = co; b->upsample = up;
+#define LA(field, sub) do { snprintf(k, sizeof(k), "%s" sub, prefix); \
+                            b->field = take(st, k, -1, bad); } while (0)
+    LA(w1_v, "conv1.weight_v");
+    LA(w1_g, "conv1.weight_g");
+    LA(b1, "conv1.bias");
+    LA(w2_v, "conv2.weight_v");
+    LA(w2_g, "conv2.weight_g");
+    LA(b2, "conv2.bias");
+    LA(n1_fc_w, "norm1.fc.weight");
+    LA(n1_fc_b, "norm1.fc.bias");
+    LA(n2_fc_w, "norm2.fc.weight");
+    LA(n2_fc_b, "norm2.fc.bias");
+    if (ci != co) {
+        LA(wsc_v, "conv1x1.weight_v");
+        LA(wsc_g, "conv1x1.weight_g");
+    }
+    if (up) {
+        LA(pool_v, "pool.weight_v");
+        LA(pool_g, "pool.weight_g");
+        LA(pool_b, "pool.bias");
+    }
+#undef LA
+}
+
 static ref_t ref_load(const char *dir, const char *tag) {
     ref_t r = {0, 0, NULL};
     char path[512];
@@ -427,6 +456,86 @@ int main(int argc, char **argv) {
         double cs = (na > 0 && nb2 > 0) ? dt / (sqrt(na) * sqrt(nb2)) : 0.0;
         printf("  %-11s [%4d,%3d]  cos %.9f  max|d| %.3e\n", tag, 1, N, cs, md);
         free(rr.d);
+    }
+
+    /* ---- decoder head: F0_conv/N_conv -> encode -> 4 decode blocks ---- */
+    kokoro_adain_blk_t dec_enc, dec_blk[4];
+    load_adain(st, "decoder.module.encode.", 514, 1024, 0, &dec_enc, &bad);
+    load_adain(st, "decoder.module.decode.0.", 1090, 1024, 0, &dec_blk[0], &bad);
+    load_adain(st, "decoder.module.decode.1.", 1090, 1024, 0, &dec_blk[1], &bad);
+    load_adain(st, "decoder.module.decode.2.", 1090, 1024, 0, &dec_blk[2], &bad);
+    load_adain(st, "decoder.module.decode.3.", 1090, 512, 1, &dec_blk[3], &bad);
+    const float *fcv = take(st, "decoder.module.F0_conv.weight_v", 3, &bad);
+    const float *fcg = take(st, "decoder.module.F0_conv.weight_g", 1, &bad);
+    const float *fcb = take(st, "decoder.module.F0_conv.bias", 1, &bad);
+    const float *ncv = take(st, "decoder.module.N_conv.weight_v", 3, &bad);
+    const float *ncg = take(st, "decoder.module.N_conv.weight_g", 1, &bad);
+    const float *ncb = take(st, "decoder.module.N_conv.bias", 1, &bad);
+    const float *arw = take(st, "decoder.module.asr_res.0.weight_v", (int64_t)64 * KOKORO_DEN, &bad);
+    const float *arg = take(st, "decoder.module.asr_res.0.weight_g", 64, &bad);
+    const float *arb = take(st, "decoder.module.asr_res.0.bias", 64, &bad);
+    if (bad) { fprintf(stderr, "ABORT: decoder weight map incomplete\n"); return 1; }
+
+    /* asr = tenc gathered by the alignment, in conv layout [512,103] */
+    float *asr_t = (float *)malloc((size_t)got_frames * KOKORO_DEN * sizeof(float));
+    kokoro_align(tenc, durs, T, KOKORO_DEN, asr_t, NULL);
+    float *asr = (float *)malloc((size_t)KOKORO_DEN * got_frames * sizeof(float));
+    for (int t = 0; t < got_frames; t++)
+        for (int c = 0; c < KOKORO_DEN; c++) asr[(size_t)c * got_frames + t] = asr_t[(size_t)t * KOKORO_DEN + c];
+
+    dump_T(argv[3], "asr", asr, KOKORO_DEN, got_frames);
+
+    /* F0_conv / N_conv: Conv1d(1,1,k3,stride2,pad1) with weight_norm */
+    const int NF = 2 * got_frames;             /* F0/N are 2 samples per frame = 206 */
+    const int DH = (NF + 2 - 3) / 2 + 1;       /* stride-2 conv -> 103 frames back */
+    float f0n_w = fcv[0] / sqrtf(fcv[0]*fcv[0] + fcv[1]*fcv[1] + fcv[2]*fcv[2]) * fcg[0];
+    float nn_w[3];
+    {
+        double sq = (double)ncv[0]*ncv[0] + (double)ncv[1]*ncv[1] + (double)ncv[2]*ncv[2];
+        const float inv = sq > 0 ? (float)(1.0 / sqrt(sq)) : 0.0f;
+        for (int k = 0; k < 3; k++) nn_w[k] = ncv[k] * inv * ncg[0];
+    }
+    (void)f0n_w;
+    float *f0c = (float *)malloc((size_t)DH * sizeof(float));
+    float *nc2 = (float *)malloc((size_t)DH * sizeof(float));
+    {
+        float w3[3];
+        double sq = (double)fcv[0]*fcv[0] + (double)fcv[1]*fcv[1] + (double)fcv[2]*fcv[2];
+        const float inv = sq > 0 ? (float)(1.0 / sqrt(sq)) : 0.0f;
+        for (int k = 0; k < 3; k++) w3[k] = fcv[k] * inv * fcg[0];
+        for (int t = 0; t < DH; t++) {
+            float a = fcb[0], b2 = ncb[0];
+            for (int k = 0; k < 3; k++) {
+                const int pos = 2 * t + k - 1;
+                if (pos >= 0 && pos < NF) { a += w3[k] * f0out[pos]; b2 += nn_w[k] * nout[pos]; }
+            }
+            f0c[t] = a; nc2[t] = b2;
+        }
+    }
+
+    const int DHout = 2 * DH;
+    float *doutp = (float *)malloc((size_t)512 * DHout * sizeof(float));
+    float *dscr = (float *)malloc((size_t)kokoro_dec_hdr_scratch(DH, 4) * sizeof(float));
+    kokoro_decoder_head(asr, DH, f0c, nc2, style, &dec_enc, dec_blk, 4, arw, arg, arb, doutp, dscr);
+    {
+        ref_t rr = ref_load(argv[2], "dec_decode");
+        if (!rr.d) printf("  dec_decode  MISSING ref\n");
+        else {
+            const int C = 512, TT = DHout;
+            if (rr.ch != C || rr.T != TT) printf("  dec_decode  SHAPE c=%dx%d ref=%dx%d\n", C, TT, rr.ch, rr.T);
+            else {
+                double dt = 0, na = 0, nb = 0, md = 0;
+                for (int c = 0; c < C; c++)
+                    for (int t = 0; t < TT; t++) {
+                        double a = doutp[(size_t)c * TT + t], b = rr.d[(size_t)c * TT + t];
+                        dt += a * b; na += a * a; nb += b * b;
+                        double d2 = fabs(a - b); if (d2 > md) md = d2;
+                    }
+                double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
+                printf("  dec_decode  [%4d,%3d]  cos %.9f  max|d| %.3e\n", C, TT, cs, md);
+            }
+            free(rr.d);
+        }
     }
 
     /* The reference dumps do NOT share a layout: denc/dur_logits were written transposed [C,T],

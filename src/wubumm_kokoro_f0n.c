@@ -15,10 +15,25 @@
  *      (1+gamma)*norm(x)+beta.
  */
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "wubumm_kokoro.h"
+
+/* debugging hook: dec.c sets this before the block it wants traced */
+const char *kokoro_blk_tag = NULL;
+
+static void dbgb(const char *tag, const float *v, int C, int T) {
+    if (!kokoro_blk_tag || !getenv("KOKORO_BLK_DEBUG")) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/c_%s.bin", getenv("KOKORO_DEBUG"), tag);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(&C, 4, 1, f); fwrite(&T, 4, 1, f);
+    fwrite(v, sizeof(float), (size_t)C * T, f);
+    fclose(f);
+}
 
 #define LEAKY 0.2f
 #define IN_EPS 1e-5f
@@ -122,23 +137,33 @@ static void up_nearest(const float *x, int C, int T, float *out) {
     }
 }
 
+int kokoro_adain_scratch(int ci, int co, int T, int upsample) {
+    const int Tu = upsample ? 2 * T : T;
+    const int m = ci > co ? ci : co;
+    /* wbuf holds max(conv1, conv2) kernel = co*m*3, then res/tmp/sc at m*Tu, then gamma|beta */
+    return (int)((size_t)co * m * 3 + 3 * (size_t)m * Tu + 2 * (size_t)m + 16);
+}
+
 void kokoro_adain_block(const kokoro_adain_blk_t *b, const float *xin, int T,
                         const float *style, float *xout, float *scratch) {
     const int Ci = b->c_in, Co = b->c_out;
     const int Tu = b->upsample ? 2 * T : T;
-    const int kper = (Ci > Co ? Ci : Co) * 3;
-    const int maxc = (Ci > Co ? Ci : Co);
 
-    float *wbuf = scratch;                       /* [max(Ci,Co)*max(Ci,Co)*3] */
-    float *res = wbuf + (size_t)kper * (Ci > Co ? Ci : Co);
-    float *tmp = res + (size_t)Ci * Tu;          /* >= Co*Tu */
-    float *sc = tmp + (size_t)Co * Tu;
-    float *gb = sc + (size_t)Co * Tu;            /* [2*maxc] */
+    /* The kernel buffer must hold the LARGEST of conv1 (Co*Ci*3) and conv2 (Co*Co*3). Sizing it by
+     * Co*Ci*3 alone overflows whenever Co > Ci - which is exactly the encode block (514 -> 1024), so
+     * conv2's weight_norm rescale was trampling the residual buffer. */
+    const size_t wsize = (size_t)Co * (Ci > Co ? Ci : Co) * 3;
+    float *wbuf = scratch;
+    float *res = wbuf + wsize;
+    float *tmp = res + (size_t)(Ci > Co ? Ci : Co) * Tu;
+    float *sc = tmp + (size_t)(Ci > Co ? Ci : Co) * Tu;
+    float *gb = sc + (size_t)(Ci > Co ? Ci : Co) * Tu;
 
     /* ---- residual ---- */
     memcpy(res, xin, (size_t)Ci * T * sizeof(float));
     adain(res, Ci, T, style, KOKORO_STYLE_DIM, b->n1_fc_w, b->n1_fc_b, gb);
     leaky(res, (size_t)Ci * T);
+    dbgb("blk_adain1", res, Ci, T);
     if (b->upsample) {
         wn_rescale(b->pool_v, b->pool_g, Ci, 3, wbuf);
         convt_dw(res, Ci, T, wbuf, b->pool_b, tmp);
@@ -146,6 +171,7 @@ void kokoro_adain_block(const kokoro_adain_blk_t *b, const float *xin, int T,
     }
     wn_rescale(b->w1_v, b->w1_g, Co, Ci * 3, wbuf);
     conv1d(res, Ci, Tu, wbuf, b->b1, Co, 3, 1, tmp);
+    dbgb("blk_conv1", tmp, Co, Tu);
     memcpy(res, tmp, (size_t)Co * Tu * sizeof(float));
 
     adain(res, Co, Tu, style, KOKORO_STYLE_DIM, b->n2_fc_w, b->n2_fc_b, gb);
@@ -175,6 +201,8 @@ void kokoro_adain_block(const kokoro_adain_blk_t *b, const float *xin, int T,
         memcpy(sc, tmp, (size_t)Co * Tu * sizeof(float));
     }
 
+    dbgb("blk_short", sc, Co, Tu);
+    dbgb("blk_res", res, Co, Tu);
     const float rs = 0.70710678118654752f;   /* 1/sqrt(2) */
     for (size_t i = 0; i < (size_t)Co * Tu; i++) xout[i] = (res[i] + sc[i]) * rs;
 }

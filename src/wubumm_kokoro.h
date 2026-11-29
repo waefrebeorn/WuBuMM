@@ -121,11 +121,21 @@ typedef struct {
     const float *proj_w, *proj_b;
 } kokoro_f0n_head_t;
 
+int  kokoro_adain_scratch(int ci, int co, int T, int upsample);
 void kokoro_adain_block(const kokoro_adain_blk_t *b, const float *xin, int T,
                         const float *style, float *xout, float *scratch);
 void kokoro_f0n_head(const kokoro_f0n_head_t *h, const float *en, int F,
                      const float *style, float *out, float *scratch);
 int  kokoro_f0n_scratch(int F);
+
+/* decoder head (everything before the Generator) - conv layout [C,T] */
+int  kokoro_dec_hdr_scratch(int F, int nblk);
+void kokoro_decoder_head(const float *asr, int F, const float *f0c, const float *nc,
+                         const float *style,
+                         const kokoro_adain_blk_t *enc,
+                         const kokoro_adain_blk_t *dec, int nblk,
+                         const float *ar_w, const float *ar_g, const float *ar_b,
+                         float *out, float *scratch);
 
 /* bert_encoder: Linear(768 -> 512) per token. out is [T,512]. */
 void kokoro_bert_encoder(const float *bert, int T, const float *w, const float *b, float *out);
