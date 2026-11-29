@@ -222,3 +222,28 @@ manual fp32 casts), not a wrong kernel.
 Visual confirmation: the 2-step take (0.9754) decodes to a lone guitarist silhouetted against a
 sunset on a rooftop with railings, long hair blowing, slow push-in -- the same shot the reference
 produces, from our own engine.
+
+## Prompting the engine (working front-end)
+
+`tools/h3_te_server.py "prompt"` writes `build/text_embeds_raw.bin` + meta with the reference
+conditioning, by driving the ComfyUI server (which is the only thing on this box that can load the
+32B nvfp4 encoder -- `tools/h3_te_comfy.py` does the same in-process and segfaults, even with
+`disable_mmap` forced, because there is no page file). Cold start ~4 min, then ~10 s per prompt.
+
+Confirmed end to end: the 15-token conditioning for "a red sports car drifting on a wet neon city
+street at night, cinematic" (rms 58.2967) drives the engine to a neon-lit night street, a car with a
+red tail-light band, wet-asphalt reflections and a push-in -- prompt-accurate at 2 steps, ~60 s.
+
+Recipe for a take:
+
+```bash
+python tools/h3_te_server.py "PROMPT"                # conditioning
+rm -f build/c_noise_input.bin build/c_noise_audio.bin
+H3_AUDIO_ROWS=74 ./build/h3vk2_pi_tiled.exe CKPT 1 probe.bin      # writes c_cos_sin.bin
+H3_VIDEO_PATCHES=784 H3_AUDIO_ROWS=74 python tools/build_spec_rope.py
+H3_SPEC_ROPE=1 H3_AUDIO_ROWS=74 ./build/h3vk2_pi_tiled.exe CKPT 2 out.bin
+python tools/make_take.py out.bin --audio build/h3_dit_audio_latent.bin --fps 24 --out take
+```
+
+The intermediate 1-step probe exists only to make the engine emit `c_cos_sin.bin` so the spec
+rotary builder can patch the audio rows; it costs one extra forward pass.
