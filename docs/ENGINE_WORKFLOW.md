@@ -820,3 +820,21 @@ mean 1.0019). Every convention reading of the file has now been checked against 
 it; the next step is a convolutional one -- dump one output channel's packed bytes plus its 320 block
 scales, dequantise by hand, and compare against the reference's dot product on a single token, which
 removes all remaining inference.
+
+### Handoff: getting ComfyUI to materialise the q_proj weight
+
+`module.weight` on the loaded TE is a **meta tensor** (saved 698 bytes), and
+`comfy.ops.cast_bias_weight(...)` is the API that materialises it for compute. Its signature is
+`cast_bias_weight(s, input=None, device=None, dtype=None)` -- passing a `device` as the second
+positional argument fails with `'torch.device' object has no attribute 'device'`. The node now calls
+`cast_bias_weight(mod, None, dtype=torch.float32)[0]`.
+
+Once that returns a real matrix, `tools/verify_te_dequant.py` gains its final axis: an **element-wise**
+comparison instead of a cosine, which will show whether the residual 7 % is a subset of codes decoding
+wrong or a per-element rounding the reference applies at load (`comfy/float.py:66` uses
+`stochastic_rounding` on some paths).
+
+State of the text path at handoff: tokenizer exact, embedding exact (cos 0.999998833), chat template
+fixed, nibble order fixed (proven by numpy: 0.0287 -> 0.9196), AWQ `pre_quant_scale` fixed (attention
+term 6.26x -> 1.70x, MLP 10.48x -> 1.36x of reference), dequantisation ceiling measured at 0.930 with
+every layout variant enumerated. Remaining: 7 % directional error inside the weight rows.
