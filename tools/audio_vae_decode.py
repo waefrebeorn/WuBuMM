@@ -48,29 +48,31 @@ def main():
     print("audio VAE kwargs:", kw)
     model = DacAudioVAE(**kw).to(device, dtype).eval()
 
-    # The checkpoint stores materialized conv weights (weight_norm already
-    # folded); the vendor module uses torch parametrizations. Remove them so the
-    # plain `*.weight` keys load, otherwise every conv keeps its random init.
-    from torch.nn.utils.parametrize import remove_parametrizations
+    # The vendor module keeps torch weight_norm parametrizations while the checkpoint stores the
+    # old-style pair (`weight_g` magnitude / `weight_v` direction). The previous code REMOVED the
+    # parametrizations, which makes the module expect a plain `weight` the checkpoint does not
+    # have -- so every decoder conv kept its random init and the decoder emitted a constant
+    # offset, which is exactly the "ear ringing" tone. Map the pair onto original0/original1.
     removed = 0
-    for _name, mod in list(model.named_modules()):
-        params = getattr(mod, "parametrizations", None)
-        if params is not None and hasattr(params, "weight"):
-            try:
-                remove_parametrizations(mod, "weight")
-                removed += 1
-            except Exception:
-                pass
-    print("removed weight parametrizations: %d" % removed)
-
     sd = {}
     for k in f.keys():
-        t = f.get_tensor(k)
-        if k in ("latents_mean", "latents_std") or "parametrizations" in k:
+        if k in ("latents_mean", "latents_std"):
             continue
+        if k.startswith("encoder."):
+            # only the decoder is needed and this checkpoint's encoder uses different kernel
+            # sizes than the vendor module builds; loading it would abort the whole state dict
+            continue
+        t = f.get_tensor(k)
         if t.dtype != torch.float32:
             t = t.float()
+        if k.endswith(".weight_g"):
+            k = k[:-len("weight_g")] + "parametrizations.weight.original0"
+            removed += 1
+        elif k.endswith(".weight_v"):
+            k = k[:-len("weight_v")] + "parametrizations.weight.original1"
         sd[k] = t.to(device, dtype)
+    print("mapped %d weight_norm pairs onto parametrizations" % removed)
+
     missing, unexpected = model.load_state_dict(sd, strict=False)
     missing = [k for k in missing if not k.startswith("encoder.")]
     unexpected = [k for k in unexpected if not k.startswith("encoder.")]
@@ -102,9 +104,16 @@ def main():
     mean = torch.tensor(meta["latents_mean"], device=device).view(1, -1, 1)
     std = torch.tensor(meta["latents_std"], device=device).view(1, -1, 1)
 
-    with open(lat_path, "rb") as fh:
-        rows, cols = struct.unpack("ii", fh.read(8))
-        z = np.frombuffer(fh.read(), dtype=np.float32).reshape(rows, cols)
+    if os.environ.get("AUDIO_SYNTH"):
+        # control: a latent we know the distribution of. If this also decodes to DC, the
+        # decoder/layout is wrong; if it decodes to broadband, our latent is out of distribution.
+        rows, cols = 84, 32
+        z = np.random.default_rng(0).standard_normal((rows, cols)).astype(np.float32)
+        print("  SYNTHETIC latent N(0,1) [84,32]")
+    else:
+        with open(lat_path, "rb") as fh:
+            rows, cols = struct.unpack("ii", fh.read(8))
+            z = np.frombuffer(fh.read(), dtype=np.float32).reshape(rows, cols)
     # The H3 audio tokeniser is 32 latent channels that already fold stereo, so the 84 DiT
     # audio rows are 84 TIME STEPS, not 2 x 42. Splitting them channel-major scrambles the
     # timeline into something that decodes to a DC-heavy ring.
