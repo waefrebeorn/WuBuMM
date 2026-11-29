@@ -21,6 +21,8 @@ static int s_has_coopmat_nv = 0;
  * registrations sit inside #ifdefs, so a positional index would silently dispatch the wrong
  * shader (wrong output, no error) if the registry ever shifted. */
 static int g_conv2d_tae_id = -1;
+static int vk_dispatch_strict = 0;
+void wubumm_vk_set_strict(int on) { vk_dispatch_strict = on; }
 static int g_conv2d_tae_tiled_id = -1;
 static int g_conv2d_tae_tiled8_id = -1;
 static int g_conv2d_tae_tiled8w_id = -1;
@@ -3162,6 +3164,11 @@ static int vk_time_pool(wubumm_vk_ctx_t *ctx) {
     return 0;
 }
 
+uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id) {
+    if (!ctx || shader_id < 0 || shader_id >= ctx->num_shaders) return 0;
+    return ctx->shaders[shader_id].num_buffers;
+}
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
@@ -3193,6 +3200,15 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     
     if (n_buffers < (int)num_bufs) {
         fprintf(stderr, "VK-DISPATCH: n_buffers=%d < num_bufs=%d for shader %d\n", n_buffers, num_bufs, shader_id);
+        if (vk_dispatch_strict) {
+            /* A rejected dispatch used to return -1 into callers that ignore the result, so a block
+             * could silently run on stale buffers and the engine still wrote a "result". Strict mode
+             * turns that class into a stop. */
+            fprintf(stderr, "VK-DISPATCH: FATAL in strict mode - shader %d needs %u buffers, "
+                            "caller passed %d (shader ids have drifted; check the registry order "
+                            "in wubumm_vk2_create)\n", shader_id, num_bufs, n_buffers);
+            abort();
+        }
         return -1;
     }
     

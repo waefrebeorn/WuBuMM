@@ -839,6 +839,10 @@ int main(int argc, char **argv) {
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
     if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); return 1; }
     fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
+    /* Any dispatch whose buffer count disagrees with the registered descriptor set is a drifted
+     * shader id. Abort instead of returning -1 into a caller that keeps going: this engine writes
+     * build artifacts, and a silently-uncomputed block already shipped once. */
+    wubumm_vk_set_strict(1);
     h3_phase("vulkan device ready");
     fflush(stderr);
     fprintf(stderr, "DEBUG: Starting text embedding load...\n");

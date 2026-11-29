@@ -46,16 +46,9 @@ def node(class_type, inputs):
     return {"class_type": class_type, "inputs": inputs}
 
 
-def build_graph(prompt, width, height, length, seed, prefix, first_frame=None, steps=2):
+def build_graph(prompt, width, height, length, seed, prefix, first_frame=None, steps=2, merged=False):
     g = {
         "1": node("UNETLoader", {"unet_name": UNET, "weight_dtype": "default"}),
-        "17": node("LoraLoaderModelOnly", {"model": ["1", 0], "lora_name": ADAPTER, "strength_model": 1.0}),
-        "2": node("Load LakonLab Adapter", {"model": ["17", 0], "adapter_name": ADAPTER, "adapter_strength": 1.0}),
-        "20": node("SolAttnPatch", {"model": ["2", 0], "tau": 1.0, "start_percent": 0.0, "end_percent": 1.0,
-                                    "min_tokens": 0, "int8_qk": False,
-                                    "sink_conditioning": "exact_kv_and_rows",
-                                    "morton": False, "morton_curve": "2d_frame", "int8_pv": False,
-                                    "verbose": False, "use_tma": False, "dense_blocks": "0-1"}),
         "19": node("MiniMaxH3SigmaShift", {"model": ["20", 0], "shift_video": 12.0, "shift_audio": 3.0}),
         "8": node("pi-Flow Scheduler", {"model": ["19", 0], "steps": steps, "min_raw_t": 0.0,
                                         "max_raw_t": 0.93, "final_step_size_scale": 0.6}),
@@ -74,6 +67,20 @@ def build_graph(prompt, width, height, length, seed, prefix, first_frame=None, s
         "14": node("CreateVideo", {"images": ["12", 0], "fps": 24.0, "audio": ["13", 0]}),
         "15": node("SaveVideo", {"video": ["14", 0], "filename_prefix": prefix, "format": "auto"}),
     }
+    sol = {"tau": 1.0, "start_percent": 0.0, "end_percent": 1.0,
+           "min_tokens": 0, "int8_qk": False,
+           "sink_conditioning": "exact_kv_and_rows",
+           "morton": False, "morton_curve": "2d_frame", "int8_pv": False,
+           "verbose": False, "use_tma": False, "dense_blocks": "0-1"}
+    if merged:
+        # the checkpoint already carries the DWD adapter: loading it again would double-apply it
+        g["20"] = node("SolAttnPatch", {"model": ["1", 0], **sol})
+    else:
+        g["17"] = node("LoraLoaderModelOnly", {"model": ["1", 0], "lora_name": ADAPTER, "strength_model": 1.0})
+        g["2"] = node("Load LakonLab Adapter", {"model": ["17", 0], "adapter_name": ADAPTER,
+                                                "adapter_strength": 1.0})
+        g["20"] = node("SolAttnPatch", {"model": ["2", 0], **sol})
+
     if first_frame:
         g["6"]["inputs"]["first_frame"] = ["21", 0]
         g["21"] = node("LoadImage", {"image": first_frame})
@@ -145,10 +152,12 @@ def probe(path):
     return r.stdout.strip()
 
 
-def fire(ref, prompt, out, width=480, height=864, length=124, seed=42, steps=2):
+def fire(ref, prompt, out, width=480, height=864, length=124, seed=42, steps=2, merged=None):
+    if merged is None:
+        merged = os.environ.get("PI3_MERGED", "0") == "1"
     first = stage_ref(ref) if ref else None
     prefix = "slop_" + os.path.splitext(os.path.basename(out))[0]
-    g = build_graph(prompt, width, height, length, seed, prefix, first, steps)
+    g = build_graph(prompt, width, height, length, seed, prefix, first, steps, merged)
     t0 = time.time()
     r = queue(g)
     pid = r.get("prompt_id")

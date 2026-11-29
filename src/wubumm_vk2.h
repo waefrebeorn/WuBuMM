@@ -188,6 +188,17 @@ double wubumm_vk_dp_wait(void);
 double wubumm_vk_dp_clean(void);
 void wubumm_vk_dp_reset(void);
 
+/* How many storage buffers a registered shader's descriptor set declares. Callers hard-code
+ * shader ids taken from the registration order in wubumm_vk2.c; that order has silently
+ * drifted before (id 36 became the 7-buffer SLA attention, so every int8 GEMM dispatch was
+ * rejected and the block ran on stale buffers). Verify the id you are about to use. */
+uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id);
+
+/* 1 = a dispatch whose buffer count does not match the registered descriptor set aborts the
+ * process instead of returning -1 into callers that ignore it. Turn on in any engine that writes
+ * an artifact, so a drifted shader id can never ship a silently-uncomputed result. */
+void wubumm_vk_set_strict(int on);
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,

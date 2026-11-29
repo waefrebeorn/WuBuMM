@@ -67,9 +67,21 @@ float *h3vk2_wload_f32(wubumm_st_t *st, const char *name, int64_t expected_count
 }
 
 int h3vk2_wload_f32_direct(wubumm_st_t *st, const char *name, float *dst, int64_t count) {
-    int rc = wubumm_st_get_f32_direct(st, name, dst, count);
-    if (rc < 0) { fprintf(stderr, "FAIL: load %s (rc=%d)\n", name, rc); return rc; }
-    return 0;
+    /* Dtype-tolerant on purpose. A checkpoint's AdaLN projection is stored F16 while its bias is
+     * F32; the merged pi-H3 builds store both F16. Demanding F32 at the call site made block 0
+     * fail with rc=-2 on any checkpoint that was not in the one layout the fork was written
+     * against, and the engine then carried on and wrote garbage. Convert here, in the single
+     * owner of the load, instead of teaching every caller about storage dtype. */
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti) { fprintf(stderr, "FAIL: tensor not found: %s\n", name); return -1; }
+    switch (ti->dtype) {
+        case ST_DTYPE_F32:  return wubumm_st_get_f32_direct(st, name, dst, count);
+        case ST_DTYPE_F16:  return wubumm_st_get_f16_as_f32(st, name, dst, count);
+        case ST_DTYPE_BF16: return wubumm_st_get_bf16_as_f32(st, name, dst, count);
+        default:
+            fprintf(stderr, "FAIL: %s has dtype %d, cannot widen to f32\n", name, ti->dtype);
+            return -2;
+    }
 }
 
 int h3vk2_wload_bf16_f32(wubumm_st_t *st, const char *name, float *dst, int64_t count) {

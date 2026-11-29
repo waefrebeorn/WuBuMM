@@ -14,6 +14,7 @@
 #include <Windows.h>
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
+#include "h3vk2_wload.h"
 
 #define VAE_HIDDEN   2048
 #define VAE_HEADS    32
@@ -112,8 +113,12 @@ static int vae_load(VAEWeights *v, const char *path) {
     fprintf(stderr, "VAE-GPUv3: loading...\n");
     v->st = wubumm_st_open(path);
     if (!v->st) return -1;
+    /* Dtype-tolerant on purpose. The Comfy-Org int8_convrot VAE stores decoder.x_embedder /
+     * norm_out / proj_out as F32 while the fp16 build stores F16; demanding F16 here made the GPU
+     * decoder refuse a checkpoint the CPU decoder reads fine, which is how a 28 s/block CPU loop
+     * stayed the only working VAE path. h3vk2_wload_f32_direct widens F32/F16/BF16 in one place. */
     #define LOAD_F16(name, dst, cnt) do { \
-        if (wubumm_st_get_f16_as_f32(v->st, name, dst, (int64_t)(cnt)) != 0) { \
+        if (h3vk2_wload_f32_direct(v->st, name, dst, (int64_t)(cnt)) != 0) { \
             fprintf(stderr, "FAIL: %s\n", name); return -1; } \
     } while(0)
     v->x_embed_w = malloc(VAE_HIDDEN*VAE_LATENT*sizeof(float));
