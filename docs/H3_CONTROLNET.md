@@ -56,21 +56,52 @@ for b in 0..9:
 ```
 
 `after_proj` per control block feeding a main block is the classic zero-conv injection in DiT form
-(same idea as ControlNet's zero-conv, different placement) and matches the X-reported usage
-(Union ControlNet 2.0 with `strength` and an `end` step, i.e. injection is switched off late in
-denoising).
+(same idea as ControlNet's zero-conv, different placement). Control strength is applied as
+`control_context_scale` on each skip — the X recipe's "`end 0.49`" is a *scheduler-side* release
+(Wan/other pipelines), not an H3 parameter; do not assume it exists here.
 
-## Open questions to resolve from the H3 config (do not guess)
+## Resolved from the model card (authoritative, no longer open)
 
-1. **Patch dim 196** — which patchify does 196 correspond to (e.g. 14x14 spatial, or channels x patch)?
-   Must be read from H3's patch config; the control latent must be encoded identically.
-2. **Injection mapping** — 10 control blocks → which of the 50 main blocks? Likely the first 10 or a
-   stride; must be read from the reference implementation, not inferred.
-3. **adaLN 18 params** — which 18 (shift/scale/gate per sub-layer, plus per-FF), in what order.
-4. **Zero-init** — confirm `before_proj`/`after_proj` are zero-initialised (convention) by checking
-   magnitudes at load, and record it.
-5. Whether `strength`/`end` are implemented as an external scale on `after_proj` output or by
-   skipping injection after a timestep threshold (X recipes use both ideas).
+1. **Patch dim 196 = `control_in_dim 49` x patch (1,2,2)=4.** 49 = `latent(24) + masked latent(24) + mask(1)`.
+   This is the key insight: the *same* branch does control AND inpainting, which is why the control
+   input is latent-space, not an RGB control video at this stage.
+2. **Injection mapping: layers 0, 5, 10, 15, 20, 25, 30, 35, 40, 45** — every 5th of the 50 blocks.
+   (v1 used 5 blocks at 0,10,20,30,40 and shipped with `minimax_h3_control.yaml`; 2.0 needs
+   `minimax_h3_control_inpaint_post_norm.yaml`.)
+3. **adaLN 18 params** — populated by `adaln_proj` (2688 -> 18*5376) per block, same convention as the
+   main H3 block; reuse our verified modulation path.
+4. **Zero-gated skip-add confirmed**: every control skip is added through a zero-gated projection.
+5. **`control_context_scale` scales every control skip** before addition: `1.0` = strongest,
+   `<1.0` weakens, `0.0` disables. It is a *scale*, not a timestep cut-off.
+6. **Guidance-distilled**: run `guidance_scale = 1.0`, **one forward pass per step, no CFG**.
+
+### Two traps documented upstream
+
+- **Loading a v1 config against the 2.0 checkpoint is a silent failure.** A 5-block config builds half
+  the branch; `load_state_dict(strict=False)` then drops `control_blocks.5..9` as unexpected keys and
+  misplaces the rest, producing wrong output with no error. Our loader must **assert the block count
+  matches** rather than tolerate it.
+- **Inpaint recipe changed**: v2 uses `post_norm` — masked pixels are zeroed *after* ImageNet
+  normalisation (holes at 0 / mid-gray, like Wan 2.1). v1 zeroed *before* normalisation (holes near
+  -2, extreme dark). For plain control the pipeline zero-pads the mask channels, so the same
+  checkpoint still runs Canny/Depth/... correctly.
+
+### Conditions (8, one checkpoint)
+
+Canny, Depth, HED, MLSD, Pose, Scribble, Layout, Gray. Layout control videos are generated with the
+Wan2.1-VACE layout pipeline; other formats are unchanged from v1.
+
+### Memory reality
+
+Transformer ~62 GB + Qwen3-VL text encoder ~62 GB do not fit one 80 GB GPU; upstream uses
+`model_group_offload` or `model_cpu_offload_and_qfloat8`. Our mmap-based loader plus chunked
+execution is the analogous answer, not a bigger card.
+
+### Licence
+
+Derivative of MiniMax-H3 under the **MiniMax H3 Community License** with territorial restrictions
+(this box is US) — commercial use barred without application, same constraint already recorded for
+the base model.
 
 ## Implementation order in WuBuMM
 
