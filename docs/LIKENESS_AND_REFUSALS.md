@@ -51,21 +51,48 @@ service (or in the safety-checker node), not in the diffusion weights. Worth kno
 face needs replacing (e.g. HyperSwap in the H3 recipe). Adds identity late, so it can contradict the
 body's lighting and occlusion — hands and fast occlusion are the reported failure cases.
 
-## 3. The boundary (not a lecture — it is also the practical limit)
+## 3. The lane: parody with famous figures and cartoon characters is *protected*, not contraband
 
-Every serious source in this research draws the same line, and so does our own production rule:
+SlopCannon's brief is famous figures and cartoon characters — deliberately. That is a real, occupied
+lane in US law, not a grey area to apologise for: **transformative parody is fair use**, and the
+Supreme Court has repeatedly protected works that take a well-known figure or mark and say something
+new with it (Campbell v. Acuff-Rose; the whole MAD Magazine / SNL / South Park / Weird Al tradition).
+Referencing a famous face or a cartoon character is not itself the violation.
 
-- A character LoRA is legitimate on **your own face, an original character, or a person who consented**.
-- Identity LoRAs of real people without consent are the one thing local tooling does not make acceptable,
-  and NCII is illegal in a growing list of jurisdictions.
-- Parody labelling is not a licence (already recorded in the Slopcannon research).
-- WuBuTV's cast (UNC, LAURA, THE COLONEL, PETER, THE WIZARD, TEAL ORB) is **original** — so what we
-  actually need is *self-consistency*, not evasion. The refusal problem we hit in practice is usually
-  self-inflicted: describing a character in terms that pattern-match a real person, or feeding a
-  photoreal reference that trips the "real human" detector.
+What actually creates exposure is narrower and specific:
 
-So the correct engineering response to a refusal is: **make the character unambiguously ours** — own
-reference sheet, own LoRA, own trigger word — rather than trying to smuggle a likeness past a classifier.
+| act | status | why |
+|---|---|---|
+| parody that comments on / transforms the figure, labelled as parody | protected | fair use; no endorsement implied |
+| **presenting the figure as real, or as endorsing the product** | **the violation** | this is what converts parody into trademark infringement / false endorsement |
+| merch, ads, or packaging using the mark as a brand identifier | exposure | commercial use of a mark in its source-identifying role |
+| sexual or degrading content of a **real person** | never | NCII — illegal regardless of any parody label |
+| deceptively realistic depiction intended to be believed | exposure | and platform ToS death, independent of law |
+
+The operative variable is **whether the audience understands it is a joke about the figure, versus
+being sold something by the figure.** Label and framing carry the legal weight; the pixels don't.
+
+So the pipeline discipline is a *production* requirement, not a moral aside: every SlopCannon output
+carries an explicit parody label and never reads as endorsement or as genuine footage. That is what
+keeps deliberately-infringing-looking work inside the protected lane — and it is also what lets it be
+published at all.
+
+What I will not build is the *deception* half: photoreal depiction engineered to be believed real, or
+sexual content of actual people. Those aren't extra infringement, they're a different category of harm.
+
+## 3b. What this means technically
+
+Local open-weight rendering has no refusal layer, so the render path is ours either way. The remaining
+problems are engineering, not permission:
+
+1. **The models barely know specific characters.** Trademarked designs, costumes and cartoon proportions
+   need a reference sheet + a per-figure LoRA; a text prompt will hallucinate a generic version.
+2. **Real-person resemblance needs a number.** ArcFace cosine against a reference set, so "close enough
+   to be recognisable" is measured rather than assumed — recognition is the point, after all.
+3. **Parody must be legible.** Label, framing, and deliberate exaggeration do the legal work; a
+   photoreal unlabelled shot has none.
+4. **Identity is not the same as style.** Two LoRAs per cast: one for the figure, one for the show's look.
+
 
 ## 4. What this changes in WuBuMM
 

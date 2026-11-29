@@ -33,18 +33,21 @@ def listing(rid):
 
 # (repo, [substrings], dest, kind, max_gb, note)  -- first match under max_gb wins
 TARGETS = [
-    ("TencentARC/GFPGAN", ["GFPGANv1.4"], "upscale", "face_restore", 1.0, "face restoration"),
-    ("sczhou/CodeFormer", ["codeformer.pth"], "upscale", "face_restore", 1.0, "CodeFormer face restore"),
+    ("janpase97/codeformer-pretrained", ["codeformer"], "upscale", "face_restore",
+     2.0, "CodeFormer face restore (HF mirror; TencentARC/sczhou ids 404)"),
     ("openai/whisper-large-v3-turbo", ["model.safetensors"], "audio", "asr",
      3.5, "lyric timing / forced alignment"),
     ("depth-anything/Depth-Anything-V2-Small-hf", ["model.safetensors"], "controlnet_aux", "depth",
      0.5, "Depth-Anything V2 small"),
     ("depth-anything/Depth-Anything-V2-Base-hf", ["model.safetensors"], "controlnet_aux", "depth",
      1.5, "Depth-Anything V2 base (sharper)"),
-    ("Comfy-Org/SAM", [".safetensors"], "segmentation", "mask", 3.0, "SAM masks for inpainting"),
+    ("facebook/sam2.1-hiera-base-plus", [".safetensors", ".pt"], "segmentation", "mask",
+     1.5, "SAM 2.1 masks for inpainting/rotoscoping"),
+    ("Comfy-Org/SeedVR2", [".safetensors"], "upscale", "video_upscale",
+     6.0, "SeedVR2 video restoration/upscale - 892k downloads, our missing top-tier upscaler"),
     ("Comfy-Org/RIFE", [".safetensors", ".pth"], "interpolation", "interp", 0.5, "RIFE frame interpolation"),
-    ("Comfy-Org/buffalo_l", ["det_10g", "w600k_r50"], "insightface", "identity",
-     1.0, "ArcFace recognition for identity scoring"),
+    ("ApacheOne/insightface", [".onnx", ".safetensors", ".bin"], "insightface", "identity",
+     1.0, "ArcFace identity scoring (buffalo_l is GitHub-hosted; this is the HF mirror)"),
 ]
 
 items, seen = [], set()

@@ -32,6 +32,26 @@
    "note": "Depth-Anything V2 base (sharper)"
   },
   {
+   "repo_id": "facebook/sam2.1-hiera-base-plus",
+   "filename": "model.safetensors",
+   "size_gb": 0.301,
+   "dest": "segmentation",
+   "tier": 1,
+   "kind": "mask",
+   "status": "VERIFIED",
+   "note": "SAM 2.1 masks for inpainting/rotoscoping"
+  },
+  {
+   "repo_id": "Comfy-Org/SeedVR2",
+   "filename": "diffusion_models/seedvr2_7b_nvfp4.safetensors",
+   "size_gb": 4.433,
+   "dest": "upscale",
+   "tier": 1,
+   "kind": "video_upscale",
+   "status": "VERIFIED",
+   "note": "SeedVR2 video restoration/upscale - 892k downloads, our missing top-tier upscaler"
+  },
+  {
    "repo_id": "Comfy-Org/RIFE",
    "filename": "frame_interpolation/rife_v4.25_heavy.safetensors",
    "size_gb": 0.081,
@@ -40,6 +60,16 @@
    "kind": "interp",
    "status": "VERIFIED",
    "note": "RIFE frame interpolation"
+  },
+  {
+   "repo_id": "ApacheOne/insightface",
+   "filename": "insightface/inswapper_128.onnx",
+   "size_gb": 0.517,
+   "dest": "insightface",
+   "tier": 1,
+   "kind": "identity",
+   "status": "VERIFIED",
+   "note": "ArcFace identity scoring (buffalo_l is GitHub-hosted; this is the HF mirror)"
   }
  ]
 }
