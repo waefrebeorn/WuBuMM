@@ -330,3 +330,18 @@ injected input, with the two harness bugs fixed -- it constructs `DiTBlock(..., 
 while the checkpoint config uses `norm_eps = qk_norm_eps = final_norm_eps = 1e-5`, and it reads
 `p[2]` as `gate_msa` although the dump layout is `[modality][6][H]` with `gate_msa` at index 0
 (so it has been comparing against `shift_msa`).
+
+### Block-0 harness: fixed, but still not trustworthy (dumps are not step-keyed)
+
+`tools/h3_block0_comfy.py` had two bugs, both fixed: it built `DiTBlock` with `eps=1e-6,
+qk_eps=1e-6` (the config uses 1e-5 for norm/qk/final) and it read `p[2]` as `gate_msa` although the
+dump layout is `[modality][6][H]` with `gate_msa` at index 0, so it compared the gate against
+`shift_msa`. The q/k slice also hardcoded `[76:76+Nv]` and now uses `--text`.
+
+It still cannot be trusted for parity: with `--text 24 --inject` it reports
+`x_after_attn vs c_res1: cos -0.098, rms 2.8042 vs 9.1353` and block out `COS 0.332`. That is not a
+model difference, it is a dump mismatch -- `c_block_input_full.bin`, `c_modulated.bin`, `c_cuda_q/k.bin`
+and `c_res1.bin` are written at *different points* of the run (and the last of them wins, whichever
+step that was), so the harness compares tensors from different steps. Any block-level conclusion
+needs all four written in the same step, with the step index in the filename; only then does a 0.5 %
+per-block number mean anything.

@@ -54,7 +54,7 @@ def main():
             return torch.from_numpy(u.view(np.float32).reshape(e["shape"]).copy())
         return torch.from_numpy(np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(e["shape"]).copy())
 
-    blk = DiTBlock(H, HEADS, HDIM, FFD, t_dim=8, eps=1e-6, qk_eps=1e-6, apply_silu=True,
+    blk = DiTBlock(H, HEADS, HDIM, FFD, t_dim=8, eps=1e-5, qk_eps=1e-5, apply_silu=True,
                    dtype=torch.float32, device="cpu", operations=__import__("comfy.ops", fromlist=["manual_cast"]).manual_cast)
     sd = {}
     for k in hdr:
@@ -90,10 +90,11 @@ def main():
     if args.inject:
         xm = np.fromfile("build/c_modulated.bin", dtype=np.float32).reshape(-1, H)
         Nv = xm.shape[0]
+        xt = xt[args.text:args.text + Nv]
         w_v = get("blocks.0.attn.qkv_proj.weight")[2 * 7168:, :].numpy()
         v_ = (xm @ w_v.T).reshape(Nv, HEADS, HD).astype(np.float32)
-        q_ = np.fromfile("build/c_cuda_q.bin", dtype=np.float32).reshape(-1, HEADS, HD)[76:76 + Nv]
-        k_ = np.fromfile("build/c_cuda_k.bin", dtype=np.float32).reshape(-1, HEADS, HD)[76:76 + Nv]
+        q_ = np.fromfile("build/c_cuda_q.bin", dtype=np.float32).reshape(-1, HEADS, HD)[args.text:args.text + Nv]
+        k_ = np.fromfile("build/c_cuda_k.bin", dtype=np.float32).reshape(-1, HEADS, HD)[args.text:args.text + Nv]
         sc = np.einsum("ihd,jhd->hij", q_, k_, dtype=np.float32)
         sc = np.multiply(sc, np.float32(1.0 / np.sqrt(HD)), dtype=np.float32)
         sc = sc - sc.max(-1, keepdims=True)
@@ -102,13 +103,29 @@ def main():
         attn_out = np.einsum("hij,jhd->ihd", pr, v_, dtype=np.float32).reshape(Nv, HEADS * HD)
         print(f"  injected q/k/v from engine: attn_out rms {np.sqrt((attn_out.astype(np.float64)**2).mean()):.4f}")
 
+        attn_post = blk.attn.out_proj(torch.from_numpy(attn_out.astype(np.float32))).detach().numpy()
+        # x after the attention residual gate, before norm2/MLP - compare against c_res1.bin
+        # dump layout is [modality][6][H] with order gate_msa, scale_msa, shift_msa,
+        # gate_mlp, scale_mlp, shift_mlp -- gate_msa is index 0, not 2.
+        gate_msa_v = p[0]
+        x2 = xt.numpy() + gate_msa_v[None, :] * attn_post
+        print(f"  attn_post rms {np.sqrt((attn_post.astype(np.float64)**2).mean()):.4f} "
+              f"x_after_attn rms {np.sqrt((x2.astype(np.float64)**2).mean()):.4f}")
+        try:
+            r1 = np.fromfile("build/c_res1.bin", dtype=np.float32).reshape(-1, H)
+            if r1.shape[0] == x2.shape[0]:
+                a_ = x2.ravel().astype(np.float64); b_ = r1.ravel().astype(np.float64)
+                print(f"  x_after_attn vs engine c_res1: cos {float(a_@b_/(np.linalg.norm(a_)*np.linalg.norm(b_))):.9f} "
+                      f"rms {np.sqrt((a_**2).mean()):.4f} vs {np.sqrt((b_**2).mean()):.4f}")
+        except FileNotFoundError:
+            pass
+
         def fake_attn(x, rope_freqs=None, transformer_options={}):
-            return blk.attn.out_proj(torch.from_numpy(attn_out.astype(np.float32)))
+            return torch.from_numpy(attn_post)
 
         blk.attn.forward = fake_attn
     if args.inject:
         # c_modulated.bin holds video rows only, so restrict the whole comparison to those rows
-        xt = xt[args.text:args.text + Nv]
         N = Nv
         segs = [(0, Nv, 0)]
     else:
