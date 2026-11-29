@@ -545,3 +545,22 @@ attention, RoPE, or the tap layer. The next probe is per-layer: have the referen
 state rms after each of its 50 layers for one prompt and diff against the layer-by-layer rms our
 `tools/h3_encode_text.py` already prints -- the first layer where the two diverge is the bug, and
 if layer 0 already diverges the fault is in the embedding lookup or the first LayerNorm.
+
+### TE checkpoint layout verified: 50 layers, tap 49 is right, embedding dequant is right
+
+Read straight from `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`:
+
+- `model.layers.0..49` -- exactly **50 layers**, so our `LAYERS 50` and the layer-49 tap are correct;
+  there is no truncation.
+- `model.embed_tokens.weight` is **I8 [151936, 5120]** with `model.embed_tokens.weight_scale` **F32
+  [151936, 1]** -- int8 with one scale **per row**, i.e. per token. Our loader does
+  `q.float() * s.reshape(-1, 1)`, which is that layout.
+- each layer carries `input_layernorm`, `post_attention_layernorm`, `self_attn.q_norm`/`k_norm`
+  (128) -- so qk-norm is present and we already verified qk-norm+RoPE to relL2 1.17e-06 on the DiT.
+
+So layer count, tap index and embedding dequantisation are all correct, which puts the text-model
+divergence inside the encoder's **attention/RoPE path** rather than in its front end. The remaining
+probe is the per-layer rms diff against the reference, which needs a hook inside ComfyUI (register a
+forward hook on every module whose name matches `.layers.N.` in the loaded TE, print the output rms,
+and run one prompt). First diverging layer names the bug; if layer 0 already differs while the
+embedding dequant is right, the fault is in `input_layernorm` or the RoPE application order.
