@@ -35,6 +35,38 @@ static float *take(wubumm_st_t *st, const char *name, int64_t expect, int *bad) 
 
 typedef struct { int ch, T; float *d; } ref_t;
 
+static const float *take2(wubumm_st_t *st, const char *prefix, const char *suffix, int *bad) {
+    char k[512];
+    snprintf(k, sizeof(k), "%s%s", prefix, suffix);
+    return take(st, k, -1, bad);
+}
+
+static void load_resblk(wubumm_st_t *st, const char *prefix, int c, const int *ks,
+                        kokoro_resblk_t *r, int *bad) {
+    char sub[64];
+    memset(r, 0, sizeof(*r));
+    r->c = c;
+    for (int j = 0; j < 3; j++) {
+        r->k[j] = ks[j];
+        r->dil[j] = (j == 0) ? 1 : (j == 1 ? 3 : 5);
+#define LRS(field, fmt) do { snprintf(sub, sizeof(sub), fmt, j); \
+                             r->field[j] = take2(st, prefix, sub, bad); } while (0)
+        LRS(c1_v, "convs1.%d.weight_v");
+        LRS(c1_g, "convs1.%d.weight_g");
+        LRS(c1_b, "convs1.%d.bias");
+        LRS(c2_v, "convs2.%d.weight_v");
+        LRS(c2_g, "convs2.%d.weight_g");
+        LRS(c2_b, "convs2.%d.bias");
+        LRS(n1_fc_w, "adain1.%d.fc.weight");
+        LRS(n1_fc_b, "adain1.%d.fc.bias");
+        LRS(n2_fc_w, "adain2.%d.fc.weight");
+        LRS(n2_fc_b, "adain2.%d.fc.bias");
+        LRS(alpha1, "alpha1.%d");
+        LRS(alpha2, "alpha2.%d");
+#undef LRS
+    }
+}
+
 static void load_adain(wubumm_st_t *st, const char *prefix, int ci, int co, int up,
                        kokoro_adain_blk_t *b, int *bad) {
     char k[512];
@@ -94,6 +126,7 @@ static void dump_T(const char *dir, const char *tag, const float *tok_major, int
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: a crash must not hide progress */
     if (argc < 4) {
         fprintf(stderr, "usage: %s <kokoro.safetensors> <refdir> <outdir>\n", argv[0]);
         return 2;
@@ -617,6 +650,91 @@ int main(int argc, char **argv) {
         }
         if (rr.d) free(rr.d);
         free(har); free(mag); free(pha); free(src);
+    }
+
+    /* ---- generator: upsample loop + resblocks + conv_post + iSTFT ---- */
+    {
+        kokoro_convspec_t ups[2], ncv[2], post;
+        memset(ups, 0, sizeof(ups)); memset(ncv, 0, sizeof(ncv)); memset(&post, 0, sizeof(post));
+        const int updim[2][5] = {{512, 256, 20, 10, 5}, {256, 128, 12, 6, 3}};
+        const int ncdim[2][5] = {{22, 256, 12, 6, 3}, {22, 128, 1, 1, 0}};
+        for (int i = 0; i < 2; i++) {
+            ups[i].ci = updim[i][0]; ups[i].co = updim[i][1]; ups[i].k = updim[i][2];
+            ups[i].stride = updim[i][3]; ups[i].pad = updim[i][4];
+            char kb[256];
+            snprintf(kb, sizeof(kb), "decoder.module.generator.ups.%d.weight_v", i);
+            ups[i].w_v = take(st, kb, -1, &bad);
+            snprintf(kb, sizeof(kb), "decoder.module.generator.ups.%d.weight_g", i);
+            ups[i].w_g = take(st, kb, -1, &bad);
+            snprintf(kb, sizeof(kb), "decoder.module.generator.ups.%d.bias", i);
+            ups[i].b = take(st, kb, -1, &bad);
+        }
+        for (int i = 0; i < 2; i++) {
+            ncv[i].ci = ncdim[i][0]; ncv[i].co = ncdim[i][1]; ncv[i].k = ncdim[i][2];
+            ncv[i].stride = ncdim[i][3]; ncv[i].pad = ncdim[i][4];
+            char kb[256];
+            /* noise_convs are plain Conv1d - NOT weight-normalised (unlike ups / conv_post) */
+            snprintf(kb, sizeof(kb), "decoder.module.generator.noise_convs.%d.weight", i);
+            ncv[i].w_v = take(st, kb, -1, &bad);
+            ncv[i].w_g = NULL;
+            snprintf(kb, sizeof(kb), "decoder.module.generator.noise_convs.%d.bias", i);
+            ncv[i].b = take(st, kb, -1, &bad);
+        }
+        post.ci = 128; post.co = 22; post.k = 7; post.stride = 1; post.pad = 3;
+        post.w_v = take(st, "decoder.module.generator.conv_post.weight_v", -1, &bad);
+        post.w_g = take(st, "decoder.module.generator.conv_post.weight_g", -1, &bad);
+        post.b = take(st, "decoder.module.generator.conv_post.bias", -1, &bad);
+
+        kokoro_resblk_t rb[6], nrb[2];
+        /* Each AdaINResBlock1 has ONE kernel size (resblock_kernel_sizes[i % 3] = 3, 7, 11) and the
+         * three conv pairs inside it differ by DILATION (1,3,5). Passing {3,7,11} as the per-j kernel
+         * made block 0 read a k=3 tensor as if it were 11 wide - a read ~3x past the tensor, which
+         * segfaulted inside the very first resblock. */
+        for (int i = 0; i < 6; i++) {
+            char kb[256];
+            const int kk = (i % 3 == 0) ? 3 : ((i % 3 == 1) ? 7 : 11);
+            const int ks[3] = {kk, kk, kk};
+            snprintf(kb, sizeof(kb), "decoder.module.generator.resblocks.%d.", i);
+            load_resblk(st, kb, i < 3 ? 256 : 128, ks, &rb[i], &bad);
+        }
+        { const int k7[3] = {7, 7, 7}, k11[3] = {11, 11, 11};
+          load_resblk(st, "decoder.module.generator.noise_res.0.", 256, k7, &nrb[0], &bad);
+          load_resblk(st, "decoder.module.generator.noise_res.1.", 128, k11, &nrb[1], &bad); }
+        if (bad) { fprintf(stderr, "ABORT: generator weight map incomplete\n"); return 1; }
+
+        /* start from the REFERENCE dec_decode + har so the generator is measured on its own */
+        ref_t rxd = ref_load(argv[2], "dec_decode");
+        ref_t rhar = ref_load(argv[2], "gen_har");
+        if (rxd.d && rhar.d) {
+            const int T0 = rxd.T;                       /* 206 */
+            const int nfg = rhar.T;                     /* 12361 */
+            const int MAXT = 12361, MAXC = 512;
+            /* 4 stream buffers + a full resblock scratch (kernel C*C*11 plus three C*T buffers,
+             * which at 128x12360 is much larger than the kernel) */
+            const size_t blkneed = (size_t)512 * 512 * 11 + 3 * (size_t)512 * MAXT + 4096;
+            float *gscr = (float *)malloc(((size_t)4 * MAXC * MAXT + blkneed) * sizeof(float));
+            float *audio = (float *)malloc((size_t)(nfg * 5) * sizeof(float));
+            int alen = kokoro_generator(rhar.d, nfg, rxd.d, T0, ups, rb, ncv, nrb, &post,
+                                        style, audio, gscr);
+            printf("  gen audio   %d samples (ref expects 61800)\n", alen);
+            ref_t ra = ref_load(argv[2], "gen_audio");
+            if (ra.d) {
+                const int n = ra.ch * ra.T < alen ? ra.ch * ra.T : alen;
+                double dt = 0, na = 0, nb = 0, md = 0;
+                for (int i = 0; i < n; i++) {
+                    double a = audio[i], b = ra.d[i];
+                    dt += a * b; na += a * a; nb += b * b;
+                    double d2 = fabs(a - b); if (d2 > md) md = d2;
+                }
+                double cs = (na > 0 && nb > 0) ? dt / (sqrt(na) * sqrt(nb)) : 0.0;
+                printf("  gen_audio   [%5d]  cos %.9f  max|d| %.3e\n", n, cs, md);
+                free(ra.d);
+            }
+            free(gscr); free(audio);
+        } else {
+            printf("  gen         SKIP (needs ref dec_decode + gen_har)\n");
+        }
+        free(rxd.d); free(rhar.d);
     }
 
     /* The reference dumps do NOT share a layout: denc/dur_logits were written transposed [C,T],

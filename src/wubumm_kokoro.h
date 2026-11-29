@@ -137,6 +137,33 @@ void kokoro_decoder_head(const float *asr, int F, const float *f0c, const float 
                          const float *ar_w, const float *ar_g, const float *ar_b,
                          float *out, float *scratch);
 
+#define KOKORO_NFFT 20
+#define KOKORO_HOP  5
+
+typedef struct {
+    int ci, co, k, stride, pad;
+    const float *w_v, *w_g, *b;
+} kokoro_convspec_t;
+
+typedef struct {
+    int c;
+    int k[3], dil[3];
+    const float *c1_v[3], *c1_g[3], *c1_b[3];
+    const float *c2_v[3], *c2_g[3], *c2_b[3];
+    const float *n1_fc_w[3], *n1_fc_b[3];
+    const float *n2_fc_w[3], *n2_fc_b[3];
+    const float *alpha1[3], *alpha2[3];
+} kokoro_resblk_t;
+
+void kokoro_resblock(const kokoro_resblk_t *r, const float *xin, int T, const float *style,
+                     float *out, float *scratch);
+int  kokoro_istft(const float *spec, const float *phase, int bins, int nf, float *out);
+int  kokoro_generator(const float *har, int nf, const float *x0, int T0,
+                      const kokoro_convspec_t *ups, const kokoro_resblk_t *res,
+                      const kokoro_convspec_t *nconv, const kokoro_resblk_t *nres,
+                      const kokoro_convspec_t *post, const float *style,
+                      float *audio, float *scratch);
+
 /* generator harmonic source + STFT */
 void kokoro_sine_source(const float *f0_frames, int F, const float *lin_w, const float *lin_b,
                         float *out);
