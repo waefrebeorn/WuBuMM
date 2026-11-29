@@ -994,3 +994,36 @@ rms 15.02 against the reference's 71.33, and cos 0.000138. Per-layer: ours L5 1.
 L19 8.81 vs ref 68.29. The reference jumps ~50x at L17, which ours does not, so the next defect is a
 layer-level one (attention/MLP wiring or which tensor the hook captures), not quantisation. Every
 individual weight is now provably correct, which makes that a much smaller search than before.
+
+### After the dequant fix: layer 0 is 6x closer but still 1.63x short
+
+Layer-by-layer hidden rms, ours vs the reference (hooks in the live server):
+
+| layer | ours (fixed dequant) | ours (before fix) | reference |
+|---|---|---|---|
+| 0 | **0.2605** | 0.0436 | 0.42409 |
+| 1 | 0.6057 | 0.1996 | 0.65675 |
+| 2 | 0.7181 | 1.1581 | 0.80687 |
+| 3 | 1.0547 | 3.1647 | 0.94479 |
+| 4 | 1.1264 | 3.6827 | 1.18923 |
+| 5 | 1.8066 | 4.6295 | 1.29581 |
+| 6 | 5.8127 | - | ~2.1 (interp) |
+
+The dequant fix moved layer 0 from 0.0436 to 0.2605 -- **6x closer** -- and it moved layers 1-5 into the
+right range for the first time (L1 0.606 vs 0.657, L3 1.055 vs 0.945, L5 1.807 vs 1.296, all within
+~1.4x). So the fix is real and it is doing most of the work.
+
+Two remaining problems, both structural:
+
+1. **L0 is still 1.63x low** (0.2605 vs 0.42409) on an input that is *bit-exact* (embedding cos
+   0.999998833) and now has *provably exact* weights (q_proj cos 1.000000000). With correct input and
+   correct weights, a 1.63x-short output means block-0's *wiring* differs: attention scaling, the
+   residual add, or the MLP gating. That is now a bounded, enumerable check against the four reference
+   tensors already on disk (`ref_te_q_proj.pt`, `ref_te_o_proj.pt`, `ref_te_gate_proj.pt`,
+   `ref_te_down_proj.pt`) -- compare each stage in turn instead of the layer as a whole.
+2. **Our stack diverges upward at L6** (1.81 -> 5.81) while the reference diverges at **L17** (1.3 -> 68).
+   Different divergence points in the same 50-layer stack point at layer indexing or per-layer parameter
+   binding (e.g. a norm weight applied one layer early), which the per-stage comparison above will also
+   expose.
+
+Nothing about quantisation is left to find; both remaining defects are in how the layer is assembled.
