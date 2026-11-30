@@ -87,6 +87,18 @@ not cuts but continuations, otherwise locked and regenerated scenes will visibly
 **Status:** SPEC'D — highest value of the H3 links for the music-video goal, because it changes iteration cost
 rather than per-frame quality.
 
+### "Same Seed, Different Picture?" — seed-faithful few-step flow sampling
+`https://x.com/_akhaliq/status/2127283731304259771` -> `https://huggingface.co/papers/2611.30728`
+Studies why the same seed yields different pictures in few-step flow sampling and proposes deciding early at low
+resolution to make the result seed-faithful.
+**WuBuMM needs:** our H3 take pipeline is exactly a few-step flow sampler, and we have an unexplained rendering
+change from roughly frame 12 onward (flat, hard-outlined cel-shaded look) that the VAE has been cleared of --
+the decoder reproduces the reference bit-for-bit, and the reference shows the same hatching from the same latent.
+That points upstream at conditioning/sampler. This paper is the right prior: if early low-resolution decisions
+are not seed-faithful, a take can drift mid-clip for reasons that look like a model bug.
+**Status:** SPEC'D — read before further sampler work; testable directly (same seed, same prompt, two runs, does
+frame 12 differ? then does a low-res-first schedule fix it?).
+
 ---
 
 ## B. Attention / kernel engineering (researched, with numbers)
