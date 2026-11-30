@@ -33,7 +33,11 @@ REPO = os.path.dirname(HERE)
 TEXT_LEN = 76
 AUDIO_ROWS = int(os.environ.get("H3_AUDIO_ROWS", "84"))
 AUDIO_FRAMES = AUDIO_ROWS // 2
-LATENT_H, LATENT_W = 16, 28
+# The latent grid must describe the take being built, not a remembered default. --h/--w change the token count and
+# therefore every position in this table, so a hardcoded 16x28 silently writes correct-looking rope for the WRONG
+# geometry (it made a 20x36 take fail with "table too short" while blaming the audio rows). h3_take exports both.
+LATENT_H = int(os.environ.get("H3_LATENT_H", "16"))
+LATENT_W = int(os.environ.get("H3_LATENT_W", "28"))
 
 
 def main():
@@ -49,7 +53,9 @@ def main():
     text_len = total - AUDIO_ROWS - video
     print(f"  existing table: {total} tokens x 96 -> text_len {text_len}")
     if text_len < 0:
-        print("  table too short for audio+video rows")
+        print(f"  table too short: total {total} tokens vs audio {AUDIO_ROWS} + video {video}. "
+              f"This usually means --skip-te reused a table written for a DIFFERENT geometry "
+              f"(latent {LATENT_H}x{LATENT_W}). Re-run the take without --skip-te.")
         return 2
 
     frame, w_grid = _frame_grid(LATENT_H, LATENT_W)

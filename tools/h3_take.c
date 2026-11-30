@@ -227,6 +227,10 @@ int main(int argc, char **argv) {
         return rc;
 
     setenv_int("H3_VIDEO_PATCHES", o.patches);
+    /* The spec-rope builder derives every position from the latent grid, so it must be told the grid instead of
+     * assuming the 16x28 default: with --h/--w it would write rope for the wrong geometry. */
+    setenv_int("H3_LATENT_H", o.h);
+    setenv_int("H3_LATENT_W", o.w);
     snprintf(cmd, sizeof cmd, "\"%s\" \"tools/build_spec_rope.py\"", PY);
     if ((rc = take_stage("3/4 spec rotary for the audio rows", cmd)) != 0) return rc;
 
