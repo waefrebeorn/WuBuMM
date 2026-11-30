@@ -187,11 +187,27 @@ static int parse_manifest(Q4BModel *m, const char *mp, const char *sp) {
     while (fgets(line, sizeof(line), f)) {
         char *p;
         if ((p = strstr(line, "\"name\""))) {
+            /* The array is bounded by MAX_TENSORS, so the count MUST be checked: this indexed past the end of the
+             * struct on any manifest larger than the cap. Refuse loudly rather than corrupt memory. */
+            if (m->n_tensors >= MAX_TENSORS) {
+                fprintf(stderr, "[4B] manifest exceeds %d tensors; refusing rather than overflowing\n", MAX_TENSORS);
+                fclose(f);
+                return -1;
+            }
             cur = &m->tensors[m->n_tensors++];
             memset(cur, 0, sizeof(Tensor));
             p = strchr(strchr(p, ':'), '"') + 1;
             char *e = strchr(p, '"');
-            if (e) { int len = (int)(e - p); if (len > 255) len = 255; memcpy(cur->name, p, len); cur->name[len] = 0; }
+            if (e) {
+                int len = (int)(e - p);
+                /* Validate, never truncate: a shortened name resolves to a DIFFERENT tensor, silently. */
+                if (len >= (int)sizeof cur->name) {
+                    fprintf(stderr, "[4B] tensor name is %d chars, field holds %zu\n", len, sizeof cur->name);
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(cur->name, p, len); cur->name[len] = 0;
+            }
         }
         if (cur && (p = strstr(line, "\"dtype\""))) {
             p = strchr(p, ':') + 1;
