@@ -35,11 +35,26 @@
  * the decoder fell back to whatever the buffers already held. */
 static int g_sh_gemm_simple = -1, g_sh_gemm_tiled = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
 static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1, g_sh_qkv_post = -1,
-           g_sh_repack = -1, g_sh_transpose_k = -1, g_sh_softmax_rows = -1, g_sh_gemm = -1;
+           g_sh_repack = -1, g_sh_transpose_k = -1, g_sh_softmax_rows = -1, g_sh_gemm = -1,
+           g_sh_gemm_f16 = -1, g_sh_cast = -1;
 
 /* gemm_tiled's workgroup grid is (ceil(N/64), ceil(M/64)) -- a 2D tiling convention. The naive
  * kernel took a flat (M,N,1) grid, so swapping the kernel without swapping the grid made a block
  * cost 444 s instead of 17 s. p = {M, N, K, 0, 0, 0}. */
+/* f32 -> IEEE half packing, so weights can be uploaded at half size (the checkpoint is fp16 already). */
+static void pack_half(const float *src, size_t n, unsigned short *dst) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned x; memcpy(&x, &src[i], 4);
+        unsigned sign = (x >> 16) & 0x8000u;
+        int exp = (int)((x >> 23) & 0xffu) - 127 + 15;
+        unsigned mant = x & 0x7fffffu;
+        unsigned short h = (exp <= 0) ? (unsigned short)sign
+                         : (exp >= 31) ? (unsigned short)(sign | 0x7c00u)
+                         : (unsigned short)(sign | ((unsigned)exp << 10) | (mant >> 13));
+        dst[i] = h;
+    }
+}
+
 static void vae_gemm(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t **b, const uint32_t *p) {
     wubumm_vk_dispatch(vk, g_sh_gemm_tiled, b, 3, p, 6,
                        (p[1] + 63) / 64, (p[0] + 63) / 64, 1);
@@ -59,6 +74,8 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
         {"h3_vae_transpose_k_shader",     &g_sh_transpose_k,  2},
         {"h3_vae_softmax_rows_shader",    &g_sh_softmax_rows, 2},
         {"gemm_tiled_shader",             &g_sh_gemm,         3},
+        {"gemm_tiled_f16_shader",         &g_sh_gemm_f16,     3},
+        {"h3_cast_f16_shader",            &g_sh_cast,         2},
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
@@ -398,6 +415,11 @@ int main(int argc, char **argv) {
     size_t ww2_sz=(size_t)VAE_HIDDEN*VAE_FF_HID*sizeof(float);
 
     wubumm_vk_buf_t *gpu_bqkv_w = wubumm_vk_buf_create(vk, wqkv_sz, 0);
+    int f16qkv = getenv("H3_F16QKV") != NULL;
+    size_t nqkv_w = (size_t)3*VAE_HIDDEN*VAE_HIDDEN;
+    size_t nxact  = (size_t)seq_full*VAE_HIDDEN;
+    wubumm_vk_buf_t *gpu_bqkv_wh = f16qkv ? wubumm_vk_buf_create(vk, nqkv_w*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_norm1_h = f16qkv ? wubumm_vk_buf_create(vk, nxact*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_bqkv_b = wubumm_vk_buf_create(vk, 3*VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_bout_w = wubumm_vk_buf_create(vk, wout_sz, 0);
     wubumm_vk_buf_t *gpu_bout_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
@@ -450,7 +472,11 @@ int main(int argc, char **argv) {
         LARGE_INTEGER t_up0, t_up1, t_cmp0;
         wubumm_vk_record_begin(vk);
         QueryPerformanceCounter(&t_up0);
-        wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
+        if (!f16qkv) wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
+        if (f16qkv) {
+            unsigned short *ph = malloc(nqkv_w*2);
+            if (ph) { pack_half(w->bqkv_w[bl], nqkv_w, ph); wubumm_vk_buf_upload(vk,gpu_bqkv_wh,ph,nqkv_w*2); free(ph); }
+        }
         wubumm_vk_buf_upload(vk,gpu_bqkv_b,w->bqkv_b[bl],3*VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);
         wubumm_vk_buf_upload(vk,gpu_bout_b,w->bout_b[bl],VAE_HIDDEN*sizeof(float));
@@ -485,10 +511,19 @@ int main(int argc, char **argv) {
           wubumm_vk_dispatch(vk,SHADER_RMSNORM3,b,3,p,3,seq_full,1,1); }
 
         LARGE_INTEGER qs; QueryPerformanceCounter(&qs);
-        /* QKV GEMM */
+        /* QKV GEMM -- f16 storage with f32 accumulate when H3_F16QKV=1 (measured 1.72x at K=2048) */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)(3*VAE_HIDDEN),(uint32_t)VAE_HIDDEN,0,0,0};
-          wubumm_vk_buf_t *b[]={gpu_norm1,gpu_bqkv_w,gpu_qkv};
-          vae_gemm(vk,b,p); }
+          if (f16qkv && gpu_bqkv_wh && gpu_norm1_h && g_sh_gemm_f16 >= 0) {
+             uint32_t pc[1] = { (uint32_t)nxact };
+             wubumm_vk_buf_t *bc[2] = { gpu_norm1, gpu_norm1_h };
+             wubumm_vk_dispatch(vk, g_sh_cast, bc, 2, pc, 1, (uint32_t)((nxact+255)/256), 1, 1);
+             wubumm_vk_buf_t *b16[]={gpu_norm1_h,gpu_bqkv_wh,gpu_qkv};
+             wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
+                                (uint32_t)((3*VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
+          } else {
+             wubumm_vk_buf_t *b[]={gpu_norm1,gpu_bqkv_w,gpu_qkv};
+             vae_gemm(vk,b,p);
+          } }
 
         /* Bias add on GPU */
         { uint32_t p[]={(uint32_t)seq_full*3*VAE_HIDDEN,(uint32_t)(3*VAE_HIDDEN),0,0};

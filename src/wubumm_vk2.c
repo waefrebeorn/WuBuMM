@@ -3028,6 +3028,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     register_shader_named(ctx, "h3_vae_repack_shader", h3_vae_repack, (size_t)h3_vae_repack_size, 2, 5);
     #include "vulkan/gemm_tiled_f16.h"
     register_shader_named(ctx, "gemm_tiled_f16_shader", gemm_tiled_f16, (size_t)gemm_tiled_f16_size, 3, 6);
+    #include "vulkan/h3_cast_f16.h"
+    register_shader_named(ctx, "h3_cast_f16_shader", h3_cast_f16, (size_t)h3_cast_f16_size, 2, 1);
 
 
     /* SLA Attention: sparse top-k + linear attention */

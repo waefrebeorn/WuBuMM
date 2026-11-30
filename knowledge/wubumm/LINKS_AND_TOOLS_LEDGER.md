@@ -54,6 +54,24 @@ model swap and no weight mutation.
 **Status:** SPEC'D — high priority. Kernel shape: for each token in the patch grid, look up a box id, scale the
 per-box LoRA delta. Costs one extra multiply in the LoRA applicator, nothing in storage.
 
+### Kandinsky ImageSR 2.0 (lightweight) — the 2K stage
+`https://x.com/mapte_fireball/status/2127174973479583928`
+Image upscaler, **4.5B -> 2.7B**: pruned AND distilled rather than merely quantized, so it reports 44% less
+weight VRAM, 16% faster processing, and BETTER detail at 2x and 4x than the heavier version. ComfyUI node
+published.
+**WuBuMM needs:** this is the planned output-resolution stage. The architecture the boss specified:
+    H3 base canvas at 768p  ->  Kandinsky ImageSR 2.0 (2x/4x)  ->  1080p / 1440p / 2K deliverable
+Generating at 768p keeps the expensive sampler cheap and spends the resolution budget in a single feed-forward
+upscaler instead of in the diffusion loop (where cost scales with pixels, not with output size).
+**Status:** SPEC'D — pipeline shape agreed, model not yet acquired. Integration requirement: our C11 side must
+consume/produce frames in the layout the upscaler expects (planar float, NCHW) and it must handle the 2x and 4x
+tiling boundaries so 2K frames do not show seams — the same overlap/cross-fade discipline already proven for
+the VAE tiles applies here, at whatever tile size the SR model wants.
+
+Pipeline note for the take orchestrator: the upscale stage is per-FRAME and independent, so it parallelises
+across frames trivially — this is where a CPU-side frame queue plus several GPU upscale dispatches can run
+concurrently with the next take's sampler.
+
 ---
 
 ## B. Attention / kernel engineering (researched, with numbers)
