@@ -1904,6 +1904,14 @@ int main(int argc, char **argv) {
     else if (sched_env && !strcmp(sched_env, "lowbias")) sched_mode = 2;
     else if (sched_env && !strcmp(sched_env, "pi")) sched_mode = 3;
     if (sched_mode == 3) {
+        /* The pi grid is built FOR the distilled adapters. Selecting it with no adapter loaded silently
+         * pairs the base model with a grid it was never trained on -- a whole session of step-count
+         * comparisons was run that way because nothing said so. Say so. */
+        if (!pi3_adapter)
+            fprintf(stderr, "H3 WARNING: pi-Flow sigma grid is active but NO pi-H3 adapter is loaded "
+                            "(H3_PI3_ADAPTER unset). This grid is built for the distilled adapters; the base "
+                            "model on it is a mismatched pair and degrades the image. Set H3_PI3_ADAPTER, or "
+                            "H3_SCHED=simple for the base model.\n");
         /* LakonLab/WanGP pi_h3_sigmas: PI_MAX_RAW_T = {2: 0.93, 4: 0.96}. The 2-step value was
          * hardcoded here, so a 4-step run started from the wrong raw time and silently used a grid
          * the student was never trained on. Step counts with no trained entry are refused rather
