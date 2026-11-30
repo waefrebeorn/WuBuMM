@@ -1387,3 +1387,24 @@ So the high-frequency DROP was posterization flattening regions, not detail gain
 
 Also observed: steps=8 changed the composition (same prompt/seed) and raised the generated audio rms 0.256 -> 0.366,
 so step count moves both modalities, not just the picture.
+
+## 49. Why 2 steps is CORRECT here: we run pi-H3 distilled adapters, not the base model
+
+Researched the official sampling contract before changing step counts, and it changes the conclusion:
+
+* `MiniMaxAI/MiniMax-H3` base video model: `num_inference_steps` **defaults to 50**; the platform deploy guide's
+  FL2VA example runs **20**. So "20 steps" is the BASE model's number.
+* The model is **CFG-distilled**: DiffSynth's docs say `cfg_scale` defaults to 1.0 and keeping it is recommended.
+  Our sampler has no CFG at all, which is therefore correct, not a missing feature.
+* The widely-quoted "2-step" is the **IMAGE** model via a pDMD 2-NFE LoRA (`akhaliq/minimax-h3-image-pdmd-2step`,
+  rank 128 over attention+FFN of 50 blocks) -- a different checkpoint family from the video model.
+
+And our own engine already encodes the matching contract: `h3vk2_safetensors_v2.c:1875+` defaults to the **pi-Flow
+sigma grid** (LakonLab pi_h3_sigmas) because, quoting the code, "the delivery path ships the pi-H3 adapters and their
+2-step distillation was trained on THAT grid", with `PI_MAX_RAW_T = {2: 0.93, 4: 0.96}` and **step counts with no
+trained entry refused rather than guessed**.
+
+Consequence: running our pi-distilled adapter at 8 steps puts it on a grid it was never trained on -- which is exactly
+why 8 steps looked worse than 2 and not better. The step-count lever is not "more steps = better" for this checkpoint;
+it is "stay on the trained grid (2 or 4)". Testing 4 as the legitimate alternative to 2 is the honest experiment, and
+any claim about 20/50 steps applies only to the base (non-distilled) model.
