@@ -645,3 +645,32 @@ The latent is `(C=24, T, H=16, W=28)`: the frame is **256 x 448 landscape** and 
 that gets tiled**. `h3_stitch.c` now splits and blends along **WIDTH**. Both earlier renders were wrong in
 opposite ways -- laying tiles down height gives a portrait frame with a transposed picture, which is what made
 the clip read as an interlaced pirate-TV signal. The stitcher prints `Wpx x Hpx` for exactly this reason.
+
+## 25. Decoder parity holds on a RAW latent too; the latent is the problem. Plus a comparison trap.
+
+Ran the whole chain on a fresh 8-step sample (`build/out_auto8.bin`, prompt "a man's face...", seed 42, T=7):
+
+* our C11 decode of the raw latent and **ComfyUI/torch decoding the same RAW latent** produce the **same** blocky
+  picture -- decoder parity is confirmed a third time, now on a latent nobody has touched.
+* the latent is **smooth**, not noise: neighbour correlation 0.958 (H), 0.973 (W), 0.877 (T), rms 2.45. So the
+  picture is not "the sampler failed to denoise"; it decodes to 16-px cells that look like posterisation.
+* therefore the defect is in what the sampler produced, not in how either decoder renders it.
+
+**Comparison trap worth never repeating:** `h3_make_take` UN-denormalises the engine's latent using the VAE's
+own `latents_mean/std`, and ComfyUI denormalises again internally. Feeding `<latent>_vae_in.bin` to
+`tools/comfy_vae_decode.py` therefore double-denormalises and clips to white -- which is exactly the blocky look
+I first blamed on the decoder. **Hand the reference tool the RAW engine latent** (`build/out_autoN.bin`), let it
+do its own normalisation, and only compare like with like.
+
+**Step count:** `tools/h3_take.c:140` defaults to `steps = 2`, and the checkpoint is
+`minimax_h3_pi2step_f16.safetensors` -- a **2-step distilled** model. Sampling it at 1 step (the bench latent) or
+8 steps is out of its trained trajectory. The intended setting is 2, which is what the default expresses and
+what the next experiment tests.
+
+Plumbing fixed this pass (all real defects, all committed):
+* `h3_take` runs each stage from `build/_take_stage_N.bat` -- a prompt containing an apostrophe ("a man's face")
+  previously died with "The system cannot find the path specified" before the child ever started.
+* `h3_vae_tiled_decode.sh` no longer hardcodes `T=37; H=28; W=16` (which was also the swapped geometry). T/H/W
+  are arguments, verified against `(filesize/4 - 2)/24` tokens, and a mismatch is a hard error.
+* the tile script tiles the **WIDTH** axis now (`z[t0:t0+CH, :, w0:w0+TILE, :]`), matching the real
+  (C, T, H=16, W=28) geometry.
