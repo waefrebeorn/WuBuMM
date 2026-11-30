@@ -132,3 +132,36 @@ geometry the engine used. Until that exists the native decode path can only ever
 which is the "all resolutions must load or scale load" violation in the decoder itself. Nothing else in
 the chain is missing now: normalise (verified), post_quant (verified), 36-block decode (verified working),
 unpatchify (present, refuses mismatched shapes by design), ffmpeg mux (external).
+
+## Why the VAE decode is 14 s/block: it is running at 1% of the card
+
+Measured, not guessed:
+    7x16x28  (3136 tok + 5)  -> 2.53 s/block
+    37x28x16 (16576 tok + 5) -> 14.05 s/block
+
+Work per block at 16581 tokens, d=2048, ff=8192:
+    linear (qkv+out+fc1+fc2)   834.5 GMAC
+    attention (QK^T + AV)     1126.1 GMAC
+    total                     1960.7 GMAC  = 3.921 TFLOP
+    at 14.05 s                 ->  279 GFLOPS
+    RTX 2080 SUPER fp16 tensor peak ~26 TFLOPS -> **~1.1% of peak**
+
+At 10 TFLOPS the same work is 0.39 s/block: **36 blocks in 14 s instead of 504 s, a 36x speedup.**
+
+### Diagnosis
+`h3_vae_gpu_v3.c` already aliases SHADER_GEMM_SIMPLE to the tiled kernel (the source notes the naive one
+measured ~31 GFLOPS and made a block cost 17 s), so "use the tiled path" is already done and is not
+enough: a shared-memory tiled fp32 kernel lands around 280 GFLOPS, which is exactly what we measure.
+The VAE never got the cooperative-matrix kernel the H3 transformer uses.
+
+### The fix, in order
+1. Route the VAE's four GEMMs to the engine's cooperative-matrix kernel (gemm_v9: 8 warps, 128x64 tile,
+   accumulators in registers) instead of `gemm_tiled`. Same contract, 3 buffers + push{6}, so it is a
+   swap at `vae_gemm()`, and the per-block weight upload is untouched at ~47 ms.
+2. Attention is 57% of the MACs (1126 of 1961) and is O(T^2): flash-style tiling with an online softmax
+   keeps K in shared memory and removes the materialised 16581x16581 score matrix, which is 1.1 GB in
+   f32 and is almost certainly why this decoder needs 14.9 GB of RAM at this geometry.
+3. Only then consider fp16 accumulation changes or splitting the decode across streams.
+
+Gate for step 1: identical latent -- the VAE output must match the current 36-block run bit-for-bit
+(cos >= 0.999 against build/pq_g37.bin once it exists), not merely "looks similar".
