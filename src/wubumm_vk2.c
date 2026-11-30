@@ -2960,10 +2960,6 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* INT8 Tiled GEMM: shared memory tiling for INT8 weights, push={M,N,K,pad0,pad1,pad2} */
     #include "vulkan/gemm_i8_tiled_shader.h"
     register_shader(ctx, gemm_i8_tiled_shader, (size_t)gemm_i8_tiled_shader_size, 3, 6);
-    /* INT8 register-blocked fused dequant+GEMM: 64x64 workgroup tile, 4x4 per thread, 4 buffers,
-     * push={M,N,K,pad0,pad1,pad2}. Reads packed int8 once into shared and never widens it. */
-    #include "vulkan/gemm_i8_rb_shader.h"
-    register_shader(ctx, gemm_i8_rb_shader, (size_t)gemm_i8_rb_shader_size, 4, 6);
     /* QK norm + RoPE v5: linear dispatch (N*HEADS,1,1), separate Q/K RMSNorm, push={N,HEADS,HDIM,ROPE_DIM,STRIDE} */
     #include "vulkan/h3_qknorm_rope_v5_shader.h"
     register_shader(ctx, h3_qknorm_rope_v5_shader, (size_t)h3_qknorm_rope_v5_shader_size, 3, 5);
@@ -3054,6 +3050,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                                (size_t)sizeof(conv2d_tae_tiled8x4_shader), 4, 6);
     g_tae_ops_id = register_shader(ctx, tae_ops_shader,
                                    (size_t)sizeof(tae_ops_shader), 3, 5);
+
+    /* APPEND-ONLY: new shaders register here, after every existing one, so that the numeric ids the
+     * engine dispatches with never move. Inserting a shader in the middle of this function shifted
+     * every later id by one and made a GEMM dispatch arrive at a 2-buffer shader with 4 buffers
+     * ("VK-DISPATCH: FATAL ... shader ids have drifted", 2026-11-29). Numeric ids are still a hazard;
+     * resolve new kernels by name with wubumm_vk_shader_id() and treat this block as frozen. */
+    #include "vulkan/gemm_i8_rb_shader.h"
+    register_shader(ctx, gemm_i8_rb_shader, (size_t)gemm_i8_rb_shader_size, 4, 6);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;

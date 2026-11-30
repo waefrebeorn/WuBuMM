@@ -31,6 +31,7 @@ echo BUILD GEOMETRY: LATENT_T=%T% LATENT_H=%TH% LATENT_W=%TW% -> %SUF%
    src\h3vk2_rng.c ^
    src\h3vk2_f16.c ^
    src\h3vk2_pi3.c ^
+   src\h3_geom.c ^
    src\h3vk2_wload.c ^
    src\h3vk2_blockw.c ^
    src\h3vk2_ubatch.c ^

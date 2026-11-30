@@ -190,6 +190,22 @@ static void attn_t(float *out, const float *qkv, int T, int heads, int hd) {
     }
 }
 
+/* H3_REFINER_DEBUG=1: report the first stage of the text refiner where the values stop being
+ * finite. This exists because the FL2VA base produced "refiner out rms=-nan(ind)" while the
+ * pi-2step merge on the same input produced rms 2.2710, and a single end-of-function number cannot
+ * say which of condition_proj / attention / mlp went bad. */
+static void refdbg(const char *tag, const float *v, size_t n) {
+    if (!v || !getenv("H3_REFINER_DEBUG")) return;
+    double s = 0.0; size_t bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(v[i])) bad++;
+        else s += (double)v[i] * (double)v[i];
+    }
+    fprintf(stderr, "  REFDBG %-22s rms %.6g  nonfinite %zu/%zu\n",
+            tag, sqrt(s / (double)(n ? n : 1)), bad, n);
+    fflush(stderr);
+}
+
 float *wubumm_h3_text_refine(wubumm_st_t *st,
                              const float *raw, int tokens, int text_dim,
                              int hidden, int heads, int head_dim, int ffn,
@@ -214,6 +230,8 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
         }
         for (int r = 0; r < tokens; r++)
             for (int i = 0; i < hidden; i++) x[(size_t)r * hidden + i] += bp[i];
+        refdbg("after condition_proj", x, (size_t)tokens * hidden);
+        refdbg("condition_proj.bias", bp, (size_t)hidden);
         free(wp); free(bp);
     }
 
@@ -238,6 +256,7 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
         fprintf(stderr, "  refiner b%d: norm1 loaded\n", blk); fflush(stderr);
         if (!w) goto cleanup;
         rmsnorm_t(n1, x, w, tokens, hidden, eps);
+        refdbg("norm1", n1, (size_t)tokens * hidden);
         free(w); w = NULL;
 
         /* qkv */
@@ -251,6 +270,7 @@ float *wubumm_h3_text_refine(wubumm_st_t *st,
                     free(w); w = NULL;
         }
         fprintf(stderr, "  refiner b%d: qkv gemm done\n", blk); fflush(stderr);
+        refdbg("qkv", qkv, (size_t)tokens * 3 * ih);
 
         /* per-head QK RMSNorm (affine), then attention (no rope) */
         snprintf(name, sizeof(name), "token_refiner.blocks.%d.attn.q_norm.weight", blk);

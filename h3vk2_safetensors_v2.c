@@ -20,6 +20,7 @@
 #include "h3vk2_rng.h"     /* spec_rng_* + gauss_rand */
 #include "h3vk2_f16.h"     /* f2h + sim_i8_roundtrip_f16 */
 #include "h3vk2_pi3.h"     /* pi3 adapter key mapping + LoRA application */
+#include "h3_geom.h"       /* model geometry read from the checkpoint, not assumed */
 #include "h3vk2_wload.h"    /* weight-store access: dtype checks, typed loads, dequant */
 #include "h3vk2_blockw.h"    /* BlockWeights record + per-block loader */
 #include "h3vk2_ubatch.h"    /* chunked weight-upload batching */
@@ -825,6 +826,25 @@ int main(int argc, char **argv) {
     wubumm_st_t *st = wubumm_st_open(st_path);
     if (!st) { fprintf(stderr, "FAIL: cannot open %s\n", st_path); return 1; }
     fprintf(stderr, "Opened %s: %d tensors\n", st_path, st->num_tensors);
+    /* Geometry is read from the file, not assumed: 313 #define'd copies of H/IH/FD exist across this
+     * tree and each one was correct for exactly one checkpoint. A mismatch is reported field by
+     * field instead of being reinterpreted. Set H3_GEOM_STRICT=1 to refuse to run at all. */
+    {
+        int gv = h3_geom_check_size(st);
+        if (gv > 0) {
+            fprintf(stderr, "FAIL: %s is truncated - the tail of the file is missing, so some tensors "
+                            "are read as garbage. Re-download it; do not debug the engine against it.\n", st_path);
+            return 1;
+        }
+    }
+    {
+        int gv = h3_geom_verify(st, "checkpoint");
+        if (gv < 0) { fprintf(stderr, "FAIL: checkpoint geometry unreadable\n"); return 1; }
+        if (gv > 0 && getenv("H3_GEOM_STRICT")) {
+            fprintf(stderr, "FAIL: H3_GEOM_STRICT=1 and the checkpoint does not match this build\n");
+            return 1;
+        }
+    }
     h3_phase("weights mapped (st_open)");
     { const char *ap = getenv("H3_PI3_ADAPTER");
       if (ap && *ap) {
