@@ -105,7 +105,9 @@
  * (comfy_extras/nodes_minimax_h3.py::temporal_shape). For the 7-latent / 22-frame clip that is
  * round(22/24*40) = round(36.67) = 37 per channel, i.e. 74 rows -- the old 6*LATENT_T = 42 was
  * wrong and stretched every audio rotary position we ever generated. */
-#define AUDIO_LATENTS 37
+#ifndef AUDIO_LATENTS
+#define AUDIO_LATENTS ((H3_PIXEL_FRAMES * 40 + 12) / 24)   /* round(frames/24*40), from the lattice */
+#endif
 
 #define AUDIO_ROWS (2 * AUDIO_LATENTS)  /* = 84, channel-major stereo */
 
@@ -1116,8 +1118,25 @@ int main(int argc, char **argv) {
     }
 
     int audio_rows = 0;
-    { const char *ea = getenv("H3_AUDIO_ROWS"); if (ea) audio_rows = atoi(ea); }
-    if (audio_rows != 0 && audio_rows != AUDIO_ROWS) audio_rows = AUDIO_ROWS;
+    { const char *ea = getenv("H3_AUDIO_ROWS");
+      if (ea) {
+          int want = atoi(ea);
+          if (want < 0 || (want & 1)) {
+              fprintf(stderr, "H3_AUDIO_ROWS=%d rejected: audio rows are channel-major stereo, "
+                              "so the count must be even (or 0 to disable the audio stream)\n", want);
+              return 2;
+          }
+          /* This used to be `if (want != AUDIO_ROWS) want = AUDIO_ROWS;` -- a silent override.
+           * It made a T=12 run with H3_AUDIO_ROWS=130 build a 1493-token rope table while
+           * claiming 1549, i.e. every audio row rotated from the wrong base, with no error.
+           * An environment parameter that is quietly ignored is worse than one that is absent:
+           * honour it, and say out loud when it disagrees with the compiled lattice value. */
+          if (want != AUDIO_ROWS)
+              fprintf(stderr, "AUDIO_ROWS: H3_AUDIO_ROWS=%d (per channel %d) overrides the "
+                              "compiled lattice value %d -- the rope table and the decode split "
+                              "must agree with this number\n", want, want / 2, AUDIO_ROWS);
+          audio_rows = want;
+      } }
     int video_start = text_len + audio_rows;
     float *audio_latents = NULL;  /* [AUDIO_ROWS,AUDIO_CH], Euler-updated */
     /* audio_patch_proj kept alive: the audio rows must be re-projected into the residual
@@ -1667,8 +1686,12 @@ int main(int argc, char **argv) {
                 pos[0] = (double)n;
             } else if (n < video_start) {
                 int ai = n - text_len;
-                int lat = ai % AUDIO_LATENTS;
-                int ch = ai / AUDIO_LATENTS;
+                /* per-channel count is a RUNTIME quantity: H3_AUDIO_ROWS rows are split into two
+                 * channel-major halves. Using the compile-time AUDIO_LATENTS here made a
+                 * non-default row count rotate every audio row onto the wrong frame. */
+                int per_ch = audio_rows / 2 > 0 ? audio_rows / 2 : 1;
+                int lat = ai % per_ch;
+                int ch = ai / per_ch;
                 pos[0] = cursor + (double)lat;
                 pos[1] = 0.0;
                 pos[2] = (ch == 0) ? wpos[0] : wpos[nw - 1];

@@ -78,13 +78,15 @@ def main():
     ap.add_argument("--audio", default=None, help="audio latent dump from the same run")
     ap.add_argument("--out", default=None)
     ap.add_argument("--fps", type=int, default=22)
+    ap.add_argument("--h", type=int, default=LATENT_H, help="latent height (default 16 -> 256 px)")
+    ap.add_argument("--w", type=int, default=LATENT_W, help="latent width  (default 28 -> 448 px)")
     args = ap.parse_args()
 
     mean, std = vae_stats()
     raw = np.fromfile(args.latent, dtype=np.float32)
     rows = raw.size - 2
-    t_lat = rows // (LATENT_H * LATENT_W * LATENT_C)
-    body = raw[2:].reshape(t_lat, LATENT_H, LATENT_W, LATENT_C)
+    t_lat = rows // (args.h * args.w * LATENT_C)
+    body = raw[2:].reshape(t_lat, args.h, args.w, LATENT_C)
     # engine file is denormalised; undo it so the wrapper's internal denorm is applied once
     norm = (body - mean.reshape(1, 1, 1, -1)) / std.reshape(1, 1, 1, -1)
     print(f"  latent {args.latent}: normalised rms {np.sqrt((norm ** 2).mean()):.4f}")
