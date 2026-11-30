@@ -145,3 +145,30 @@ Remaining candidates, in the order they should be checked (each is a one-block, 
      1e-6. Small, but it is a real difference and it is cheap to test.
   2. block norm eps / adaln ordering (norm1, norm2 eps=1e-5 per :355/:358).
   3. whether our attention applies the qk RMSNorm BEFORE rope in the same order as rms_rope_split_half.
+
+## eps candidate: TESTED AND REJECTED (and the reason is instructive)
+
+Changed the qk RMSNorm eps 1e-6 -> 1e-5 (vae.py:299) and the norm_out eps 1e-6 -> 1e-5 (vae.py:400), rebuilt,
+re-ran block 0 on the tile:
+
+    block0 cos 0.943752  ->  0.943752
+
+IDENTICAL to six decimals. So eps is not the block-0 difference: with sums of squares of order 1 per 64-dim
+head, +1e-6 vs +1e-5 moves the scale by ~1e-5 relative, far below the 5.6% error we are chasing. The change
+is kept because it matches the reference, but it explains nothing.
+
+Note the shape of the mistake to avoid next time: an identical-to-six-decimals result after a code change is
+a signal that the change did not touch the live path or is numerically irrelevant -- not a signal to keep
+tuning the same knob.
+
+## Where block 0 actually diverges, narrowed by elimination
+Confirmed present and matching: post_quant (cos 1.000000 exactly), rope width 0.75 both sides, heads 32x64,
+1797 = 1792+5 suffix tokens, compute_rope normalised by the TILE dims (7,16,16), eps now matching.
+So the remaining suspects inside block 0 are:
+  1. the attention itself (src/vulkan/h3_vae_attention_gpu.slang) -- in particular whether the qk RMSNorm
+     is applied at all on that path, and how the split-half rope pairs indices;
+  2. the residual/norm ordering around attention vs the reference's norm1/norm2 (vae.py:355/358);
+  3. the adaln/modulation application order.
+Next concrete step: hook the reference's attention module for block 0 and dump its output, then dump the
+matching buffer in C11 (the gpu_attn buffer already exists at h3_vae_gpu_v3.c:299). That isolates whether
+the fault is inside attention or in what surrounds it, with one 1.4 s run.

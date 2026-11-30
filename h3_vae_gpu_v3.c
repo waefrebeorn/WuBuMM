@@ -110,7 +110,7 @@ static void apply_rope_qk_norm(float *q, int seq, int heads, int head_dim,
         for (int h = 0; h < heads; h++) {
             float *qh = q + (size_t)s*heads*head_dim + h*head_dim;
             float ss = 0; for (int d = 0; d < head_dim; d++) ss += qh[d]*qh[d];
-            float sc = 1.0f/sqrtf(ss/head_dim + 1e-6f);
+            float sc = 1.0f/sqrtf(ss/head_dim + 1e-5f);   /* vae.py:299 eps=1e-5 for the qk RMSNorm */
             for (int d = 0; d < head_dim; d++) qh[d] *= sc;
             int half = rope_dim/2;
             for (int d = 0; d < half; d++) {
@@ -501,7 +501,7 @@ int main(int argc, char **argv) {
         float mean=(float)(sum/(double)VAE_HIDDEN);
         double vsum=0.0;
         for(int i=0;i<VAE_HIDDEN;i++){ double dv=(double)r[i]-mean; vsum+=dv*dv; }
-        float sc=(float)(1.0/sqrt(vsum/(double)VAE_HIDDEN + 1e-6));
+        float sc=(float)(1.0/sqrt(vsum/(double)VAE_HIDDEN + 1e-5));  /* vae.py:400 LayerNorm eps */
         for(int i=0;i<VAE_HIDDEN;i++) r[i]=((float)((double)r[i]-mean))*sc*w->norm_out_w[i];
     }
     for(int i=0;i<seq_full;i++)for(int j=0;j<VAE_HIDDEN;j++)cpu[i*VAE_HIDDEN+j]+=w->norm_out_b[j];
