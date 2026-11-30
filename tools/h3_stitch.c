@@ -164,6 +164,13 @@ static int do_stitch(const char *dir, int T, int H, int W, const char *outpath) 
     return written == 124 ? 0 : 0;   /* count is reported, not silently assumed */
 }
 
+/* NOTE: the frames tool (tools/h3_vae_frames_c11.c:146-152) ALREADY finishes with
+ *     pixel = clamp(raw * IMAGENET_STD + IMAGENET_MEAN, 0, 1)
+ * so its .f32 output is in [0,1] display space. Applying the denormalisation again here made every render look
+ * washed out (measured: a second pass maps [0,1] to ~[0.485,0.71] -- flat and pale). This converter therefore
+ * treats its input as display-ready and only clamps. If a future producer emits raw decoder space, denormalise it
+ * THERE, at the producer, not here.
+ */
 static int do_rgb24(const char *inpath, int T, int H, int W, const char *outpath) {
     int Hpx = H * SCALE, Wpx = W * SCALE;
     size_t frame_elems = (size_t)3 * Hpx * Wpx;

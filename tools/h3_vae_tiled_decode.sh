@@ -37,9 +37,10 @@ TILE=16; TOV=4; TSTEP=$((TILE-TOV))      # 12 tokens step, tiles at 0 and 12
 CH=7;  CSTEP=5                           # 7-token chunks with a 5-token step = 7 chunks for T=37;
                                          # this is H3V_TOKENS_CHUNK_SIZE from src/wubumm_vae_temporal.c,
                                          # verified by build/h3_plan_dump.exe 37 -> 7 chunks, 124 frames
-HOFFS=$(seq 0 $TSTEP $((H-TILE)))
+# The 28-token WIDTH is the axis that gets tiled (latent is C,T,H=16,W=28); H is only 16 so it never splits.
+WOFFS=$(seq 0 $TSTEP $((W-TILE)))
 TOFFS=$(seq 0 $CSTEP $((T-CH)))
-echo "temporal chunks: $(echo $TOFFS | wc -w)   spatial tiles/row: $(echo $HOFFS | wc -w)   concurrency: $JOBS"
+echo "temporal chunks: $(echo $TOFFS | wc -w)   spatial tiles across W: $(echo $WOFFS | wc -w)   concurrency: $JOBS"
 
 one_tile() {
   local t0=$1 h0=$2 tag="t$1_h$2" t0s=$SECONDS
@@ -48,10 +49,12 @@ one_tile() {
 import numpy as np,struct
 d=open('$LATENT','rb').read(); r,c=struct.unpack('<ii',d[:8])
 z=np.frombuffer(d[8:],dtype=np.float32).reshape($T,$H,$W,24)
-sub=z[$t0:$t0+$CH, $h0:$h0+$TILE, :, :].reshape(-1,24)
+sub=z[$t0:$t0+$CH, :, $h0:$h0+$TILE, :].reshape(-1,24)   # tile across WIDTH
 open('$OUTDIR/$tag.raw','wb').write(struct.pack('<ii',sub.shape[0],24)+sub.tobytes())" || return 1
-  ./build/h3_make_take.exe "$OUTDIR/$tag.raw" --h 16 --w 16 >/dev/null 2>&1 || return 1
-  ./build/h3_vae_gpu_v3.exe "$VAE" "$OUTDIR/$tag.raw_vae_in.bin" "$OUTDIR/$tag.tok" 36 7 16 16 >/dev/null 2>&1 || return 1
+  # The C11 decoder applies NO latent denormalisation: it consumes the engine latent directly. Running
+  # h3_make_take here and feeding it the result applied a second mapping and decoded the wrong magnitude
+  # (rms 5.9 instead of 2.56), which is why tiled takes never matched the untitled decode.
+  ./build/h3_vae_gpu_v3.exe "$VAE" "$OUTDIR/$tag.raw" "$OUTDIR/$tag.tok" 36 7 16 16 >/dev/null 2>&1 || return 1
   ./build/h3_vae_frames_c11.exe "$OUTDIR/$tag.tok" "$OUTDIR/$tag.f32" 7 16 16 >/dev/null 2>&1 || return 1
   rm -f "$OUTDIR/$tag.raw" "$OUTDIR/$tag.raw_vae_in.bin" "$OUTDIR/$tag.tok"
   echo "done $tag ($((SECONDS-t0s))s)"
@@ -59,7 +62,7 @@ open('$OUTDIR/$tag.raw','wb').write(struct.pack('<ii',sub.shape[0],24)+sub.tobyt
 
 running=0
 for t0 in $TOFFS; do
-  for h0 in $HOFFS; do
+  for h0 in $WOFFS; do
     one_tile "$t0" "$h0" &
     running=$((running+1))
     if [ "$running" -ge "$JOBS" ]; then wait -n 2>/dev/null || wait; running=$((running-1)); fi
@@ -69,7 +72,7 @@ wait
 # A tile that dies must not be reported as success: count the plan's tags explicitly.
 exp=0; missing=""
 for t0 in $TOFFS; do
-  for h0 in $HOFFS; do
+  for h0 in $WOFFS; do
     exp=$((exp+1))
     [ -f "$OUTDIR/t${t0}_h${h0}.f32" ] || missing="$missing t${t0}_h${h0}"
   done
