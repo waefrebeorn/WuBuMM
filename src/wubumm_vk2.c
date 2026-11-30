@@ -2457,6 +2457,26 @@ int wubumm_vk_gemm_i8_rb(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *a_f32, wubumm_vk
     return wubumm_vk_dispatch(ctx, id, bufs, 4, p, 6, gx, gy, 1u);
 }
 
+/* Fused INT8 dequant + ConvRot inverse (see convrot_i8_f16.slang). The transform is defined only on
+ * groups of 256, so a k that is not a multiple of 256 is refused rather than rounded: silently
+ * rotating a partial group would corrupt the tail columns of the matrix and look like a weight bug. */
+int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
+                             wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f16,
+                             uint32_t src_byte_offset, uint32_t dst_elem_offset,
+                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k) {
+    if (!ctx || !i8_packed || !scale || !out_f16) return -1;
+    if (rows == 0 || k == 0) return -1;
+    if (k % 256u) {
+        fprintf(stderr, "convrot_i8_f16: k=%u is not a multiple of 256 (ConvRot groups)\n", k);
+        return -1;
+    }
+    int id = wubumm_vk_shader_id(ctx, "convrot_i8_f16_shader");
+    if (id < 0) { fprintf(stderr, "convrot_i8_f16: shader not registered\n"); return -1; }
+    uint32_t p[4] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows };
+    wubumm_vk_buf_t *bufs[3] = { i8_packed, scale, out_f16 };
+    return wubumm_vk_dispatch(ctx, id, bufs, 3, p, 4, k / 256u, rows, 1u);
+}
+
 static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
                            uint32_t num_buffers, uint32_t push_size) {
     int id = ctx->num_shaders;

@@ -209,6 +209,14 @@ int wubumm_vk_shader_id(wubumm_vk_ctx_t *ctx, const char *name);
 int wubumm_vk_gemm_i8_rb(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *a_f32, wubumm_vk_buf_t *b_packed,
                          wubumm_vk_buf_t *scale, wubumm_vk_buf_t *c_f32,
                          uint32_t M, uint32_t N, uint32_t K);
+
+/* Fused INT8 dequant + ConvRot inverse on the GPU: packed int8 * per-row scale, then the exact
+ * wubumm_convrot_group256 transform (4-point butterfly, strides {64,16,4,1}, 0.5 per stage).
+ * Resolves convrot_i8_f16 by name. k must be a multiple of 256; returns -1 otherwise. */
+int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
+                             wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f16,
+                             uint32_t src_byte_offset, uint32_t dst_elem_offset,
+                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k);
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
