@@ -21,7 +21,17 @@ export H3_GPU_QKV="${H3_GPU_QKV:-0}"   # 1 = GPU deinterleave+rope+qk-norm (veri
 
 # One tile = ~152 GFLOPS = 0.6% of the card's fp16 peak: it is latency-bound and leaves the GPU idle.
 # Several tiles at once costs no extra work and fills that idle time, so the default is parallel.
-T=37; H=28; W=16
+# Geometry: passed in, then CHECKED against the latent's actual size. This used to be three hardcoded
+# lines (T=37; H=28; W=16) which were also swapped -- the real latent is (C=24, T, H=16, W=28), so the 28-token
+# axis is WIDTH. A silent mismatch decodes a transposed frame, so a wrong T/H/W is now a hard error.
+T="${4:-37}"; H="${5:-16}"; W="${6:-28}"
+_tokens=$(( ( $(stat -c%s "$LATENT") / 4 - 2 ) / 24 ))
+if [ $(( T * H * W )) -ne "$_tokens" ]; then
+  echo "GEOMETRY MISMATCH: T=$T H=$H W=$W -> $(( T * H * W )) tokens, latent has $_tokens." >&2
+  echo "Pass the real geometry: $0 <latent> <outdir> <jobs> <T> <H> <W>" >&2
+  exit 1
+fi
+echo "geometry: T=$T H=$H W=$W = $_tokens tokens (checked against the latent)"
 
 TILE=16; TOV=4; TSTEP=$((TILE-TOV))      # 12 tokens step, tiles at 0 and 12
 CH=7;  CSTEP=5                           # 7-token chunks with a 5-token step = 7 chunks for T=37;
