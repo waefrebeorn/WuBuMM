@@ -39,6 +39,7 @@ static st_dtype_t parse_dtype(const char *s) {
     if (strcmp(s, "F16") == 0) return ST_DTYPE_F16;
     if (strcmp(s, "BF16") == 0) return ST_DTYPE_BF16;
     if (strcmp(s, "I8") == 0) return ST_DTYPE_I8;
+    if (strcmp(s, "U8") == 0) return ST_DTYPE_U8;
     if (strcmp(s, "I32") == 0) return ST_DTYPE_I32;
     if (strcmp(s, "F64") == 0) return ST_DTYPE_F64;
     return ST_DTYPE_ERROR;
@@ -603,6 +604,7 @@ float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count) 
             rc = wubumm_st_get_f32_direct(st, name, buf, elem_count);
             break;
         case ST_DTYPE_I8:
+        case ST_DTYPE_U8:
             rc = wubumm_st_get_i8_as_f32(st, name, buf, elem_count);
             break;
         case ST_DTYPE_F16:

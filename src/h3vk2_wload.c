@@ -28,7 +28,12 @@ void h3vk2_wload_destroy(h3vk2_wload *w) { free(w); }
  * vendor's magnitude. */
 int h3vk2_wload_is_i8(wubumm_st_t *st, const char *name) {
     const st_tensor_info_t *ti = wubumm_st_find(st, name);
-    return ti && ti->dtype == ST_DTYPE_I8;
+    if (!ti) return 0;
+    /* U8 counts. Comfy's int8 packing stores quantised weights as UNSIGNED bytes with a per-row
+     * scale (the signed value is recovered by the dequant's sign extension). Accepting only I8 made
+     * every U8 checkpoint take the DENSE path, where the bytes were read as f16 -- measured as
+     * cos 0.59 and, on the i8 checkpoint, a stall at block 1. That was the whole "int8 is broken". */
+    return ti->dtype == ST_DTYPE_I8 || ti->dtype == ST_DTYPE_U8;
 }
 
 int h3vk2_wload_float_matrix(wubumm_st_t *st, const char *name, float *dst, int64_t rows, int64_t cols) {

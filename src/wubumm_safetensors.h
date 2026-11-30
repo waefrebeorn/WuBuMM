@@ -25,6 +25,7 @@ typedef enum {
     ST_DTYPE_F16,
     ST_DTYPE_BF16,
     ST_DTYPE_I8,
+    ST_DTYPE_U8,   /* unsigned bytes + per-row scale: Comfy's int8 packing */
     ST_DTYPE_I32,
     ST_DTYPE_F64,
 } st_dtype_t;

@@ -2473,6 +2473,18 @@ int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
     int id = wubumm_vk_shader_id(ctx, "convrot_i8_f16_shader");
     if (id < 0) { fprintf(stderr, "convrot_i8_f16: shader not registered\n"); return -1; }
     uint32_t p[4] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows };
+    /* H3_CONVROT_PROBE=<n>: dispatch only the first n rows. A bisect on input size, not a fix: if a
+     * small dispatch returns and the full one does not, the kernel is correct-but-pathological at
+     * scale (granularity), not deadlocked; if even n=1 hangs, the deadlock is in the shader body. */
+    const char *pr = getenv("H3_CONVROT_PROBE");
+    if (pr) {
+        long want = strtol(pr, NULL, 10);
+        if (want > 0 && (uint32_t)want < rows) {
+            p[3] = (uint32_t)want;
+            fprintf(stderr, "CONVROT probe: rows %u -> %u (k=%u stride=%u)\n", rows, p[3], k, row_stride_bytes);
+            rows = (uint32_t)want;
+        }
+    }
     wubumm_vk_buf_t *bufs[3] = { i8_packed, scale, out_f16 };
     return wubumm_vk_dispatch(ctx, id, bufs, 3, p, 4, k / 256u, rows, 1u);
 }
