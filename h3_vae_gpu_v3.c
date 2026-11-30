@@ -549,8 +549,13 @@ int main(int argc, char **argv) {
     LARGE_INTEGER freq,bs,be; QueryPerformanceFrequency(&freq); double total=0;
 
     for (int bl=0; bl<num_blocks; bl++) {
-        /* Odd layers use the shifted id table (vae.py: "odd layers shift both by half a window"). */
-        const int rp = bl & 1;
+        /* Global ids for every layer. This checkpoint is ViT3DDecoder (source_config.vit_decoder_kwargs,
+         * num_layers 36, no noncausal/window/block keys), whose _token_ids() is create_token_ids over the whole
+         * (T,H,W) extent with one rotary table for all layers. The modular window-local ids belong to the
+         * NonCausalViT3DDecoder ("Sol-H3-VAE") class, a DIFFERENT decoder that our file does not contain.
+         * Measured both ways on the same take: 0.7105 (windowed ids) vs 0.7083 (global ids) -- the ids are not the
+         * variable. Kept global to match the reference class that actually matches this checkpoint. */
+        const int rp = 0;
         float *lrope_cos = rp ? rope2_cos : rope_cos, *lrope_sin = rp ? rope2_sin : rope_sin;
         wubumm_vk_buf_t *g_lrope_cos = rp ? gpu_rope2_cos : gpu_rope_cos;
         wubumm_vk_buf_t *g_lrope_sin = rp ? gpu_rope2_sin : gpu_rope_sin;

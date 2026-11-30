@@ -883,3 +883,40 @@ Next increment, now the only remaining structural difference: implement the wind
 shift on odd layers). Gate on the same per-frame table approaching 0.999.
 
 Keep the ids: they are correct regardless, and they will be needed once the windows exist.
+
+## 33. MAJOR CORRECTION: our checkpoint is ViT3DDecoder, not the windowed NonCausalViT3DDecoder
+
+`comfy/ldm/minimax/vae.py` contains TWO decoders and picks between them:
+
+    decoder_cls = NonCausalViT3DDecoder if noncausal_decoder else ViT3DDecoder      # vae.py:631
+
+Our checkpoint's own metadata settles which one we have. `minimax_h3_video_vae_fp16.safetensors` carries
+`source_config` with:
+
+    "causal_decoder": false, "use_vit_decoder": true,
+    "vit_decoder_kwargs": {"dim_head": 64, "heads": 32, "num_layers": 36, "rope_dim_ratio": 0.75,
+                           "rope_theta": 100.0, "norm_type": "rms_norm", "qk_norm_affine": false, ...}
+
+with **no** `noncausal` / `window` / `block` / `time_shift` keys, and 36 transformer blocks on disk (verified by
+reading the safetensors header). That is `ViT3DDecoder` (vae.py:378): **36 layers, full attention over all tokens,
+GLOBAL normalised rope ids from `create_token_ids`, and 5 suffix tokens** (4 `register_tokens` + 1 zeros) appended
+after the real tokens and participating in attention, with zero ids (no rotation).
+
+So sections 31-32 described a decoder class this checkpoint does not use: their windowed/local/modular-id
+architecture applies to the distilled "Sol-H3-VAE" variant. My window-local rope was therefore a change in the
+wrong direction. It has been reverted (`rp = 0` with the reason written at the call site), and re-measured:
+
+    windowed (modular) ids 0.7105   |   global ids 0.7083   |   reference -> ViT3DDecoder
+
+Net: the rope question is closed -- our original global ids match the reference class. The 0.71 divergence must be
+elsewhere, and the candidates are now the ViT3DDecoder details rather than the attention pattern:
+
+1. suffix construction: order must be [all tokens][register x4][zeros x1]; count 5; ids zero (identity rotation)
+2. `norm_out` is **LayerNorm with affine** (`elementwise_affine=True`), not RMSNorm
+3. `proj_out` linear with bias, applied to ALL rows, then unpatchify takes only `output[:, :num_patches, :]`
+4. per-head qk RMSNorm: `qk_norm_affine=false` so no weight, scale only, eps 1e-5
+5. ffn: gated SiLU (`ffn_use_gated: true`), `norm_type: rms_norm`, `norm_affine: true`
+
+Next step: stage-wise diff against `ViT3DDecoder` internals -- dump `x_embedder` output, then block 0 output, then
+`norm_out`/`proj_out`, and compare each to torch on the identical vae_in. First stage that diverges localises it, the
+same ladder that found the transpose-grid bug.
