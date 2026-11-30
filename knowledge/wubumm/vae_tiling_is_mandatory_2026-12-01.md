@@ -413,3 +413,40 @@ q until the pair order is right.
     build/c11_q0/k0/v0.bin     our post-rope q/k/v (1797 x 32 x 64)
     build/ref_block0_attn.npy  reference attention output
     tools/cmp_rope.py pattern  (build/cmp_rope.py) computes q/k from weights and scores conventions
+
+## The reference rope, decoded entirely from its own table (no guessing left)
+
+Decomposed the reference angles per pair and per axis (script: build/decode_rope.py):
+
+    pairs  0-7   vary with t   (7 latent frames)
+    pairs  8-15  vary with h   (16 tokens)
+    pairs 16-23  vary with w   (16 tokens)
+    suffix tokens (the 5 reg/cls) have angle EXACTLY 0.000000
+
+So it is EIGHT pairs (16 dims) PER AXIS, three axes, 24 pairs / 48 dims total -- not one 48-wide ladder.
+
+Within an axis the per-pair angle step shrinks by a constant ratio, measured pair over pair:
+
+    pairs 2..7 steps: 0.56776, 0.31938, 0.17947, 0.10097, 0.05680, 0.03192
+    ratio between consecutive pairs: 0.562, 0.5625, 0.562, 0.562, 0.5625, 0.562
+
+and 0.5625 = 100^(-2/16) exactly. That is theta=100 with a SIXTEEN-dim base per axis, i.e.
+    freq[k] = 100^(-2k/16),  k = 0..7, applied to that axis's coordinate.
+
+Our compute_rope instead uses VAE_ROPE_DIM=48 with invf[i] = 1/100^(2i/48) over a single ladder, which gives
+a per-step ratio of 0.8254 -- the wrong spacing -- and assigns pairs without regard to which axis they belong
+to. That is why our angles increase with pair index where the reference decreases, and why only pairs 0 and 8
+(where the ratio happens to cross) looked "close".
+
+## The fix to implement (fully specified, offline-verifiable)
+For token (t,h,w):
+    coord_t = (t+0.5)/7,  coord_h = (h+0.5)/16,  coord_w = (w+0.5)/16
+    for k in 0..7:  freq = 100^(-2k/16)
+        pair 0+k  -> angle = 2*pi*coord_t*freq
+        pair 8+k  -> angle = 2*pi*coord_h*freq
+        pair 16+k -> angle = 2*pi*coord_w*freq
+    suffix tokens -> angle 0
+with split-half pairing (i, i+... ) as already confirmed by the 0.615-vs-0.060 test.
+
+Gate before touching q: regenerate the table in numpy and compare to build/ref_rope.npy -- it must match to
+<1e-6 for all 1797x24 angles. Only then re-run the one-block q comparison.
