@@ -99,7 +99,24 @@ static int take_stage(const char *label, const char *cmd) {
         if (log) { fprintf(log, "\n== %s\n", label); fflush(log); }
     }
 
-    p = popen(cmd, "r");
+    /* Run the stage from a generated .bat instead of popen(cmd) directly. Windows shell quoting is a trap
+     * here: a prompt containing an apostrophe ("a man's face") made the child fail with "The system cannot
+     * find the path specified" before it ever started. A .bat has no quoting layer to get wrong, and it also
+     * makes the exact command re-runnable by hand after a failure. */
+    {
+        static int stage_seq = 0;
+        char bat[512];
+        snprintf(bat, sizeof bat, "build/_take_stage_%d.bat", stage_seq++);
+        FILE *bf = fopen(bat, "w");
+        if (bf) {
+            fputs("@echo off", bf); fputc(10, bf);
+            fputs(cmd, bf);          fputc(10, bf);
+            fclose(bf);
+        }
+        char run[600];
+        snprintf(run, sizeof run, "\"%s\"", bat);
+        p = popen(run, "r");
+    }
     if (!p) {
         fprintf(stderr, "h3_take: cannot start stage '%s'\n", label);
         if (log) fclose(log);
