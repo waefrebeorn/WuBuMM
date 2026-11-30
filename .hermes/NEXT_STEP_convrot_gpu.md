@@ -211,3 +211,29 @@ line it came from.
 
 Order: (1) find the convention in the reference, (2) fix `wubumm_st_get_i8_as_f32` for U8 with that
 convention, (3) re-run and expect `UPLOAD block` ~367 MB, (4) only then judge convrot.
+
+## CORRECTED AGAIN, BY THE FILE ITSELF: the weights were ALWAYS I8
+
+Header dump of `minimax_h3_pi2step_i8.safetensors`:
+
+    BF16  220   blocks.0.attn.k_norm.weight
+    F16   102   blocks.0.adaln_proj.linear.weight      [96768, 8]
+    F32   360   adaln_t_table / *.weight_scale
+    I8    200   blocks.0.attn.out_proj.weight          [5376, 7168]      <-- THE WEIGHTS
+    U8    200   blocks.0.attn.out_proj.comfy_quant      [72]             <-- 72-byte markers
+
+So every quantised weight is I8 and `h3vk2_wload_is_i8` was already correct for them. My "U8 is the weight
+dtype" story was WRONG. The real effect of adding U8 to `parse_dtype` was different and bigger: an unknown
+dtype string in the header made the reader fail to produce tensors at all, so `qkv_i8` was NULL and the
+whole file silently took the dense path. Adding U8 fixed the PARSE, not the weight recognition -- which is
+why the int8 branch appeared immediately afterwards.
+
+Also settled: `comfy_quant` is NOT JSON. It is a 72-byte binary blob per matrix (18 f32 / 36 f16 worth),
+and it is the marker that earlier led to the cos-0.0615 un-rotation disaster when its existence was used
+as "this matrix is rotated". Its contents must be decoded before it is trusted for the rotation decision.
+
+### Still true, still first in the queue
+1. `wubumm_st_get_i8_as_f32` returns -2 for U8 (my routing patch). U8 tensors are metadata, not weights:
+   the fix is to stop asking for them as f32 at all, not to invent a numeric convention.
+2. The int8 stall (PHASE weights 20.5 s, then silence) is in the plain dequant path.
+3. Decode the 72-byte `comfy_quant` blob and document its layout with the byte offsets used.
