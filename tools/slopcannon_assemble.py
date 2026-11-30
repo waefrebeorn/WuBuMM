@@ -28,6 +28,7 @@ import sys
 import tempfile
 
 FPS = 24
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def run(cmd, **kw):
@@ -80,12 +81,42 @@ def main() -> int:
     plan = json.load(open(a.plan, encoding="utf-8"))
     tmp = tempfile.mkdtemp(prefix="scasm_")
     rows, missing, stills = [], [], []
+    still_fills = []
+
+    def still_segment(sc, slot, dst):
+        """Fallback when a scene has no usable take: hold the scene's own reference still for the
+        slot, with a slow push so it is not a dead card on screen.
+
+        Why: the song is a fixed 59.906 s. Before this, a missing take simply shortened the film
+        (7 of 12 scenes delivered 35 s), so a partial batch produced a film that could not be
+        delivered at all. Now the timeline is always the song and the report says exactly which
+        slots are stills instead of motion."""
+        ref = sc.get("ref")
+        if not ref:
+            return None
+        png = os.path.join(REPO, "build", "obama", "refs", ref + ".png")
+        if not os.path.exists(png):
+            return None
+        frames = max(2, round(slot * FPS))
+        vf = (f"zoompan=z='min(1+{0.12/frames:.6f}*on,1.12)'"
+              f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={a.w}x{a.h}:fps={FPS},"
+              f"setsar=1")
+        r = run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", png,
+                 "-vf", vf, "-frames:v", str(frames), "-t", f"{slot:.3f}",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", str(a.crf),
+                 "-pix_fmt", "yuv420p", dst])
+        return dst if r.returncode == 0 and os.path.exists(dst) else None
 
     for sc in plan["scenes"]:
         src = os.path.join(a.takes, sc["id"] + ".mp4")
         slot = sc["t_out"] - sc["t_in"]
         if not os.path.exists(src):
-            missing.append(sc["id"])
+            seg = still_segment(sc, slot, os.path.join(tmp, sc["id"] + ".mp4"))
+            if seg:
+                still_fills.append(sc["id"])
+                rows.append((sc["id"], seg, 0.0, round(slot, 3), 0.0, 0.0, 0.0))
+            else:
+                missing.append(sc["id"])
             continue
         tl = take_len(src)
         usable = min(tl, a.trim) if a.trim > 0 else tl
@@ -140,21 +171,27 @@ def main() -> int:
     p = probe(a.out)
     v = next((s for s in p["streams"] if s["codec_type"] == "video"), {})
     au = next((s for s in p["streams"] if s["codec_type"] == "audio"), {})
+    # The x264 SEI line only appears at -v verbose on some builds; when it is absent, say what we
+    # actually asked the encoder for instead of printing NOT FOUND, which reads like a failed encode.
     sei = run(["ffmpeg", "-v", "verbose", "-i", a.out, "-f", "null", "-"]).stderr
     m = re.search(r"crf=([0-9.]+)", sei)
+    crf_txt = m.group(1) if m else f"{a.crf} (requested; SEI header not present)"
     print("\n== TAKE TABLE")
     for sid, _, tl, slot, speed, md, xd in rows:
-        print(f"  {sid}  take {tl:5.3f}s -> slot {slot:5.3f}s  speed {speed:4.2f}x  motion mean {md:5.2f} max {xd:5.2f}")
+        kind = "STILL-FILL" if sid in still_fills else "take"
+        print(f"  {sid}  {kind:10s} take {tl:5.3f}s -> slot {slot:5.3f}s  speed {speed:4.2f}x  motion mean {md:5.2f} max {xd:5.2f}")
     if stills:
         print(f"  STILL-LOOKING TAKES (fail G-motion): {stills}")
+    if still_fills:
+        print(f"  STILL-FILLED SLOTS (no usable take, timeline held): {still_fills}")
     if missing:
-        print(f"  MISSING TAKES: {missing}")
+        print(f"  MISSING TAKES (no take and no reference still): {missing}")
     print("\n== DELIVERED")
     print(f"  file      {a.out}  {os.path.getsize(a.out)/1e6:.1f} MB")
     print(f"  duration  {float(p['format']['duration']):.3f}s")
     print(f"  video     {v.get('width')}x{v.get('height')} {v.get('codec_name', v.get('codec_tag_string',''))} {v.get('avg_frame_rate')}")
     print(f"  audio     {au.get('codec_name')} {au.get('sample_rate')} Hz {au.get('channels')} ch")
-    print(f"  x264      crf={m.group(1) if m else 'NOT FOUND'}")
+    print(f"  x264      crf={crf_txt}")
     print(f"  segments  {len(rows)}/{len(plan['scenes'])}")
     print(f"\n  tmp: {tmp}")
     return 0
