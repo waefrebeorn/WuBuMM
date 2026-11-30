@@ -120,3 +120,22 @@ max|d| = 0 vs the baseline. Anything less than exact means the input was not wha
 1. BLOCKS_PER_PASS 10 -> 25 -> 50 bisect (cheapest, no new code, attacks the same traffic).
 2. L2 pinned staging (two-line change, measured by PHASE weights).
 3. L1 adaLN cache behind a flag, gated on bit-identical latents.
+
+## L3 RESOLVED: the split is NOT re-reading weights 5x -- the AGAINST case was right
+
+Measured (f16 checkpoint, seed 42, T=37, same text, `H3_BPP` override):
+
+    BPP=10   PHASE blocks 2267.8 ms   cos 1.000000119   max|d| 0.000e+00
+    BPP=50   PHASE blocks 2188.9 ms   cos 1.000000119   max|d| 0.000e+00
+
+So: **bit-identical** (max|d| = 0 over 397 826 values) and only **3.5 % faster** (79 ms), not 5x.
+My hypothesis in L3 was wrong and the AGAINST case was right: weights are streamed once per step
+regardless of the split; the split only changes batch boundaries inside that stream.
+
+What this buys: a safe 79 ms (BPP=50 is provably exact), and the knowledge that weight traffic is NOT
+multiplied by the split -- which redirects effort to where the bytes actually go (adaLN, L1).
+
+Not flipping the default yet: the "readback NaN" comment may describe a state that only appears at other
+geometries or on the int8 path, and a bit-identical result at seed 42 / T=37 is one data point, not a
+proof for all shapes. `H3_BPP` stays the switch; flip the default after the same check at T=12 and on
+the int8 path.

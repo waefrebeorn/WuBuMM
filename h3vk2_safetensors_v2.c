@@ -2321,6 +2321,17 @@ int main(int argc, char **argv) {
          * skip (H3-Tiny reference plan: 6,7,8,9,10,11,13,15). Logical block
          * indices map through phys[] so the loop count stays contiguous. */
         int block_split = BLOCKS_PER_PASS;
+        /* H3_BPP overrides the split so it can be BISECTED rather than assumed. The comment on
+         * BLOCKS_PER_PASS says 10 passes exist "to avoid readback NaN" -- if that NaN was really the
+         * truncated checkpoint or the dtype misread (both since fixed), this split is pure weight
+         * traffic, up to 5x per step. Gate: same seed, cos >= 0.999 and max|d| = 0 vs bench_f16.bin. */
+        if (getenv("H3_BPP")) {
+            long bpp = strtol(getenv("H3_BPP"), NULL, 10);
+            if (bpp > 0 && bpp <= 50) {
+                block_split = (int)bpp;
+                fprintf(stderr, "BPP: blocks-per-pass %d (from env)\n", block_split);
+            }
+        }
         int drop[64] = {0};
         int phys[64];
         const char *drop_spec = getenv("H3_DROP_BLOCKS");
