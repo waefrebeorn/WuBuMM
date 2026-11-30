@@ -323,3 +323,32 @@ block0 0.938954. The block input is exact, so the residual divergence is entirel
 (measured earlier at cos 0.006693, rms 1.040824 vs 1.613198) times the ~3e-3 modulation scale. Next: compare
 our q/k after rope and our attention output against a reference hook on the attention module, per head, to
 find the head/layout/rope-pairing difference.
+
+## Attention values: per-head analysis says the q/k themselves are wrong, not the layout
+
+Compared the block-0 attention output to the reference hook head by head (32 heads x 64 dims), same index:
+    per-head cos      all between -0.205 and +0.167, diagonal mean 0.0166
+    best-match mean   0.2407 (i.e. no permutation of heads rescues it)
+    head rms          ref [1.556 1.618 1.673 1.527]   c11 [0.763 0.989 1.133 1.371]
+
+No head permutation explains it, and our heads are uniformly SMALLER. Uniform-magnitude-smaller attention is
+what you get when the softmax is too flat, i.e. when q/k are wrong in a way that compresses score spread --
+so the fault is in the q/k values (or the rope/normalisation applied to them), not in head ordering.
+
+The layout is NOT the fault. comfy/ldm/minimax/vae.py:321-323 does
+    qkv = qkv.view(B, S, -1, 3*dim_head);  query, key, value = torch.chunk(qkv, 3, dim=-1)
+which is exactly the per-head interleave our deinterleave_qkv() implements (src[h*3*head_dim + which*head_dim + d]).
+
+Two structural facts just learned about the reference that our code must match exactly:
+  * vae.py:320  qkv = linear_input_act(self.to_qkv, x, "rms_norm", act_weight=pre_norm)  -- the RMSNorm is
+    FUSED INTO the qkv projection, with pre_norm as the activation weight. So the norm gamma comes from the
+    modulation path, not from a plain per-block weight; check which tensor we upload as bn1.
+  * vae.py:345  rms_rope(..., epsilon=self.norm_q.eps, rot_dim=rotary_pos_emb.shape[-3] * 2) -- eps and the
+    rotated width both come from the embedding table, and norms are elementwise_affine=False with a
+    qk_norm_scale of ones.
+
+## Next step, cheap and decisive
+We already hold the exact reference block INPUT (ref_x0.npy, cos 1.000000) and the VAE weights. Compute the
+reference q and k in numpy from (x0, to_qkv.weight/bias, pre_norm, rope table) and compare them against our
+cq/ck after apply_rope_qk_norm. That isolates whether the divergence is in the projection (norm gamma / bias),
+in the rope pairing/frequencies, or in the RMSNorm eps -- with no GPU run at all.
