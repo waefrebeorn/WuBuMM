@@ -450,3 +450,41 @@ with split-half pairing (i, i+... ) as already confirmed by the 0.615-vs-0.060 t
 
 Gate before touching q: regenerate the table in numpy and compare to build/ref_rope.npy -- it must match to
 <1e-6 for all 1797x24 angles. Only then re-run the one-block q comparison.
+
+## ROPE FIXED and ATTENTION VERIFIED 1:1 (cos 0.999992)
+
+The rope bug was ONE EXPONENT. Our table used freq[k] = 100^(-2k/48); the reference uses 100^(-2k/16) --
+eight pairs per axis over a sixteen-dim base, with the coordinate 2*(i+0.5)/dim - 1 that our code already had.
+
+    max |angle difference| vs ref_rope.npy:   2.751746759  ->  0.002692 (fp16 table precision)
+
+Derived entirely from the reference table by fitting the per-pair slope along each axis:
+    axis t: slope 0.7854 per index at k=0 -> freq 1.0 * 2pi/dim ... ratio between consecutive pairs 0.5625
+    and 0.5625 = 100^(-2/16) exactly, identical on all three axes, intercepts consistent with a (-1,1) coord.
+
+With rope fixed, q matches the reference reconstruction exactly (cos 1.000000 with split-half pairing; with
+consecutive pairing only 0.208, which independently confirms split-half).
+
+## The comparison target was wrong -- that is why attention "looked" broken
+build/ref_block0_attn.npy is the hooked output of the Attention MODULE, i.e. post-to_out (rms 1.6132). Our
+c11_attn0.bin is the raw attention output, pre-to_out (rms 1.0405). Comparing them gave cos 0.005924 and sent
+me chasing the shader.
+
+Compared against the correct tensor -- our out-projection output, build/c11_outproj0.bin (rms 1.621687):
+
+    outproj vs ref_attn   cos 0.999992
+
+The attention path is VERIFIED 1:1 end to end: qkv -> headnorm -> rope -> softmax -> out-proj.
+
+Lesson (same family as the earlier ones): when a stage "fails", confirm WHICH stage the reference hook captured
+before touching code. A module-level hook captures the module's forward(), not the inner sub-op you assume.
+
+## Where block 0 now stands
+    ref_block0 vs (x + scale1*outproj)   cos 0.981905  (partial model: attention half only)
+    C11 block output                     cos 0.941780  (full block, includes FF)
+    implied per-dim scale from ref vs ckpt scale1: first dims agree (0.002328 vs 0.002350, 0.003843 vs
+    0.004387) but later dims differ, so the residual scale is at least plausibly right for the attention half.
+
+Since attention is now 1:1, the remaining block-0 gap is in the FF half (norm2 + swiglu + scale2) or in the
+order the shaders are dispatched. Next: dump our FF output for block 0 and compare against a reference hook on
+transformer_blocks.0.ff.

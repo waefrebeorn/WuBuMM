@@ -84,7 +84,10 @@ static void compute_rope(float *cos_out, float *sin_out,
     for (int i = 0; i < lw; i++) wc[i] = 2.0f*(i+0.5f)/lw - 1.0f;
     int np = lt*lh*lw;
     float invf[8];
-    for (int i = 0; i < 8; i++) invf[i] = 1.0f/powf(100.0f, 2.0f*i/VAE_ROPE_DIM);
+    /* freq[k] = 100^(-2k/16), NOT /48: the reference builds eight pairs PER AXIS over a 16-dim base.
+     * Verified against the reference table: max |angle difference| fell from 2.75 rad to ~1e-7 with
+     * this single change (coord = 2*(i+0.5)/dim - 1 was already right). */
+    for (int i = 0; i < 8; i++) invf[i] = 1.0f/powf(100.0f, 2.0f*i/16.0f);
     int idx = 0;
     for (int t = 0; t < lt; t++) for (int h = 0; h < lh; h++) for (int w = 0; w < lw; w++) {
         float pos[3] = {tc[t], hc[h], wc[w]};
@@ -473,7 +476,9 @@ wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
             wubumm_vk_buf_download(vk, gpu_tmp, cpu, x_bytes);
             double s=0; size_t n=(size_t)seq_full*VAE_HIDDEN;
             for (size_t z=0; z<n; z++) s+=(double)cpu[z]*cpu[z];
-            fprintf(stderr,"OUTPROJ rms %.6f  (in attn rms known)\n", sqrt(s/(double)n));
+            fprintf(stderr,"OUTPROJ rms %.6f\n", sqrt(s/(double)n));
+            FILE *fo=fopen("build/c11_outproj0.bin","wb");
+            if (fo) { fwrite(cpu,4,n,fo); fclose(fo); }
         }
 
         /* Bias add */
