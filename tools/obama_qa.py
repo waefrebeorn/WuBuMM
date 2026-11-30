@@ -25,6 +25,33 @@ def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def detect_break(path, tail_from=0.5, k=3.0):
+    """Find where a take stops being a shot.
+
+    Measured 2026-11-29: anchored T=37 takes hold identity and motion for 70-85% then break into
+    banded slabs / kaleidoscope for the last frames, at every seed. The break is a *content* event,
+    so it shows up as a large frame-to-frame difference spike, far above the take's own median.
+    Returns (frame_index or None, jump, median).
+    """
+    r = run(["ffmpeg", "-v", "error", "-i", path, "-vf",
+             "scale=96:-2,tblend=all_mode=difference,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG:file=-", "-f", "null", "-"])
+    vals = [float(m) for m in re.findall(r"YAVG=([0-9.]+)", r.stdout)]
+    if len(vals) < 8:
+        return None, 0.0, 0.0
+    n = len(vals)
+    med = sorted(vals)[n // 2]
+    start = int(n * (1.0 - tail_from))
+    best_i, best_v = None, 0.0
+    for i in range(start, n):
+        if vals[i] > best_v:
+            best_i, best_v = i, vals[i]
+    if best_v > max(k * med, med + 1.0):
+        # the frame after the jump is the first bad one; keep one frame of margin
+        return max(1, best_i - 1), best_v, med
+    return None, best_v, med
+
+
 def probe(path):
     r = run(["ffprobe", "-v", "error", "-show_entries",
              "format=duration:stream=codec_type,codec_name,width,height,nb_frames,avg_frame_rate",
@@ -86,12 +113,18 @@ def main():
         v = next((s for s in p.get("streams", []) if s["codec_type"] == "video"), {})
         au = next((s for s in p.get("streams", []) if s["codec_type"] == "audio"), None)
         (mean_d, max_d), sat = motion_and_colour(path)
+        brk, jump, med = detect_break(path)
         sh = sheet(path, os.path.join(qa_dir, sid + "_sheet.png"))
         dur = float(p.get("format", {}).get("duration", 0.0))
         row = {"id": sid, "duration": round(dur, 3), "frames": v.get("nb_frames"),
                "size": f"{v.get('width')}x{v.get('height')}", "fps": v.get("avg_frame_rate"),
                "audio": bool(au), "motion_mean": round(mean_d, 2), "motion_max": round(max_d, 2),
-               "sat_mean": round(sat, 1), "sheet": sh}
+               "sat_mean": round(sat, 1), "break_frame": brk,
+               "break_jump": round(jump, 2), "diff_median": round(med, 2), "sheet": sh}
+        if brk is not None:
+            row["safe_frames"] = brk
+            row["safe_seconds"] = round(brk / 24.0, 3)
+            row["flag"] = f"breaks at frame {brk} ({brk / 24.0:.2f}s)"
         if slots.get(sid):
             row["slot"] = round(slots[sid], 3)
             if abs(dur - slots[sid]) > 0.25:

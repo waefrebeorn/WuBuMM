@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--h", type=int, default=1280)
     ap.add_argument("--crf", type=int, default=18)
     ap.add_argument("--no-captions", action="store_true")
+    ap.add_argument("--trim", type=float, default=0.0,
+                    help="use only the first N seconds of each take before the slot warp")
     a = ap.parse_args()
 
     base = os.path.splitext(a.out)[0]
@@ -78,7 +80,8 @@ def main():
 
     r = run([PY, os.path.join(HERE, "slopcannon_assemble.py"), "--plan", a.plan,
              "--takes", a.takes, "--song", a.song, "--out", silent,
-             "--w", str(a.w), "--h", str(a.h), "--crf", str(a.crf)], cwd=REPO)
+             "--w", str(a.w), "--h", str(a.h), "--crf", str(a.crf),
+             "--trim", str(a.trim)], cwd=REPO)
     print(r.stdout.strip()[-2500:])
     if r.returncode != 0:
         print("ASSEMBLE FAILED\n" + r.stderr[-1500:])

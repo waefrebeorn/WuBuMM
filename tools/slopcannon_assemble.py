@@ -71,6 +71,10 @@ def main() -> int:
     ap.add_argument("--h", type=int, default=1920)
     ap.add_argument("--crf", type=int, default=18)
     ap.add_argument("--max-slow", type=float, default=2.0, help="never slow past this factor")
+    ap.add_argument("--trim", type=float, default=0.0,
+                    help="use only the first N seconds of every take. Measured 2026-11-29: "
+                         "anchored T=37 takes hold for 70-85%% then break, so 4.2 s of a 5.17 s "
+                         "take is the honest usable length and the slot warp then fills the slot.")
     a = ap.parse_args()
 
     plan = json.load(open(a.plan, encoding="utf-8"))
@@ -84,18 +88,23 @@ def main() -> int:
             missing.append(sc["id"])
             continue
         tl = take_len(src)
+        usable = min(tl, a.trim) if a.trim > 0 else tl
         mean_d, max_d = motion(src)
         if mean_d < 0.6:
             stills.append((sc["id"], round(mean_d, 3)))
         # warp: fit the take's usable length onto the slot, capped at max_slow
-        speed = max(tl / slot, 1.0 / a.max_slow) if slot > 0 else 1.0
+        speed = max(usable / slot, 1.0 / a.max_slow) if slot > 0 else 1.0
         want = round(slot * FPS)
         seg = os.path.join(tmp, sc["id"] + ".mp4")
         vf = (f"setpts={1.0/speed:.6f}*PTS,fps={FPS},"
               f"scale={a.w}:{a.h}:force_original_aspect_ratio=increase,crop={a.w}:{a.h},setsar=1")
-        r = run(["ffmpeg", "-y", "-v", "error", "-i", src, "-an", "-vf", vf,
-                 "-frames:v", str(want), "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", str(a.crf), "-pix_fmt", "yuv420p", seg])
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        if a.trim > 0:
+            cmd += ["-t", f"{usable:.3f}"]
+        cmd += ["-i", src, "-an", "-vf", vf,
+                "-frames:v", str(want), "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", str(a.crf), "-pix_fmt", "yuv420p", seg]
+        r = run(cmd)
         if r.returncode != 0 or not os.path.exists(seg):
             print(f"SEG FAIL {sc['id']}: {r.stderr[:300]}")
             missing.append(sc["id"])
