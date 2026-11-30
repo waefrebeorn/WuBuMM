@@ -1369,3 +1369,21 @@ statistics), not a decoder or kernel question.
 
 Also: `h3_take --out X.bin` does not keep X.bin unless `--keep-latent` is passed (it unlinks the latent after muxing),
 so latent-level analysis needs that flag.
+
+## 48. The metric said 8 steps was better; the eye said worse. The eye wins.
+
+--steps 8 measured "better" on my numbers (high-frequency energy 0.719 -> 0.632, contrast 0.245 -> 0.271) and looked
+WORSE on inspection: hard posterization/contour banding across the skin, harsh orange saturation, the bright window
+clipping to solid white, and an instrument rendered as tangled line artefacts. The 2-step take was the coherent
+portrait.
+
+So the high-frequency DROP was posterization flattening regions, not detail gain. Two lessons, both mine to own:
+
+* **Do not rank render quality by a spectral scalar.** A band-energy ratio cannot tell noise from posterization from
+  genuine detail; it decreases for all three. The gate is the picture, with a number only to confirm a specific
+  hypothesis about a specific band.
+* **A scalar that improves while the image degrades usually means the artefact is eating the signal.** When a metric
+  and the eye disagree, the metric is the thing to re-derive.
+
+Also observed: steps=8 changed the composition (same prompt/seed) and raised the generated audio rms 0.256 -> 0.366,
+so step count moves both modalities, not just the picture.
