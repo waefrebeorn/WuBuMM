@@ -120,3 +120,64 @@ never print a human summary where an agent needs a field.
    with content-hash caching.
 3. Geometry, dtype and file integrity are already enforced at load (`src/h3_geom.c`), which is the
    precondition for running *any* model family rather than one checkpoint.
+
+---
+
+# Pad 5 — weight streaming on 8 GB (the tandem question, answered by the literature)
+
+**LOCATE.** "Weight streaming keeps only a resident subset of denoiser weights in VRAM and transfers
+the rest from pinned RAM on demand, overlapping PCIe transfers with compute. On discrete GPUs it
+converts VRAM scarcity into a latency cost governed by the **reservoir decay factor
+λ = L·M/W** (L execution latency between successive matmuls, M host–device PCIe rate, W layer weight
+size)." (arXiv 2609.21849.) A production report on a 22B video model measures the same law: per-layer
+compute ≈ 4.4 ms against per-layer transfer ≈ 2.4 ms (120 MB, pinned), so **a 2-layer prefetch window
+hides the copies completely** — and their generic offloader cost +1.03 s/encode because it forced one
+layer per group, while a ~100-line streamer cost +0.156 s (HF blog UZUKI). Partial parameter
+residency (arXiv 2605.11335) trades VRAM for prefetch volume when the compute window is too short.
+Residency reuse across steps transfers only the *delta* between resident sets (TideGS, arXiv
+2605.20150: 4x traffic reduction).
+
+**AGAINST.** Prediction/caching literature is blunt that "the pipe is already full; prediction can
+reshuffle traffic, but it cannot widen the pipe" (arXiv 2606.21868). On our card host→device is
+realistically 11–12 GB/s (measured 11.7 GB/s earlier in this project), so a residency window reduces
+traffic but never beats the per-step mandatory bytes of the blocks we cannot hold.
+
+**FOR (our own numbers).** Block size at int8 = 21 GB / 50 ≈ 420 MB; transfer at 11.7 GB/s ≈ 36 ms;
+measured compute ≈ 200 ms/block. Transfer is **5x smaller than compute**, so a 2-deep pinned window
+should make the gap ~0. Our logs instead show `GAP prev_done_to_load=111.47 ms` and `DPBLOCK
+wait=965 ms`, i.e. the GPU idling on loads. That is not a bandwidth wall; it is a streaming
+implementation defect (window depth / pageable staging / serialized submit).
+
+**DECIDE — IN-FLIGHT (engine, with a measurement gate).** Fix the streamer to (a) stage in pinned
+host memory, (b) keep a 2-block prefetch window, (c) keep the resident window across steps and
+transfer only the delta. Gate: `GAP block N prev_done_to_load` must fall below ~10 ms on a T=37
+2-step run, and step time must drop without changing the latent bytes (cos 1.0 vs the current build).
+
+---
+
+# Pad 6 — ACE-Step as the C11 music path (Suno replacement, concretely)
+
+**LOCATE.** ACE-Step 1.5 architecture (arXiv 2602.00744; diffusers docs; ace-step-rs):
+waveform → **AutoencoderOobleck VAE**, 48 kHz stereo ↔ 64-dim latent at 25 Hz (1920x compression);
+**Qwen3-Embedding-0.6B** for caption, an 8-layer lyric encoder and a 4-layer timbre encoder,
+conditioning concatenated and injected by cross-attention; **DiT ≈ 2B, 24 layers, GQA, sliding-window
+plus full attention**; flow matching with a **CFG-free 8-step turbo schedule (shift=3)**; distillation
+is Decoupled DMD2 + GAN with a ConvNeXt discriminator. A pure-Rust (candle) port exists with a
+resident `GenerationManager`, request queue and OOM retry — evidence the stack is portable outside
+PyTorch.
+
+**AGAINST.** (a) The LM planner (0.6B–4B) is a separate model and the paper's quality claims depend on
+it; running DiT-only loses the blueprint step. (b) 24 layers of 2B at 8 steps is ~2B×8 forwards — on
+this 8 GB card that is a streaming problem of the same shape as H3, not a small job. (c) Lyrics must
+be *timed* for our film use; ACE-Step produces a song, not a word grid, so alignment stays our job.
+
+**FOR.** Every primitive it needs already exists in this engine: GQA attention, sliding-window plus
+full attention, flow-matching Euler with a shift schedule, 1D conv VAE, and a Qwen3 text encoder
+path. There is no new architecture class, only new weights — which is exactly what the geometry
+module and the plan executor were built to absorb.
+
+**DECIDE — IN-FLIGHT (port plan).** Order: (1) Oobleck VAE (small, self-contained, gives us
+audio↔latent immediately and validates the 25 Hz/64-dim contract); (2) Qwen3-Embedding-0.6B encoder
+(smallest real model in the stack, and we already run a Qwen3 text path); (3) DiT 24-layer with the
+8-step CFG-free schedule; (4) the LM planner only if quality demands it. Each lands as a plan stage
+with a content-hash cache key, so a repeat run costs nothing.
