@@ -207,3 +207,31 @@ number belongs in the host, not baked into a shader constant.
    that buffer -- e.g. dispatch a shader that writes a constant into gpu_attn and read it back. If the
    buffer is not writable/host-visible the fix is its flags, not the shader.
 2. Replace sh_scores[3141] with a host-passed MAX or online softmax so tiling is not capped at 3141.
+
+## Chasing the zero attention output: three real defects fixed, the write still vanishes
+
+Found and fixed on the way (all genuine, all kept):
+
+1. **Embedded shader headers are the build input, not the .spv.** src/vulkan/h3_vae_attention_gpu_shader.h
+   holds the SPIR-V as a uint32 array, and the .spv on disk was stale (Sep 6 vs Nov 30 for the .slang), so
+   EVERY shader edit was silently ignored by the build. Regenerated the header from a fresh slangc compile
+   (6224 B vs the baked 6132 B). Any shader change must regenerate its *_shader.h or it does nothing.
+
+2. **SV_DispatchThreadID used as a group-local thread id.** h3_vae_attention_gpu.slang took
+   `uint3 tid : SV_DispatchThreadID` and used `d = tid.x`, while `qi = gid.x` is per-group. With a 1797-group
+   dispatch, d ran to 256*1797, so `if (d < HDIM)` only ever fired for group 0 and no other qi could write.
+   Now `uint d = gtid.x` from SV_GroupThreadID.
+
+3. **Missing wait before the QKV readback** (h3_vae_gpu_v3.c:400). The deinterleave downloaded gpu_qkv with
+   no wubumm_vk_wait, i.e. read a buffer the GEMM and bias-add had not finished. Added the wait.
+
+Measured state after all three: dispatch returns rc=0 with groups=(1797,32,1), the CPU-side Q/K/V are real
+(q rms 0.999969, k 0.999983, v 1.299983), and gpu_attn STILL downloads as exactly zero (14721024 bytes, all
+zero), so block0 is unchanged at cos 0.943752 with rms 0.034162 vs the reference's 0.032435 -- the residual
+stream is still x + out_proj(0).
+
+That narrows it to the write path itself: the shader's binding 3 (RWStructuredBuffer Out) is not receiving the
+buffer the caller passes at b[3]. Next test, cheapest first: dispatch the same shader with Out swapped to a
+known-good scratch buffer (gpu_tmp) and dump THAT -- if gpu_tmp is nonzero the binding order is fine and
+gpu_attn is the problem; if it is also zero the shader writes nothing anywhere and the pipeline/descriptor
+needs inspecting. Do not touch anything downstream until gpu_attn holds nonzero data.

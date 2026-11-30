@@ -396,7 +396,12 @@ int main(int argc, char **argv) {
           wubumm_vk_buf_t *b[]={gpu_qkv,gpu_bqkv_b,gpu_qkv};
           wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,b,3,p,4,(seq_full*3*VAE_HIDDEN+255)/256,1,1); }
 
-        /* Deinterleave + RoPE + QK norm on CPU */
+        /* Deinterleave + RoPE + QK norm on CPU.
+         * The wait is REQUIRED: without it this download reads a buffer the QKV GEMM and bias-add have not
+         * finished writing, so Q/K/V upload as zeros, attention produces zeros, and the block degenerates
+         * to x + out_proj(0). That was the whole reason block 0 sat at cos 0.9438 with a LARGER rms than
+         * the reference instead of matching it. */
+        wubumm_vk_wait(vk);
         wubumm_vk_buf_download(vk,gpu_qkv,cpu,qkv_bytes);
         size_t HD=(size_t)VAE_HEADS*VAE_HEAD_DIM;
         /* Use separate buffers for q,k,v */
@@ -404,16 +409,24 @@ int main(int argc, char **argv) {
         deinterleave_qkv(cpu,cq,ck,cv,seq_full,VAE_HEADS,VAE_HEAD_DIM);
         apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
         apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
-        wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
+wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
         wubumm_vk_buf_upload(vk,gpu_k,ck,hd_bytes);
         wubumm_vk_buf_upload(vk,gpu_v,cv,hd_bytes);
+        if (getenv("H3_DBG_ATTN")) {
+            size_t nq = hd_bytes/4; double sq=0, sk=0, sv=0;
+            for (size_t z=0; z<nq; z++) { sq+=(double)cq[z]*cq[z]; sk+=(double)ck[z]*ck[z]; sv+=(double)cv[z]*cv[z]; }
+            fprintf(stderr,"QKV rms q=%.6f k=%.6f v=%.6f\n",
+                    sqrt(sq/(double)nq), sqrt(sk/(double)nq), sqrt(sv/(double)nq));
+        }
         free(cq);free(ck);free(cv);
 
         /* GPU Attention */
         { uint32_t p[]={0,(uint32_t)seq_full,(uint32_t)VAE_HEADS,(uint32_t)VAE_HEAD_DIM,
                          (uint32_t)(VAE_HEADS*VAE_HEAD_DIM),(uint32_t)seq_full};
           wubumm_vk_buf_t *b[]={gpu_q,gpu_k,gpu_v,gpu_attn};
-          wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1); }
+          int arc = wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1);
+          if (getenv("H3_DBG_ATTN"))
+              fprintf(stderr,"ATTN bl=%d id=%d rc=%d groups=(%u,%u,1)\n",bl,SHADER_VAE_ATTN_GPU,arc,seq_full,VAE_HEADS); }
         /* Stage dump for 1:1 bisection of the attention itself vs build/ref_block0_attn.npy. */
         if (bl==0 && getenv("H3_DUMP_ATTN")) {
             FILE *fa = fopen("build/c11_attn0.bin", "wb");

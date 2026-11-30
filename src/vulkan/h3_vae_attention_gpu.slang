@@ -20,7 +20,7 @@ groupshared float sh_max;
 groupshared float sh_sum;
 
 [numthreads(256, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint start_q = params[0];
     uint end_q = params[1];
     uint HEADS = params[2];
@@ -30,7 +30,8 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
 
     uint qi = start_q + gid.x;
     uint h = gid.y;
-    uint d = tid.x;
+    uint d = gtid.x;   /* thread WITHIN the group: SV_DispatchThreadID is global, so using it
+                          here made d run to 256*N and gated every write on d < HDIM */
 
     if (qi >= end_q || h >= HEADS) return;
 
