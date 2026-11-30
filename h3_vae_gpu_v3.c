@@ -205,6 +205,7 @@ typedef struct {
     const uint16_t *bout_wh[VAE_BLOCKS];   /* zero-copy fp16 view, H3_F16OUT only */
     float *bout_w[VAE_BLOCKS], *bout_b[VAE_BLOCKS];
     float *bw1_w[VAE_BLOCKS], *bw1_b[VAE_BLOCKS];
+    const uint16_t *bw1_wh[VAE_BLOCKS], *bw2_wh[VAE_BLOCKS];   /* zero-copy F16 view into the mmap */
     float *bw2_w[VAE_BLOCKS], *bw2_b[VAE_BLOCKS];
     float *scale1[VAE_BLOCKS], *scale2[VAE_BLOCKS];
 } VAEWeights;
@@ -288,8 +289,10 @@ static int vae_load(VAEWeights *v, const char *path) {
         v->bout_wh[i] = getenv("H3_F16OUT") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.bias",i); LOAD_F16(n,v->bout_b[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.weight",i); LOAD_W(n,v->bw1_w[i],(int64_t)VAE_FF_OUT*VAE_HIDDEN,VAE_FF_OUT,VAE_HIDDEN);
+        v->bw1_wh[i] = getenv("H3_NO_F16FF") ? NULL : wubumm_st_get_f16_raw(v->st, n, NULL);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.bias",i); LOAD_F16(n,v->bw1_b[i],VAE_FF_OUT);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.weight",i); LOAD_W(n,v->bw2_w[i],(int64_t)VAE_HIDDEN*VAE_FF_HID,VAE_HIDDEN,VAE_FF_HID);
+        v->bw2_wh[i] = getenv("H3_NO_F16FF") ? NULL : wubumm_st_get_f16_raw(v->st, n, NULL);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w2.bias",i); LOAD_F16(n,v->bw2_b[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.scale1",i); LOAD_F16(n,v->scale1[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.scale2",i); LOAD_F16(n,v->scale2[i],VAE_HIDDEN);
@@ -507,6 +510,15 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_bw1_w = wubumm_vk_buf_create(vk, ww1_sz, 0);
     wubumm_vk_buf_t *gpu_bw1_b = wubumm_vk_buf_create(vk, VAE_FF_OUT*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_bw2_w = wubumm_vk_buf_create(vk, ww2_sz, 0);
+    /* H3_F16FF: FFN weights stay F16 in VRAM (2 B/elem, no widening) and the activation is cast once. */
+    /* OPT-IN for now: the f16 weight upload is wired but the FFN dispatches still read the f32 buffers, so
+     * enabling it before those two gemm_f16 calls exist would make the block read stale VRAM. Turn on with
+     * H3_F16FF=1 only once w1/w2 dispatch through g_sh_gemm_f16. */
+    int f16ff = getenv("H3_F16FF") != NULL && g_sh_gemm_f16 >= 0 && g_sh_cast >= 0;
+    wubumm_vk_buf_t *gpu_bw1_wh = f16ff ? wubumm_vk_buf_create(vk, (size_t)VAE_FF_OUT*VAE_HIDDEN*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bw2_wh = f16ff ? wubumm_vk_buf_create(vk, (size_t)VAE_HIDDEN*VAE_FF_HID*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_ffa_h = f16ff ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_ffh_h = f16ff ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_FF_HID*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_bw2_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_s1 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_s2 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
@@ -581,9 +593,11 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);
         if (f16out && w->bout_wh[bl]) wubumm_vk_buf_upload(vk,gpu_bout_wh,(void*)w->bout_wh[bl],nout_w*2);
         wubumm_vk_buf_upload(vk,gpu_bout_b,w->bout_b[bl],VAE_HIDDEN*sizeof(float));
-        wubumm_vk_buf_upload(vk,gpu_bw1_w,w->bw1_w[bl],ww1_sz);
+        if (!f16ff) wubumm_vk_buf_upload(vk,gpu_bw1_w,w->bw1_w[bl],ww1_sz);
+        else wubumm_vk_buf_upload(vk,gpu_bw1_wh,(const void*)w->bw1_wh[bl],(size_t)VAE_FF_OUT*VAE_HIDDEN*2);
         wubumm_vk_buf_upload(vk,gpu_bw1_b,w->bw1_b[bl],VAE_FF_OUT*sizeof(float));
-        wubumm_vk_buf_upload(vk,gpu_bw2_w,w->bw2_w[bl],ww2_sz);
+        if (!f16ff) wubumm_vk_buf_upload(vk,gpu_bw2_w,w->bw2_w[bl],ww2_sz);
+        else wubumm_vk_buf_upload(vk,gpu_bw2_wh,(const void*)w->bw2_wh[bl],(size_t)VAE_HIDDEN*VAE_FF_HID*2);
         wubumm_vk_buf_upload(vk,gpu_bw2_b,w->bw2_b[bl],VAE_HIDDEN*sizeof(float));
         if (bl==0 && getenv("H3_DBG_ATTN")) {
             double s1=0, s2=0;

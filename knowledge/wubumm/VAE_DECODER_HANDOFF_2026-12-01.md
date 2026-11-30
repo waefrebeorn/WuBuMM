@@ -1077,3 +1077,38 @@ it changes every number downstream.
 Also in this pass: the dead window-rope helper now carries a header saying it is dead, that the checkpoint is
 ViT3DDecoder with global ids, and the measured numbers for both (0.7105 vs 0.7083), so it cannot be mistaken for
 live code again.
+
+## 38. F16 storage rollout: what already complies, what is wired now, what is left
+
+Status of the user's directive ("all F32 should be loaded as F 16 using our high low register") in
+`h3_vae_gpu_v3.c`:
+
+**Already compliant (default on, verified earlier):**
+* `attn.to_qkv.weight` -- `wubumm_st_get_f16_raw()` zero-copy view + `gemm_tiled_f16` with a `g_sh_cast` on the
+  activation (h3_vae_gpu_v3.c:617)
+* `attn.to_out.weight` -- same pattern (:728)
+
+**Wired this pass, opt-in (`H3_F16FF=1`), dispatch NOT yet switched:**
+* `ff.w1.weight` / `ff.w2.weight` now take a raw F16 view (`bw1_wh`/`bw2_wh`) and upload 2 B/element into
+  `gpu_bw1_wh`/`gpu_bw2_wh`, with half staging buffers `gpu_ffa_h`/`gpu_ffh_h` allocated.
+* Deliberately opt-in: the two FFN GEMMs still dispatch through the f32 buffers, so enabling the halved upload
+  before those dispatches exist would make the block read stale VRAM. Regression check with it off:
+  final tokens **0.998997, bit-identical to before the change**, so the edit is inert until switched on.
+
+**Still widening (`LOAD_F16` -> `wubumm_st_get_f16_as_f32`):** x_embedder, norm_out, proj_out, post_quant.
+`norm_out`/`proj_out` run once per clip; x_embedder and post_quant run once too, so their widening is a one-off
+cost, not a per-block one.
+
+**Deeper issue the trace exposed:** even the "zero-copy" qkv/out paths still call `LOAD_W` at load time, which
+widens into a `float*` array that is then simply not used when the f16 flag is on. So RAM and load time are still
+paying for a copy nobody reads. Skipping that `LOAD_W` (and the malloc) when a raw F16 view exists is the real
+"never widen" fix, and it is a load-time-only change -- no kernel work, no arithmetic change, so it cannot move any
+cosine.
+
+**Next, in order:**
+1. Switch `w1`/`w2` to `gemm_tiled_f16`: cast the norm2 output into `gpu_ffa_h`, dispatch w1 into `gpu_ff1`; after
+   SwiGLU cast into `gpu_ffh_h`, dispatch w2 into `gpu_tmp`. Then flip the default on and re-run the block ladder.
+2. Skip `LOAD_W` + malloc whenever `wubumm_st_get_f16_raw()` returns non-NULL (all six weight tensors), freeing the
+   widened copies entirely. Purely a load-time win; parity must stay bit-identical.
+3. Expect the FFN dispatch switch to shift the cosines (it changes arithmetic to half precision), which is precisely
+   the point -- re-read the block ladder afterwards rather than assuming.
