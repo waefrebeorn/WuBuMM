@@ -41,3 +41,23 @@ remains slower than the 40 GB f16 one.
    assuming a port is needed.
 2. Refiner GEMMs to GPU (~15 s total: 10 CPU GEMM sites in src/wubumm_h3_text.c). Real but modest.
 3. LoRA merge to GPU -- load time only.
+
+## Located: it is a drop-in at the DEQUANT dispatch, not at the wload sites
+
+The wrapper takes (i8_packed, scale, out_f16) and writes f16 at dst_elem_offset — the same three
+buffers and the same destination as the existing `dequant_i8_f16` dispatch inside
+`prepare_block_weights()` (src/h3vk2_safetensors_v2.c, the `for (int qi = 0; qi < 3; qi++)` loop that
+builds `dp[] = { qi*IH*H, 0, IH*H, H }`).
+
+So the wiring is one branch at that loop, not four edits in h3vk2_blockw.c:
+
+    if (rotated)  wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, f16_dst, dp[0], dp[1], H, 3*IH, H);
+    else          <existing dequant_i8_f16 dispatch>
+
+Two preconditions to check before that branch exists:
+1. `f16_dst` is the f16 weight buffer the GEMM already consumes (the same one dequant_i8_f16 targets),
+   so no extra allocation is needed — verify, do not assume.
+2. `rows` for qkv is 3*IH and the row stride in BYTES is H (k is an element count, the stride is bytes;
+   conflating them is the classic way this kernel would silently transpose a matrix).
+
+Then the gate: cos >= 0.999 vs build/bench_f16.bin (seed 42, T=37) and PHASE blocks < 2177 ms.
