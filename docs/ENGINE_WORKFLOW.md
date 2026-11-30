@@ -139,13 +139,38 @@ it, so every step re-reads every block. A step therefore costs roughly the same 
 the time. Longer clips are *cheaper per second of video*, which matters more than absolute step time
 for music-video work where shots are 1-3 s anyway.
 
-When changing LATENT_T, three things must move together:
+When changing LATENT_T, three things must move together — and LATENT_T itself is constrained:
 
-1. `AUDIO_ROWS` for the engine (`H3_AUDIO_ROWS=2*6*LATENT_T`), for `tools/build_spec_rope.py`
-   (same env var) and for the decode split (derived from the file, so automatic).
-2. `tools/build_spec_rope.py` needs `H3_VIDEO_PATCHES = LATENT_T*8*14` to derive `text_len =
-   total - AUDIO_ROWS - VIDEO`; the wrong value silently rotates the audio rows from a shifted base.
-3. `tools/make_take.py` infers `t_lat = (rows - 2) / (16*28*24)` from the file, so it needs no edit.
+**The lattice is 5k+2. T=13 does not exist.** ComfyUI derives the latent count from the pixel
+count (`comfy_extras/nodes_minimax_h3.py`): `frame_count = align_frame_count(n)` (smallest n' ≥ n
+with n' % 17 == 5) and `video_latent_t = ((frame_count-5)//17)*5 + 2`. The engine now refuses to
+compile any other value (`#error` in `h3vk2_safetensors_v2.c`), so this cannot be typo'd again.
+
+| LATENT_T | pixel frames | audio latents/ch | H3_AUDIO_ROWS | video patches (16x28) |
+|---|---|---|---|---|
+| 2  | 5   | 8   | 16  | 112  |
+| 7  | 22  | 37  | 74  | 784  |
+| 12 | 39  | 65  | 130 | 1344 |
+| 17 | 56  | 93  | 186 | 1904 |
+| 22 | 73  | 122 | 244 | 2464 |
+| 37 | 124 | 207 | 414 | 4144 |
+
+audio latents per channel = round(pixel_frames / 24 * 40) -- **not** `6*LATENT_T`. The engine prints
+the required `H3_AUDIO_ROWS` in its GEOMETRY banner on every run, so take it from there.
+
+Build a geometry instead of editing source: `build_tiled.bat <T> <H> <W> <suffix>` writes
+`build\h3vk2_pi_tiled<suffix>.exe` and the run prints `GEOMETRY: ...`.
+
+1. `H3_AUDIO_ROWS` for the engine and for `tools/build_spec_rope.py` (same env var); the decode
+   split comes from the file, so it is automatic.
+2. `tools/build_spec_rope.py` needs `H3_VIDEO_PATCHES = T*8*14` (for a 16x28 latent) to derive
+   `text_len = total - AUDIO_ROWS - VIDEO`; the wrong value silently rotates the audio rows from a
+   shifted base.
+3. `tools/make_take.py` infers `t_lat = (rows - 2) / (16*28*24)` from the file, so it needs no edit
+   for T alone; a different latent H/W needs `--h/--w`.
+4. The C11 frame assembler (`tools/h3_vae_frames_c11.c`) handles the single-chunk case only
+   (`T<=7`); for T>7 decode with the reference VAE (`tools/make_take.py`) until multi-chunk
+   assembly is ported. That is a speed task, not a correctness one.
 
 ## Ruled out on the way to a converged sample (2026-11-29)
 
@@ -157,7 +182,7 @@ Each of these was measured and is **not** the reason the 2-step path produces st
 | Audio rows pollute the video residual | 2 steps with `H3_AUDIO_ROWS=0` (827 tokens) still decodes to symmetric black/yellow streaked corridors | not the cause |
 | `t_idx` convention (1-sigma vs sigma) | `sigma_v = timestep/1000; t_v = 1.0 - sigma_v` at `model.py:741`, so `(1-sigma)*1024` is right | already correct |
 | Text token count from a stale meta | engine now prefers the file size (`TEXT_EMBED: meta says 34 tokens but the file holds 43`) | fixed |
-| Longer clip via `LATENT_T=13` | audio rows 156, 1646 tokens: the same prompt+seed decodes to a coherent ANIME PORTRAIT instead of the prompted car | out of distribution, reverted |
+| Longer clip via `LATENT_T=13` | audio rows 156, 1646 tokens: the same prompt+seed decodes to a coherent ANIME PORTRAIT instead of the prompted car | **NOT a model property: 13 is not on the 5k+2 lattice (12 and 17 are), and the run happened while the text encoder was at cos 0.0009 — the seed, not the prompt, chose the picture. The number is retracted; the lattice is now a compile gate. The correct long-clip experiments are T=12 (39 frames) and T=37 (124 frames).** |
 
 The remaining symptom is that the seed's structure survives to the last frame at every step count
 tried (4/8/16/24): prompt changes move the latent by cos 0.956 at 4 steps, and at 16 steps the

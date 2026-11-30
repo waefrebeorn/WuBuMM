@@ -55,14 +55,48 @@
 #define ADALN_GROUPS 18
 #define ADALN_SZ (ADALN_GROUPS * H)
 
-/* ---- Video latent dimensions ---- */
+/* ---- Video latent dimensions ----
+ * Every one of these is build-time overridable (`-DLATENT_T=13`) so a geometry experiment
+ * is a build, not a code edit. The defaults are the verified 448x256 / 22-frame take.
+ *
+ * HISTORY, and it is a warning: LATENT_T was raised 7 -> 13 once and reverted because the
+ * result decoded to "a coherent ANIME PORTRAIT instead of the prompted car", recorded as
+ * "the model rejects the extended frame grid". That experiment ran while the text encoder
+ * was still at cos 0.0009 with the reference, i.e. while the prompt was not steering at all
+ * and the seed wrote the picture. The conclusion is therefore not evidence: re-test any
+ * geometry change only with a verified conditioner. */
 #define LATENT_C 24
-#define LATENT_T 7    /* 7 latent frames -> 22 pixel frames. 13 is out of distribution:
-                       * at T=13 (audio rows scaled to 156) the same prompt+seed produced a
-                       * coherent ANIME PORTRAIT instead of the car, i.e. the model rejects the
-                       * extended frame grid. Long clips must come from sliding windows. */
+#ifndef LATENT_T
+#define LATENT_T 7    /* 7 latent frames -> 22 pixel frames */
+#endif
+#ifndef LATENT_H
 #define LATENT_H 16
+#endif
+#ifndef LATENT_W
 #define LATENT_W 28
+#endif
+/* THE TEMPORAL LATTICE IS 5k+2, AND THIS IS A COMPILE GATE.
+ *
+ * The reference derives the video latent count from the pixel frame count
+ * (comfy_extras/nodes_minimax_h3.py):
+ *     frame_count  = align_frame_count(n)      # smallest n' >= n with n' % 17 == 5
+ *     video_latent_t = ((frame_count - 5) // 17) * 5 + 2
+ * i.e. the only valid latent counts are 2, 7, 12, 17, 22, 27, 32, 37, ... and the pixel
+ * counts that go with them are 5, 22, 39, 56, 73, 90, 107, 124, ...
+ *
+ * LATENT_T=13 was tried once and produced "a coherent ANIME PORTRAIT"; it was written off as
+ * "the model rejects the extended frame grid". 13 is not in this lattice at all, so the run
+ * was out of distribution by construction -- a build that cannot be expressed is a build that
+ * should not compile. Keep the gate: it turns that session's confusion into a one-line error. */
+#if (LATENT_T) < 2 || (((LATENT_T) - 2) % 5) != 0
+#error "LATENT_T must be 5k+2 (2,7,12,17,22,27,32,37,...): that is the H3 temporal lattice"
+#endif
+#if ((LATENT_H) % 2) || ((LATENT_W) % 2)
+#error "LATENT_H and LATENT_W must be even: video patches are 2x2 latent cells"
+#endif
+#define H3_PIXEL_FRAMES (17 * (((LATENT_T) - 2) / 5) + 5)
+#define H3_PIXEL_W ((LATENT_W) * 16)
+#define H3_PIXEL_H ((LATENT_H) * 16)
 #define VIDEO_CH (LATENT_C * 1 * 2 * 2)  /* = 96 */
 #define NUM_PATCHES (LATENT_T * (LATENT_H/2) * (LATENT_W/2))  /* = 784 */
 #define AUDIO_CH 32
@@ -718,6 +752,13 @@ static void h3_phase_dump(void) {
 
 int main(int argc, char **argv) {
     phase_mark("start");   /* so text/weights show a split instead of the first mark reading 0.0 */
+    /* Geometry banner. A geometry experiment must be identifiable from the run's own output,
+     * not from which .bat was typed -- the T=13 rejection lived only in a doc comment and cost
+     * a session to question. */
+    fprintf(stderr, "GEOMETRY: LATENT_T=%d LATENT_H=%d LATENT_W=%d -> %dx%d px, %d frames, %d video patches\n",
+            LATENT_T, LATENT_H, LATENT_W, H3_PIXEL_W, H3_PIXEL_H, H3_PIXEL_FRAMES, NUM_PATCHES);
+    fprintf(stderr, "GEOMETRY: audio latents per channel = %d, so H3_AUDIO_ROWS must be %d\n",
+            (H3_PIXEL_FRAMES * 40 + 12) / 24, 2 * ((H3_PIXEL_FRAMES * 40 + 12) / 24));
     /* Diagnostic for the periodic stall: the loop shows a ~535 ms gap at blocks 11, 21, 31, 41
      * - every ~3.5 s - with nothing in the code between blocks. That cadence looks like the
      * Windows balance-set manager trimming the working set of a process holding a 40 GB mapping.
