@@ -1345,3 +1345,27 @@ official FP32 checkpoint remains the acceptance gate, and it passes at 0.999604 
 Kept as reusable technique: to interrogate any ONNX export, append ValueInfoProto entries for internal node outputs to
 `graph.output` and re-save with external data resolved relative to the same directory -- that yields per-layer probes
 (`/decoder/transformer_blocks.0/attn/to_qkv/Add_output_0`, etc.) without touching the weights.
+
+## 47. The 16 px lattice is the model's, not our decoder's -- and two of my own hypotheses were wrong
+
+Measured the stripe structure properly instead of trusting a top-DCT ranking:
+
+* On a flat cheek crop the vertical profile's strongest periods are **40, 26.7, 8.0, 16.0 px**. 16 px is exactly the
+  latent token pitch (448 / 28 tokens), 8 px is its first harmonic, and the modulation is ~20% of image contrast
+  (profile std 0.0557 against image std 0.271). That is the banding, at token scale.
+* It is NOT step- or seed-dependent structure that we introduce: --steps 8 vs --steps 2 keep the same spatial
+  periods, and a different seed moves them (take A top periods 112/89.6, take B 224/149.3). Content-dependent.
+* CORRECTION #1: I first called those periods "the harmonic series of the width, therefore the image wraps around".
+  Wrong. A top-N ranking of any smooth gradient returns the lowest Fourier modes; 448/2, 448/3, 448/5 is what ANY
+  smooth image gives. That reading proved nothing, and there is no circular padding in the sampler (grep for
+  circular/wrap/periodic in src/ and the h3 sources found none in the decode path).
+* CORRECTION #2: the lattice is not a per-token DC offset either. Across W tokens the mean varies smoothly
+  (std 0.0925 against a 0.2107 per-token baseline) -- a gradient, not an alternating grid.
+
+Decisive fact standing over all of it: the same latent decoded by the OFFICIAL FP32 VAE agrees with our C11 decode at
+0.999604, so the 16 px structure is reproduced identically by the reference decoder. It is a property of this
+latent/model at 2-step sampling, not a WuBuMM defect. Improving it is a SAMPLING question (steps, guidance, latent
+statistics), not a decoder or kernel question.
+
+Also: `h3_take --out X.bin` does not keep X.bin unless `--keep-latent` is passed (it unlinks the latent after muxing),
+so latent-level analysis needs that flag.
