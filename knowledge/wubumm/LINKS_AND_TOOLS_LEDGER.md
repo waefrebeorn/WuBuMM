@@ -72,6 +72,21 @@ Pipeline note for the take orchestrator: the upscale stage is per-FRAME and inde
 across frames trivially — this is where a CPU-side frame queue plus several GPU upscale dispatches can run
 concurrently with the next take's sampler.
 
+### H3 RefMod timeline node — scene-level lock for long videos
+`https://x.com/mapte_fireball/status/2126996580062683156`
+Attacks the "character's face drifts over a long AI video" problem: builds a timeline of up to **12 scenes**,
+each with its own cast and dialogue, combines ordinary reference images with **RefMod**, and lets you **lock the
+scenes that worked and regenerate only the ones that did not**.
+**WuBuMM needs:** this is the take orchestrator's scene layer, and the locking semantics are the important part.
+Our pipeline currently regenerates a whole take; per-scene locking turns iteration cost from O(whole video) into
+O(failed scene). Concretely the orchestrator wants:
+    scene list (<=12) -> per-scene cast + dialogue -> per-scene RefMod + reference images
+    -> render -> review -> lock good scenes -> re-render only unlocked ones -> concat
+The concat step must respect the same overlap/cross-fade discipline as the VAE tiles when scene boundaries are
+not cuts but continuations, otherwise locked and regenerated scenes will visibly pop.
+**Status:** SPEC'D — highest value of the H3 links for the music-video goal, because it changes iteration cost
+rather than per-frame quality.
+
 ---
 
 ## B. Attention / kernel engineering (researched, with numbers)
