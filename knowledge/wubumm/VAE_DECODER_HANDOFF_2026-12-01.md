@@ -693,3 +693,36 @@ latent itself carries token-scale structure it should not -- i.e. the sampler is
 per-token content is not what the VAE expects. Next isolation step (not guessed): obtain a ComfyUI-produced
 latent for the same prompt/seed and diff it against ours channel-by-channel and by layout -- a channel
 permutation and a spatial layout error both look exactly like this and both are cheap to distinguish that way.
+
+## 27. The remaining weave is a REAL C11-vs-torch divergence on this take -- and the comparison protocol was wrong twice
+
+Two protocol errors first, both mine:
+
+1. **"Chopped and shuffled" = double normalisation.** `VAE.decode()` starts with
+   `z = z * latents_std + latents_mean` (comfy/ldm/minimax/vae.py:992-1000). Handing it the engine's RAW latent
+   (already denormalised) applies that transform a second time. The correct reference input is the re-normalised
+   `<latent>_vae_in.bin`. Judging quality off a double-denormalised decode is judging nothing.
+2. **Different VAE files.** `tools/comfy_vae_decode.py` defaults to
+   `minimax_h3_video_vae_int8_convrot.safetensors` while our decoder loads
+   `minimax_h3_video_vae_fp16.safetensors`, and their `latents_mean` tensors do not even have the same length
+   (48 vs 24). Every earlier "torch says X" comparison mixed two models. `build/run_ref.py` now passes the fp16
+   checkpoint explicitly so both sides use identical weights and statistics.
+
+With the protocol fixed, the divergence is real and it is OURS:
+
+    same fp16 VAE, same vae_in, T=7 H=16 W=28, frame 11:   cos 0.709909
+    frame 0:                                               cos 0.913432
+    best-matching reference frame for our frame 11:        cos 0.901 (ref frame 3, no consistent offset)
+
+* today's optimisations are NOT the cause: with `H3_NO_ATTN_GEMM=1 H3_NO_F16QKV=1 H3_NO_F16OUT=1` the output is
+  identical to the optimised path (**cos 1.000000** between them), and both differ from torch the same way.
+* the residual artifact is **periodic**: 39.5 % of the frame's spectral energy sits at periods <= 4 px, i.e. a
+  fine diagonal weave rather than content. That is the signature of an ordering/stride error, not noise.
+* the earlier 0.9999 tile agreement was measured on the **bench latent's** 16x16 tiles; it does not transfer to
+  this take's 16x28 geometry, which is where the divergence appears.
+
+Next step, named: decode ONE 16x16 tile of this take with both decoders from byte-identical input and diff stage
+by stage -- and read the reference's temporal plan (`_decode_temporal_frame_plan`, `_decode_temporal_chunks`,
+`token_drop`/`pad_tokens`, vae.py:601-612 and 834-902) against `tools/h3_vae_frames_c11.c` + `src/wubumm_h3_vae.c`.
+The weave plus a frame-plan difference is consistent with the token/sub-frame ordering or the temporal padding
+being off by a constant, and both are visible in one tile decode.
