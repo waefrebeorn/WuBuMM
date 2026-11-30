@@ -25,8 +25,14 @@ import os
 
 CAST = ("The same man in every shot: early thirties, long dark wavy hair, full beard, "
         "a crown of thorns on his head, wearing an open hospital gown. His face and hair are "
-        "identical to the reference frame. Photographic, shot on 35mm, natural skin texture, "
-        "no illustration, no posterisation, no cartoon shading.")
+        "identical to the reference frame. Shot on 35mm film, shallow depth of field, "
+        "natural skin texture with visible pores and fine vellus hair, soft graduated shadows, "
+        "specular highlights on the skin, individual strands of hair, photographic realism.")
+
+# Why no negative phrasing: H3 (and diffusion text conditioning generally) is conditioned on what
+# you name, not on what you forbid. The earlier cast lock here said "no illustration, no
+# posterisation, no cartoon shading" and the takes came back cel-shaded -- naming the unwanted
+# style is the most reliable way to summon it. Say what the frame IS instead.
 
 # Diegetic beds per scene kind, so the audio field is not left empty (an empty field is itself a
 # distribution shift). The film's own soundtrack replaces this audio at assembly time.

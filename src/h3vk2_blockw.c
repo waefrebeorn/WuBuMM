@@ -227,13 +227,33 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     }
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);
-    /* Base checkpoint stores AdaLN as F16; raw F32 reads produce garbage. */
-    if (wubumm_st_get_f16_as_f32(st, name, bw->adaln_w, d->ADALN_SZ * d->TE) < 0)
-        fprintf(stderr, "WARN: failed to load %s\n", name);
+    /* AdaLN dtype is checkpoint-dependent: our merged pi-2step checkpoint stores adaln_proj as F16,
+     * while the FL2VA base stores it as F32. The old code read it unconditionally as F16, so on
+     * FL2VA it turned F32 bytes into halves -> NaN modulation -> access violation in block 0
+     * (measured 2026-11-29: "refiner out rms=-nan(ind)" then rc=3221225477).
+     * wubumm_st_get_f32 dispatches on the dtype declared in the safetensors header, so both load. */
+    {
+        int64_t an = 0;
+        float *aw0 = wubumm_st_get_f32(st, name, &an);
+        if (aw0 && an == (int64_t)d->ADALN_SZ * d->TE)
+            memcpy(bw->adaln_w, aw0, (size_t)an * sizeof(float));
+        else
+            fprintf(stderr, "WARN: failed to load %s (got %lld want %lld)\n",
+                    name, (long long)an, (long long)((int64_t)d->ADALN_SZ * d->TE));
+        free(aw0);
+    }
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.bias", bi);
-    if (wubumm_st_get_f16_as_f32(st, name, bw->adaln_b, d->ADALN_SZ) < 0)
-        fprintf(stderr, "WARN: failed to load %s\n", name);
+    {
+        int64_t bn = 0;
+        float *ab0 = wubumm_st_get_f32(st, name, &bn);
+        if (ab0 && bn == (int64_t)d->ADALN_SZ)
+            memcpy(bw->adaln_b, ab0, (size_t)bn * sizeof(float));
+        else
+            fprintf(stderr, "WARN: failed to load %s (got %lld want %lld)\n",
+                    name, (long long)bn, (long long)d->ADALN_SZ);
+        free(ab0);
+    }
 
     /* pi-H3 overrides every block's AdaLN projection (rank-8 table) and the
      * bias for blocks 46-49. This has to run AFTER the base load or the base
