@@ -320,6 +320,15 @@ int main(int argc, char **argv) {
     int num_steps = (argc > 3) ? atoi(argv[3]) : 4;
     int height = (argc > 4) ? atoi(argv[4]) : 480;
     int width = (argc > 5) ? atoi(argv[5]) : 832;
+    /* Validate the geometry instead of trusting it: the latent grid is one token per 16 px per axis, so a size that
+     * is not a whole multiple of 16 silently truncates the grid (the same class of mismatch that made --h/--w fail
+     * three stages downstream in h3_take). */
+    if (height <= 0 || width <= 0 || (height % 16) || (width % 16)) {
+        fprintf(stderr,
+                "wubumm_h3_engine: %dx%d is not a whole token grid; width and height must both be multiples of 16\n",
+                width, height);
+        return 2;
+    }
 
     /* Init engine */
     if (h3_init(NULL) != 0) return 1;
