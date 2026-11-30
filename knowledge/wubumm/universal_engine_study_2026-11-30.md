@@ -197,3 +197,23 @@ numerics we already verified bit-exact, and only then consider a residency windo
 
 Rule this pass earns: a gap measurement taken while another job shares the machine is a measurement
 of the contention, not of the streamer. Record the machine state with every latency number.
+
+## MEASURED: the int8 checkpoint is not the byte lever yet (idle machine, 2026-11-30)
+
+| checkpoint | size | 1-step PHASE blocks | total |
+|---|---|---|---|
+| `minimax_h3_pi2step_f16` | 40.25 GB | **2177.3 ms** | 89.2 s |
+| `minimax_h3_pi2step_i8` | 20.99 GB | did not clear block 1 inside 380 s (LOADSPLIT read=203.9 ms, host-cached staging) | — |
+
+Half the bytes, far slower. Cause: the i8 path dequantises on the CPU **and applies the ConvRot
+Hadamard rotation there**, because `dequant_i8_f16.comp` is explicitly "no rotation" and
+`wubumm_vk_rot_x_f16` is only ever called from `H3_ROT_SELFTEST` — never on the production path.
+
+So the int8 lever is one specific piece of work, and it is ours to write: put H(256) on the GPU,
+either on the activation side (`y = x·Wᵀ = (x·H)·W_rotᵀ`, legal because H is symmetric and
+orthogonal — the shader's own comment derives this) or folded into the weight kernel.
+`src/vulkan/gemm_i8_rb.slang` (register-blocked fused dequant+GEMM, compiled and registered tonight,
+**not yet benched**) is where it lands: it already reads packed int8 once into shared and never
+widens it.
+
+Gate before it counts: cos vs the f16 latent >= 0.999 **and** PHASE blocks < 2177 ms.
