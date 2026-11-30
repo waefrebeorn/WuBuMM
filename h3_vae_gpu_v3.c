@@ -496,22 +496,46 @@ wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
           wubumm_vk_buf_t *b[]={gpu_x,gpu_n2_w,gpu_norm2};
           wubumm_vk_dispatch(vk,SHADER_RMSNORM3,b,3,p,3,seq_full,1,1); }
 
-        /* FFN w1 */
-        { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_FF_OUT,(uint32_t)VAE_HIDDEN,0,0,0};
-          wubumm_vk_buf_t *b[]={gpu_norm2,gpu_bw1_w,gpu_ff1};
-          vae_gemm(vk,b,p); }
-
-        /* Bias add */
-        { uint32_t p[]={(uint32_t)seq_full*VAE_FF_OUT,(uint32_t)VAE_FF_OUT,0,0};
-          wubumm_vk_buf_t *b[]={gpu_ff1,gpu_bw1_b,gpu_ff1};
-          wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,b,3,p,4,(seq_full*VAE_FF_OUT+255)/256,1,1); }
-
-        /* SwiGLU on GPU */
-        { wubumm_vk_buf_t gs={gpu_ff1->buffer,gpu_ff1->memory,(size_t)seq_full*VAE_FF_HID*sizeof(float),NULL,0,0,0};
-          wubumm_vk_buf_t us={gpu_ff1->buffer,gpu_ff1->memory,(size_t)seq_full*VAE_FF_HID*sizeof(float),NULL,(size_t)seq_full*VAE_FF_HID*sizeof(float),0,0};
-          uint32_t p[]={(uint32_t)(seq_full*VAE_FF_HID),0,0,0};
-          wubumm_vk_buf_t *b[]={&gs,&us,gpu_ff2};
-          wubumm_vk_dispatch(vk,SHADER_SWIGLU,b,3,p,4,(seq_full*VAE_FF_HID+255)/256,1,1); }
+        /* FFN w1 -- TWO gemms, because the swiglu kernel wants gate and up as CONTIGUOUS blocks
+         * (gate[gid], up[gid] with gid running over seq*FF) while this GEMM writes per-token rows
+         * [gate(FF)|up(FF)]. Passing one global offset per half (what this code used to do) scrambled
+         * tokens: token i's gate was read from token (i/2)'s row. Verified offline: the reference FF is
+         * value*SiLU(gate) and reconstructing it in numpy reaches cos 0.999998 against ref_block0, while the
+         * row-interleaved read scored 0.971. */
+        { size_t ffsz=(size_t)seq_full*VAE_FF_HID*sizeof(float);
+          wubumm_vk_buf_t gate_v={.buffer=gpu_ff1->buffer,.memory=gpu_ff1->memory,.size=ffsz,.alloc=gpu_ff1->alloc,.mapped=gpu_ff1->mapped,.offset=0};
+          wubumm_vk_buf_t up_v  ={.buffer=gpu_ff1->buffer,.memory=gpu_ff1->memory,.size=ffsz,.alloc=gpu_ff1->alloc,.mapped=gpu_ff1->mapped,.offset=ffsz};
+          size_t wsz=(size_t)VAE_FF_HID*VAE_HIDDEN*sizeof(float);
+          wubumm_vk_buf_t wgate ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=0};
+          wubumm_vk_buf_t wup   ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=wsz};
+          uint32_t p1[]={(uint32_t)seq_full,(uint32_t)VAE_FF_HID,(uint32_t)VAE_HIDDEN,0,0,0};
+          wubumm_vk_buf_t *b1[]={gpu_norm2,&wgate,&gate_v};
+          vae_gemm(vk,b1,p1);
+          wubumm_vk_buf_t *b2[]={gpu_norm2,&wup,&up_v};
+          vae_gemm(vk,b2,p1);
+          /* biases for the two halves */
+          size_t bsz=(size_t)VAE_FF_HID*sizeof(float);
+          wubumm_vk_buf_t bgate={.buffer=gpu_bw1_b->buffer,.memory=gpu_bw1_b->memory,.size=bsz,.alloc=gpu_bw1_b->alloc,.mapped=gpu_bw1_b->mapped,.offset=0};
+          wubumm_vk_buf_t bup  ={.buffer=gpu_bw1_b->buffer,.memory=gpu_bw1_b->memory,.size=bsz,.alloc=gpu_bw1_b->alloc,.mapped=gpu_bw1_b->mapped,.offset=bsz};
+          uint32_t pb[]={(uint32_t)seq_full*VAE_FF_HID,(uint32_t)VAE_FF_HID,0,0};
+          { wubumm_vk_buf_t *bb[]={&gate_v,&bgate,&gate_v};
+            wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,bb,3,pb,4,(seq_full*VAE_FF_HID+255)/256,1,1); }
+          { wubumm_vk_buf_t *bb[]={&up_v,&bup,&up_v};
+            wubumm_vk_dispatch(vk,SHADER_ADD_BIAS,bb,3,pb,4,(seq_full*VAE_FF_HID+255)/256,1,1); }
+          uint32_t ps[]={(uint32_t)(seq_full*VAE_FF_HID),0,0,0};
+          wubumm_vk_buf_t *bs[]={&gate_v,&up_v,gpu_ff2};
+          wubumm_vk_dispatch(vk,SHADER_SWIGLU,bs,3,ps,4,(seq_full*VAE_FF_HID+255)/256,1,1);
+          if (bl==0 && getenv("H3_DUMP_FF")) {
+              size_t ffb=(size_t)seq_full*VAE_FF_HID*sizeof(float);
+              void *tmp2=malloc(ffb);   /* cpu is only x_bytes; the swiglu output is 4x larger */
+              if (tmp2) {
+                  wubumm_vk_wait(vk);
+                  wubumm_vk_buf_download(vk,gpu_ff2,tmp2,ffb);
+                  FILE *fs2=fopen("build/c11_swiglu0.bin","wb");
+                  if (fs2) { fwrite(tmp2,4,(size_t)seq_full*VAE_FF_HID,fs2); fclose(fs2); }
+                  free(tmp2);
+              }
+          } }
 
         /* FFN w2 */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_FF_HID,0,0,0};

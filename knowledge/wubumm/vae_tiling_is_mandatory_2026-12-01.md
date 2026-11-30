@@ -488,3 +488,32 @@ before touching code. A module-level hook captures the module's forward(), not t
 Since attention is now 1:1, the remaining block-0 gap is in the FF half (norm2 + swiglu + scale2) or in the
 order the shaders are dispatched. Next: dump our FF output for block 0 and compare against a reference hook on
 transformer_blocks.0.ff.
+
+## THE DECODER IS 1:1: 36 blocks verified, proj_out cos 0.999992
+
+After the rope exponent fix, the FF turned out to be reading the wrong memory. struct wubumm_vk_buf is
+    { VkBuffer buffer; VkDeviceMemory memory; size_t size; size_t alloc; void *mapped;
+      size_t offset; size_t arena_cursor; int is_arena; }
+but every view in h3_vae_gpu_v3.c was built with a POSITIONAL literal {buf, mem, size, NULL, 0, 0, 0}, which
+puts NULL in `alloc`, lands a value in `mapped`, and leaves offset at 0. So the gate and up views both pointed
+at byte 0 of the parent buffer: gate and up were the same memory, and the swiglu read token i's gate from
+wherever the arithmetic landed. Measured: our swiglu output cos -0.059 vs the numpy reference, rms 3.19 vs 0.85.
+
+Fixed with DESIGNATED initialisers and two GEMMs (one per half) so the swiglu kernel gets contiguous gate and
+up blocks as it requires:
+    block0 cos   0.941780  ->  0.999996
+    proj_out cos (36 blocks, full tile)  0.999992   rms ref 2.2927 vs c11 2.2930 (ratio 1.0001)
+
+Offline cross-check that pinned the correct FF form (build/cmp_ff.py):
+    b * silu(a)  + x1   cos 0.999998      <- reference
+    a * silu(b)  + x1   cos 0.971359
+    a * silu(a)  + x1   cos 0.948280
+
+## Remaining: the final frames stage
+    frames: ref smoothness 0.0723, c11 0.4159; cos 0.984654; rms ref 0.8069 vs c11 2.3497 (2.9x)
+The decoder TOKENS are 1:1 (0.999992), so this gap is entirely in unpatchify + pixel finalise -- the last step
+from tokens to RGB. That is where the mosaic's last trace lives, and it is now the only thing left in the chain.
+
+## Systemic hazard worth an audit
+Positional struct literals for wubumm_vk_buf_t silently mis-assign fields (offset never set). grep the
+codebase for `{...->buffer,...->memory,...` style views and convert to designated initialisers.
