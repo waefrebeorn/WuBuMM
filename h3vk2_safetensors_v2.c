@@ -1028,9 +1028,16 @@ int main(int argc, char **argv) {
                 FILE *f_sz = fopen("build/text_embeds_raw.bin", "rb");
                 if (f_sz) {
                     if (fseek(f_sz, 0, SEEK_END) == 0) {
-                        long bytes = ftell(f_sz);
-                        if (bytes > 0 && (bytes % (long)(5120 * sizeof(float))) == 0) {
-                            int from_size = (int)(bytes / (long)(5120 * sizeof(float)));
+                        /* long is 32 bits on Windows: ftell() overflows past 2 GB and would report a
+                         * garbage size. This file is small today, but the same expression over a
+                         * checkpoint is the difference between "all models load" and a shape error. */
+#ifdef _WIN32
+                        long long bytes = _ftelli64(f_sz);
+#else
+                        long long bytes = (long long)ftello(f_sz);
+#endif
+                        if (bytes > 0 && (bytes % (long long)(5120 * sizeof(float))) == 0) {
+                            int from_size = (int)(bytes / (long long)(5120 * sizeof(float)));
                             if (from_size != seq_len) {
                                 fprintf(stderr,
                                         "TEXT_EMBED: meta says %d tokens but the file holds %d -- "
