@@ -85,3 +85,38 @@ AGAINST: our sampler is 2-step. There is no middle step to skip; "skip 1 of 2" i
 (Recorded earlier; listed here so it is not re-researched.)
 
 DECIDE: **rejected, structurally.**
+
+## L1 RESOLVED: the gate question answers YES -- adaLN is timestep-only, so the precompute is valid
+
+Code evidence (h3vk2_safetensors_v2.c):
+  * line 1209-1210: `adaln_table = malloc(1025 * TE)` filled from the checkpoint tensor `adaln_t_table`
+  * line 2286: `emb[i] = adaln_table[t_clamped * TE + i];`   (t = 1 - sigma, per step)
+  * line 2302: same for audio rows
+
+So the input to every per-block adaLN projection is a **TE-dim vector looked up by timestep alone**.
+Text never enters it. A 2-step run therefore has exactly TWO modulation vectors per block, and both are
+knowable before the sampler starts.
+
+Consequence, exact: per block the adaLN modulation is `18*H = 96768` floats. 50 blocks x 2 steps x
+96768 x 4 B = **38.7 MB of precomputed modulation**, replacing 39 % of the per-step weight traffic
+(the 26 GB / 68 MB claim in the reference, scaled to our pruned file). It is a cache, not an
+approximation: same numbers, computed once instead of once per step and once per pass.
+
+Cost if we do NOT do it: on a 2-step run those projections are evaluated **twice**, and with
+BLOCKS_PER_PASS 10 the weights can be walked up to 5x per step -- so the adaLN traffic may be paid up
+to 10x per video instead of once.
+
+### Devil's advocate on implementing it
+AGAINST: (a) 38.7 MB of cache is cheap, but the restructuring -- moving adaLN out of the block loop --
+touches the hot path that currently produces verified latents; a bug there is silent (modulation errors
+look like "different style", not NaN). (b) If any future sampler uses per-step text conditioning
+(CFG with prompt switching), a timestep-only cache is wrong for that mode.
+FOR: exact equality is provable -- keep the per-block adaLN path behind an env flag, and gate on
+latents being **bit-identical** (cos = 1.0, max|d| = 0) against the current build on a fixed seed.
+DECIDE: implement behind `H3_ADALN_CACHE=0|1`, default 0, flip to 1 only when a fixed-seed run gives
+max|d| = 0 vs the baseline. Anything less than exact means the input was not what we think it is.
+
+### Order of work now
+1. BLOCKS_PER_PASS 10 -> 25 -> 50 bisect (cheapest, no new code, attacks the same traffic).
+2. L2 pinned staging (two-line change, measured by PHASE weights).
+3. L1 adaLN cache behind a flag, gated on bit-identical latents.
