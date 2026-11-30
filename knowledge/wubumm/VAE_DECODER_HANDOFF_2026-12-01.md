@@ -539,3 +539,44 @@ Diagnostic plumbing added this pass (all kept, all useful):
 
 Status unchanged where it counts: `H3_ATTN_GEMM` default OFF, baseline 0.999992, and the measured 1.8x
 (0.339 -> 0.188-0.195 s/block, tile 19 -> 14 s) is waiting behind a deterministic post-attention difference.
+
+## 21. SOLVED: attention-as-GEMM is bit-exact and 1.98x faster end to end (default ON)
+
+The bug was a **swapped dispatch grid**, not the maths, not the batching, not precision:
+
+    dispatch(vk, g_sh_transpose_k, b3, 2, pt, 2, (N + 15) / 16, (HD + 15) / 16, 1);
+                                                        ^^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+    shader reads tid.x as d (0..HEAD_DIM) and tid.y as n (0..N)  ->  x must span HD, y must span N
+
+With them swapped, `V^T` was only materialised for **64 of 1797 keys**; the remaining 1733 entries of the `vt`
+buffer kept whatever was there before, and `P @ V^T` summed 1733 stale values. The attention output therefore
+came out at **0.0995 of the correct amplitude** (rms 0.1034 vs 1.0405) -- a 10x attenuation, not garbage,
+which is exactly why it looked like "probably a scaling issue" and cost a long detour.
+
+Verified after the one-line fix, in this order:
+    attention stage only     cos 1.000000  maxdiff 4.1e-5  (vs the bespoke shader's output)
+    full 36-block tile       cos 0.999992  rms 0.8068 vs 0.8069
+    14-tile clip stitched    cos 1.000000  maxdiff 4.1e-5  vs the previously verified clip, 124 frames
+
+Speed, all on the same idle card:
+    block            0.339 s -> 0.192 s          (-43%)
+    tile (alone)     19 s    -> 14 s
+    14-tile clip     200 s   -> 101 s            (-49%, 1.98x)
+    attn/ff1 phase   243.7 ms -> 84.8 ms
+
+`H3_ATTN_GEMM` is now **default ON**; `H3_NO_ATTN_GEMM=1` restores the bespoke shader.
+
+### The three false conclusions this bug produced, and what broke them
+1. *"The transpose convention is wrong"* (section 19 suspect 1) -- it was right; the **grid** was wrong. Reading
+   a kernel's params without reading its **thread-index convention** is not verification.
+2. *"Attention is bit-exact"* (section 20) -- FALSE. The dump lived inside the `else` branch of the new
+   if/else, so the GEMM path never wrote the file and the comparison used the **previous run's stale dump**,
+   a perfect 1.000000 against itself. Caught by deleting the dump before the run and noticing it was never
+   recreated. **A dump that is not recreated is not evidence.**
+3. *"The GEMM kernel is wrong at K=1797"* -- the kernel was verified exact on all three real shapes after
+   adding the missing CPU reference to the bench: cos 1.000000, ratio 1.0000 at (1797,64,1797), (1797,1797,64)
+   and (1797,2048,2048). **A bench that only measures speed cannot clear a kernel of a correctness charge.**
+
+Method that actually found it: stage-by-stage dumps made to work under record mode, compared against a true
+`env -u` baseline, until the first stage that disagreed was a 10x amplitude error -- then the amplitude ratio
+(sqrt of the fraction of surviving terms) pointed straight at a partially-written buffer.

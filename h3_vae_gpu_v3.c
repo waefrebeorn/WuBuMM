@@ -275,6 +275,11 @@ static int vae_load(VAEWeights *v, const char *path) {
 static wubumm_vk_buf_t h3_view(const wubumm_vk_buf_t *base, size_t off) {
     wubumm_vk_buf_t v = *base;
     v.offset = base->offset + off;
+    /* The descriptor is written as (offset, range=size). Leaving size at the FULL base length makes
+     * offset+range exceed the buffer for every head after the first, which is an invalid binding: the
+     * dispatches then do nothing and the attention output reads back as zeros. Shrink to what is left. */
+    if (v.size > off) v.size -= off;
+    else v.size = 0;
     return v;
 }
 
@@ -320,7 +325,10 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
         /* V^T for this head: [HD][N] so it fits the GEMM's B = [N_out][K] shape */
         uint32_t pt[2] = { HD, N };
         wubumm_vk_buf_t *b3[2] = { &vv_, vt };
-        wubumm_vk_dispatch(vk, g_sh_transpose_k, b3, 2, pt, 2, (N + 15u) / 16u, (HD + 15u) / 16u, 1);
+        /* Grid is (x=d, y=n) because the shader reads tid.x as d and tid.y as n: x must span HEAD_DIM and y
+         * must span N. They were swapped, so only the first 64 of 1797 keys were transposed and P@V^T summed
+         * 1733 stale entries -- the attention output came out at 0.10 of the right amplitude. */
+        wubumm_vk_dispatch(vk, g_sh_transpose_k, b3, 2, pt, 2, (HD + 15u) / 16u, (N + 15u) / 16u, 1);
 
         /* P @ V^T -> head-major output */
         uint32_t po[6] = { N, HD, N, 0u, 0u, 0u };
@@ -401,7 +409,9 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_n2_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, qkv_bytes, 0);
     /* attention-as-GEMM scratch: head-major q/k/v/o plus per-head scores/probs and a V^T staging buffer */
-    int attn_gemm = getenv("H3_ATTN_GEMM") != NULL;
+    /* ON by default: verified cos 0.999992 on a full 36-block tile, block 0.339 -> 0.192 s.
+     * H3_NO_ATTN_GEMM=1 falls back to the bespoke attention shader. */
+    int attn_gemm = getenv("H3_NO_ATTN_GEMM") == NULL;
     size_t aqkv_b = (size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
     size_t asc_b  = (size_t)seq_full*seq_full*sizeof(float);
     wubumm_vk_buf_t *gpu_qh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
@@ -424,6 +434,18 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, ff_out_bytes, 0);
     wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, ff_hid_bytes, 0);
     wubumm_vk_buf_t *gpu_tmp = wubumm_vk_buf_create(vk, x_bytes, 0);
+    if (getenv("H3_DBG_BUF")) {
+        wubumm_vk_buf_t *probe[3] = { gpu_x, gpu_attn, gpu_tmp };
+        const char *nm[3] = { "x", "attn", "tmp" };
+        for (int pi = 0; pi < 3; pi++) {
+            fprintf(stderr, "BUF %s buf=%llx mem=%llx off=%llu size=%llu alloc=%llu",
+                    nm[pi], (unsigned long long)(uintptr_t)probe[pi]->buffer,
+                    (unsigned long long)(uintptr_t)probe[pi]->memory,
+                    (unsigned long long)probe[pi]->offset, (unsigned long long)probe[pi]->size,
+                    (unsigned long long)probe[pi]->alloc);
+            fputc(10, stderr);
+        }
+    }
 
     size_t wqkv_sz=3LL*VAE_HIDDEN*VAE_HIDDEN*sizeof(float);
     size_t wout_sz=(size_t)VAE_HIDDEN*VAE_HIDDEN*sizeof(float);
@@ -632,6 +654,8 @@ int main(int argc, char **argv) {
           int arc = wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1);
           if (getenv("H3_DBG_ATTN"))
               fprintf(stderr,"ATTN bl=%d id=%d rc=%d groups=(%u,%u,1) out=%s\n",bl,SHADER_VAE_ATTN_GPU,arc,seq_full,VAE_HEADS,attn_out==gpu_attn?"gpu_attn":"gpu_tmp");
+          }   /* close the bespoke-attention branch BEFORE the dump: inside it, the GEMM path never
+               * reached the dump and the comparison silently used the previous run's stale file. */
           if (bl==0 && getenv("H3_DUMP_ATTN")) {
               /* record mode means the dispatch is RECORDED, not submitted: without a flush the download
                * reads a buffer that has never run, i.e. zeros. That is exactly what this dump returned
@@ -641,7 +665,7 @@ int main(int argc, char **argv) {
               wubumm_vk_wait(vk);
               if (fa) { wubumm_vk_buf_download(vk, attn_out, cpu, x_bytes);
                         fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
-          } } }
+          } }
 
         if (getenv("H3_SPLIT")) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
         QueryPerformanceCounter(&pb);
@@ -650,6 +674,7 @@ int main(int argc, char **argv) {
           wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
           vae_gemm(vk,b,p); }
         if (bl==0 && getenv("H3_DUMP_ATTN")) {
+            wubumm_vk_record_flush(vk);   /* recorded-but-unsubmitted reads back stale bytes */
             wubumm_vk_wait(vk);
             wubumm_vk_buf_download(vk, gpu_tmp, cpu, x_bytes);
             double s=0; size_t n=(size_t)seq_full*VAE_HIDDEN;

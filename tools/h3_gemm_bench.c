@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <windows.h>
 #include "wubumm_vk2.h"
 
@@ -80,6 +81,57 @@ int main(int argc, char **argv) {
         wubumm_vk_dispatch(vk, sid, bufs, 3, p, 6, (N + 63) / 64, (M + 63) / 64, 1);
     wubumm_vk_wait(vk);
     double dt = (now_s() - t0) / (double)iters;
+
+    /* Correctness check: the bench has only ever proven SPEED. A kernel can be fast and wrong, and one was:
+     * attention-as-GEMM came out at 10x too small in amplitude on the K=1797 shape, so verify against a CPU
+     * reference on the exact shape the attention path uses. */
+    {
+        float *Cg = malloc(cb);
+        wubumm_vk_buf_download(vk, C, Cg, cb);
+        double *Cr = calloc((size_t)M * N, sizeof(double));
+        double dot = 0, na = 0, nb = 0, sumsq_ref = 0, sumsq_gpu = 0;
+        if (f16) {
+            unsigned short *ha = malloc(ab), *hb = malloc(bb);
+            /* regenerate the same deterministic inputs as half, then widen for the reference */
+            for (size_t i = 0; i < (size_t)M * K; i++) ha[i] = float_to_half(0.01f * (float)(i % 97) - 0.48f);
+            for (size_t i = 0; i < (size_t)K * N; i++) hb[i] = float_to_half(0.01f * (float)(i % 89) - 0.44f);
+            for (uint32_t i = 0; i < M; i++)
+                for (uint32_t j = 0; j < N; j++) {
+                    double acc = 0;
+                    for (uint32_t k = 0; k < K; k++) {
+                        float fa2, fb2; unsigned short h2;
+                        h2 = ha[i * K + k]; { unsigned s2 = (h2 & 0x8000u) << 16; int e2 = (h2 >> 10) & 0x1f; unsigned m2 = h2 & 0x3ffu;
+                            unsigned b2; if (e2 == 0) b2 = (m2 == 0) ? s2 : 0; else if (e2 == 31) b2 = s2 | 0x7f800000u;
+                            else b2 = s2 | ((unsigned)(e2 - 15 + 127) << 23) | (m2 << 13); memcpy(&fa2, &b2, 4); }
+                        h2 = hb[j * K + k]; { unsigned s2 = (h2 & 0x8000u) << 16; int e2 = (h2 >> 10) & 0x1f; unsigned m2 = h2 & 0x3ffu;
+                            unsigned b2; if (e2 == 0) b2 = (m2 == 0) ? s2 : 0; else if (e2 == 31) b2 = s2 | 0x7f800000u;
+                            else b2 = s2 | ((unsigned)(e2 - 15 + 127) << 23) | (m2 << 13); memcpy(&fb2, &b2, 4); }
+                        acc += (double)fa2 * (double)fb2;
+                    }
+                    Cr[i * N + j] = acc;
+                }
+            free(ha); free(hb);
+        } else {
+            for (uint32_t i = 0; i < M; i++)
+                for (uint32_t j = 0; j < N; j++) {
+                    double acc = 0;
+                    for (uint32_t k = 0; k < K; k++)
+                        acc += (double)(0.01f * (float)(((size_t)i * K + k) % 97) - 0.48f) *
+                               (double)(0.01f * (float)(((size_t)j * K + k) % 89) - 0.44f);
+                    Cr[i * N + j] = acc;
+                }
+        }
+        for (size_t z = 0; z < (size_t)M * N; z++) {
+            double g = (double)Cg[z];
+            dot += g * Cr[z]; sumsq_ref += Cr[z] * Cr[z]; sumsq_gpu += g * g;
+        }
+        na = sumsq_ref; nb = sumsq_gpu;
+        double cs = (na > 0 && nb > 0) ? dot / sqrt(na * nb) : 0.0;
+        printf("correctness vs CPU: cos %.6f   rms_gpu %.6f  rms_ref %.6f  (ratio %.4f) ", cs,
+               sqrt(sumsq_gpu / ((double)M * N)), sqrt(sumsq_ref / ((double)M * N)),
+               (sumsq_ref > 0) ? sqrt(sumsq_gpu / sumsq_ref) : 0.0);
+        fputc(10, stdout);
+    }
 
     double flop = 2.0 * (double)M * (double)N * (double)K;
     printf("shape M=%u N=%u K=%u %s  %.3f ms/iter  %.1f GFLOPS\n",
