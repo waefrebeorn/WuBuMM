@@ -288,3 +288,38 @@ Next test: dump the reference's PRE-BLOCK input (register_forward_pre_hook on
 decoder.transformer_blocks.0) and compare it with C11's x at the top of block 0. If x already differs, the
 fault is upstream of every block (embedding / suffix tokens / rope); if x matches, it is the scale/shift path.
 That single comparison decides which half of the decoder to keep bisecting.
+
+## The input path is EXACT and the block was a NO-OP (wrong residual shader registered)
+
+Two measurements that settle where the decoder stands:
+
+    block0 INPUT   ref rms 0.034162   c11 rms 0.034162   cos 1.000000
+                   ref[0][:4] [0.03589 -0.03223 0.00623 -0.01244]
+                   c11[0][:4] [0.03592 -0.03226 0.00624 -0.01243]
+
+So post_quant, the patch embedding, the 5 suffix tokens and the rope are ALL exact -- everything upstream of
+the blocks is 1:1. And the block OUTPUT was byte-identical to that input: the block did nothing at all.
+
+Cause: src/wubumm_vk2.c:2972 includes vulkan/h3_residual_shader.h, whose own first line reads
+"Auto-generated from h3_residual.slang" -- a DIFFERENT kernel (5033 B, Aug 31) -- while every call site passes
+{X, Scale, Residual} and expects h3_scale_residual.slang's semantics (X += Scale[i%hidden] * Residual[i],
+1644 B, Sep 9). The registered kernel was not the one the callers were written against, so the residual never
+landed.
+
+Fixed by regenerating h3_residual_shader.h from a fresh compile of h3_scale_residual.slang, with the reason in
+a header comment. Result: the block finally MOVES (output differs from input; rms 0.033377 vs ref 0.032435),
+block0 cos 0.938954.
+
+This is the third instance this session of the same repo hazard -- an embedded shader header whose name does not
+identify the source it came from:
+    h3_vae_attention_gpu_shader.h  was stale (Sep 6) vs its .slang (Nov 30)
+    h3_vae_attention_gpu_shader    registered with push_size 4 while declaring params[6]
+    h3_residual_shader.h           is compiled from h3_residual.slang, not h3_scale_residual.slang
+Audit rule: for every register_shader() call, confirm (a) the header is newer than its .slang, (b) the push size
+equals the declared param count, and (c) the header's provenance comment names the source the call sites assume.
+
+## What is left
+block0 0.938954. The block input is exact, so the residual divergence is entirely the ATTENTION VALUES
+(measured earlier at cos 0.006693, rms 1.040824 vs 1.613198) times the ~3e-3 modulation scale. Next: compare
+our q/k after rope and our attention output against a reference hook on the attention module, per head, to
+find the head/layout/rope-pairing difference.

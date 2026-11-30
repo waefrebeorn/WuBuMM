@@ -387,6 +387,12 @@ int main(int argc, char **argv) {
         double ms_up = 1000.0*(double)(t_up1.QuadPart-t_up0.QuadPart)/(double)freq.QuadPart;
         QueryPerformanceCounter(&t_cmp0);
 
+        if (bl==0 && getenv("H3_DUMP_X0")) {
+            wubumm_vk_wait(vk);
+            wubumm_vk_buf_download(vk, gpu_x, cpu, x_bytes);
+            FILE *fx = fopen("build/c11_x0.bin", "wb");
+            if (fx) { fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fx); fclose(fx); }
+        }
         /* RMSNorm 1 on GPU (3-buffer) */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,0};
           wubumm_vk_buf_t *b[]={gpu_x,gpu_n1_w,gpu_norm1};
