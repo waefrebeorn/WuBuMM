@@ -1282,3 +1282,17 @@ fp16 rounding in the REFERENCE, not arithmetic in our engine. That also explains
 
 The ONNX export remains a different artifact (0.84 vs both others) and is not an acceptance gate, but it earned its
 keep: inspecting its graph is what forced the head-interleaving investigation.
+
+## 44. Why 0.9996 and not 1.000000: the GPU path packs weights to fp16 BY DESIGN
+
+Decoding the full latent with the converted FP32 weights (`D:/wubummtmp/vae_fp32/comfy_fp32.safetensors`, 11.13 GB)
+gave a render bit-identical to the fp16-weight render: **cos 1.000000, min 1.000000** over all 22 frames. Not a
+caching artefact -- `h3_vae_gpu_v3.c:44` documents the reason: `pack_half()` exists "so weights can be uploaded at
+half size (the checkpoint is fp16 already)", and qkv/out/w1/w2 are uploaded as `uint16_t` fp16 views.
+
+So the engine computes in fp16 regardless of the file's dtype, which is exactly why it lands at 0.999604 against a
+true FP32 compute reference instead of 1.000000. The 4e-4 gap is fp16 arithmetic in our kernels, not a logic error,
+and it is above the 0.999 acceptance bar.
+
+Consequence for the remaining work: to close that last 4e-4 the GEMM path would need an FP32 (or fp32-accumulate
+with fp32 storage) variant -- a performance/accuracy trade, not a bug fix.
