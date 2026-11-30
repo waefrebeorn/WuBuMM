@@ -30,7 +30,6 @@ from comfy.ldm.minimax.model import _frame_grid  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
-TEXT_LEN = 76
 AUDIO_ROWS = int(os.environ.get("H3_AUDIO_ROWS", "84"))
 AUDIO_FRAMES = AUDIO_ROWS // 2
 # The latent grid must describe the take being built, not a remembered default. --h/--w change the token count and
