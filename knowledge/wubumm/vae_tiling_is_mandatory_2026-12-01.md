@@ -804,3 +804,37 @@ That flips the ordering again, and this time on arithmetic rather than taste:
 So: attention-as-GEMM is built and available, but the measurement that justified it (68 vs 178 GFLOPS) does not
 survive the K=64/N=64 shape analysis. Coalescing the existing kernel is the cheaper, likelier win and should be
 measured first -- otherwise we would be swapping a 385 ms kernel for an unknown one and calling it faster.
+
+## Devil's advocate on my own concession: "bandwidth-bound at K=64" is WRONG
+
+I withdrew the 2.6x attention-as-GEMM projection claiming the K=head_dim=64 and N=64 shapes make the GEMMs
+bandwidth-bound. The arithmetic does not support that:
+
+    per head: QK^T 0.413 GFLOP + AV 0.413 GFLOP = 0.827 GFLOP
+              traffic = score write + score read + Q/K/V = 26.8 MB
+              intensity = 30.9 FLOP/byte        <- comfortably compute-bound
+    bandwidth floor per head at 400 GB/s = 0.07 ms  -> 2.1 ms across all 32 heads
+    compute at 178 GFLOPS  = 4.6 ms/head -> 149 ms total
+    compute at  89 GFLOPS  = 9.3 ms/head -> 297 ms total
+    compute at  50 GFLOPS  = 16.5 ms/head -> 529 ms total (worse than today)
+
+So the materialised-score traffic is ~2 ms, i.e. two orders below the compute time: the score matrix size is
+NOT the problem, and my "260-660 ms because bandwidth" reasoning was false. What is genuinely unknown is how
+much of the 178 GFLOPS the tiled kernel keeps at K=64 / N=64 -- a one-iteration K loop starves the pipeline for
+lack of instruction-level parallelism, which is an occupancy question, not a bandwidth one.
+
+Corrected position: attention-as-GEMM lands somewhere in 149-530 ms depending on achieved efficiency, so it is
+a COIN FLIP against the current 385 ms shader until measured -- not a refutation, and not a promise. The right
+move is a 10-minute measurement of the two GEMM shapes on the existing kernel, not another hour of theory.
+
+To measure, in order:
+  1. head-major repack of q/k/v on the host after rope (same 14.7 MB per tensor, upload does not grow) so a
+     head slice is contiguous and the GEMM's offset_A/offset_B arguments can address it;
+  2. allocate scores/probs at N*N (12.9 MB each, ~26 MB total -- trivial against 8 GB);
+  3. two GEMMs + the registered softmax per head, behind H3_ATTN_GEMM=1 so the working shader path stays
+     default until the numbers exist;
+  4. gate cos >= 0.999 against build/c11_outproj0.bin and report ms/block for both paths.
+
+Lesson for the record: I conceded on a plausibility argument ("small K is slow") and then defended it with a
+figure ("bandwidth-bound") that a two-line FLOP/byte calculation refutes. Devil's-advocating my own concession
+is as necessary as devil's-advocating my successes.
