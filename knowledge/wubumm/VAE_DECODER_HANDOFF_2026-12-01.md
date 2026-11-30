@@ -1247,3 +1247,38 @@ Operational notes from the failed runs (kept so they are not repeated): native P
 Net position: decode parity is established against torch (0.998997 tokens / 0.9603 pixels, visually matched), the
 remaining lattice is present in the reference too (measured 0.047 vs 0.055 spectral peak), and the ~1% residual is
 still open between "our arithmetic" and "the fp16 checkpoint".
+
+## 43. 1:1 VERIFIED against the official FP32 VAE -- cos 0.999604 (min 0.999443), 22/22 frames
+
+The decoder was right. The REFERENCES were converted wrongly, and the shapes matched so nothing complained.
+
+Official FP32 VAE obtained: `MiniMaxAI/MiniMax-H3` -> `vae/` 3 shards, 5.06 + 4.96 + 0.40 = 10.42 GB, exactly 2x our
+5.21 GB fp16 copy (so the published VAE is FP32, as FastVideo's docs state).
+
+Two layout errors in MY conversion, both now pinned down by weight-level comparison:
+
+1. ATTENTION. Official export has separate `attn.to_q` / `to_k` / `to_v` ([2048,2048] each); ComfyUI fuses them into
+   `attn.to_qkv` [6144,2048]. The fusion is **head-interleaved, 32 heads x 64 dim**:
+       qkv.reshape(32, 3, 64, 2048)[:, i]  ==  to_q / to_k / to_v      cos 1.000000 for all three
+   A block-major `cat([q,k,v])` is WRONG (that gave the flat grey frame: range 0.401..0.480) and then 0.8446.
+2. FF. ComfyUI stores the SwiGLU projection as `[up; gate]`; the official export stores `[gate; up]`:
+       w1[:8192] == proj[8192:]   and   w1[8192:] == proj[:8192]       cos 1.000000 both
+   so the halves must be swapped when converting. `ff.net.2` -> `ff.w2` maps directly (shapes [2048,8192]).
+
+Also: ComfyUI's `VAE.decode` returns **[T,H,W,C]**, not [B,C,T,H,W] -- permuting it produced garbage on the first run.
+
+Diagnostic that proved the checkpoints are the same model, not different ones: `norm_out.weight`,
+`to_out.0.weight` and `register_tokens` all match at cos 1.000000 between the official FP32 shards and our fp16 file.
+
+FINAL NUMBERS:
+
+    C11 decoder vs OFFICIAL FP32 VAE    mean 0.999604  min 0.999443  (22 frames, direct 1:1, no plan)
+    C11 decoder vs our fp16 checkpoint  0.9603
+    C11 decoder vs the ONNX export      0.8414
+
+So the C11 decoder is MORE accurate than the fp16 reference we had been gating against: the ~4% "residual lattice" was
+fp16 rounding in the REFERENCE, not arithmetic in our engine. That also explains why the banding was measurable in
+"the reference" -- it was an artifact of the fp16 file, not of the model.
+
+The ONNX export remains a different artifact (0.84 vs both others) and is not an acceptance gate, but it earned its
+keep: inspecting its graph is what forced the head-interleaving investigation.
