@@ -61,3 +61,20 @@ Two preconditions to check before that branch exists:
    conflating them is the classic way this kernel would silently transpose a matrix).
 
 Then the gate: cos >= 0.999 vs build/bench_f16.bin (seed 42, T=37) and PHASE blocks < 2177 ms.
+
+## GATE ATTEMPT 1 FAILED: stalls at block 1 (a hang, not a slow path)
+
+`H3_CONVROT_GPU=1` on the int8 checkpoint reaches `PHASE weights 20602.6 ms`, then
+`Block 1/50: loading...` and never advances. No latent produced.
+
+Prime suspect, in `convrot_i8_f16.slang` itself:
+    if (row >= pc.rows) return;
+    ... barrier() ...
+An early return before a barrier is divergent control flow: returned threads never arrive, the rest
+wait forever. Today's dispatch dims make it unreachable by luck, not by construction. Fix: drop the
+guard, or wrap the body so every thread still reaches every barrier.
+
+Second check if that is not it: confirm the branch is actually taken (a silently-false `gpu_dequant`
+takes the CPU path and looks identical from the outside).
+
+Rule: do not spend another take on this path until the gate passes.
