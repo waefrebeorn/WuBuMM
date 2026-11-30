@@ -457,13 +457,16 @@ QueryPerformanceCounter(&td3);
         QueryPerformanceCounter(&tq2);
         if (getenv("H3_PROF") && bl==0) {
             double f=(double)freq.QuadPart;
-            fprintf(stderr,"PROF qkvGPU %.1f ms | dl+cpu %.1f ms | up %.1f ms\n",
-                   1000.0*(double)(tq0.QuadPart-qs.QuadPart)/f,
-                   1000.0*(double)(tq1.QuadPart-tq0.QuadPart)/f,
-                   1000.0*(double)(tq2.QuadPart-tq1.QuadPart)/f);
+            fprintf(stderr,"PROF gpu %.1f | dl %.1f | deint %.1f | rope+norm %.1f | up %.1f ms\n",
+                    1000.0*(double)(tq0.QuadPart-qs.QuadPart)/f,
+                    1000.0*(double)(td1.QuadPart-tq0.QuadPart)/f,
+                    1000.0*(double)(td2.QuadPart-td1.QuadPart)/f,
+                    1000.0*(double)(td3.QuadPart-td2.QuadPart)/f,
+                    1000.0*(double)(tq1.QuadPart-td3.QuadPart)/f);
         }
         free(cq);free(ck);free(cv);
 
+        LARGE_INTEGER pa,pb,pc,pd; QueryPerformanceCounter(&pa);
         /* GPU Attention */
         { uint32_t p[]={0,(uint32_t)seq_full,(uint32_t)VAE_HEADS,(uint32_t)VAE_HEAD_DIM,
                          (uint32_t)(VAE_HEADS*VAE_HEAD_DIM),(uint32_t)seq_full};
@@ -481,6 +484,7 @@ QueryPerformanceCounter(&td3);
                         fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
           } }
 
+        QueryPerformanceCounter(&pb);
         /* Output proj */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
@@ -551,6 +555,7 @@ QueryPerformanceCounter(&td3);
               }
           } }
 
+        QueryPerformanceCounter(&pc);
         /* FFN w2 */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_FF_HID,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_ff2,gpu_bw2_w,gpu_tmp};
@@ -566,6 +571,15 @@ QueryPerformanceCounter(&td3);
           wubumm_vk_buf_t *b[]={gpu_x,gpu_s2,gpu_tmp};
           wubumm_vk_dispatch(vk,SHADER_SCALE_RESIDUAL,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
 
+        QueryPerformanceCounter(&pd);
+        if (bl==0 && getenv("H3_PROF")) {
+            double ff=(double)freq.QuadPart;
+            fprintf(stderr,"PHASE attn %.1f | outproj %.1f | ff1 %.1f | tail %.1f ms\n",
+                    1000.0*(double)(pb.QuadPart-pa.QuadPart)/ff,
+                    1000.0*(double)(pc.QuadPart-pb.QuadPart)/ff,
+                    1000.0*(double)(pd.QuadPart-pc.QuadPart)/ff,
+                    0.0);
+        }
         if (bl%10==9 || bl==num_blocks-1) wubumm_vk_reset_pool_no_wait(vk);
         /* Stage dump for 1:1 bisection against build/ref_block*.npy. */
         if (getenv("H3_DUMP_BLOCKS")) {

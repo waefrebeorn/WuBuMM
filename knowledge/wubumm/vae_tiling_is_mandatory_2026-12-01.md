@@ -714,3 +714,29 @@ conditional on the props line, existing fallback chain untouched) is what works.
     weights 48.5 ms | compute 326 ms, of which qkv GPU 15.5, download 10.8, deint 10.8, rope+norm 10.4,
     up 7.8 -- so ~55 ms is the qkv stage and the remaining ~270 ms is attention + out-proj + FF GEMMs,
     i.e. the f32 tiled GEMMs at ~152 GFLOPS. THAT is where coopmat becomes the right next move.
+
+## Phase profile with cached readback in place: ATTENTION is now dominant (385 ms of ~600)
+
+    qkv stage   gpu 27.9 | dl 25.5 | deint 19.4 | rope+norm 11.1 | up 15.2   ~= 99 ms
+    PHASE       attn 385.6 | outproj 84.5 | ff1 24.3 | tail (ff2+residuals) not yet isolated
+    block       0.692 s (weights 91.3, compute 600.7) -- this run was contended; clean runs measure 0.375 s
+
+Attention cost: 2*2*N^2*d*heads with N=1797, d=64, heads=32 = 26.4 GFLOP in 385 ms = ~68 GFLOPS.
+For comparison the out-proj GEMM does 15.1 GFLOP in 84.5 ms = ~178 GFLOPS. So the attention kernel is
+~2.6x less efficient than the GEMM path even though it is far simpler arithmetic.
+
+Why, from reading src/vulkan/h3_vae_attention_gpu.slang: pass 3 accumulates `acc += sh_scores[k] * V[v_offset+d]`
+with v_offset = k*STRIDE + h*HDIM. Consecutive k are 2048 floats apart, so every thread walks V with a
+2048-float stride -- completely uncoalesced, one cache line per element. That is the single worst access
+pattern in the pipeline and it is 64% of the block.
+
+Also still baked in: groupshared float sh_scores[3141] caps N at 3141, and pass 1/2/3 each walk all N per
+thread, so the kernel is O(N) memory traffic per thread * 3 passes instead of a tiled O(N/blk) streaming pass.
+
+Next speedups, in order of expected value per effort:
+  1. Coalesce the V read in pass 3 (transpose V once into [h][d][k] layout, or have each thread handle a
+     d-lane so consecutive threads read consecutive floats). Expected: several x, no algorithm change.
+  2. Flash-style online softmax tiling (block K over 64/128 keys, keep running max+sum, accumulate the
+     output tile) so V is streamed once and the 3141 ceiling disappears with the groupshared array.
+  3. Only then coopmat for the GEMMs (84.5 ms outproj, 24 ms ff1) -- they are already at 178 GFLOPS and
+     worth less than the attention fix.
