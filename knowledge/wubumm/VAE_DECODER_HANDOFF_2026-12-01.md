@@ -243,3 +243,58 @@ with `LNK1104`. Leftover pools also recreate stale tiles.
 * [ ] Is a phase's cost dominated by submit/wait rather than arithmetic? Check with `h3_gemm_bench` first.
 * [ ] Is the reference hook capturing the stage I think it is? A module hook captures the module's `forward()`,
       not the inner sub-op (this cost a full detour chasing a "broken" attention that was fine).
+
+---
+
+## 10. Part-by-part profile: what is measured, what is still a guess
+
+Honest split. Every number in the "measured" column came from `H3_PROF=1` on a 7x16x16 tile with 36 blocks.
+
+| part | measured | note |
+|---|---|---|
+| weight upload (per block) | 43.6 ms | 36 blocks' weights, prefetch candidate |
+| qkv GEMM + bias | 17.8 ms | already a GEMM; ~2966 GFLOPS class |
+| qkv readback | 10.7 ms | 44.2 MB at ~4 GB/s after the cached-staging fix |
+| deinterleave (CPU) | 11.1 ms | **delete me** — move to GPU |
+| rope + qk-norm (CPU) | 9.5 ms | **delete me** — fuse with rmsnorm/head-norm shader |
+| q/k/v upload | 8.3 ms | disappears with the same change |
+| attention | inside the 237.6 ms flush | bespoke kernel measured at 385 ms standalone earlier; GEMM form = 19.7 ms |
+| out-proj GEMM | inside flush | 5.08 ms standalone |
+| fc1 + swiglu + fc2 | inside flush | unprofiled individually — **unknown**, do this next |
+| residual scale/add (x2) | inside flush | unprofiled — small kernels, fold into epilogues |
+| rmsnorm1 / rmsnorm2 | inside flush | unprofiled — fuse into the following GEMM's A-load |
+| norm_out LayerNorm + proj_out | not per-block | once per tile |
+| pixel finalise | not per-block | once per tile, CPU, 22 frames |
+
+So the flush is 237.6 ms total and its internal split is **not yet measured**. Splitting it is the next
+profiling job and it is cheap: add a `record_flush` boundary between attention and out-proj, and between out-proj
+and ff1, then read the three numbers. Do that before optimising anything inside it — the GEMM bench proved a
+phase can be 16x its kernel time, and the only way to know is to measure.
+
+### Mapping every part to a GEMM (or a fused epilogue)
+
+```
+rmsnorm(x) * gamma           -> epilogue of the consuming GEMM's A-load (both norms)
+qkv projection               -> GEMM (already)
+deinterleave + rope + qk-norm-> two kernels: [per-head gather + rope + RMS] and nothing else
+attention                    -> KT=transpose(K); S=Q@KT; P=softmax_rows(S); OUT=P@V   (kernels registered)
+out-proj                     -> GEMM with bias + scale-residual in the epilogue (already batched)
+fc1                          -> GEMM
+swiglu                       -> elementwise, fused into fc2's A-load (single dispatch saved)
+fc2                          -> GEMM with scale-residual epilogue
+norm_out + proj_out          -> LayerNorm kernel + GEMM, once per tile
+pixel finalise               -> elementwise, fuse into the unpatchify pass
+```
+
+The end state is a block made of ~8 dispatches, all recorded into ONE command buffer, with exactly one host
+round-trip removed (the qkv readback), and the CPU doing only staging, prefetch and tile scheduling.
+
+### Parallelisation strategy once everything is a GEMM
+
+* Dispatches inside a block are dependent, so the parallelism is **across tiles**, not inside a block — the
+  4-way tile pool is already that, and it is the measured optimum while host work remains.
+* Once the host round-trip is gone, the block is a pure GPU submission; then two things become legal that are
+  not today: (a) wider tile pools (re-measure, the CPU contention that made 6-way slower disappears), and
+  (b) splitting the two spatial tiles of the same chunk across two queues, since they are independent.
+* Do not add multi-queue GEMM overlap before the kernel is efficient: the literature puts two concurrent GEMMs
+  at ~10% (arXiv 2409.02227), which is noise next to the 19x still sitting in attention.
