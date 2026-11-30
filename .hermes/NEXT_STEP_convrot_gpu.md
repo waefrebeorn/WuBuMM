@@ -122,3 +122,20 @@ Next three checks, in this order (cheapest first, each is one run):
 
 Rule: a fix that does not change the symptom is not evidence of a cause. Report attempt 2 as failed,
 do not call it progress.
+
+## ATTEMPT 3: instrumentation added, and it localises the hang to the dispatch itself
+
+`H3_CONVROT_GPU=1 H3_CONVROT_TRACE=1`, 120 s budget: **no `CONVROT` line at all**. The trace prints
+after the five calls return, so the first `wubumm_vk_convrot_i8_f16` never returns. The hang is inside
+the dispatch, not in the surrounding block code -- and the call sites now surface rc instead of
+ignoring it, which was a real defect on its own.
+
+Also spotted by reading while instrumenting, before any further run: the shader writes
+`out16[...] = packHalf2x16(...)` treating the binding as a **uint** array, but the bound buffer is the
+f16 weight buffer whose element size is 2 bytes. Indexing a uint array into a half array overwrites two
+halves per store and leaves the odd elements untouched -- wrong weights even if the hang is fixed.
+Fix: declare `uint16_t`-sized stores (or bind as uint and write packed pairs with index i>>1 and the
+correct half selected).
+
+Next run must therefore come AFTER that store-width fix; otherwise a pass would only prove the hang
+is gone, not that the weights are right.
