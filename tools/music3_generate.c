@@ -96,7 +96,19 @@ int main(int argc, char **argv) {
     const char *llm_dir = argc > 2 ? argv[2] : "E:/WuBuMM/build/llm_weights";
     const char *output_path = argc > 3 ? argv[3] : "E:/WuBuMM/build/music3_hidden_states.bin";
     int max_frames = argc > 4 ? atoi(argv[4]) : 100;
-    if (max_frames > MAX_FRAMES) max_frames = MAX_FRAMES;
+    /* This used to be `if (max_frames > MAX_FRAMES) max_frames = MAX_FRAMES;` -- a SILENT clamp. A
+     * song longer than the compiled-in ceiling rendered a truncated clip and said nothing, which is
+     * the worst outcome for "all media must make": the file exists, so it looks like success.
+     * The frame buffers in this tool are still sized from MAX_FRAMES, so the honest behaviour is to
+     * refuse loudly. The real fix is to allocate every buffer from max_frames (audit group
+     * "capacity: magic byte budget"); until then this cannot lie. */
+    if (max_frames > MAX_FRAMES) {
+        fprintf(stderr,
+                "music3_generate: %d frames requested but the buffers are sized for %d. Refusing to "
+                "render a truncated clip -- pass a smaller frame count or size the buffers from it.\n",
+                max_frames, MAX_FRAMES);
+        return 2;
+    }
     
     printf("=== Music3 Autoregressive Generation (C) ===\n");
     printf("Tokens: %s\n", token_file);
