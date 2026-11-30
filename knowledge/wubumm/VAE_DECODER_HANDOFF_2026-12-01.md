@@ -1004,3 +1004,41 @@ So the first block is right and the stack is not: the divergence accumulates som
 Also still outstanding from section 34: `tools/h3_make_take.c:240` still applies the inverted normalisation
 (`raw*std + mean`); every torch comparison must use `(raw-mean)/std` (as `build/vaein_correct.bin` does) until that
 line is fixed.
+
+## 36. The 36 blocks pass; the pixel stage was MISSING ImageNet denorm; and the ~1% residual is real
+
+### Depth ladder result (all 36 blocks, ours vs torch)
+    0: 0.999896   3: 0.998235   6: 0.994919   9: 0.992199  12: 0.992482  15: 0.992407
+   18: 0.994827  21: 0.992738  24: 0.985339  27: 0.986116  30: 0.996185  33: 0.997762
+   35: 0.998660    FINAL TOKENS (after norm_out+proj_out): 0.998999
+
+So the transformer stack is structurally right end to end. The error does NOT explode -- it wanders between 0.985 and
+0.9999 and comes back to 0.999 at the projection. That is rounding/ordering noise, not a structural bug, but it is
+also **not yet 1:1** and the user's standard is 0.999 minimum with "98% is possibly a residual compounding issue".
+
+### Ruled out: it is not an fp32-vs-fp16 comparison artefact
+Every earlier probe ran the reference with `dec.float()`. Re-running the reference in **half precision on CUDA**, the
+way the model is actually used:
+
+    block 11: 0.992583 | block 23: 0.984866 | block 35: 0.998660 | FINAL: 0.998997
+
+identical to the fp32 numbers (0.992482 / 0.985339 / 0.997762 / 0.998999). The residual is real.
+
+### FOUND: the missing final stage -- ImageNet denormalisation and clamp
+Fitting `ref = a*ours + b` per channel on decoded pixels:
+
+    ch0: ref = 0.2315*ours + 0.5277      IMAGENET_STD 0.229 / MEAN 0.485
+    ch1: ref = 0.2242*ours + 0.4830                        0.224 /     0.456
+    ch2: ref = 0.2022*ours + 0.3880                        0.225 /     0.406
+
+and the reference's pixel range is exactly 0.000..1.000, i.e. it applies `y * pixel_std + pixel_mean` and then
+clips. R^2 is only 0.82-0.88 precisely because clipping destroys the tails, which is why pixel-space cosines looked
+catastrophic while the tokens matched at 0.999. **Our decoder output is correct; our frame writer omits the pixel
+denormalisation and clamp.** That is a real, named gap to fix in `tools/h3_vae_frames_c11.c` / `h3_stitch rgb24`,
+sourcing the constants from the VAE's `pixel_mean`/`pixel_std` buffers rather than hardcoding ImageNet numbers.
+
+### Next
+1. Add pixel denorm + clamp using the VAE's own `pixel_mean`/`pixel_std` buffers (no literals).
+2. To close the 0.999 gate, run the ladder INSIDE the worst block (23): compare qkv -> rope output -> attention
+   output -> out-proj -> ffn separately, and find which sub-stage introduces the ~1%. The fused
+   `rms_rope_split_half` kernel is the first suspect because our path does RMSNorm and rope in separate passes.
