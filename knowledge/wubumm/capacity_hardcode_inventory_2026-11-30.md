@@ -109,3 +109,26 @@ RULE: on Windows every file offset needs `_fseeki64`/`_ftelli64`. `fseek`/`ftell
 anything past 4 GB (2 GB signed) silently lands somewhere else and returns values that look like data.
 Audit hit: `h3vk2_safetensors_v2.c:1031 long bytes = ftell(f_sz);` -- currently a small text-embed file,
 so not live, but the same pattern on a checkpoint would be fatal for "all models must load".
+
+## Native VAE decode runs, but the geometry is assumed (3136 = 7x16x28)
+
+    h3_vae_gpu_v3.exe <vae> build/bench_f16.bin_pq.bin build/pq_dec36.bin 36
+    Block 36/36: 2.491 s  (weights 47.6 ms, compute 2443.2 ms)
+    Avg: 2.531 s/block      Done -> build/pq_dec36.bin
+
+36 blocks in ~91 s, no crash, and the post-quantised input (verified cos 0.99999994 vs numpy) is consumed
+correctly. So the C11 decoder WORKS.
+
+What it does not do is honour the input geometry. Output is 38535176 B = {3136, 3072} after the two-word
+header, and **3136 = 7 x 16 x 28** -- the compiled defaults -- not the 16576 tokens present in the file
+(37 x 28 x 16). h3_vae_gpu_v3.c carries VAE_LATENT 24, VAE_OUT 3072, VAE_FF_OUT 16384 and no T/H/W
+arguments at all.
+
+Consequence: h3_vae_frames_c11 refuses it (`tokens=3136 ... expected 16576 x 3072`), correctly.
+
+### Next, exact
+Give the C11 VAE decoders an explicit `[T H W]` (or read the row count and derive), then pass the same
+geometry the engine used. Until that exists the native decode path can only ever render a 7x16x28 latent,
+which is the "all resolutions must load or scale load" violation in the decoder itself. Nothing else in
+the chain is missing now: normalise (verified), post_quant (verified), 36-block decode (verified working),
+unpatchify (present, refuses mismatched shapes by design), ffmpeg mux (external).
