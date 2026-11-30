@@ -237,3 +237,26 @@ as "this matrix is rotated". Its contents must be decoded before it is trusted f
    the fix is to stop asking for them as f32 at all, not to invent a numeric convention.
 2. The int8 stall (PHASE weights 20.5 s, then silence) is in the plain dequant path.
 3. Decode the 72-byte `comfy_quant` blob and document its layout with the byte offsets used.
+
+## IT IS A SEGFAULT (exit 139), NOT A HANG -- correction to every earlier note in this file
+
+    /usr/bin/bash: line 10: 32709 Segmentation fault
+    exit=139
+    LOADSPLIT block 1 read=210.2ms
+    VK-UPLOAD-STG: ... 80 MB
+    VK-UPLOAD-STG: ... 142 MB
+
+The process dies immediately after the two block-1 staging allocations. GPU sits at 846 MiB / 5 % (idle
+baseline) because the process is gone, and no output file is written.
+
+This invalidates the "hang"/"stall" language used throughout this file: every one of those runs was a
+crash whose stderr was being filtered through `grep`, so the segfault line (printed by the SHELL, not the
+program) was invisible. Rule: never diagnose a stall from a filtered log -- check the exit code first.
+
+### Next diagnostic, exact
+Bisect inside the block-1 weight preparation. The four `snprintf(... weight_scale)` sites in
+`src/h3vk2_blockw.c` (lines 73, 138, 164, 191) each read a scale tensor and then dequantise:
+print `bi`, the tensor name, the returned pointer and the element count BEFORE each call and after it,
+then rerun. One run names the matrix. Prime suspect: a tensor the reader now returns differently since
+U8 became a known dtype (the file's 200 U8 tensors are `*.comfy_quant` markers, 72 bytes each, and any
+code that iterates block tensors without checking dtype will walk them as weights).
