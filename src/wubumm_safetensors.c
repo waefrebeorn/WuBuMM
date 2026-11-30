@@ -604,9 +604,12 @@ float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count) 
             rc = wubumm_st_get_f32_direct(st, name, buf, elem_count);
             break;
         case ST_DTYPE_I8:
-        case ST_DTYPE_U8:
             rc = wubumm_st_get_i8_as_f32(st, name, buf, elem_count);
             break;
+        /* ST_DTYPE_U8 is deliberately NOT routed here. U8 tensors in this checkpoint are the 72-byte
+         * `*.comfy_quant` metadata markers, not weights, and wubumm_st_get_i8_as_f32 refuses them by
+         * design (-2). Treating metadata bytes as a numeric matrix is how a silent corruption starts;
+         * asking for one is a caller bug and should fail loudly. */
         case ST_DTYPE_F16:
             rc = wubumm_st_get_f16_as_f32(st, name, buf, elem_count);
             break;
