@@ -882,3 +882,26 @@ Two independent wins to collect, in this order:
 
 Method note, to be applied from now on: when a profile says a phase costs X and the kernel costs X/16, the
 phase is measuring the harness. The bench exists now precisely so this is a number, not an opinion.
+
+## The per-dispatch overhead fix already exists in-tree: wubumm_vk_batch_*
+
+src/wubumm_vk2.h:236-249 -- "Batched dispatch recorder (one command buffer, many dispatches, ONE submit).
+Records N dispatches into a single command buffer and submits once. Massively cuts per-kernel API overhead
+(the real flow-model bottleneck)."
+
+    wubumm_vk_batch_t *wubumm_vk_batch_begin(ctx);
+    void wubumm_vk_batch_add(b, shader_id, buffers, n_buffers, push, push_count, gx, gy, gz);
+    int  wubumm_vk_batch_submit(b);   /* submits + waits + frees */
+    void wubumm_vk_batch_abort(b);
+
+That is exactly the gap the bench exposed: out-proj is 5.08 ms standalone but 84.5 ms as a block phase, because
+the decoder does submit+wait around every dispatch. The infrastructure to collapse a whole block into one
+submission is already written and currently unused by the VAE path.
+
+Next step: open a batch at the top of each block, replace the per-stage wubumm_vk_dispatch calls with
+batch_add, and submit once before the block's readback (the qkv download needs the results, so the batch must
+close there; a second batch can cover attention..residual). Gate: cos >= 0.999 against the current block output.
+
+## Clip wall-clock, measured
+14 tiles at 4-way concurrency: 1 m 19.5 s total (done t30_h12 at 21 s), then 124 frames stitched, verified
+cos 0.999990 against the reference. Before the cached-readback fix the same work took ~20 minutes.
