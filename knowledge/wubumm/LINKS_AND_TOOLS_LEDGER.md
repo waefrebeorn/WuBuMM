@@ -1,0 +1,116 @@
+# WuBuMM — links, tools and techniques ledger
+
+Every link the boss sends gets recorded here with: what it is, what WuBuMM actually needs from it, and its
+status. "Technique" entries are things to port into C11; "tool" entries are things to install or clone.
+
+Status vocabulary: **ACQUIRED** (code/data in hand) · **SPEC'D** (technique written down, not implemented) ·
+**WIRED** (implemented and gated in WuBuMM) · **REJECTED** (measured and not worth it, with the number).
+
+---
+
+## A. Video-generation / H3 ecosystem
+
+### RefPacks — H3 reference packs (ComfyUI extension)
+`https://x.com/mapte_fireball/status/2127225957685891268`
+Bundles character + voice + costume into one file, **reuses VAE encodings**, auto-formats H3 prompts, feeds
+reference images into the text encoder.
+**WuBuMM needs:** the VAE-encoding reuse pattern. Our take pipeline re-encodes the same reference every take,
+which is pure waste; an encode cache keyed by (reference, geometry) removes it. Also the prompt formatter: our
+prompts are hand-built and the format is a moving target.
+**Status:** SPEC'D. Cache key + invalidation design is the next step on the take orchestrator.
+
+### BlendCap — video to 3D mocap (Blender addon)
+`https://x.com/botan_cr/status/2126789207419236664`
+Turns ordinary video into full-body/finger/expression 3D animation, multi-camera and multi-person, fully
+offline, retargets onto rigs. No capture hardware.
+**WuBuMM needs:** character motion for music videos without shooting mocap. It is Blender-side, so it is a
+pipeline tool rather than an engine target: our C11 side consumes the resulting animation curves.
+**Status:** ACQUIRABLE (addon). Not started; it is a creative-pipeline dependency, not a WuBuMM blocker.
+
+### Short-drama pipelines (three GitHub projects)
+`https://x.com/huahuazo/status/2126990805374206170`
+1. **Moyin Creator** — `https://github.com/MemeCalculate/moyin-creator` — desktop app, script->final cut, batch
+   output, multi-shot, character consistency, tight with Seedance 2.0.
+2. **oowaoo AI Film Studio** — novel->video industrial pipeline: characters, scenes, plot, storyboard, voices
+   decomposed automatically.
+3. **huobao-drama** — one line -> a whole short drama: rewrite, images, voice, compositing, subtitles.
+**WuBuMM needs:** they are the *decomposition* reference for our take orchestrator (character sheet -> scene ->
+shot -> voice -> subtitle). Nothing to vendor: they are Python/ComfyUI stacks, we implement the same stages in
+C11. Useful as a checklist of stages we have not automated yet (subtitle timing is one).
+**Status:** SPEC'D (stage checklist extracted below).
+
+    character sheet -> scene list -> shot list -> per-shot prompt -> latent -> frames -> voice -> subtitles -> cut
+
+### Masked per-character LoRA at forward time (ComfyUI custom node)
+`https://x.com/aiaicreate/status/2126995457423384682`
+Applies several character LoRAs **only inside specified bounding boxes**: multiplies each LoRA's influence by a
+box-derived mask **during the forward pass**, without touching model weights, working identically in
+**bf16 / fp8 / int8**. Auto-detects MOSS-Image (JSON layout) vs Krea 2 (positional-text) prompt formats; one box
+definition drives both prompt placement and LoRA masking so they cannot drift; boxes rescale with resolution.
+**WuBuMM needs:** this is the single most portable technique in the batch. Our engine already does
+`W += scale * delta` style application and already has int8 paths, so a spatial mask on the LoRA delta is a small
+kernel: `delta *= mask[token]`. For multi-character MV frames it means one model, per-character identity, no
+model swap and no weight mutation.
+**Status:** SPEC'D — high priority. Kernel shape: for each token in the patch grid, look up a box id, scale the
+per-box LoRA delta. Costs one extra multiply in the LoRA applicator, nothing in storage.
+
+---
+
+## B. Attention / kernel engineering (researched, with numbers)
+
+### ZenAttention — 4-bit attention + 4-bit KV, training-free
+Referenced in the prior session. 628 TOPS on a 5090, 1.45x over SageAttention2++, KV cache cut 3x.
+**WuBuMM needs:** with attention as GEMM (see below) the KV tensors are the traffic; 4-bit KV is the next
+multiplier. **Status:** SPEC'D, blocked behind the attention-as-GEMM wiring being verified.
+
+### FlashAttention IO analysis + FA4
+`https://huggingface.co/blog/atharv6f/flash-attention-io-analysis`, `arXiv 2603.05451`
+Flash wins when attention is memory-bound: it cuts S/P traffic by ~M/d^2, and at d=64 naive attention spends
+60-80% of wall-clock on that traffic.
+**WuBuMM decision (measured):** at N=1797, d=64 in **fp32**, intensity is 30.9 FLOP/byte against a machine
+balance of 22 — we are **compute-bound**, and the GEMM bench confirms 1151-1610 GFLOPS. So materialised
+attention-as-GEMM is correct now; flash becomes mandatory when fp16 tensor cores move the balance to 180
+FLOP/byte. **Status:** REJECTED for fp32 (with numbers), queued for the fp16 phase.
+
+### CODA — Transformer blocks as GEMM-epilogue programs (`arXiv 2605.19269`)
+Nearly all non-attention work in a transformer block can be re-expressed as GEMM + composable epilogue
+primitives; the epilogue runs on the tile the GEMM already produced, so intermediates never round-trip memory.
+Includes a "GEMM with residual, partial RMSNorm and weight scaling" kernel.
+**WuBuMM needs:** exactly the block plan in the VAE handoff §6 — residual/scale/bias and swiglu belong in
+epilogues. **Status:** SPEC'D.
+
+### Fusing normalisation into GEMM (PyTorch blog, FlashNorm `arXiv 2407.09577`)
+Epilogue fusion of norms is preferred; prologue (pre-norm) fusion should generally be avoided, with a
+"Lazy Pre-Norm" trick that defers the norm until after the k-loop. Kernel launch is ~10-15 us, an intermediate
+allocation ~5 us, plus one HBM round-trip per unfused step.
+**WuBuMM caveat (important):** `arXiv 2506.06095` reports GEMM+LayerNorm fusion giving up to 16.5-39.1x at
+hidden 512 but **significant slowdowns at hidden 1024 in most cases**. We are at hidden **2048**. So epilogue
+fusion of bias/residual/activation is the safe win; norm fusion must be measured on our shapes, not assumed.
+**Status:** SPEC'D with the caveat recorded.
+
+### Vulkan/GEMM measurements of our own (the numbers everything above is judged against)
+```
+f32 tiled GEMM   M=1797 N=2048 K=2048   5.080 ms   2967.6 GFLOPS
+f16 tiled GEMM   same shape             2.950 ms   5110.3 GFLOPS   1.72x
+attention-as-GEMM QK (K=64) + AV (K=1797): 32 heads = 19.7 ms (f32) / 20.2 ms (f16)
+bespoke attention kernel:                  208 ms  (as a phase, one flush)
+```
+
+### stable-diffusion.cpp issue #2310
+Documents MiniMax-H3's 16 px block grid when VAE tiles exceed 256 px, caused by decoder RoPE being normalised to
+the tile. Confirms tiling is part of the model definition. **Status:** WIRED (our tiling matches ComfyUI).
+
+### h3-ncnn-vulkan (`nihui/h3-ncnn-vulkan`, `src/vae_tiles.cpp`)
+Reference implementation of the tile split/merge: stride `tile - overlap`, slack distributed across tiles, and
+a linear cross-fade in the leading overlap region. **Status:** WIRED — replicated in `tools/h3_stitch_tiles.py`.
+
+---
+
+## C. Standing rules that came out of these links
+
+* Measure at the level you ship: the GPU-qkv path was faster per block and **slower for the clip**; 6-way tile
+  concurrency **silently produced 8 of 14 tiles** while printing success.
+* A tile that dies must fail the run: `tools/h3_vae_tiled_decode.sh` now counts the plan's tags and exits 1 with
+  the missing list instead of echoing "ALL TILES DONE".
+* Two values per register is free throughput when the k-loop is long and neutral when it is short — pick the
+  kernel by shape, not by fashion.

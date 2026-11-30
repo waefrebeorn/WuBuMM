@@ -16,9 +16,8 @@ VAE="C:/AI_NVMe/models/h3/vae/minimax_h3_video_vae_fp16.safetensors"
 PY=/c/AI_NVMe/pi3/venv/Scripts/python.exe
 mkdir -p "$OUTDIR"
 # GPU-side qkv post-processing: verified cos 0.999992 on the tile, block 0.341 -> 0.309 s, one record batch.
-export H3_GPU_QKV="${H3_GPU_QKV:-0}"   # default OFF: at 4-way the GPU path measured SLOWER end-to-end
-                                           (3m22s vs 1m19s for the 14-tile clip) even though it is faster
-                                           per block in isolation, so it needs a concurrency-aware re-test 
+export H3_GPU_QKV="${H3_GPU_QKV:-0}"   # 1 = GPU deinterleave+rope+qk-norm (verified cos 0.999992,
+#                                  but slower in the 4-way pool: 3m22s vs 1m19s -- see handoff s.13.
 
 # One tile = ~152 GFLOPS = 0.6% of the card's fp16 peak: it is latency-bound and leaves the GPU idle.
 # Several tiles at once costs no extra work and fills that idle time, so the default is parallel.
@@ -57,4 +56,17 @@ for t0 in $TOFFS; do
   done
 done
 wait
-echo "ALL TILES DONE: $(ls "$OUTDIR"/*.f32 2>/dev/null | wc -l) tiles"
+# A tile that dies must not be reported as success: count the plan's tags explicitly.
+exp=0; missing=""
+for t0 in $TOFFS; do
+  for h0 in $HOFFS; do
+    exp=$((exp+1))
+    [ -f "$OUTDIR/t${t0}_h${h0}.f32" ] || missing="$missing t${t0}_h${h0}"
+  done
+done
+got=$(ls "$OUTDIR"/*.f32 2>/dev/null | wc -l)
+if [ -n "$missing" ]; then
+  echo "FAILED: produced $got of $exp tiles; missing:$missing"
+  exit 1
+fi
+echo "ALL TILES DONE: $got tiles (expected $exp)"
