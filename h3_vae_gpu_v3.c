@@ -372,6 +372,12 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_upload(vk,gpu_bw1_b,w->bw1_b[bl],VAE_FF_OUT*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_bw2_w,w->bw2_w[bl],ww2_sz);
         wubumm_vk_buf_upload(vk,gpu_bw2_b,w->bw2_b[bl],VAE_HIDDEN*sizeof(float));
+        if (bl==0 && getenv("H3_DBG_ATTN")) {
+            double s1=0, s2=0;
+            for (int z=0; z<VAE_HIDDEN; z++) { s1+=(double)w->scale1[bl][z]*w->scale1[bl][z]; s2+=(double)w->scale2[bl][z]*w->scale2[bl][z]; }
+            fprintf(stderr,"SCALE1 rms %.6f first %.6f  SCALE2 rms %.6f\n",
+                    sqrt(s1/(double)VAE_HIDDEN), w->scale1[bl][0], sqrt(s2/(double)VAE_HIDDEN));
+        }
         wubumm_vk_buf_upload(vk,gpu_s1,w->scale1[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_s2,w->scale2[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_n1_w,w->bn1[bl],VAE_HIDDEN*sizeof(float));
@@ -423,22 +429,31 @@ wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
         /* GPU Attention */
         { uint32_t p[]={0,(uint32_t)seq_full,(uint32_t)VAE_HEADS,(uint32_t)VAE_HEAD_DIM,
                          (uint32_t)(VAE_HEADS*VAE_HEAD_DIM),(uint32_t)seq_full};
-          wubumm_vk_buf_t *b[]={gpu_q,gpu_k,gpu_v,gpu_attn};
+          /* H3_ATTN_OUT_TMP routes the attention output to a known-good scratch buffer so we can tell
+           * "binding 3 never receives b[3]" apart from "the shader writes nothing anywhere". */
+          wubumm_vk_buf_t *attn_out = getenv("H3_ATTN_OUT_TMP") ? gpu_tmp : gpu_attn;
+          wubumm_vk_buf_t *b[]={gpu_q,gpu_k,gpu_v,attn_out};
           int arc = wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1);
           if (getenv("H3_DBG_ATTN"))
-              fprintf(stderr,"ATTN bl=%d id=%d rc=%d groups=(%u,%u,1)\n",bl,SHADER_VAE_ATTN_GPU,arc,seq_full,VAE_HEADS); }
-        /* Stage dump for 1:1 bisection of the attention itself vs build/ref_block0_attn.npy. */
-        if (bl==0 && getenv("H3_DUMP_ATTN")) {
-            FILE *fa = fopen("build/c11_attn0.bin", "wb");
-            wubumm_vk_wait(vk);
-            if (fa) { wubumm_vk_buf_download(vk, gpu_attn, cpu, x_bytes);
-                      fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
-        }
+              fprintf(stderr,"ATTN bl=%d id=%d rc=%d groups=(%u,%u,1) out=%s\n",bl,SHADER_VAE_ATTN_GPU,arc,seq_full,VAE_HEADS,attn_out==gpu_attn?"gpu_attn":"gpu_tmp");
+          if (bl==0 && getenv("H3_DUMP_ATTN")) {
+              FILE *fa = fopen("build/c11_attn0.bin", "wb");
+              wubumm_vk_wait(vk);
+              if (fa) { wubumm_vk_buf_download(vk, attn_out, cpu, x_bytes);
+                        fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
+          } }
 
         /* Output proj */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
           vae_gemm(vk,b,p); }
+        if (bl==0 && getenv("H3_DUMP_ATTN")) {
+            wubumm_vk_wait(vk);
+            wubumm_vk_buf_download(vk, gpu_tmp, cpu, x_bytes);
+            double s=0; size_t n=(size_t)seq_full*VAE_HIDDEN;
+            for (size_t z=0; z<n; z++) s+=(double)cpu[z]*cpu[z];
+            fprintf(stderr,"OUTPROJ rms %.6f  (in attn rms known)\n", sqrt(s/(double)n));
+        }
 
         /* Bias add */
         { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};

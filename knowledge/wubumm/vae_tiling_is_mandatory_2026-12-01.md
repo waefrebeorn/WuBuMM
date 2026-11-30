@@ -264,3 +264,27 @@ Two facts to resolve next:
   2. block0 did NOT move at all while its attention dump changed drastically, which means the block's
      residual does not consume gpu_attn as assumed -- check which buffer the out-proj GEMM actually reads
      (there may be a second attention path, e.g. vae_attention_shader / h3_sla_attention_shader, still in use).
+
+## Why block0 barely moves: the modulation scale is genuinely small (measured)
+
+Probes (H3_DBG_ATTN=1) on the tile, one block:
+    QKV rms        q 0.999969  k 0.999983  v 1.299983
+    attention rms  1.040824        (reference 1.613198, so values still differ)
+    OUTPROJ rms    1.668486        (the projection is real, not zero)
+    SCALE1 rms     0.003064  first 0.002350
+    SCALE2 rms     0.002222
+
+So the residual branch is added with a scale of ~3e-3: the attention path contributes ~0.003*1.67 = 0.005 to a
+stream whose rms is 0.034. That is why block0 was bit-identical between the zero-attention run and the
+nonzero-attention run -- the attention term is real but scaled down by ~300x before it reaches the residual,
+so it moves the fourth decimal at most. It also explains why the reference's own block0 rms (0.0324) is so
+much smaller than its attention rms (1.61).
+
+Conclusion: block0's remaining 5.6% gap is NOT the attention plumbing (now proven live end to end). It is either
+  1. the scale/shift VALUES (are these the right modulation weights for this block?), or
+  2. the block INPUT x itself, or
+  3. the norm1/adaln application order around the scale.
+Next test: dump the reference's PRE-BLOCK input (register_forward_pre_hook on
+decoder.transformer_blocks.0) and compare it with C11's x at the top of block 0. If x already differs, the
+fault is upstream of every block (embedding / suffix tokens / rope); if x matches, it is the scale/shift path.
+That single comparison decides which half of the decoder to keep bisecting.
