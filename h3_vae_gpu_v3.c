@@ -130,6 +130,39 @@ static void compute_rope(float *cos_out, float *sin_out,
     }
 }
 
+
+/* ---- Window-local rotary ids (comfy/ldm/minimax/vae.py:494-500, class NonCausalViT3DDecoder) ----
+ * The reference does NOT use global positions. Per axis it uses a modulus and an offset, in two passes:
+ *   ((arange(n) + o) % m + 0.5) / m * 2 - 1     m = latent block (time), m = window (height, width)
+ * pass A: s=0,        st=0            (even layers)
+ * pass B: s=window/2, st=time_shift   (odd layers -- "odd layers shift both by half a window")
+ * Global rows keep id 0 (no rotation). Verified against the reference code executed literally: max|diff| 5.96e-08.
+ * Named constants rather than literals: these are model hyperparameters of the distilled Sol-H3 decoder.
+ */
+#define VAE_WINDOW       16   /* NonCausalViT3DDecoder(window=16)          */
+#define VAE_LATENT_BLOCK  5   /* NonCausalViT3DDecoder(block=5)            */
+#define VAE_TIME_SHIFT    2   /* NonCausalViT3DDecoder(time_shift=2)       */
+
+static void compute_rope_pass(float *cos_out, float *sin_out,
+                              int lt, int lh, int lw, int seq_full, int s, int st) {
+    float invf[8];
+    for (int i = 0; i < 8; i++) invf[i] = 1.0f/powf(100.0f, 2.0f*i/16.0f);
+    int idx = 0;
+    for (int t = 0; t < lt; t++) for (int h = 0; h < lh; h++) for (int w = 0; w < lw; w++) {
+        float pos[3] = {
+            (float)(((t + st) % VAE_LATENT_BLOCK) + 0.5) / VAE_LATENT_BLOCK * 2.0f - 1.0f,
+            (float)(((h + s)  % VAE_WINDOW)       + 0.5) / VAE_WINDOW       * 2.0f - 1.0f,
+            (float)(((w + s)  % VAE_WINDOW)       + 0.5) / VAE_WINDOW       * 2.0f - 1.0f };
+        float ang[48];
+        for (int a = 0; a < 3; a++) for (int f = 0; f < 8; f++)
+            ang[a*8+f] = 2.0f*3.14159265f*pos[a]*invf[f];
+        for (int f = 0; f < 24; f++) ang[24+f] = ang[f];
+        for (int d = 0; d < 48; d++) { cos_out[idx*48+d] = cosf(ang[d]); sin_out[idx*48+d] = sinf(ang[d]); }
+        idx++;
+    }
+    for (int r = idx; r < seq_full; r++) for (int d = 0; d < 48; d++) { cos_out[r*48+d] = 1.0f; sin_out[r*48+d] = 0.0f; }
+}
+
 static void apply_rope_qk_norm(float *q, int seq, int heads, int head_dim,
                                 const float *cos, const float *sin, int rope_dim) {
     for (int s = 0; s < seq; s++) {
@@ -395,6 +428,10 @@ int main(int argc, char **argv) {
     float *rope_cos=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
     float *rope_sin=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
     compute_rope(rope_cos, rope_sin, lt, lh, lw, seq_full);
+    /* Pass B: the half-window / time-shifted ids the odd layers use. */
+    float *rope2_cos=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
+    float *rope2_sin=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
+    compute_rope_pass(rope2_cos, rope2_sin, lt, lh, lw, seq_full, VAE_WINDOW/2, VAE_TIME_SHIFT);
     if (getenv("H3_DUMP_ROPE")) {
         FILE *fc = fopen("build/c11_rope_cos.bin","wb"), *fs = fopen("build/c11_rope_sin.bin","wb");
         if (fc) { fwrite(rope_cos,4,(size_t)seq_full*VAE_ROPE_DIM,fc); fclose(fc); }
@@ -430,6 +467,10 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_rope_sin = wubumm_vk_buf_create(vk, rope_bytes, 0);
     wubumm_vk_buf_upload(vk, gpu_rope_cos, rope_cos, rope_bytes);
     wubumm_vk_buf_upload(vk, gpu_rope_sin, rope_sin, rope_bytes);
+    wubumm_vk_buf_t *gpu_rope2_cos = wubumm_vk_buf_create(vk, rope_bytes, 0);
+    wubumm_vk_buf_t *gpu_rope2_sin = wubumm_vk_buf_create(vk, rope_bytes, 0);
+    wubumm_vk_buf_upload(vk, gpu_rope2_cos, rope2_cos, rope_bytes);
+    wubumm_vk_buf_upload(vk, gpu_rope2_sin, rope2_sin, rope_bytes);
     wubumm_vk_buf_t *gpu_norm2 = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, ff_out_bytes, 0);
     wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, ff_hid_bytes, 0);
@@ -508,6 +549,11 @@ int main(int argc, char **argv) {
     LARGE_INTEGER freq,bs,be; QueryPerformanceFrequency(&freq); double total=0;
 
     for (int bl=0; bl<num_blocks; bl++) {
+        /* Odd layers use the shifted id table (vae.py: "odd layers shift both by half a window"). */
+        const int rp = bl & 1;
+        float *lrope_cos = rp ? rope2_cos : rope_cos, *lrope_sin = rp ? rope2_sin : rope_sin;
+        wubumm_vk_buf_t *g_lrope_cos = rp ? gpu_rope2_cos : gpu_rope_cos;
+        wubumm_vk_buf_t *g_lrope_sin = rp ? gpu_rope2_sin : gpu_rope_sin;
         QueryPerformanceCounter(&bs);
 
         /* Upload block weights */
@@ -589,7 +635,7 @@ int main(int argc, char **argv) {
             union { float f; unsigned u; } e5; e5.f = 1e-5f;
             uint32_t pq[6] = { (uint32_t)seq_full, (uint32_t)VAE_HIDDEN, (uint32_t)VAE_HEADS,
                                (uint32_t)VAE_HEAD_DIM, (uint32_t)VAE_ROPE_DIM, e5.u };
-            wubumm_vk_buf_t *bq[6] = { gpu_qkv, gpu_q, gpu_k, gpu_v, gpu_rope_cos, gpu_rope_sin };
+            wubumm_vk_buf_t *bq[6] = { gpu_qkv, gpu_q, gpu_k, gpu_v, g_lrope_cos, g_lrope_sin };
             wubumm_vk_dispatch(vk, SHADER_QKV_POST, bq, 6, pq, 6, (uint32_t)seq_full, (uint32_t)VAE_HEADS, 1);
         } else {
             wubumm_vk_record_flush(vk);   /* qkv readback needs the GEMM results */
@@ -602,8 +648,8 @@ int main(int argc, char **argv) {
             float *cq=malloc(hd_bytes),*ck=malloc(hd_bytes),*cv=malloc(hd_bytes);
             deinterleave_qkv(cpu,cq,ck,cv,seq_full,VAE_HEADS,VAE_HEAD_DIM);
             QueryPerformanceCounter(&td2);
-            apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
-            apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
+            apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,lrope_cos,lrope_sin,VAE_ROPE_DIM);
+            apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,lrope_cos,lrope_sin,VAE_ROPE_DIM);
     QueryPerformanceCounter(&td3);
             wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
             wubumm_vk_buf_upload(vk,gpu_k,ck,hd_bytes);
@@ -830,6 +876,6 @@ int main(int argc, char **argv) {
     FILE *out=fopen(argv[3],"wb"); int od[2]={num_patches,VAE_OUT};
     fwrite(od,8,1,out); fwrite(output,sizeof(float),num_patches*VAE_OUT,out); fclose(out);
     fprintf(stderr,"  Done -> %s\n",argv[3]);
-    free(output); free(cpu); free(rope_cos); free(rope_sin);
+    free(output); free(cpu); free(rope_cos); free(rope_sin); free(rope2_cos); free(rope2_sin);
     return 0;
 }

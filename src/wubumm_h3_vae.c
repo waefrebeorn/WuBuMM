@@ -488,7 +488,10 @@ static void compute_rope(float *cos_out, float *sin_out,
     float inv_freq[48];
     int freq_per_axis = VAE_ROPE_DIM / (2 * 3);  /* 8 */
     for (int i = 0; i < freq_per_axis; i++) {
-        float f = 1.0f / powf(100.0f, (2.0f * i) / VAE_ROPE_DIM);
+        /* 2*n_dim/dim = 6/48 = 0.125 per step: the reference is
+           inv_freq = 1/rotary_base ** arange(0, 1, 2*n_dim/dim), i.e. 100^-(i/8).
+           Using (2*i)/48 here gave i/24 -- three times too slow, so positions barely moved. */
+        float f = 1.0f / powf(100.0f, (2.0f * i * 3.0f) / VAE_ROPE_DIM);
         /* Repeat for each of the 3 axes, interleaved */
         for (int ax = 0; ax < 3; ax++) {
             inv_freq[i * 3 + ax] = f;
@@ -511,8 +514,9 @@ static void compute_rope(float *cos_out, float *sin_out,
 
     /* Recompute properly */
     float inv_freq2[8];
+    /* 100^-(i/8), matching arange(0, 1, 2*n_dim/dim) with n_dim=3, dim=48. */
     for (int i = 0; i < 8; i++)
-        inv_freq2[i] = 1.0f / powf(100.0f, (2.0f * i) / VAE_ROPE_DIM);
+        inv_freq2[i] = 1.0f / powf(100.0f, (2.0f * i * 3.0f) / VAE_ROPE_DIM);
 
     /* Compute cos/sin for each token */
     int idx = 0;

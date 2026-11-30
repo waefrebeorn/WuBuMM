@@ -859,3 +859,27 @@ wrong.
 
 Until (1)-(3) are in, the weave cannot go away by tuning: it is the signature of decoding with the wrong positional
 frame of reference.
+
+## 32. Window-local rope is now implemented and verified -- and it is NOT the dominant term
+
+Done: `compute_rope_pass()` in h3_vae_gpu_v3.c builds the reference's modular ids,
+`((arange(n)+o) % m + 0.5)/m*2 - 1`, in two passes (`s=0,st=0` for even layers; `s=window/2, st=time_shift` for odd
+layers, switching per block by `bl & 1`). Verified before writing any C: executing the reference's own id-building
+code and comparing it to the closed form gives **max |diff| 5.96e-08** (float32 epsilon) on both passes.
+
+Effect on the real take (per-token mean cos vs `build/raw28_ref.f32`):
+
+    before:  0.95 0.92 0.75 0.42 0.11 0.93 0.87   mean 0.7083
+    after:   0.96 0.92 0.75 0.42 0.12 0.94 0.88   mean 0.7105
+
+Essentially unchanged. This is a **negative result that localises the problem**: with the ids correct, the remaining
+difference must come from the *attention pattern*, not the positions. The reference attends inside 16x16 spatial x
+5-latent temporal windows (shifted by half a window on odd layers) with 5 global rows per block, in a block-major
+row layout; we still attend over all 3136 tokens at once. Global attention over a windowed-attention model mixes
+tokens the model was distilled never to see together, so the ids cannot compensate.
+
+Next increment, now the only remaining structural difference: implement the windowed attention of section 31 items
+2-3 (block-major layout, per-window attention, 5 global rows visible to every window of their block, half-window
+shift on odd layers). Gate on the same per-frame table approaching 0.999.
+
+Keep the ids: they are correct regardless, and they will be needed once the windows exist.
