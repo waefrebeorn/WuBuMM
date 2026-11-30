@@ -740,3 +740,39 @@ Next speedups, in order of expected value per effort:
      output tile) so V is streamed once and the 3141 ceiling disappears with the groupshared array.
   3. Only then coopmat for the GEMMs (84.5 ms outproj, 24 ms ff1) -- they are already at 178 GFLOPS and
      worth less than the attention fix.
+
+## Attention as two GEMMs: kernels written, compiled and registered
+
+Motivation is measured, not stylistic: the bespoke attention shader moves 26.4 GFLOP in 385.6 ms = 68 GFLOPS
+while the tiled GEMM kernel does 15.1 GFLOP in 84.5 ms = 178 GFLOPS, and its pass-3 V read has a 2048-float
+stride (one cache line per element). Running attention on the GEMM kernel is both faster and kills the
+`groupshared float sh_scores[3141]` ceiling.
+
+New kernels (both compile clean with slangc 1.4.357.0, both embedded and registered by name so ids do not
+shift for anything else):
+
+  src/vulkan/h3_vae_transpose_k.slang     [D,N] <- K[N,D] transposed, push {D,N}, 2 buffers
+  src/vulkan/h3_vae_softmax_rows.slang    row-wise max/exp/sum softmax over the [N,N] score matrix,
+                                          one workgroup per row, push {N}, 2 buffers
+  registered as "h3_vae_transpose_k_shader" (1688 B SPIR-V) and
+                "h3_vae_softmax_rows_shader" (4580 B SPIR-V)
+
+Resulting pipeline per head h:
+    KT   = transpose(K_h)                      // [D, N]
+    S    = Q_h @ KT                            // GEMM M=N, N=N, K=D  -> [N, N]
+    P    = softmax_rows(S)                     // [N, N]
+    OUT_h= P @ V_h                             // GEMM M=N, N=D, K=N  -> [N, D]
+Arithmetic: 2 * N^2 * D per head either way, so at the GEMM kernel's 178 GFLOPS the 26.4 GFLOP becomes ~148 ms
+instead of 385 ms, before any coalescing work. Scores need N*N floats per head = 12.9 MB at N=1797; process
+one head at a time (or a few) rather than all 32 (413 MB).
+
+Still to wire (next session): resolve the two ids in h3_vae_gpu_v3.c, allocate the score/prob scratch, and loop
+the four steps per head inside the block, then gate on cos >= 0.999 against the existing attention output
+(build/c11_outproj0.bin is the verified tensors to compare against).
+
+## Research note: ZenAttention (source the user provided)
+4-bit attention on a 4-bit KV cache for streaming video diffusion, training-free: 628 TOPS on RTX 5090,
+1.45x SageAttention2++, 1.84x faster denoising than LongLive 2.0's 4-bit release, KV cache cut by 2/3,
+bf16 quality. Directionally identical to what we just built (attention expressed as GEMMs) and the natural
+next step after it: quantise the KV cache and the score matmuls, which the engine already has machinery for
+(gemm_i8_rb, convrot_i8_f16, ST_DTYPE_U8).

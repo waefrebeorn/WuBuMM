@@ -3013,6 +3013,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * every element -- which is why block 0 read cos 0.943752 as x + out_proj(0) instead of matching
      * the reference. The push size must equal the shader's declared param count. */
     register_shader(ctx, h3_vae_attention_gpu_shader, (size_t)h3_vae_attention_gpu_shader_size, 4, 6);
+    /* Attention-as-GEMM kernels: scores = Q@K^T needs K^T materialised, and the row softmax normalises
+     * the [N,N] score matrix before the P@V GEMM. Both are tiny and let the attention matmuls run on the
+     * tiled GEMM kernel (~178 GFLOPS) instead of the bespoke shader (68 GFLOPS). */
+    #include "vulkan/h3_vae_transpose_k.h"
+    register_shader_named(ctx, "h3_vae_transpose_k_shader", h3_vae_transpose_k, (size_t)h3_vae_transpose_k_size, 2, 2);
+    #include "vulkan/h3_vae_softmax_rows.h"
+    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 1);
+
     /* SLA Attention: sparse top-k + linear attention */
     #include "vulkan/h3_sla_attention_shader.h"
     register_shader(ctx, h3_sla_attention_shader, (size_t)h3_sla_attention_shader_size, 7, 8);
