@@ -139,3 +139,31 @@ Not flipping the default yet: the "readback NaN" comment may describe a state th
 geometries or on the int8 path, and a bit-identical result at seed 42 / T=37 is one data point, not a
 proof for all shapes. `H3_BPP` stays the switch; flip the default after the same check at T=12 and on
 the int8 path.
+
+## L2 CLOSED -- REFUTED BY THE CODE'S OWN MEASUREMENT. Cached staging is deliberate and faster.
+
+I spent three patches trying to force staging onto uncached host memory. Every run still reported
+`memtype 4 flags=0xe system-RAM host-cached`, and reading the selection function from its start shows
+why: `H3_STG_CACHED` defaults to **1**, and its first pass requires HOST_CACHED while rejecting
+DEVICE_LOCAL -- so it always wins and my added passes were unreachable.
+
+More importantly, the comment above it records an A/B already run on this exact machine:
+
+    "Default ON: host-cached staging measured 403.87 -> 380.70 ms/block load+upload and cut the
+     cumulative CPU memcpy by 88 ms per 2 blocks, with a BIT-IDENTICAL latent (0 of 75264 elements
+     differ) - the memory type cannot affect the maths. H3_STG_CACHED=0 restores the uncached
+     selection."
+
+and above that: cached RAM memcpys at 13.2 GB/s vs 4.3 GB/s for the staging copy, plus a 193x
+BAR/write-combined penalty measured in wubuwizard for CPU writes to device-local memory.
+
+So: **cached is 6% FASTER here (380.70 vs 403.87 ms/block), not the "slowest class" I claimed.** My
+reasoning ("cached leaves lines dirty for the PCIe read") is a plausible-sounding story that the
+numbers on this box contradict. The lilypad's AGAINST case ("cached memory is faster for repeated CPU
+reads") was the right instinct; I overrode it with a story.
+
+Edits reverted (`git checkout -- src/wubumm_vk2.c`); no dead preference passes left behind.
+
+DECIDE: closed as ALREADY OPTIMAL. Not a lever. The remaining weight cost is the *bytes* and the
+*dequant*, not the memory class -- which points back to fusing dequant into the GEMM (never
+materialise f16) and to adaLN's 39%.
