@@ -1431,3 +1431,30 @@ and 20 degrades catastrophically.
 
 NEXT EXPERIMENT (not more steps): **4 steps**, the only other trained grid point. Prediction to test: 4 should be at
 least as coherent as 2 and may resolve the 16 px lattice better, because it is a grid the student actually saw.
+
+## 51. 4 steps (a trained grid point) also degrades -- and it leaks TEXT TOKENS into the picture
+
+    steps=2  sd 0.245  hf 0.7194  clip% 2.45  mean 0.165   coherent portrait
+    steps=4  sd 0.237  hf 0.7015  clip% 0.92  mean 0.178   degraded (cos vs 2-step frame 11 = 0.7724)
+
+The 4-step frame is an extreme close-up with heavy posterization, CRT-style scanline distortion, and **garbled
+text-like glyphs running down both edges of the frame**. Those glyph shapes matter: they are what text/caption tokens
+look like when they are unpatchified into pixel space.
+
+Interpretation to test, not a conclusion: our token sequence probably assembles text (and/or audio) tokens in a way
+that is subtly wrong, and the **2-step distillation shortcut masks it** -- the student only ever learned to produce a
+plausible image in 2 steps, so it papers over an upstream assembly error. Give the model more steps and the error
+surfaces as literal text rendered into the frame.
+
+That reframes the whole step-count axis: 2 steps is not "the right setting", it is the setting that HIDES a bug. The
+quality ceiling is set by the token assembly, not by sampling.
+
+Evidence trail for that hypothesis, in order of strength:
+  * the glyphs are latin/box forms, not noise -- they have letter-like topology;
+  * they appear at both 4 and 20 steps, but not at 2;
+  * the 16 px lattice (section 47) is also token-pitch structure, so token-space errors are known to be visible here;
+  * decode is already proven correct (0.999604 vs official FP32), so the corruption is upstream of the VAE.
+
+NEXT: verify the assembled sequence against the reference -- count text tokens vs video tokens vs audio rows and
+compare with what the checkpoint's position/rope layout expects (cf. the register-token discrepancy found in the ONNX
+export, section 46). This is now the highest-value thread; it explains the banding AND the glyphs.
