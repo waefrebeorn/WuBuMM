@@ -594,3 +594,27 @@ accumulation, and skip the f32 upload entirely. Verified on a real tile: **cos 0
 Switches: `H3_NO_F16QKV=1`, `H3_NO_F16OUT=1` restore the f32 paths. Still f32 and still the bulk of the traffic:
 fc1/fc2 (the FF weights are the largest tensors) -- that is the next f16 target, and it needs an activation cast
 for the swiglu output the way out-proj needed one for the attention output.
+
+## 23. The "interlaced pirate-TV" clip was a TRANSPOSED RENDER, and the stitch is now C11
+
+Two separate things, and only one of them was ours.
+
+**1. The render transposed H and W.** `h3_stitch_tiles.py` writes the canvas as
+`(frames, 3, H*16, W*16)` = `(124, 3, 448, 256)`: **axis 2 is HEIGHT**. The video was built with
+`reshape(-1, 3, 256, 448)`, i.e. H and W swapped. Same element count, so nothing errored, and the result reads
+as scanlines -- exactly "bad tuning into pirate TV". Read correctly, the very same bytes match the torch
+reference at **cos 0.9996** on the canvas and **0.999967** on the tile. The data was never wrong; the reader was.
+This is the second time this specific trap has fired (the script's own docstring warns about it, and the earlier
+false 0.999964 came from the same family of error). Dimensions are now PRINTED by the stitcher for that reason.
+
+**2. The pipeline is C11 now.** `tools/h3_stitch.c` (mode `stitch`) replaces `tools/h3_stitch_tiles.py`
+bit-for-bit where it matters: **cos 1.000000, maxdiff 5.96e-08** against the Python output, after matching the
+spatial cross-fade ramp exactly (`y/blend`, not `(y+0.5)/blend`). `mode rgb24` replaces the Python float->byte
+step. No Python remains between the decoded tiles and the encoder. Build: `build_stitch.bat`.
+
+**3. The checkerboard/lattice is UPSTREAM -- proven, not assumed.** Zoomed 96x96 crops of the same region, torch
+reference on the left and our C11 decode on the right, are pixel-equivalent (**cos 0.999941**): *both* carry the
+identical lattice. So the texture is in the **latent**, not in the decoder, not in the tiling, not in the stitch.
+It belongs to the known upstream family (flat cel-shaded rendering / hatching from ~frame 12) and the suspect
+stays the few-step sampler / conditioning, not the VAE. Related prior recorded against this: "Same Seed,
+Different Picture?" (HF 2611.30728) and the Variable Clock note -- per-latent time is conditioning in H3.
