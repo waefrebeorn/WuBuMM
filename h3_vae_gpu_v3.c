@@ -251,7 +251,7 @@ static int vae_load(VAEWeights *v, const char *path) {
         snprintf(n,256,"decoder.transformer_blocks.%d.norm1.weight",i); LOAD_F16(n,v->bn1[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.norm2.weight",i); LOAD_F16(n,v->bn2[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.weight",i); LOAD_W(n,v->bqkv_w[i],3LL*VAE_HIDDEN*VAE_HIDDEN,3LL*VAE_HIDDEN,VAE_HIDDEN);
-        v->bqkv_wh[i] = getenv("H3_F16QKV") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
+        v->bqkv_wh[i] = getenv("H3_NO_F16QKV") ? NULL : wubumm_st_get_f16_raw(v->st, n, NULL);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.bias",i); LOAD_F16(n,v->bqkv_b[i],3LL*VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_W(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN,VAE_HIDDEN,VAE_HIDDEN);
         v->bout_wh[i] = getenv("H3_F16OUT") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
@@ -453,8 +453,8 @@ int main(int argc, char **argv) {
     size_t ww2_sz=(size_t)VAE_HIDDEN*VAE_FF_HID*sizeof(float);
 
     wubumm_vk_buf_t *gpu_bqkv_w = wubumm_vk_buf_create(vk, wqkv_sz, 0);
-    int f16qkv = getenv("H3_F16QKV") != NULL;
-    int f16out = getenv("H3_F16OUT") != NULL;
+    int f16qkv = getenv("H3_NO_F16QKV") == NULL;   /* zero-copy fp16 weights: verified cos 0.999992 */
+    int f16out = getenv("H3_NO_F16OUT") == NULL;   /* default on, verified per stage */
     size_t nout_w = (size_t)VAE_HIDDEN*VAE_HIDDEN;
     wubumm_vk_buf_t *gpu_bout_wh = f16out ? wubumm_vk_buf_create(vk, nout_w*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_attn_h = f16out ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
@@ -671,8 +671,18 @@ int main(int argc, char **argv) {
         QueryPerformanceCounter(&pb);
         /* Output proj */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
-          wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
-          vae_gemm(vk,b,p); }
+          if (f16out && w->bout_wh[bl] && gpu_bout_wh && gpu_attn_h && g_sh_gemm_f16 >= 0 && g_sh_cast >= 0) {
+             uint32_t pc[1] = { (uint32_t)((size_t)seq_full*VAE_HIDDEN) };
+             wubumm_vk_buf_t *bc[2] = { gpu_attn, gpu_attn_h };
+             wubumm_vk_dispatch(vk, g_sh_cast, bc, 2, pc, 1,
+                                (uint32_t)(((size_t)seq_full*VAE_HIDDEN+255)/256), 1, 1);
+             wubumm_vk_buf_t *b16[]={gpu_attn_h,gpu_bout_wh,gpu_tmp};
+             wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
+                                (uint32_t)((VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
+          } else {
+             wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
+             vae_gemm(vk,b,p);
+          } }
         if (bl==0 && getenv("H3_DUMP_ATTN")) {
             wubumm_vk_record_flush(vk);   /* recorded-but-unsubmitted reads back stale bytes */
             wubumm_vk_wait(vk);

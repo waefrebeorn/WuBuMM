@@ -580,3 +580,17 @@ Speed, all on the same idle card:
 Method that actually found it: stage-by-stage dumps made to work under record mode, compared against a true
 `env -u` baseline, until the first stage that disagreed was a 10x amplitude error -- then the amplitude ratio
 (sqrt of the fraction of surviving terms) pointed straight at a partially-written buffer.
+
+## 22. fp16 weights for qkv + out-proj are default ON: block 0.339 -> 0.179 s
+
+With attention fixed, the remaining block cost was weights (45 ms) + GEMMs. Both qkv and out-proj now upload
+**zero-copy fp16** straight from the safetensors mmap (`wubumm_st_get_f16_raw`), run `gemm_tiled_f16` with f32
+accumulation, and skip the f32 upload entirely. Verified on a real tile: **cos 0.999992**, rms 0.8068 vs 0.8069.
+
+    block        0.192 -> 0.179 s   (weights 43.3 -> 40.3 ms, compute 147.0 -> 139.0 ms)
+    cumulative   0.339 -> 0.179 s   (1.89x) with attention-as-GEMM + fp16 weights
+    clip         124 frames, cos 1.000000 vs the verified reference
+
+Switches: `H3_NO_F16QKV=1`, `H3_NO_F16OUT=1` restore the f32 paths. Still f32 and still the bulk of the traffic:
+fc1/fc2 (the FF weights are the largest tensors) -- that is the next f16 target, and it needs an activation cast
+for the swiglu output the way out-proj needed one for the attention output.
