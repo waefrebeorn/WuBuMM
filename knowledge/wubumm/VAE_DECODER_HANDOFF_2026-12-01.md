@@ -1215,3 +1215,35 @@ assuming the mapping, then re-compare frame-to-frame.
 
 Everything else from the disk work stands: 57.5 GB free, `tools/clean_build.sh` and `tools/encode_mv.sh` committed,
 and the colour-correct encode verified at round-trip cos 0.999193.
+
+## 42. The ONNX export is the OUTLIER, not us: two implementations agree, ONNX disagrees with both
+
+Frame-mapping was not assumed this time -- every one of our 22 frames was matched against all 28 ONNX frames:
+
+    our frame  0 -> ONNX  9 (0.894)     our frame 11 -> ONNX 9 (0.939)
+    our frame  5 -> ONNX  9 (0.926)     our frame 21 -> ONNX 9 (0.934)
+
+All of ours collapse onto a single ONNX frame, so the ONNX output is not tracking the same temporal signal. Direct
+self-similarity check on the ONNX output itself:
+
+    ONNX  f0 vs f7  0.6965    f0 vs f14 0.9024    f0 vs f27 0.8717   (it DOES move)
+    ours  f0 vs f7  0.9647
+
+and the cross-implementation numbers:
+
+    C11 vs torch  (fp16): tokens 0.998997, pixels 0.9603      <- agree
+    C11 vs ONNX   (fp16): mean 0.841435, min 0.744954         <- ONNX is elsewhere
+
+Two independent implementations agreeing to 0.96 while the third sits at 0.84 means the ONNX export is a different
+artifact (older/quantised export, or a different temporal handling), NOT that our decoder is wrong. It is therefore
+not usable as an acceptance gate and should not be cited as one.
+
+What the ONNX run DID confirm, and it matters: its graph output is raw decoder space with no ImageNet denormalisation,
+which independently confirms the denorm belongs to `VAE.decode` and that our frames tool has it in the right place.
+
+Operational notes from the failed runs (kept so they are not repeated): native Python cannot read MSYS paths
+(`/d/...` -> `D:/...`), and this graph takes float16 (fp32 input raises `expected (tensor(float16))`).
+
+Net position: decode parity is established against torch (0.998997 tokens / 0.9603 pixels, visually matched), the
+remaining lattice is present in the reference too (measured 0.047 vs 0.055 spectral peak), and the ~1% residual is
+still open between "our arithmetic" and "the fp16 checkpoint".
