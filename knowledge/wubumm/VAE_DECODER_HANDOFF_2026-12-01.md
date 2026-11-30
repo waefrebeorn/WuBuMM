@@ -726,3 +726,27 @@ by stage -- and read the reference's temporal plan (`_decode_temporal_frame_plan
 `token_drop`/`pad_tokens`, vae.py:601-612 and 834-902) against `tools/h3_vae_frames_c11.c` + `src/wubumm_h3_vae.c`.
 The weave plus a frame-plan difference is consistent with the token/sub-frame ordering or the temporal padding
 being off by a constant, and both are visible in one tile decode.
+
+## 28. Localised: the divergence is TEMPORAL CHUNK OVERLAP, not pixels
+
+One 16x16 tile of the 2-step take, byte-identical input, both decoders (fp16 VAE both sides):
+
+    per-frame cos (ours vs torch, frame 0..21):
+    0.92 0.93 0.92 0.93 0.93 | 0.86 0.83 0.84 0.86 0.76 0.73 0.75 0.78 0.68 0.66 0.66 0.70 | 0.94 0.94 0.94 0.94 0.94
+
+    first five frames + last four: mean 0.933
+    frames 5..17 (the middle):     mean 0.758
+
+Ends agree, the middle does not. Best-match analysis rules out a frame permutation (best cos anywhere is 0.944, and
+the mapping is not a shift). For T=7 the reference splits into **2 temporal chunks** (tokens_chunk_size 5,
+token_drop 3 -> token_overlap 2, frame_overlap 20 per vae.py:601-602) and **recomputes/blends the overlap**; the
+region that disagrees is exactly that overlap. Our decoder reproduces chunk 0's start and chunk 1's end, and
+diverges where the two windows meet.
+
+So the remaining defect is in the temporal chunking, not the spatial decoder (which the earlier 0.9999 tile checks
+and today's 1.000000 optimised-vs-plain comparison both support).
+
+Next step, named and narrow: mirror `_decode_temporal_chunks` / `_decode_temporal_frame_plan` /
+`_decode_temporal_pad_frames` (comfy/ldm/minimax/vae.py:834-902) in `tools/h3_vae_frames_c11.c` +
+`src/wubumm_h3_vae.c` -- specifically pad_tokens, num_chunks, and how the overlap region is recomputed -- and gate
+on per-frame cos >= 0.999 for all 22 frames of a single tile.
