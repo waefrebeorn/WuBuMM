@@ -66,6 +66,10 @@ def main():
                     help="device for the one-off VAE encode of each still (cpu dodges the GPU "
                          "while a take is sampling)")
     ap.add_argument("--anchor-zoom", type=float, default=1.0)
+    ap.add_argument("--prompt-dir", default=None,
+                    help="read each scene's prompt from <dir>/<SID>.txt instead of composing the "
+                         "vehicle prose. Use with build/obama/prompts_struct for H3's native "
+                         "integrated_multimodal_description envelope.")
     ap.add_argument("--cast-lock", default=None,
                     help="override plan['cast_lock']. With fl2va the anchor decides who is in "
                          "frame 0, so the text must describe THAT person or the take morphs away "

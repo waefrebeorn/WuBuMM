@@ -90,3 +90,26 @@ void wubu_sha256_fp(const void *data, size_t n, char out17[17]) {
 }
 
 uint64_t wubu_sha256_total(void) { return g_total; }
+
+/* wubu_sha256_file — stream a file through the digest in 1 MiB chunks.
+ *
+ * Model files here are 21-40 GB; hashing them by reading the whole file into memory (the only other
+ * entry point, wubu_sha256_buf) is not possible on this box. Streaming also gives the same answer
+ * when the file is being read over a slow disk, one chunk at a time.
+ * Returns 0 on success; -1 if the file cannot be read. */
+#include <stdio.h>
+
+int wubu_sha256_file(const char *path, uint8_t out[32]) {
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) return -1;
+    struct wubu_sha256 s;
+    init(&s);
+    static uint8_t chunk[1u << 20];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) update(&s, chunk, n);
+    int bad = ferror(f);
+    fclose(f);
+    if (bad) return -1;
+    final(&s, out);
+    return 0;
+}

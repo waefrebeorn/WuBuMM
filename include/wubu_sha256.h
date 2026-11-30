@@ -16,6 +16,9 @@ typedef struct wubu_sha256 wubu_sha256;   /* opaque */
 /* One-shot: digest of n bytes. out must hold 32 bytes. Returns 0 on success. */
 int wubu_sha256_buf(const void *data, size_t n, uint8_t out[32]);
 
+/* Stream a file through the digest in 1 MiB chunks (model files are 21-40 GB, so the one-shot
+ * buffer form cannot be used on them). Returns 0 on success, -1 if the file cannot be read. */
+int wubu_sha256_file(const char *path, uint8_t out[32]);
 /* Convenience: first 16 hex chars of the digest of a buffer, into out17 (16 hex + NUL). */
 void wubu_sha256_fp(const void *data, size_t n, char out17[17]);
 
