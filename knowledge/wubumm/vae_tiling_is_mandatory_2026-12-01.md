@@ -117,3 +117,31 @@ build/ref_block0.npy (already on disk, shape (1,1797,2048), rms 0.0324).
 
 The single-tile harness is the whole reason this was findable: 7x16x16, 1.4 s/block, 36 blocks in ~51 s,
 with a matching reference output on disk.
+
+## Bisection now lands inside block 0 (post_quant is exact)
+
+Added H3_DUMP_BLOCKS=1 (dumps build/c11_block<N>.bin after each block). On the 7x16x16 tile:
+
+    block0: ref (1797,2048)  c11 (1797,2048)
+            cos 0.943752      rms ref 0.032435  c11 0.034162
+            ref[0][:4] [ 0.03009 -0.02432 -0.00012 -0.01617]
+            c11[0][:4] [ 0.03592 -0.03226  0.00624 -0.01243]
+
+Same sign structure, same magnitude scale, 0.944 -- a structural difference inside one block, not a
+scramble. post_quant is 1.000000, so the fault is in the block's own maths.
+
+Checked and CORRECT already (do not re-investigate):
+  * RoPE width: reference RotaryEmbeddingND(int(dim_head*0.75)) = 96 of 128; ours VAE_ROPE_DIM 48 of 64
+    head dim -- both exactly 0.75. Heads 32 x 64 = 2048 on both sides.
+  * qk_norm_scale is torch.ones -> an RMSNorm with no learned gain, so a plain per-head RMS.
+  * suffix tokens: 1797 = 1792 + 5 on both sides, so the reg/cls arrangement matches in count.
+
+NOT the Sol decoder: vae.py:443 NonCausalViT3DDecoder is the distilled 24-layer whole-clip variant, and its
+local-windowed attention description does NOT apply to the 36-layer ViT3DDecoder we run. Full attention per
+tile is correct for our model.
+
+Remaining candidates, in the order they should be checked (each is a one-block, 1.4 s run):
+  1. attention eps: reference uses eps=1e-5 for the qk RMSNorm (vae.py:299); our rmsnorm path may use
+     1e-6. Small, but it is a real difference and it is cheap to test.
+  2. block norm eps / adaln ordering (norm1, norm2 eps=1e-5 per :355/:358).
+  3. whether our attention applies the qk RMSNorm BEFORE rope in the same order as rms_rope_split_half.

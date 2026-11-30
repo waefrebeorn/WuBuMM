@@ -468,6 +468,13 @@ int main(int argc, char **argv) {
           wubumm_vk_dispatch(vk,SHADER_SCALE_RESIDUAL,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
 
         if (bl%10==9 || bl==num_blocks-1) wubumm_vk_reset_pool_no_wait(vk);
+        /* Stage dump for 1:1 bisection against build/ref_block*.npy. */
+        if (getenv("H3_DUMP_BLOCKS")) {
+            char dp[256];
+            snprintf(dp, sizeof dp, "build/c11_block%d.bin", bl);
+            FILE *fb = fopen(dp, "wb");
+            if (fb) { wubumm_vk_buf_download(vk, gpu_x, cpu, x_bytes); fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fb); fclose(fb); }
+        }
 
         QueryPerformanceCounter(&be);
         double bt=(double)(be.QuadPart-bs.QuadPart)/(double)freq.QuadPart;
