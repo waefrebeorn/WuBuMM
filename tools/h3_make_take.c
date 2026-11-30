@@ -170,7 +170,7 @@ static int run(const char *cmd) {
 int main(int argc, char **argv) {
     const char *latent = NULL, *audio = NULL, *out_base = NULL;
     const char *vae = g_vae_default, *decoder = g_dec_default;
-    int fps = 22, H = 16, W = 28, keep_raw = 0;
+    int fps = 22, H = 16, W = 28, keep_raw = 0, apply_pq = 0;
     int i;
 
     for (i = 1; i < argc; i++) {
@@ -183,6 +183,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--w"))       { V(); W = atoi(argv[++i]); }
         else if (!strcmp(a, "--vae"))     { V(); vae = argv[++i]; }
         else if (!strcmp(a, "--decoder")) { V(); decoder = argv[++i]; }
+        else if (!strcmp(a, "--post-quant")) apply_pq = 1;   /* off: the decoder does it */
         else if (!strcmp(a, "--keep-raw")) keep_raw = 1;
         else if (!strcmp(a, "--help")) {
             fprintf(stderr, "usage: h3_make_take <latent.bin> [--audio a.wav] [--out BASE] "
@@ -263,6 +264,14 @@ int main(int argc, char **argv) {
     float *out_pq = (float *)malloc((size_t)patch_vals * sizeof(float));
     if (!out_pq) return 7;
     double pq_acc = 0.0;
+    /* IMPORTANT CORRECTION: h3_vae_gpu_v3.c ALREADY applies post_quant_conv internally (it reads
+     * post_quant_w / post_quant_b and does the 24x24 sum per row before the decoder blocks). Applying it
+     * here as well double-applies the layer. It is kept as an explicit --post-quant option only for
+     * decoders that do NOT do it, and is off by default. */
+    if (!apply_pq) {
+        memcpy(out_pq, norm, (size_t)patch_vals * sizeof(float));
+        printf("  post_quant: skipped (the C11 decoder applies it before its blocks)\n");
+    } else
     for (long tk = 0; tk < T * H * W; tk++) {
         const float *src = norm + tk * nch;
         float *dst = out_pq + tk * nch;
@@ -274,11 +283,17 @@ int main(int argc, char **argv) {
             pq_acc += a * a;
         }
     }
-    printf("  post-quant rms %.6f\n", sqrt(pq_acc / (double)patch_vals));
+    {
+        /* rms of whatever we hand the decoder, computed from the buffer: the running sum is only
+         * filled on the --post-quant branch and otherwise printed a false 0.000000. */
+        double acc2 = 0.0;
+        for (long i3 = 0; i3 < patch_vals; i3++) acc2 += (double)out_pq[i3] * (double)out_pq[i3];
+        printf("  decoder-input rms %.6f\n", sqrt(acc2 / (double)patch_vals));
+    }
 
     /* The C11 VAE decoders read raw f32 with an int32 header {tokens, channels}. */
     char patch[1024], rawf[1024];
-    snprintf(patch, sizeof patch, "%s_pq.bin", latent);
+    snprintf(patch, sizeof patch, "%s_vae_in.bin", latent);
     f = fopen(patch, "wb");
     if (!f) { fprintf(stderr, "h3_make_take: cannot write %s\n", patch); return 5; }
     {

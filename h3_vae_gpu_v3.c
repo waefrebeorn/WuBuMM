@@ -263,7 +263,19 @@ int main(int argc, char **argv) {
         latents_pq[s*VAE_LATENT+c] = sum;
     } free(latents);
 
-    int lt=7, lh=16, lw=28, num_patches=lt*lh*lw, seq_full=num_patches+VAE_SUFFIX;
+    /* Geometry was `int lt=7, lh=16, lw=28` -- hardcoded, so this decoder could only ever render one
+     * resolution and silently produced 3136 tokens (7x16x28) for a 16576-token latent. It is now read
+     * from the caller: [T H W] as args 5-7, and the row count of the input file is the authority. */
+    int lt = (argc > 5) ? atoi(argv[5]) : 7;
+    int lh = (argc > 6) ? atoi(argv[6]) : 16;
+    int lw = (argc > 7) ? atoi(argv[7]) : 28;
+    if (lt <= 0 || lh <= 0 || lw <= 0) { fprintf(stderr, "bad geometry %dx%dx%d\n", lt, lh, lw); return 1; }
+    if (seq_lat != lt * lh * lw) {
+        fprintf(stderr, "geometry mismatch: input holds %d latent rows, %dx%dx%d needs %d\n",
+                seq_lat, lt, lh, lw, lt * lh * lw);
+        return 1;
+    }
+    int num_patches=lt*lh*lw, seq_full=num_patches+VAE_SUFFIX;
     size_t x_bytes=(size_t)seq_full*VAE_HIDDEN*sizeof(float);
     size_t hd_bytes=(size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
     size_t qkv_bytes=(size_t)seq_full*3*VAE_HIDDEN*sizeof(float);
