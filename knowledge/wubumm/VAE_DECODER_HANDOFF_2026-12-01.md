@@ -1165,3 +1165,27 @@ f32 -- keep it that way when the rest goes half.
 1. Exonerate or convict the weights: elementwise compare our widened weights to torch's widened weights.
 2. Split-fp16 GEMM for the FFN and attention linears (hi/lo activation), replacing widened f32 weights.
 3. Only then re-attack the block-23 residual with the block ladder.
+
+## 40. An independent FP32 reference exists: lihaoyun6/MiniMax-H3-VAE-ONNX
+
+    https://huggingface.co/lihaoyun6/MiniMax-H3-VAE-ONNX
+      minimax_h3_vae_decoder.onnx         (graph)
+      minimax_h3_vae_decoder.onnx.data    (4.85 GB  <- FP32 weights; an fp16 copy of this decoder is ~2.4 GB)
+      minimax_h3_vae_encoder.onnx
+      minimax_h3_vae_decoder_w4a16_awq.onnx
+
+Why this matters more than any further archaeology on our side:
+
+* It is a **third implementation** that is not torch and not ours. If ONNX-FP32 and torch agree, our target is defined.
+  If our C11 agrees with ONNX-FP32 while torch-fp16 does not, the residual is the dtype, not a bug.
+* The `.data` is 4.85 GB, i.e. the **FP32 weights FastVideo says the official release ships** -- the actual
+  acceptance gate for "dtype drift" rather than the fp16 copy we have been measuring against.
+* It needs no ComfyUI, no torch, no model surgery: `onnxruntime` (not installed yet) plus the same `vae_in` bytes.
+
+Ranked next actions, replacing the previous list:
+1. `pip install onnxruntime`, run the decoder ONNX on the **same** `build/vaein_correct.bin` (rms 1.4259) and on the
+   raw latent, and record its frame count and per-frame pixels. This defines the reference independently.
+2. Compare ONNX-FP32 against torch (same input) to quantify the fp16-vs-fp32 drift that FastVideo warns about.
+3. Only then judge our 0.998997 against the correct gate, and use the block ladder on whichever pair disagrees.
+Note the graph may already include post_quant and the pixel denormalisation -- inspect its inputs/outputs before
+assuming, because the ONNX export decides where the clip and the `pixel_mean/std` live.
