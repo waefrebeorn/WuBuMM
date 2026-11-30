@@ -59,3 +59,29 @@ TOTAL: **647** hits in our own code.
 - `h3vk2_safetensors_v2.c:418` -- if (text_len > total_tokens) text_len = total_tokens;
 - `src\wubumm_qwen3vl_4b_textenc.c:194` -- if (e) { int len = (int)(e - p); if (len > 255) len = 255; memcpy(cur->name, p, len); cur->name[len] = 0; }
 - `src\wubumm_qwen3vl_textenc.c:84` -- if (e) { int len = (int)(e - p); if (len > 255) len = 255; memcpy(cur->name, p, len); cur->name[len] = 0; }
+
+## Porting make_take.py: the seam nobody had drawn
+
+`tools/h3_make_take.c` is the C11 replacement for `tools/make_take.py`. The parts that do not need a
+tensor library are done and VERIFIED:
+
+  * VAE header parsed natively: `latents_mean` / `latents_std` located and read (f16 or f32) with no
+    JSON library, and the latent channel count taken from `mean.size` -- 24 here, but READ, not typed.
+  * Geometry derived: `build/bench_f16.bin` -> 397824 patches = T 37 x 28 x 16 x 24 channels, and a
+    latent that is not a whole number of patches is refused with the numbers rather than reshaped.
+  * Denormalisation matches the Python reference EXACTLY: native `normalised rms 2.2075` vs numpy
+    `2.2075` on the same file (mode-corrected f16->f32 conversion, no torch).
+
+### The blocker, stated plainly
+`build/h3_vae_frames_c11.exe` does NOT accept the T x H x W x C latent. Given the normalised patches it
+reports:
+
+    unexpected shape: tokens=1068213632 ch=1060605269 (expected 16576 x 3072)
+
+`16576 x 3072` is the shape of the tensor AFTER `post_quant_conv`, i.e. the decoder's real input, and it
+is an EXPECTED constant inside that tool -- a hardcode that also means it only ever works for one
+geometry. So the C11 chain is missing exactly one stage between the latent and the VAE decoder:
+`post_quant_conv` (plus, in the wrapper, temporal chunking).
+
+Until that stage exists in C11, `make_take.py` cannot be deleted: its torch decode is doing
+post_quant_conv + chunking, not just a matrix multiply. That is the port target, and it is now named.
