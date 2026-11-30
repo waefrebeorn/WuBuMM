@@ -51,6 +51,9 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx);
 /* Allocate the staging buffer up-front so it never has to grow (and destroy a
  * buffer that a recording command buffer already references) mid-batch. */
 void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need);
+/* Actual staging capacity, so callers stop guessing a byte budget. Returns the reserved capacity when one exists,
+ * otherwise the allocated staging size; 0 before any reserve. */
+size_t wubumm_vk_upload_capacity(void);
 void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 /* Upload into a specific byte offset of `buf` (several regions of one buffer). */
 void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,

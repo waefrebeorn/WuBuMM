@@ -514,6 +514,13 @@ void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
         fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", need >> 20);
 }
 
+size_t wubumm_vk_upload_capacity(void) {
+    /* up_cap is the reserved budget the batching logic must respect; upload_stg_size is what actually got
+     * allocated. Either is a real number, unlike the magic constant callers used to carry. */
+    if (up_cap) return up_cap;
+    return upload_stg_size;
+}
+
 
 /* ===========================================================================
  * R2X — stage a block's weights into host memory on the prefetch thread, then
