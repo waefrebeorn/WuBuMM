@@ -103,6 +103,8 @@ def main():
     ap.add_argument("--decode-device", default="cuda", choices=["cpu", "cuda"],
                     help="cuda = the reference's own fp16 VAE path; cpu = fp32, ~20x slower")
     ap.add_argument("--log", default=None, help="stream every stage to this file as well")
+    ap.add_argument("--anchor", default=None,
+                    help="first-frame anchor .bin from tools/h3_first_frame.py (fl2va conditioning)")
     args = ap.parse_args()
 
     frames, audio_rows, patches = geometry(args.t, args.h, args.w)
@@ -112,6 +114,8 @@ def main():
     env = {"H3_AUDIO_ROWS": str(audio_rows)}
     if args.seed is not None:
         env["H3_SEED"] = str(args.seed)
+    if args.anchor:
+        env["H3_ANCHOR"] = args.anchor
 
     lg = args.log
 

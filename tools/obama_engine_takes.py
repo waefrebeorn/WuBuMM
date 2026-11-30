@@ -59,9 +59,25 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true", help="re-fire takes that already exist")
+    ap.add_argument("--anchor-dir", default=None,
+                    help="pin each take's frame 0 to the scene's reference still (fl2va). "
+                         "Anchors are built from build/obama/refs/<scenes[].ref>.png when missing.")
+    ap.add_argument("--anchor-device", default="cpu", choices=["cpu", "cuda"],
+                    help="device for the one-off VAE encode of each still (cpu dodges the GPU "
+                         "while a take is sampling)")
+    ap.add_argument("--anchor-zoom", type=float, default=1.0)
+    ap.add_argument("--cast-lock", default=None,
+                    help="override plan['cast_lock']. With fl2va the anchor decides who is in "
+                         "frame 0, so the text must describe THAT person or the take morphs away "
+                         "from its own first frame by shot 30 (measured 2026-11-29).")
+    ap.add_argument("--world", default=None, help="override plan['world']")
     a = ap.parse_args()
 
     plan = json.load(open(a.plan, encoding="utf-8"))
+    if a.cast_lock:
+        plan["cast_lock"] = a.cast_lock
+    if a.world:
+        plan["world"] = a.world
     os.makedirs(a.takes, exist_ok=True)
     os.makedirs(os.path.join(a.takes, "vehicles"), exist_ok=True)
     ledger_path = os.path.join(a.takes, "LEDGER.json")
@@ -83,12 +99,38 @@ def main():
         with open(vfile, "w", encoding="utf-8") as f:
             f.write(text)
 
+        # fl2va: the first frame must be the scene's own reference still, or the take is a
+        # stranger holding the right pose. Build the anchor once per scene, reuse it.
+        anchor = None
+        if a.anchor_dir:
+            ref = sc.get("ref")
+            if not ref:
+                print(f"   {sid}: no ref in the plan, skipping the anchor")
+            else:
+                os.makedirs(a.anchor_dir, exist_ok=True)
+                anchor = os.path.join(a.anchor_dir, sid + ".bin")
+                ref_png = os.path.join(REPO, "build", "obama", "refs", ref + ".png")
+                if not os.path.exists(anchor):
+                    cmd = [PY, os.path.join(HERE, "h3_first_frame.py"), "--ref", ref_png,
+                           "--out", anchor, "--h", str(a.h), "--w", str(a.w),
+                           "--device", a.anchor_device, "--zoom", str(a.anchor_zoom)]
+                    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+                    if r.returncode != 0 or not os.path.exists(anchor):
+                        print(f"   ANCHOR FAILED {ref}: {r.stderr.strip()[-300:]}")
+                        anchor = None
+                    else:
+                        print("   anchor: " + (r.stdout.strip().splitlines()[-2]
+                                               if len(r.stdout.strip().splitlines()) > 1 else ""))
+        ledger_tmp = {"anchor": anchor}
+
         t0 = time.time()
         cmd = [PY, os.path.join(HERE, "make_h3_take.py"), text,
                "--local-te", "--engine", a.engine,
                "--t", str(a.t), "--h", str(a.h), "--w", str(a.w),
                "--steps", str(a.steps), "--seed", str(a.seed + n), "--out", out,
                "--log", os.path.join(a.takes, sid + ".log")]
+        if anchor:
+            cmd += ["--anchor", anchor]
         print(f"\n### {sid} -> {out}.mp4  ({frames} frames, {a.w*16}x{a.h*16})")
         r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
         dt = time.time() - t0
@@ -101,6 +143,7 @@ def main():
                          "px": f"{a.w*16}x{a.h*16}", "steps": a.steps, "seed": a.seed + n},
             "engine": a.engine,
             "vehicle": vfile,
+            "anchor": anchor,
             "mp4": out + ".mp4" if ok else None,
             "sha256": sha256(out + ".mp4") if ok else None,
             "tail": (r.stdout or "").strip().splitlines()[-6:],
