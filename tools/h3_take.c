@@ -106,7 +106,11 @@ static int take_stage(const char *label, const char *cmd) {
     {
         static int stage_seq = 0;
         char bat[512];
-        snprintf(bat, sizeof bat, "build/_take_stage_%d.bat", stage_seq++);
+        /* Windows-style separators: a .bat launched through cmd.exe with a forward-slash path is parsed as a
+         * command called "build" with a switch, failing with "'build' is not recognized as an internal or
+         * external command" before anything runs. The stage's own arguments keep MSYS paths; only the launcher
+         * path needs backslashes. */
+        snprintf(bat, sizeof bat, "build\\_take_stage_%d.bat", stage_seq++);
         FILE *bf = fopen(bat, "w");
         if (bf) {
             fputs("@echo off", bf); fputc(10, bf);
@@ -114,7 +118,7 @@ static int take_stage(const char *label, const char *cmd) {
             fclose(bf);
         }
         char run[600];
-        snprintf(run, sizeof run, "\"%s\"", bat);
+        snprintf(run, sizeof run, "cmd /c \"%s\"", bat);
         p = popen(run, "r");
     }
     if (!p) {
