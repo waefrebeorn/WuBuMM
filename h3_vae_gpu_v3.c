@@ -543,6 +543,11 @@ int main(int argc, char **argv) {
     memset(cpu+(num_patches+VAE_REG_TOK)*VAE_HIDDEN,0,VAE_CLS_TOK*VAE_HIDDEN*sizeof(float));
     wubumm_vk_buf_upload(vk,gpu_x,cpu,x_bytes);
     wubumm_vk_buf_destroy(vk,gpu_lat);
+    if (getenv("H3_DUMP_EMBED")) {   /* stage 1 of the parity ladder: x_embedder output + suffix rows */
+        FILE *fe=fopen("build/stage_embed_c11.bin","wb");
+        if (fe){ fwrite(cpu,4,(size_t)seq_full*VAE_HIDDEN,fe); fclose(fe); }
+        fprintf(stderr,"  STAGE dump: embed %d x %d", seq_full, VAE_HIDDEN); fputc(10, stderr); fflush(stderr);
+    }
 
     fprintf(stderr,"  x_embed done\n"); fflush(stderr);
 
@@ -819,6 +824,17 @@ int main(int argc, char **argv) {
           wubumm_vk_dispatch(vk,SHADER_SCALE_RESIDUAL,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
 
         wubumm_vk_record_flush(vk);
+        /* Stage 3 of the parity ladder: the residual stream after block 0. Downloaded here because the flush
+         * above is the first point where gpu_x holds this block's finished output. */
+        if (bl==0 && getenv("H3_DUMP_B0")) {
+            float *dbg=malloc(x_bytes);
+            wubumm_vk_buf_download(vk,gpu_x,dbg,x_bytes);
+            FILE *fb=fopen("build/stage_b0_c11.bin","wb");
+            if (fb){ fwrite(dbg,4,(size_t)seq_full*VAE_HIDDEN,fb); fclose(fb); }
+            free(dbg);
+            fprintf(stderr,"  STAGE dump: block0");
+            fputc(10, stderr); fflush(stderr);
+        }
         QueryPerformanceCounter(&pd);
         if (bl==0 && getenv("H3_PROF")) {
             double ff=(double)freq.QuadPart;

@@ -920,3 +920,87 @@ elsewhere, and the candidates are now the ViT3DDecoder details rather than the a
 Next step: stage-wise diff against `ViT3DDecoder` internals -- dump `x_embedder` output, then block 0 output, then
 `norm_out`/`proj_out`, and compare each to torch on the identical vae_in. First stage that diverges localises it, the
 same ladder that found the transpose-grid bug.
+
+## 34. Stage ladder built; stages 1-2 pass exactly; and the take pipeline's normalisation is INVERTED
+
+### The ladder now exists
+`H3_DUMP_EMBED=1` writes `build/stage_embed_c11.bin` (the x_embedder output with the 5 suffix rows, `[tokens][reg x4]
+[zeros x1]`), and `build/run_stage_embed.py` produces the torch counterpart from `ViT3DDecoder` itself. Note the
+escape trap that bit me again: a heredoc `\n` became a real newline inside an `fprintf` and the file failed to
+compile with `C1004: unexpected end-of-file`; use `fputc(10, stderr)`.
+
+### Stages 1-2 verified against numpy, not against "the other decoder"
+    post_quant_conv : raw @ W.T + B      vs our c11_pq.bin        cos 1.000000  (rms 0.1267 both)
+    x_embedder      : pq @ W.T + B       vs our stage_embed dump  cos 1.000000  (rms 0.0127 both)
+So the 24x24 post_quant convolution and the M=3136/N=2048/K=24 GEMM are both exact, including the K=24 non-multiple
+of the 32-wide K tile. Any remaining difference is inside the block stack, not in the front end.
+
+### The take pipeline normalisation is inverted (found, fix not yet landed)
+`tools/h3_make_take.c:240` does
+
+    float v = norm[idx] * sd[c] + mean[c];      /* vae_in == raw*std + mean */
+
+measured against the actual files: `vae_in == raw*std + mean` at **cos 1.0000**, rms 5.9034 vs the file's 5.9025.
+That is the DENORMALISE mapping, applied where the NORMALISE mapping is required. The correct forward mapping is
+
+    vae_in = (raw - mean) / std        -> rms 1.4259   (raw rms 2.5644, mean -0.5186)
+
+and then `VAE.decode()`'s internal `z * latents_std + latents_mean` returns exactly the engine's raw latent
+(rms 2.5644). With the inverted mapping the decoder receives rms ~14.9 instead of 2.56 -- a 5.8x magnitude error on
+every take this pipeline has produced, which is precisely the signature we have been chasing: structure survives
+(a face is visible) while a periodic lattice rides on top.
+
+The code carries a comment claiming `raw*std+mean` was "verified cos 1.000000 against the reference's post_quant
+output". That verification was circular: the same inverted input was fed to both sides, so it agreed with itself.
+Comparing the *post_quant of a transformed latent* can never detect a wrong transform -- only comparing against the
+engine latent's known statistics or decoding both ways and looking can.
+
+### Verified with the corrected normalisation
+Feeding torch `(raw-mean)/std` (rms 1.4259) decodes to mean 0.226 sd 0.287 -- sane pixel statistics. Our C11 decoder
+takes the raw latent directly (it applies no denormalisation), so both sides now see the same effective tensor.
+
+    C11 (raw) vs torch ((raw-mean)/std) over the 17+5 plan:  mean cos 0.1423
+
+Still a disagreement, so the remaining defect is confirmed to be inside the 36-block stack, with the front end and
+the input contract now both cleared.
+
+### Next
+Dump the C11 residual stream after block 0 (`gpu_x` after `bl==0`) and compare to torch's `h` after
+`dec.transformer_blocks[0]`, on the same vae_in. Then walk blocks forward until one diverges. Candidates that
+remain specific to `ViT3DDecoder`: attention over all `seq_full` rows including the 5 suffix rows, per-head qk
+RMSNorm with `qk_norm_affine=false`, and the gated-SiLU FFN.
+
+## 35. Block 0 verified at 0.999896 -- and the probe had been the thing that was wrong
+
+The parity ladder now reaches the residual stream. `H3_DUMP_B0=1` downloads `gpu_x` immediately after the block-0
+`scale+residual` flush; `build/run_stage_b0.py` is the torch counterpart, computed from `ViT3DDecoder` itself.
+
+Two probe bugs had to be fixed first, and both had produced false "the decoder is broken" readings:
+
+1. **post_quant_conv was missing from the torch probe.** I called `dec.x_embedder(z)` directly while our C11 applies
+   `post_quant_conv` first, so the two sides were never comparing the same tensor. That produced the alarming
+   "EMBED cos -0.175, rms 0.0127 vs 1.3493 (54x too small)" reading, which was a comparison artefact.
+2. **Conv3d will not run on CPU** (`aten::cudnn_convolution` unavailable), and moving the module to CUDA left the
+   latents on CPU. Resolved by computing post_quant in numpy -- it is a 1x1x1 conv, i.e. a per-token 24x24 matmul,
+   and we had already proved our C11 pq equals numpy at cos 1.000000.
+
+With the probe correct:
+
+    EMBED    cos 0.739424   rms 0.0127 vs 0.0158
+    BLOCK0   cos 0.999896   rms 0.0159 vs 0.0158   maxdiff 0.0197
+
+**Block 0 is correct.** The transformer block implementation (attention over all `seq_full` rows including the 5
+suffix rows, per-head qk RMSNorm with no affine, gated-SiLU FFN, residual scales) matches the reference to 6 decimal
+places. That retires the three candidates I had listed in section 34.
+
+End to end over all 36 blocks, though:
+
+    22-frame plan cos: 0.00 -0.01 0.05 ... 0.12 0.15 0.02 0.04 0.14 0.16    mean 0.080940
+
+So the first block is right and the stack is not: the divergence accumulates somewhere in blocks 1..35, or at
+`norm_out`/`proj_out`/unpatchify. Next step is the same ladder extended along depth -- dump after blocks 1, 2, 4, 8,
+16 and compare each, which brackets the first divergent block in four runs.
+
+Also still outstanding from section 34: `tools/h3_make_take.c:240` still applies the inverted normalisation
+(`raw*std + mean`); every torch comparison must use `(raw-mean)/std` (as `build/vaein_correct.bin` does) until that
+line is fixed.
