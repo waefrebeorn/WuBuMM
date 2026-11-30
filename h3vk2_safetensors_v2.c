@@ -1720,7 +1720,9 @@ int main(int argc, char **argv) {
         const int nh = LATENT_H / 2, nw = LATENT_W / 2;
         const double area = sqrt((double)LATENT_H * (double)LATENT_W);
         const double hr = (double)LATENT_H / area, wr = (double)LATENT_W / area;
-        double hpos[64], wpos[64], tpos[64];
+        /* Sized by the compiled geometry, not a magic 64. The latent halves are LATENT_H/2 and LATENT_W/2, so a
+         * fixed 64 capped the engine at a 1024 px axis even though the model officially renders up to 2K. */
+        double hpos[LATENT_H / 2 + 2], wpos[LATENT_W / 2 + 2], tpos[LATENT_T + 2];
         for (int i = 0; i < nh; i++) hpos[i] = ((double)i * (hr / nh) + (1.0 - hr) / 2.0) * 32.0;
         for (int i = 0; i < nw; i++) wpos[i] = ((double)i * (wr / nw) + (1.0 - wr) / 2.0) * 32.0;
         static const double frame_per_token[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
@@ -3448,11 +3450,11 @@ int main(int argc, char **argv) {
                     wubumm_vk_buf_t *gpu_rb = wubumm_vk_buf_create(vk, x_bytes, 1);
                     uint32_t cp_p[] = {(uint32_t)(total_tokens * H)};
                     wubumm_vk_buf_t *cp_bufs[] = {gpu_x, gpu_copy};
-                    wubumm_vk_dispatch(vk, 42, cp_bufs, 2, cp_p, 1, (total_tokens*H+255)/256, 1, 1);
+                    wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), cp_bufs, 2, cp_p, 1, (total_tokens*H+255)/256, 1, 1);
                     wubumm_vk_wait(vk);
                     uint32_t rb_p[] = {(uint32_t)(total_tokens * H)};
                     wubumm_vk_buf_t *rb_bufs[] = {gpu_copy, gpu_rb};
-                    wubumm_vk_dispatch(vk, 42, rb_bufs, 2, rb_p, 1, (total_tokens*H+255)/256, 1, 1);
+                    wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), rb_bufs, 2, rb_p, 1, (total_tokens*H+255)/256, 1, 1);
                     wubumm_vk_buf_download(vk, gpu_rb, cpu_checkpoint, x_bytes);
                     wubumm_vk_buf_destroy(vk, gpu_copy);
                     wubumm_vk_buf_destroy(vk, gpu_rb);
@@ -3485,10 +3487,10 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_t *gpu_rb_dbg = wubumm_vk_buf_create(vk, x_bytes, 1);
                 uint32_t db_p[] = {(uint32_t)(total_tokens * H)};
                 wubumm_vk_buf_t *db_cp_bufs[] = {gpu_x, gpu_copy_dbg};
-                wubumm_vk_dispatch(vk, 42, db_cp_bufs, 2, db_p, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), db_cp_bufs, 2, db_p, 1, (total_tokens*H+255)/256, 1, 1);
                 wubumm_vk_wait(vk);
                 wubumm_vk_buf_t *db_rb_bufs[] = {gpu_copy_dbg, gpu_rb_dbg};
-                wubumm_vk_dispatch(vk, 42, db_rb_bufs, 2, db_p, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), db_rb_bufs, 2, db_p, 1, (total_tokens*H+255)/256, 1, 1);
                 wubumm_vk_buf_download(vk, gpu_rb_dbg, dbg, x_bytes);
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = text_len * H; i < total_tokens * H; i++) {
@@ -3559,10 +3561,10 @@ int main(int argc, char **argv) {
                 wubumm_vk_buf_t *ar = wubumm_vk_buf_create(vk, x_bytes, 1);
                 uint32_t ap[] = {(uint32_t)(total_tokens * H)};
                 wubumm_vk_buf_t *ab0[] = {gpu_x, ac};
-                wubumm_vk_dispatch(vk, 42, ab0, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), ab0, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
                 wubumm_vk_wait(vk);
                 wubumm_vk_buf_t *ab1[] = {ac, ar};
-                wubumm_vk_dispatch(vk, 42, ab1, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
+                wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), ab1, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
                 wubumm_vk_wait(vk);
                 wubumm_vk_buf_download(vk, ar, audio_x, x_bytes);
                 wubumm_vk_buf_destroy(vk, ac); wubumm_vk_buf_destroy(vk, ar);
