@@ -448,3 +448,25 @@ Two rules from this:
 State now: `H3_F16QKV=1` verified (0.334 s, cos 0.999992). `H3_F16OUT` exists but the out-proj GEMM is NOT
 wired to it -- the f32 weight buffer is always filled, so the flag is inert and harmless. Wiring it properly is
 a fresh, small job with the acceptance test being cos >= 0.999 on a real tile.
+
+## 18. Correction: the 1m19.5s clip number was impossible; the pool is already near-optimal
+
+Measured on an idle, unthrottled card (1635 MHz of 2130 max, 47 C, 52 W, 5% util):
+
+    single tile, alone           19 s      (36 blocks x ~0.33-0.34 s = 12.2 s of pure GPU + load/IO)
+    14 tiles at 4-way, clean     200 s     (was reported as 1m19.5 s -- see below)
+    per-block invariant          0.339-0.358 s, unchanged across all of today's edits
+
+14 tiles x 19 s is **266 s of GPU-bound work**. Four concurrent processes on ONE GPU cannot finish that in
+80 s; the old "1m19.5 s / 21 s per tile" figure therefore cannot be a complete 14-tile decode -- it has the same
+shape as the 6-way run that printed "ALL TILES DONE: 8 tiles": a wall-clock measurement of an incomplete pool.
+It is retracted. The number to quote is: **19 s per tile, 200 s for a 14-tile clip at 4-way.**
+
+What this settles:
+* The pool is at **266/200 = 1.33x effective serialisation benefit**, i.e. it is already close to the ceiling
+  for GPU-bound work -- adding processes cannot help, and 6-way was worse (it lost tiles).
+* The real cost is the **block**: 36 blocks per tile at ~0.34 s. Everything else is noise around it.
+* Therefore the only road to a faster clip is a faster block: f16 (qkv verified -5.4%), attention-as-GEMM
+  (5.08 ms kernel vs 208 ms phase), fewer flushes, and the unbuilt `h3_attn_gemm_block`.
+* Any wall-clock figure must come from a run whose tile count is verified **and** whose GPU was not shared with
+  my own concurrent profiling -- both of today's bogus numbers came from runs that violated one of those.
