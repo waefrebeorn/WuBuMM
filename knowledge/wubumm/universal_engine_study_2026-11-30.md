@@ -181,3 +181,19 @@ audio↔latent immediately and validates the 25 Hz/64-dim contract); (2) Qwen3-E
 (smallest real model in the stack, and we already run a Qwen3 text path); (3) DiT 24-layer with the
 8-step CFG-free schedule; (4) the LM planner only if quality demands it. Each lands as a plan stage
 with a content-hash cache key, so a repeat run costs nothing.
+
+## CORRECTION to Pad 5 (measured immediately after writing it)
+
+The `GAP prev_done_to_load=111 ms` and `DPBLOCK wait=965 ms` figures that the paragraph above treats
+as an implementation defect come from **contended runs** (a take batch and a probe sharing disk and
+RAM, or the 4-step run whose adapter forces CPU dequant). On an idle 1-step run at T=37:
+
+    GAP samples=49 mean=0.5 ms max=0.7 ms
+
+So the prefetch is already hiding the transfer almost perfectly in steady state, and the remaining
+per-block time is the raw transfer+compute of the bytes themselves. **The lever is fewer bytes, not
+better pipelining.** In priority order: use the int8 checkpoint (21 GB vs 40 GB) for the same
+numerics we already verified bit-exact, and only then consider a residency window.
+
+Rule this pass earns: a gap measurement taken while another job shares the machine is a measurement
+of the contention, not of the streamer. Record the machine state with every latency number.
