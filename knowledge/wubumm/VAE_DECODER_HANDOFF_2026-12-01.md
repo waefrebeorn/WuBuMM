@@ -408,3 +408,21 @@ and it applies to ALL projections at once (qkv, out-proj, fc1, fc2), which is th
 just one GEMM. Gate stays cos >= 0.999 per stage.
 
 Until that lands, H3_F16QKV stays OFF by default: it is correct, and it is slower.
+
+## 16. Zero-copy fp16 weights: the f16 rollout finally pays (0.353 -> 0.334 s)
+
+`wubumm_st_get_f16_raw()` returns a pointer straight into the safetensors mmap -- no widening, no packing, no
+copy. With `H3_F16QKV=1` the qkv weight is uploaded as the bytes already in the file and the GEMM runs on the
+f16 kernel with f32 accumulation. The f32 staging array for that tensor is not even allocated.
+
+    f32 path           block 0.353 s   weights 41.6 ms   compute 311.1 ms
+    f16 zero-copy      block 0.334 s   weights 40.6 ms   compute 293.5 ms     (-5.4% block, -5.7% compute)
+    output             cos 0.999992, rms 0.8068 vs 0.8069   (identical to f32)
+
+Three attempts to get here, and the two failures are the lesson:
+  1. upload both f32 and f16 copies        -> slower (70.3 ms weights)
+  2. pack f32 -> f16 on the host per block -> slower still (63.5 ms; 12.6 M elements of CPU work per block)
+  3. zero-copy the f16 that was already in the file -> faster, and the only version worth keeping
+
+The general rule: **when a cheaper representation already exists in the source file, converting it twice is a
+cost with no destination.** Extend the same accessor to out-proj, fc1 and fc2 to get this on every projection.

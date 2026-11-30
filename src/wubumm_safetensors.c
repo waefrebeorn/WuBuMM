@@ -518,6 +518,13 @@ int wubumm_st_get_i8_as_f32(wubumm_st_t *st, const char *name, float *out, int64
     return 0;
 }
 
+const uint16_t *wubumm_st_get_f16_raw(wubumm_st_t *st, const char *name, int64_t *out_count) {
+    const st_tensor_info_t *ti = wubumm_st_find(st, name);
+    if (!ti || ti->dtype != ST_DTYPE_F16) return NULL;
+    if (out_count) *out_count = ti->size / 2;
+    return (const uint16_t *)(st->data + st->data_offset + ti->offset);
+}
+
 int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count) {
     const st_tensor_info_t *ti = wubumm_st_find(st, name);
     if (!ti) return -1;

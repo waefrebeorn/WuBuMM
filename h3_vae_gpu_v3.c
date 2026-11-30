@@ -170,6 +170,7 @@ typedef struct {
     float *proj_out_w, *proj_out_b, *reg_tokens, *post_quant_w, *post_quant_b;
     float *bn1[VAE_BLOCKS], *bn2[VAE_BLOCKS];
     float *bqkv_w[VAE_BLOCKS], *bqkv_b[VAE_BLOCKS];
+    const uint16_t *bqkv_wh[VAE_BLOCKS];   /* zero-copy fp16 view, H3_F16QKV only */
     float *bout_w[VAE_BLOCKS], *bout_b[VAE_BLOCKS];
     float *bw1_w[VAE_BLOCKS], *bw1_b[VAE_BLOCKS];
     float *bw2_w[VAE_BLOCKS], *bw2_b[VAE_BLOCKS];
@@ -249,6 +250,7 @@ static int vae_load(VAEWeights *v, const char *path) {
         snprintf(n,256,"decoder.transformer_blocks.%d.norm1.weight",i); LOAD_F16(n,v->bn1[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.norm2.weight",i); LOAD_F16(n,v->bn2[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.weight",i); LOAD_W(n,v->bqkv_w[i],3LL*VAE_HIDDEN*VAE_HIDDEN,3LL*VAE_HIDDEN,VAE_HIDDEN);
+        v->bqkv_wh[i] = getenv("H3_F16QKV") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.bias",i); LOAD_F16(n,v->bqkv_b[i],3LL*VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_W(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN,VAE_HIDDEN,VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.bias",i); LOAD_F16(n,v->bout_b[i],VAE_HIDDEN);
@@ -474,8 +476,9 @@ int main(int argc, char **argv) {
         QueryPerformanceCounter(&t_up0);
         if (!f16qkv) wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
         if (f16qkv) {
-            unsigned short *ph = malloc(nqkv_w*2);
-            if (ph) { pack_half(w->bqkv_w[bl], nqkv_w, ph); wubumm_vk_buf_upload(vk,gpu_bqkv_wh,ph,nqkv_w*2); free(ph); }
+            if (w->bqkv_wh[bl]) wubumm_vk_buf_upload(vk,gpu_bqkv_wh,(void*)w->bqkv_wh[bl],nqkv_w*2);
+            else { unsigned short *ph = malloc(nqkv_w*2);
+                   if (ph) { pack_half(w->bqkv_w[bl], nqkv_w, ph); wubumm_vk_buf_upload(vk,gpu_bqkv_wh,ph,nqkv_w*2); free(ph); } }
         }
         wubumm_vk_buf_upload(vk,gpu_bqkv_b,w->bqkv_b[bl],3*VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);

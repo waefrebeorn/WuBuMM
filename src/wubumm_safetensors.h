@@ -101,6 +101,12 @@ int wubumm_st_get_bf16_as_f32(wubumm_st_t *st, const char *name, float *out, int
 /* Get f32 directly (no conversion) */
 int wubumm_st_get_f32_direct(wubumm_st_t *st, const char *name, float *out, int64_t count);
 
+/* Zero-copy fp16 view straight out of the mmap. Returns NULL when the tensor is not F16.
+ * Use this instead of st_get_f32 for weights the GPU will consume as half: widening f16->f32 and then packing
+ * f32->f16 again is two conversions to end up where the file already was (measured: it made the weight stage
+ * slower than not converting at all). Do not free the returned pointer -- it aliases the mapping. */
+const uint16_t *wubumm_st_get_f16_raw(wubumm_st_t *st, const char *name, int64_t *out_count);
+
 /* List all tensor names (for debugging) */
 void wubumm_st_list(wubumm_st_t *st);
 
