@@ -1246,6 +1246,21 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
     if (up_pipe_on() && up_cap > 0 && upload_cmd && upload_stg_ptr) {
         /* Region full? Ship it and continue into the other region. */
         if (upload_stg_used + size > up_cap) up_flush(ctx);
+        /* A SINGLE tensor can be larger than the reserved region: the widest MLP matrix
+         * (fd x hidden int8) exceeds the region size that reserve() picks for a typical batch.
+         * Without this the copy ran off the end of the region and segfaulted (exit 139) with the
+         * last log line being the staging allocation -- which is exactly how it presented for
+         * hours. No dimensions are written here on purpose: they come from `size` and `up_cap`.
+         * Grow AFTER the flush (upload_cmd is fresh) and BEFORE recording, because reallocating
+         * while the command buffer holds copies would leave them pointing at a destroyed VkBuffer. */
+        if (size > up_cap) {
+            wubumm_vk_upload_reserve(ctx, size);
+            if (!upload_stg_ptr || up_cap < size) {
+                fprintf(stderr, "UPLOAD: staging region %zu B cannot hold a %zu B tensor\n",
+                        up_cap, size);
+                return;
+            }
+        }
         /* GPU-accelerated copy: DMA straight out of the page-cached mapping when the
          * caller's pointer can be imported. No CPU memcpy, no staging, one DRAM crossing. */
         /* Only import LARGE transfers. Small ones (qkw, norms, scales) can be stack or

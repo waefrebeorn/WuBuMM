@@ -227,11 +227,15 @@ void h3tc_refine(TextConditioner *tc, float *emb, int text_len) {
         
         /* Causal self-attention */
         memset(attn_out, 0, (size_t)text_len * IH * sizeof(float));
+        /* The score row is exactly text_len wide. It used to be `float scores[256]` with a
+         * "max text_len" comment, which silently capped the usable prompt length and overran the
+         * stack for anything longer -- a hardcoded model limit dressed up as an array. */
+        float *scores = (float *)malloc((size_t)text_len * sizeof(float));
+        if (!scores) return -1;
         for (int q = 0; q < text_len; q++) {
             for (int h = 0; h < HEADS; h++) {
                 float *qq = q_buf + (size_t)q * IH + h * HDIM;
                 /* softmax over keys 0..q */
-                float scores[256]; /* max text_len */
                 float max_score = -1e30f;
                 for (int k = 0; k <= q; k++) {
                     float *kk = k_buf + (size_t)k * IH + h * HDIM;
@@ -253,6 +257,7 @@ void h3tc_refine(TextConditioner *tc, float *emb, int text_len) {
                 }
             }
         }
+        free(scores); scores = NULL;
         
         /* Output projection */
         for (int t = 0; t < text_len; t++)
