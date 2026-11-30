@@ -9,6 +9,10 @@
  * and dispatch is done via wubumm_vk_dispatch(shader_id, buffers, push_constants).
  */
 #include "wubumm_vk2.h"
+
+/* While creating a READBACK staging buffer, prefer CACHED host memory: reading uncached
+ * write-combined memory is an order of magnitude slower (Vulkan memory-type guidance). */
+static int g_prefer_cached = 0;
 #include <windows.h>
 /* Upload split instrumentation (H3_UPLOAD_SPLIT=1): how much of an upload is
  * the CPU staging memcpy vs the actual GPU transfer+wait. */
@@ -211,7 +215,11 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
         /* Try DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT first (BAR memory).
          * This gives CPU direct access to GPU VRAM without staging copies.
          * Falls back to plain HOST_VISIBLE if BAR is full/unavailable. */
-        props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        props = g_prefer_cached
+            ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+               VK_MEMORY_PROPERTY_HOST_CACHED_BIT)     /* readback: cached + coherent, fastest CPU reads */
+            : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);  /* BAR memory */
         ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
         if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
             props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -2356,7 +2364,9 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
     const size_t CHUNK = 4 * 1024 * 1024;
     if (!ctx->staging || ctx->staging->size < CHUNK) {
         if (ctx->staging) wubumm_vk_buf_destroy(ctx, ctx->staging);
+        g_prefer_cached = 1;
         ctx->staging = wubumm_vk_buf_create(ctx, CHUNK, 1);
+        g_prefer_cached = 0;
         if (!ctx->staging) { fprintf(stderr, "VK-DOWNLOAD-NOSTG\n"); return; }
     }
     wubumm_vk_buf_t *stg = ctx->staging;

@@ -682,3 +682,35 @@ Per block: qkv GPU 12.4 ms, host round-trip 1269.7 ms, block 1581 ms. 88.3 MB of
 effective. Moving deinterleave+rope+qk-norm onto the GPU is worth ~15x; coopmat GEMM would optimise 0.8%.
 4-way tile concurrency measured 19 s/tile vs 82 s serial; 6-way is worse (CPU contended) and one 6-way run
 segfaulted.
+
+## THE 1239 ms DOWNLOAD WAS UNCACHED STAGING -- fixed, verified cos 0.999992
+
+Per-block profile before:  qkv GPU 15.5 | download 1239.0 | deint 10.4 | rope+norm 9.6 | up 7.7 ms
+Per-block profile after:   qkv GPU 15.5 | download   10.8 | deint 10.8 | rope+norm 10.4 | up 7.8 ms
+Block: 1.669 s -> 0.375 s. Output vs reference: cos 0.999992, rms 0.8068 vs 0.8069.
+
+Root cause: the readback staging buffer was allocated HOST_VISIBLE|HOST_COHERENT (memory type 3, which is
+NOT cached). Reading 44.2 MB straight out of write-combined memory runs at ~35 MB/s, which is exactly the
+1239 ms. Requesting HOST_VISIBLE|HOST_COHERENT|HOST_CACHED (type 4 on this box) makes the same read ~4 GB/s.
+
+Sources that settle it:
+  * Vulkan Guide, Synchronization Examples -- CPU readback: fence wait, then vkInvalidateMappedMemoryRanges
+    when the type is not host-coherent, ranges aligned to nonCoherentAtomSize (size may be VK_WHOLE_SIZE).
+  * irurueta, "Memory Heaps, Types and VMA" -- HOST_CACHED is the flag for "Read-back"; "reading uncached,
+    write-combined memory from the CPU can be tens of times slower than reading cached memory".
+  * reims-vgpu, backend/vulkan/engine/pools/mod.rs -- MemoryClass::Readback "prefers HOST_CACHED over
+    coherence, because a cached read is an order of magnitude faster and several drivers expose no type
+    carrying both" -- so ask for CACHED and fall back, never require coherence first.
+  * techoverflow, "non-stalling GPU readback with a fenced ring" -- avoid vkQueueWaitIdle per chunk; use
+    per-slot fences. (Our path still does one waitIdle per 4 MB chunk; that is the NEXT win, now that the
+    memcpy itself is no longer the wall.)
+
+A failed attempt on the way, worth recording: I first nested the cached attempt as a new if-block with a
+buf->memory guard. It compiled but produced cos 0.875 and an impossible "gpu 0.1 ms" -- the structural edit
+had broken the allocation/fallback path so the buffer was never really filled. The minimal change (one
+conditional on the props line, existing fallback chain untouched) is what works. Gate first, always.
+
+## Where the block now goes (0.375 s)
+    weights 48.5 ms | compute 326 ms, of which qkv GPU 15.5, download 10.8, deint 10.8, rope+norm 10.4,
+    up 7.8 -- so ~55 ms is the qkv stage and the remaining ~270 ms is attention + out-proj + FF GEMMs,
+    i.e. the f32 tiled GEMMs at ~152 GFLOPS. THAT is where coopmat becomes the right next move.
