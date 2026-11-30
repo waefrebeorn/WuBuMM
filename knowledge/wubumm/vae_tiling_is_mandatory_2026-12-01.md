@@ -624,3 +624,29 @@ So there are exactly two independent levers, and they multiply:
 Achieved this session without touching the kernel: 4-way tile concurrency, because a single tile leaves the GPU
 99% idle. Measured 8 tiles in 150 s (~19 s/tile effective) versus 82 s/tile serial, i.e. 4.3x for zero extra
 work. That is the honest "use what is idle" win; the 73x kernel win is still on the table.
+
+## ACCURATE SPEED: it is a DMA/host round-trip problem, NOT a GEMM problem
+
+Instrumented one block (H3_PROF=1) on the 1797-token tile:
+
+    qkv GPU work        12.4 ms
+    download + CPU + upload   1269.7 ms      <- 83% of the block
+    block total          1581 ms   (weights 62.4 ms, compute 1518.5 ms)
+
+Per block the round-trip moves 44.2 MB down (qkv, 1797x6144 fp32) and 44.2 MB up (q,k,v), i.e. 88.3 MB.
+1270 ms for 44.2 MB of download is ~35 MB/s effective -- two orders below the card's 496 GB/s and well below
+the ~4.8 GB/s PCIe the box actually does. It is LATENCY, not bandwidth: one synchronous download, then
+CPU-side deinterleave + split-half rope + per-head RMSNorm over 11 million elements, then three uploads.
+
+This overturns the earlier framing in this file: the GEMMs are 12 ms of a 1581 ms block, so swapping in
+coopmat would have optimised 0.8% of the time. The measured priority is:
+
+  1. MOVE DEINTERLEAVE + ROPE + QK-NORM ONTO THE GPU. That deletes the 88 MB round-trip and the serial CPU
+     section entirely -- the block should fall to ~100 ms (GEMM 12 ms + attention dispatch + FF GEMMs), a ~15x
+     win with no new kernel work, and it also removes the reason 6-way tile concurrency thrashes (the CPU, not
+     the GPU, is the contended resource: at 6-way the GPU sat at 30% and throughput got WORSE, 50 s/tile vs
+     19 s/tile at 4-way).
+  2. Only then the kernel (coopmat), which at 12 ms/block is already not the limiter for qkv.
+
+Concurrency measured honestly: 4-way = ~19 s/tile effective (8 tiles / 150 s) vs 82 s/tile serial; 6-way was
+slower, and one 6-way run segfaulted the engine. 4 is the correct pool size for this CPU.

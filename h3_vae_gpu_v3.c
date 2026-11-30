@@ -407,6 +407,7 @@ int main(int argc, char **argv) {
           wubumm_vk_buf_t *b[]={gpu_x,gpu_n1_w,gpu_norm1};
           wubumm_vk_dispatch(vk,SHADER_RMSNORM3,b,3,p,3,seq_full,1,1); }
 
+        LARGE_INTEGER qs; QueryPerformanceCounter(&qs);
         /* QKV GEMM */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)(3*VAE_HIDDEN),(uint32_t)VAE_HIDDEN,0,0,0};
           wubumm_vk_buf_t *b[]={gpu_norm1,gpu_bqkv_w,gpu_qkv};
@@ -422,17 +423,22 @@ int main(int argc, char **argv) {
          * finished writing, so Q/K/V upload as zeros, attention produces zeros, and the block degenerates
          * to x + out_proj(0). That was the whole reason block 0 sat at cos 0.9438 with a LARGER rms than
          * the reference instead of matching it. */
+        LARGE_INTEGER tq0,tq1,tq2; QueryPerformanceCounter(&tq0);
         wubumm_vk_wait(vk);
         wubumm_vk_buf_download(vk,gpu_qkv,cpu,qkv_bytes);
+        LARGE_INTEGER td1,td2,td3; QueryPerformanceCounter(&td1);
         size_t HD=(size_t)VAE_HEADS*VAE_HEAD_DIM;
         /* Use separate buffers for q,k,v */
         float *cq=malloc(hd_bytes),*ck=malloc(hd_bytes),*cv=malloc(hd_bytes);
         deinterleave_qkv(cpu,cq,ck,cv,seq_full,VAE_HEADS,VAE_HEAD_DIM);
+        QueryPerformanceCounter(&td2);
         apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
         apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
-wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
+QueryPerformanceCounter(&td3);
+        wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
         wubumm_vk_buf_upload(vk,gpu_k,ck,hd_bytes);
         wubumm_vk_buf_upload(vk,gpu_v,cv,hd_bytes);
+        QueryPerformanceCounter(&tq1);
         if (getenv("H3_DBG_ATTN")) {
             size_t nq = hd_bytes/4; double sq=0, sk=0, sv=0;
             for (size_t z=0; z<nq; z++) { sq+=(double)cq[z]*cq[z]; sk+=(double)ck[z]*ck[z]; sv+=(double)cv[z]*cv[z]; }
@@ -447,6 +453,14 @@ wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
             for (int m=0;m<3;m++) { FILE *fq=fopen(dmp[m].p,"wb");
                 if (fq) { fwrite(dmp[m].d,4,(size_t)hd_bytes/4,fq); fclose(fq); } }
             fprintf(stderr,"QKV dumped: q0 k0 v0 (%zu floats each)\n", hd_bytes/4);
+        }
+        QueryPerformanceCounter(&tq2);
+        if (getenv("H3_PROF") && bl==0) {
+            double f=(double)freq.QuadPart;
+            fprintf(stderr,"PROF qkvGPU %.1f ms | dl+cpu %.1f ms | up %.1f ms\n",
+                   1000.0*(double)(tq0.QuadPart-qs.QuadPart)/f,
+                   1000.0*(double)(tq1.QuadPart-tq0.QuadPart)/f,
+                   1000.0*(double)(tq2.QuadPart-tq1.QuadPart)/f);
         }
         free(cq);free(ck);free(cv);
 
