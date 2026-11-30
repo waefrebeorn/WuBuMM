@@ -34,7 +34,7 @@
  * 36 was the 7-buffer SLA attention -- so the rmsnorm and residual dispatches were rejected and
  * the decoder fell back to whatever the buffers already held. */
 static int g_sh_gemm_simple = -1, g_sh_gemm_tiled = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
-static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1;
+static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1, g_sh_qkv_post = -1;
 
 /* gemm_tiled's workgroup grid is (ceil(N/64), ceil(M/64)) -- a 2D tiling convention. The naive
  * kernel took a flat (M,N,1) grid, so swapping the kernel without swapping the grid made a block
@@ -53,6 +53,7 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
         {"h3_vae_attention_gpu_shader",   &g_sh_vae_attn,     4},
         {"h3_rmsnorm3_shader",            &g_sh_rmsnorm3,     3},
         {"h3_residual_shader",            &g_sh_scale_resid,  3},
+        {"h3_vae_qkv_post_shader",        &g_sh_qkv_post,     6},
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
@@ -75,6 +76,7 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
 #define SHADER_VAE_ATTN_GPU   (g_sh_vae_attn)
 #define SHADER_RMSNORM3       (g_sh_rmsnorm3)
 #define SHADER_SCALE_RESIDUAL (g_sh_scale_resid)
+#define SHADER_QKV_POST       (g_sh_qkv_post)
 
 static void compute_rope(float *cos_out, float *sin_out,
                          int lt, int lh, int lw, int seq_full) {
@@ -311,6 +313,11 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, hd_bytes, 0);
     wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, hd_bytes, 0);
     wubumm_vk_buf_t *gpu_attn = wubumm_vk_buf_create(vk, x_bytes, 0);
+    size_t rope_bytes = (size_t)seq_full*VAE_ROPE_DIM*sizeof(float);
+    wubumm_vk_buf_t *gpu_rope_cos = wubumm_vk_buf_create(vk, rope_bytes, 0);
+    wubumm_vk_buf_t *gpu_rope_sin = wubumm_vk_buf_create(vk, rope_bytes, 0);
+    wubumm_vk_buf_upload(vk, gpu_rope_cos, rope_cos, rope_bytes);
+    wubumm_vk_buf_upload(vk, gpu_rope_sin, rope_sin, rope_bytes);
     wubumm_vk_buf_t *gpu_norm2 = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, ff_out_bytes, 0);
     wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, ff_hid_bytes, 0);
@@ -424,49 +431,60 @@ int main(int argc, char **argv) {
          * finished writing, so Q/K/V upload as zeros, attention produces zeros, and the block degenerates
          * to x + out_proj(0). That was the whole reason block 0 sat at cos 0.9438 with a LARGER rms than
          * the reference instead of matching it. */
-        wubumm_vk_record_flush(vk);   /* qkv readback needs the GEMM results */
-        LARGE_INTEGER tq0,tq1,tq2; QueryPerformanceCounter(&tq0);
-        wubumm_vk_wait(vk);
-        wubumm_vk_buf_download(vk,gpu_qkv,cpu,qkv_bytes);
-        LARGE_INTEGER td1,td2,td3; QueryPerformanceCounter(&td1);
-        size_t HD=(size_t)VAE_HEADS*VAE_HEAD_DIM;
-        /* Use separate buffers for q,k,v */
-        float *cq=malloc(hd_bytes),*ck=malloc(hd_bytes),*cv=malloc(hd_bytes);
-        deinterleave_qkv(cpu,cq,ck,cv,seq_full,VAE_HEADS,VAE_HEAD_DIM);
-        QueryPerformanceCounter(&td2);
-        apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
-        apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
-QueryPerformanceCounter(&td3);
-        wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
-        wubumm_vk_buf_upload(vk,gpu_k,ck,hd_bytes);
-        wubumm_vk_buf_upload(vk,gpu_v,cv,hd_bytes);
-        QueryPerformanceCounter(&tq1);
-        if (getenv("H3_DBG_ATTN")) {
-            size_t nq = hd_bytes/4; double sq=0, sk=0, sv=0;
-            for (size_t z=0; z<nq; z++) { sq+=(double)cq[z]*cq[z]; sk+=(double)ck[z]*ck[z]; sv+=(double)cv[z]*cv[z]; }
-            fprintf(stderr,"QKV rms q=%.6f k=%.6f v=%.6f\n",
-                    sqrt(sq/(double)nq), sqrt(sk/(double)nq), sqrt(sv/(double)nq));
+        /* H3_GPU_QKV=1: deinterleave + per-head RMSNorm + rope run on the GPU, so nothing needs the GEMM's
+         * results on the host and the block stays inside ONE record batch. That removes 88 MB of PCIe, ~20 ms
+         * of CPU, and the ~34 ms of record_flush overhead the split profile exposed. */
+        if (getenv("H3_GPU_QKV") && SHADER_QKV_POST >= 0) {
+            union { float f; unsigned u; } e5; e5.f = 1e-5f;
+            uint32_t pq[6] = { (uint32_t)seq_full, (uint32_t)VAE_HIDDEN, (uint32_t)VAE_HEADS,
+                               (uint32_t)VAE_HEAD_DIM, (uint32_t)VAE_ROPE_DIM, e5.u };
+            wubumm_vk_buf_t *bq[6] = { gpu_qkv, gpu_q, gpu_k, gpu_v, gpu_rope_cos, gpu_rope_sin };
+            wubumm_vk_dispatch(vk, SHADER_QKV_POST, bq, 6, pq, 6, (uint32_t)seq_full, (uint32_t)VAE_HEADS, 1);
+        } else {
+            wubumm_vk_record_flush(vk);   /* qkv readback needs the GEMM results */
+            LARGE_INTEGER tq0,tq1,tq2; QueryPerformanceCounter(&tq0);
+            wubumm_vk_wait(vk);
+            wubumm_vk_buf_download(vk,gpu_qkv,cpu,qkv_bytes);
+            LARGE_INTEGER td1,td2,td3; QueryPerformanceCounter(&td1);
+            size_t HD=(size_t)VAE_HEADS*VAE_HEAD_DIM;
+            /* Use separate buffers for q,k,v */
+            float *cq=malloc(hd_bytes),*ck=malloc(hd_bytes),*cv=malloc(hd_bytes);
+            deinterleave_qkv(cpu,cq,ck,cv,seq_full,VAE_HEADS,VAE_HEAD_DIM);
+            QueryPerformanceCounter(&td2);
+            apply_rope_qk_norm(cq,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
+            apply_rope_qk_norm(ck,seq_full,VAE_HEADS,VAE_HEAD_DIM,rope_cos,rope_sin,VAE_ROPE_DIM);
+    QueryPerformanceCounter(&td3);
+            wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
+            wubumm_vk_buf_upload(vk,gpu_k,ck,hd_bytes);
+            wubumm_vk_buf_upload(vk,gpu_v,cv,hd_bytes);
+            QueryPerformanceCounter(&tq1);
+            if (getenv("H3_DBG_ATTN")) {
+                size_t nq = hd_bytes/4; double sq=0, sk=0, sv=0;
+                for (size_t z=0; z<nq; z++) { sq+=(double)cq[z]*cq[z]; sk+=(double)ck[z]*ck[z]; sv+=(double)cv[z]*cv[z]; }
+                fprintf(stderr,"QKV rms q=%.6f k=%.6f v=%.6f\n",
+                        sqrt(sq/(double)nq), sqrt(sk/(double)nq), sqrt(sv/(double)nq));
+            }
+            /* H3_DUMP_QKV: persist the post-rope q/k/v of block 0 so the reference q/k can be reconstructed
+             * offline (from ref_x0 + to_qkv weights + rope table) without needing another GPU run. */
+            if (bl==0 && getenv("H3_DUMP_QKV")) {
+                struct { const char *p; const float *d; } dmp[] = {
+                    {"build/c11_q0.bin", cq}, {"build/c11_k0.bin", ck}, {"build/c11_v0.bin", cv} };
+                for (int m=0;m<3;m++) { FILE *fq=fopen(dmp[m].p,"wb");
+                    if (fq) { fwrite(dmp[m].d,4,(size_t)hd_bytes/4,fq); fclose(fq); } }
+                fprintf(stderr,"QKV dumped: q0 k0 v0 (%zu floats each)\n", hd_bytes/4);
+            }
+            QueryPerformanceCounter(&tq2);
+            if (getenv("H3_PROF") && bl==0) {
+                double f=(double)freq.QuadPart;
+                fprintf(stderr,"PROF gpu %.1f | dl %.1f | deint %.1f | rope+norm %.1f | up %.1f ms\n",
+                        1000.0*(double)(tq0.QuadPart-qs.QuadPart)/f,
+                        1000.0*(double)(td1.QuadPart-tq0.QuadPart)/f,
+                        1000.0*(double)(td2.QuadPart-td1.QuadPart)/f,
+                        1000.0*(double)(td3.QuadPart-td2.QuadPart)/f,
+                        1000.0*(double)(tq1.QuadPart-td3.QuadPart)/f);
+            }
+            free(cq);free(ck);free(cv);
         }
-        /* H3_DUMP_QKV: persist the post-rope q/k/v of block 0 so the reference q/k can be reconstructed
-         * offline (from ref_x0 + to_qkv weights + rope table) without needing another GPU run. */
-        if (bl==0 && getenv("H3_DUMP_QKV")) {
-            struct { const char *p; const float *d; } dmp[] = {
-                {"build/c11_q0.bin", cq}, {"build/c11_k0.bin", ck}, {"build/c11_v0.bin", cv} };
-            for (int m=0;m<3;m++) { FILE *fq=fopen(dmp[m].p,"wb");
-                if (fq) { fwrite(dmp[m].d,4,(size_t)hd_bytes/4,fq); fclose(fq); } }
-            fprintf(stderr,"QKV dumped: q0 k0 v0 (%zu floats each)\n", hd_bytes/4);
-        }
-        QueryPerformanceCounter(&tq2);
-        if (getenv("H3_PROF") && bl==0) {
-            double f=(double)freq.QuadPart;
-            fprintf(stderr,"PROF gpu %.1f | dl %.1f | deint %.1f | rope+norm %.1f | up %.1f ms\n",
-                    1000.0*(double)(tq0.QuadPart-qs.QuadPart)/f,
-                    1000.0*(double)(td1.QuadPart-tq0.QuadPart)/f,
-                    1000.0*(double)(td2.QuadPart-td1.QuadPart)/f,
-                    1000.0*(double)(td3.QuadPart-td2.QuadPart)/f,
-                    1000.0*(double)(tq1.QuadPart-td3.QuadPart)/f);
-        }
-        free(cq);free(ck);free(cv);
 
         LARGE_INTEGER pa,pb,pc,pd; QueryPerformanceCounter(&pa);
         wubumm_vk_record_begin(vk);
@@ -487,6 +505,7 @@ QueryPerformanceCounter(&td3);
                         fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
           } }
 
+        if (getenv("H3_SPLIT")) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
         QueryPerformanceCounter(&pb);
         /* Output proj */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
@@ -558,6 +577,7 @@ QueryPerformanceCounter(&td3);
               }
           } }
 
+        if (getenv("H3_SPLIT")) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
         QueryPerformanceCounter(&pc);
         /* FFN w2 */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_FF_HID,0,0,0};

@@ -298,3 +298,31 @@ round-trip removed (the qkv readback), and the CPU doing only staging, prefetch 
   (b) splitting the two spatial tiles of the same chunk across two queues, since they are independent.
 * Do not add multi-queue GEMM overlap before the kernel is efficient: the literature puts two concurrent GEMMs
   at ~10% (arXiv 2409.02227), which is noise next to the 19x still sitting in attention.
+
+## 11. GPU-side qkv post-processing: block is now ONE batch (verified)
+
+New kernel `src/vulkan/h3_vae_qkv_post.slang` (5152 B SPIR-V, registered as `h3_vae_qkv_post_shader`,
+6 buffers, push 6): one workgroup per (token, head), 64 threads over the head dims. It performs, in one pass,
+the whole host round-trip we used to do on the CPU:
+
+    deinterleave qkv -> per-head RMSNorm (eps 1e-5, no affine) -> split-half rope -> q, k, v
+
+v passes through untouched; threads `d < ROT/2` rotate the pair `(d, d + ROT/2)`; dims `>= ROT` pass through
+unrotated. The rope tables are uploaded ONCE (they depend only on the tile geometry).
+
+Measured (36 blocks, tile 7x16x16):
+
+    H3_GPU_QKV=0 (host path)   block 0.341 s, two record batches, 88 MB PCIe, ~20 ms CPU
+    H3_GPU_QKV=1 (GPU path)    block 0.309 s, ONE record batch, no PCIe, no CPU stage
+    output                      cos 0.999992, rms 0.8068 vs 0.8069   (identical either way)
+
+Why this matters beyond the 10%: with no host round-trip the block is a single submission, so
+(a) the ~34 ms `record_flush` overhead measured in the split profile is paid once instead of twice, and
+(b) attention-as-GEMM can be dropped in as three more dispatches in the SAME batch -- its 19.7 ms of kernel
+time lands inside a submission that is already open, with no extra synchronisation.
+
+Split profile that motivated it (H3_SPLIT=1 forces a flush at each boundary):
+    attn 208.2 ms | out-proj 39.1 ms | ff1 16.6 ms -- and out-proj's kernel alone is 5.08 ms, i.e. a flush
+    costs ~34 ms, which is why fewer flushes is worth more than any single kernel tweak right now.
+
+Default remains H3_GPU_QKV unset (host path) until the GPU path is exercised across the full clip.
