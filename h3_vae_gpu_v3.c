@@ -474,9 +474,24 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr,"  Avg: %.3f s/block\n",total/num_blocks);
 
-    /* Final norm_out + proj_out */
+    /* Final norm_out + proj_out.
+     *
+     * norm_out is a LAYER norm, not an RMS norm. Authority: ComfyUI comfy/ldm/minimax/vae.py:400
+     *     self.norm_out = ops.LayerNorm(dim, elementwise_affine=True, eps=eps)
+     * while the block norms at :355/:358 are ops.RMSNorm. This code did the RMS form (no mean
+     * subtraction), which leaves a per-token constant offset; after proj_out that offset becomes a
+     * constant per 16x16 patch, which is precisely the tile mosaic seen in the decoded frames. */
     wubumm_vk_buf_download(vk,gpu_x,cpu,x_bytes);
-    for (int s=0;s<seq_full;s++){float *r=cpu+s*VAE_HIDDEN;float ss=0;for(int i=0;i<VAE_HIDDEN;i++)ss+=r[i]*r[i];float sc=1.0f/sqrtf(ss/VAE_HIDDEN+1e-6f);for(int i=0;i<VAE_HIDDEN;i++)r[i]=r[i]*sc*w->norm_out_w[i];}
+    for (int s=0;s<seq_full;s++){
+        float *r=cpu+s*VAE_HIDDEN;
+        double sum=0.0;
+        for(int i=0;i<VAE_HIDDEN;i++) sum+=(double)r[i];
+        float mean=(float)(sum/(double)VAE_HIDDEN);
+        double vsum=0.0;
+        for(int i=0;i<VAE_HIDDEN;i++){ double dv=(double)r[i]-mean; vsum+=dv*dv; }
+        float sc=(float)(1.0/sqrt(vsum/(double)VAE_HIDDEN + 1e-6));
+        for(int i=0;i<VAE_HIDDEN;i++) r[i]=((float)((double)r[i]-mean))*sc*w->norm_out_w[i];
+    }
     for(int i=0;i<seq_full;i++)for(int j=0;j<VAE_HIDDEN;j++)cpu[i*VAE_HIDDEN+j]+=w->norm_out_b[j];
     wubumm_vk_buf_upload(vk,gpu_norm1,cpu,x_bytes);
 
