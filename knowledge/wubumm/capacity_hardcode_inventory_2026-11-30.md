@@ -85,3 +85,27 @@ geometry. So the C11 chain is missing exactly one stage between the latent and t
 
 Until that stage exists in C11, `make_take.py` cannot be deleted: its torch decode is doing
 post_quant_conv + chunking, not just a matrix multiply. That is the port target, and it is now named.
+
+## post_quant_conv implemented in C11 -- and the bug that cost an hour
+
+`tools/h3_make_take.c` now applies post_quant_conv itself: it is `[24,24,1,1,1]`, so a 1x1x1 Conv3d
+reduces to a per-token 24x24 matmul plus bias. Doing it in the driver makes the GPU decoder
+(`src/h3_vae_gpu.c`, which has NO post_quant reference) correct without touching the kernel, and matches
+the CPU path (`src/wubumm_h3_vae.c`, which does have it).
+
+VERIFIED against numpy on `build/bench_f16.bin`:
+    post-quant rms 0.194649  (numpy 0.194649)
+    max|d| 2.384e-07         cos 0.999999940
+The remaining 2.4e-7 is f32 accumulation order, not a logic difference.
+
+### The bug: `long` is 32 bits on Windows
+First attempt read the weights and produced w0 = -0.017136 where the real value is 0.007835 -- plausible
+magnitudes, wrong numbers. The offsets were verified identical to numpy (off=5207736304, len=1152,
+dtype=F16), so the read position was "correct" as printed... and `fseek(f, (long)(8+hlen+off), SEEK_SET)`
+truncated 5.2e9 to a garbage position. `latents_mean` sits at offset 0, so normalisation read perfectly
+and the mismatch looked like a maths bug in the conv.
+
+RULE: on Windows every file offset needs `_fseeki64`/`_ftelli64`. `fseek`/`ftell` take 32-bit `long`, so
+anything past 4 GB (2 GB signed) silently lands somewhere else and returns values that look like data.
+Audit hit: `h3vk2_safetensors_v2.c:1031 long bytes = ftell(f_sz);` -- currently a small text-embed file,
+so not live, but the same pattern on a checkpoint would be fatal for "all models must load".

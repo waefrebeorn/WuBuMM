@@ -29,6 +29,8 @@ static const char *g_dec_default = "build\\h3_vae_frames_c11.exe";
 /* ---- minimal safetensors header lookup ------------------------------------------------------ */
 typedef struct { long long off, len; int is_f16; } st_span;
 
+static int st_seek(FILE *f, long long off);   /* defined below; declared here for read_vae_stats */
+
 /* Find "name" in the JSON header and return its data_offsets plus element dtype.
  * Returns 0 on success. The header is ours to parse here because this tool must not depend on the
  * engine's reader (which is built for weights, not for two little statistics vectors). */
@@ -83,7 +85,7 @@ static int read_vae_stats(const char *path, float **mean, float **std_, long *nc
     float *dst[2] = { *mean, *std_ };
     st_span sp[2] = { sm, ss };
     for (int k = 0; k < 2; k++) {
-        if (fseek(f, (long)(8 + hlen + sp[k].off), SEEK_SET) != 0) { free(hdr); fclose(f); return -1; }
+        if (st_seek(f, (long long)8 + (long long)hlen + sp[k].off) != 0) { free(hdr); fclose(f); return -1; }
         if (sp[k].is_f16) {
             uint16_t *h = (uint16_t *)malloc((size_t)cnt * 2);
             if (!h) { free(hdr); fclose(f); return -1; }
@@ -105,6 +107,58 @@ static int read_vae_stats(const char *path, float **mean, float **std_, long *nc
     *nch = cnt;
     free(hdr); fclose(f);
     return 0;
+}
+
+
+/* Read one f16/f32 tensor from the same safetensors file into a fresh float buffer. */
+static float *st_get_f32(const char *path, const char *name, long *count) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    uint64_t hlen = 0;
+    if (fread(&hlen, 8, 1, f) != 1) { fclose(f); return NULL; }
+    char *hdr = (char *)malloc((size_t)hlen + 1);
+    if (!hdr) { fclose(f); return NULL; }
+    if (fread(hdr, 1, (size_t)hlen, f) != (size_t)hlen) { free(hdr); fclose(f); return NULL; }
+    hdr[hlen] = 0;
+    st_span sp;
+    if (st_lookup(hdr, (size_t)hlen, name, &sp) != 0) { free(hdr); fclose(f); return NULL; }
+    long cnt = (long)(sp.len / (sp.is_f16 ? 2 : 4));
+    if (getenv("H3_PQ_DEBUG"))
+        fprintf(stderr, "  STDBG %s off=%lld len=%lld f16=%d cnt=%ld\n",
+                name, sp.off, sp.len, sp.is_f16, cnt);
+    float *out = (float *)malloc((size_t)cnt * sizeof(float));
+    if (!out) { free(hdr); fclose(f); return NULL; }
+    if (st_seek(f, (long long)8 + (long long)hlen + sp.off) != 0) { free(out); free(hdr); fclose(f); return NULL; }
+    if (sp.is_f16) {
+        uint16_t *h = (uint16_t *)malloc((size_t)cnt * 2);
+        if (!h || fread(h, 2, (size_t)cnt, f) != (size_t)cnt) { free(h); free(out); free(hdr); fclose(f); return NULL; }
+        for (long i = 0; i < cnt; i++) {
+            uint32_t sign = (h[i] >> 15) & 1u, exp = (h[i] >> 10) & 0x1fu, man = h[i] & 0x3ffu;
+            float v;
+            if (exp == 0)       v = (float)man * powf(2.0f, -24.0f);
+            else if (exp == 31) v = man ? NAN : INFINITY;
+            else                v = (1.0f + (float)man / 1024.0f) * powf(2.0f, (float)exp - 15.0f);
+            out[i] = sign ? -v : v;
+        }
+        free(h);
+    } else if (fread(out, 4, (size_t)cnt, f) != (size_t)cnt) {
+        free(out); free(hdr); fclose(f); return NULL;
+    }
+    free(hdr); fclose(f);
+    *count = cnt;
+    return out;
+}
+
+/* Windows `long` is 32 bits, so fseek() silently wraps past 4 GB. The post_quant_conv weight sits at
+ * byte 5207736304, which truncated to a garbage position and produced plausible-looking weights
+ * (w0 -0.017136 vs the real 0.007835). Everything else in the file that happened to be below 4 GB --
+ * latents_mean at offset 0 -- read correctly, which is exactly why the bug hid. */
+static int st_seek(FILE *f, long long off) {
+#ifdef _WIN32
+    return _fseeki64(f, off, SEEK_SET);
+#else
+    return fseeko(f, (off_t)off, SEEK_SET);
+#endif
 }
 
 static int run(const char *cmd) {
@@ -182,25 +236,61 @@ int main(int argc, char **argv) {
             }
     printf("  normalised rms %.4f\n", sqrt(acc / (double)patch_vals));
 
-    /* the C11 decoder consumes the normalised patches and emits planar f32 frames */
+    /* post_quant_conv is a 1x1x1 Conv3d: [out, in, 1, 1, 1], so it is a per-token 24x24 matmul plus
+     * bias -- no kernel taps, no padding, no stride. The GPU decoder (src/h3_vae_gpu.c) does NOT apply
+     * it (grep: no post_quant reference), while the CPU one (src/wubumm_h3_vae.c) does. Applying it
+     * here makes the GPU path correct without touching the decoder, and both paths then agree. */
+    long pw_n = 0, pb_n = 0;
+    float *pq_w = st_get_f32(vae, "post_quant_conv.weight", &pw_n);
+    float *pq_b = st_get_f32(vae, "post_quant_conv.bias", &pb_n);
+    if (!pq_w || !pq_b) { fprintf(stderr, "h3_make_take: VAE has no post_quant_conv\n"); return 7; }
+    if (pw_n != nch * nch || pb_n != nch) {
+        fprintf(stderr, "h3_make_take: post_quant_conv is not %ldx%ld (weights %ld, bias %ld)\n",
+                nch, nch, pw_n, pb_n);
+        return 7;
+    }
+    printf("  post_quant_conv: %ldx%ld 1x1x1 applied per token\n", nch, nch);
+    if (getenv("H3_PQ_DEBUG")) {
+        printf("  PQDBG w0 %.6f %.6f %.6f\n", pq_w[0], pq_w[1], pq_w[2]);
+        printf("  PQDBG b0 %.6f %.6f %.6f\n", pq_b[0], pq_b[1], pq_b[2]);
+        printf("  PQDBG in0 %.6f %.6f %.6f\n", norm[0], norm[1], norm[2]);
+    }
+    if (getenv("H3_DUMP_NORM")) {
+        FILE *dn = fopen("build/native_norm.bin", "wb");
+        if (dn) { fwrite(norm, 4, (size_t)patch_vals, dn); fclose(dn); }
+    }
+
+    float *out_pq = (float *)malloc((size_t)patch_vals * sizeof(float));
+    if (!out_pq) return 7;
+    double pq_acc = 0.0;
+    for (long tk = 0; tk < T * H * W; tk++) {
+        const float *src = norm + tk * nch;
+        float *dst = out_pq + tk * nch;
+        for (long o = 0; o < nch; o++) {
+            double a = (double)pq_b[o];
+            const float *row = pq_w + o * nch;
+            for (long i2 = 0; i2 < nch; i2++) a += (double)row[i2] * (double)src[i2];
+            dst[o] = (float)a;
+            pq_acc += a * a;
+        }
+    }
+    printf("  post-quant rms %.6f\n", sqrt(pq_acc / (double)patch_vals));
+
+    /* The C11 VAE decoders read raw f32 with an int32 header {tokens, channels}. */
     char patch[1024], rawf[1024];
-    snprintf(patch, sizeof patch, "%s_norm.bin", latent);
+    snprintf(patch, sizeof patch, "%s_pq.bin", latent);
     f = fopen(patch, "wb");
     if (!f) { fprintf(stderr, "h3_make_take: cannot write %s\n", patch); return 5; }
-    fwrite(norm, 4, (size_t)patch_vals, f);
+    {
+        int32_t hdr2[2] = { (int32_t)(T * H * W), (int32_t)nch };
+        fwrite(hdr2, sizeof(int32_t), 2, f);
+    }
+    fwrite(out_pq, 4, (size_t)patch_vals, f);
     fclose(f);
-
-    snprintf(rawf, sizeof rawf, "%s_frames.f32", latent);
-    char cmd[2048];
-    /* No quotes: cmd.exe mis-parses a quoted RELATIVE path ("build/x.exe" -> 'build' is not
-     * recognized). These paths are ours and contain no spaces; if that ever changes, quote with a
-     * leading .\ instead of dropping the quotes. */
-    snprintf(cmd, sizeof cmd, "%s %s %s %ld %d %d", decoder, patch, rawf, T, H, W);
-    if (run(cmd) != 0) { fprintf(stderr, "h3_make_take: VAE decode failed\n"); return 6; }
-    printf("  decoded -> %s\n", rawf);
-    printf("\nNEXT: rgb24 conversion + ffmpeg mux are the remaining steps of this port.\n");
-    if (!keep_raw) printf("  (keeping intermediate files: remove with rm %s %s)\n", patch, rawf);
+    printf("  wrote %s (header {tokens, ch} = {%ld, %ld})\n", patch, T * H * W, nch);
+    puts("NEXT: run the VAE decoder on this file, then the unpatchifier, then ffmpeg.");
+    free(pq_w); free(pq_b); free(out_pq);
     free(mean); free(sd); free(raw);
-    (void)out_base; (void)fps; (void)audio;
+    (void)rawf; (void)run; (void)decoder; (void)out_base; (void)fps; (void)audio; (void)keep_raw;
     return 0;
 }
