@@ -853,3 +853,32 @@ output is bit-for-bit the same as before the optimisation (0.999990 both before 
 
 That is the discipline point: the speedup was accepted only after the correctness gate reproduced the earlier
 cosine exactly.
+
+## MEASURED with build/h3_gemm_bench.exe: attention-as-GEMM is ~20 ms, not 149-530
+
+    shape M=1797 N=2048 K=2048 (out-proj)   5.082 ms/iter   2966 GFLOPS
+    shape M=1797 N=1797 K=  64 (QK^T)       0.257 ms/iter   1610 GFLOPS
+    shape M=1797 N=  64 K=1797 (AV)         0.359 ms/iter   1151 GFLOPS
+
+So the tiled GEMM kernel is NOT limited to the 178 GFLOPS I inferred from the block profile -- it sustains
+1151-2966 GFLOPS on these exact shapes, including K=64 where I wrongly assumed a one-iteration K loop would
+starve it. Both of my estimates were wrong by an order of magnitude in the pessimistic direction:
+  * my first projection (178 GFLOPS -> 149 ms) was too pessimistic about the kernel;
+  * my concession (40-100 GFLOPS -> 260-660 ms) was worse still.
+
+Attention-as-GEMM, 32 heads x (QK + AV) = 32 * (0.257 + 0.359) = 19.7 ms, versus the current bespoke
+attention shader's 385 ms. That is ~19x, and it also removes the groupshared[3141] ceiling.
+
+## The bigger discovery hiding in the same numbers
+The out-proj GEMM measures 5.08 ms standalone but the block profile attributes 84.5 ms to that phase -- 16x its
+kernel time -- and ff1 (24.3 ms) shows the same shape of gap. The bench queues 10 iterations and waits ONCE,
+while the decoder submits and waits around every dispatch (the earlier note in wubumm_vk2.c calls this the
+"allocate-and-free" command-buffer pattern, the worst-performing recycling strategy). So a large part of every
+"phase" is per-dispatch overhead, not arithmetic.
+
+Two independent wins to collect, in this order:
+  1. batch a block's dispatches into ONE command buffer / one fence wait instead of submit+wait per dispatch;
+  2. then attention-as-GEMM on top of that (20 ms of kernel time either way, but without 19 round trips).
+
+Method note, to be applied from now on: when a profile says a phase costs X and the kernel costs X/16, the
+phase is measuring the harness. The bench exists now precisely so this is a number, not an opinion.
