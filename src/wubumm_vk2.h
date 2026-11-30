@@ -204,6 +204,11 @@ void wubumm_vk_set_strict(int on);
  * a positional index into the registration block and drift whenever a shader is added. */
 int wubumm_vk_shader_id(wubumm_vk_ctx_t *ctx, const char *name);
 
+/* Fused INT8 dequant + register-blocked GEMM: C[M,N] = A[M,K] * (B[N,K]*scale[N])^T with B packed
+ * 4 int8 per uint32. Resolves gemm_i8_rb by name. Returns 0 on success, <0 on error. */
+int wubumm_vk_gemm_i8_rb(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *a_f32, wubumm_vk_buf_t *b_packed,
+                         wubumm_vk_buf_t *scale, wubumm_vk_buf_t *c_f32,
+                         uint32_t M, uint32_t N, uint32_t K);
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,

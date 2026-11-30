@@ -2438,6 +2438,25 @@ int wubumm_vk_shader_id(wubumm_vk_ctx_t *ctx, const char *name) {
     return -1;
 }
 
+/* Fused INT8 dequant + register-blocked GEMM.
+ * C[M,N] = A[M,K] * (B[N,K] * scale[N])^T, B packed 4 int8 per uint32, scale per output column.
+ * Dispatches gemm_i8_rb (64x64 workgroup tile, 4x4 register tile per thread, 256 threads).
+ * Resolved by SPIR-V variable name, not by a hard-coded index: shader ids shift whenever a shader
+ * is added above them, and a silent id shift is exactly how a GEMM ends up running attention. */
+int wubumm_vk_gemm_i8_rb(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *a_f32, wubumm_vk_buf_t *b_packed,
+                         wubumm_vk_buf_t *scale, wubumm_vk_buf_t *c_f32,
+                         uint32_t M, uint32_t N, uint32_t K) {
+    if (!ctx || !a_f32 || !b_packed || !scale || !c_f32) return -1;
+    if (M == 0 || N == 0 || K == 0) return -1;
+    int id = wubumm_vk_shader_id(ctx, "gemm_i8_rb_shader");
+    if (id < 0) { fprintf(stderr, "gemm_i8_rb: shader not registered\n"); return -1; }
+    uint32_t p[6] = { M, N, K, 0, 0, 0 };
+    wubumm_vk_buf_t *bufs[4] = { a_f32, b_packed, scale, c_f32 };
+    uint32_t gx = (M + 63u) / 64u;
+    uint32_t gy = (N + 63u) / 64u;
+    return wubumm_vk_dispatch(ctx, id, bufs, 4, p, 6, gx, gy, 1u);
+}
+
 static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
                            uint32_t num_buffers, uint32_t push_size) {
     int id = ctx->num_shaders;
@@ -2941,6 +2960,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* INT8 Tiled GEMM: shared memory tiling for INT8 weights, push={M,N,K,pad0,pad1,pad2} */
     #include "vulkan/gemm_i8_tiled_shader.h"
     register_shader(ctx, gemm_i8_tiled_shader, (size_t)gemm_i8_tiled_shader_size, 3, 6);
+    /* INT8 register-blocked fused dequant+GEMM: 64x64 workgroup tile, 4x4 per thread, 4 buffers,
+     * push={M,N,K,pad0,pad1,pad2}. Reads packed int8 once into shared and never widens it. */
+    #include "vulkan/gemm_i8_rb_shader.h"
+    register_shader(ctx, gemm_i8_rb_shader, (size_t)gemm_i8_rb_shader_size, 4, 6);
     /* QK norm + RoPE v5: linear dispatch (N*HEADS,1,1), separate Q/K RMSNorm, push={N,HEADS,HDIM,ROPE_DIM,STRIDE} */
     #include "vulkan/h3_qknorm_rope_v5_shader.h"
     register_shader(ctx, h3_qknorm_rope_v5_shader, (size_t)h3_qknorm_rope_v5_shader_size, 3, 5);
