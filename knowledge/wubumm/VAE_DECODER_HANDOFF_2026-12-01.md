@@ -384,3 +384,27 @@ Next step this unlocks (not yet done): the checkpoint is ALREADY fp16 (`minimax_
 but the engine widens every weight to f32 on upload. Keeping weights f16 end-to-end would halve the 44 MB per
 block weight traffic -- measured at 43.6 ms of the 309 ms block -- and let every projection run on this kernel.
 Gate it exactly like everything else: cos >= 0.999 against the f32 path on a real block, not on random data.
+
+## 15. f16 GEMM rollout: correct, but the conversion is eating the win (measured, not yet fixed)
+
+H3_F16QKV=1 is numerically identical to the f32 path (cos 0.999992, rms 0.8068 vs 0.8069) and the f16 kernel
+itself is 1.72x faster at K=2048. But the block got SLOWER, and the numbers say exactly why:
+
+    f32 path                     block 0.360 s   weights 47.4 ms
+    f16 path, both copies up     block 0.356 s   weights 70.3 ms    <- wasted f32 upload
+    f16 path, f32 upload skip    block 0.374 s   weights 63.5 ms    <- host packing cost
+
+Uploading half the bytes made weights SLOWER (47.4 -> 63.5 ms) because `pack_half()` runs on the CPU for
+12.6 M elements per block (`3 * 2048 * 2048`). The conversion is doing more work than the traffic it saves.
+
+The real fix is not a faster packer, it is not converting at all: **the checkpoint is already fp16**
+(`minimax_h3_video_vae_fp16.safetensors`). Our loader calls `wubumm_st_get_f32()` on every tensor, which widens
+f16 -> f32 (halving nothing, doubling host memory), and then we pack f32 -> f16 again. That is two conversions
+to arrive back where the file started.
+
+Do this instead: add `wubumm_st_get_f16()` (or a raw-bytes accessor) so the tensors are uploaded as the bytes
+that are already in the file. That removes both conversions, halves host staging, and halves every upload --
+and it applies to ALL projections at once (qkv, out-proj, fc1, fc2), which is the project-wide f16 rollout, not
+just one GEMM. Gate stays cos >= 0.999 per stage.
+
+Until that lands, H3_F16QKV stays OFF by default: it is correct, and it is slower.
