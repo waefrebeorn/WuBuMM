@@ -291,6 +291,12 @@ int main(int argc, char **argv) {
     float *rope_cos=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
     float *rope_sin=malloc(seq_full*VAE_ROPE_DIM*sizeof(float));
     compute_rope(rope_cos, rope_sin, lt, lh, lw, seq_full);
+    if (getenv("H3_DUMP_ROPE")) {
+        FILE *fc = fopen("build/c11_rope_cos.bin","wb"), *fs = fopen("build/c11_rope_sin.bin","wb");
+        if (fc) { fwrite(rope_cos,4,(size_t)seq_full*VAE_ROPE_DIM,fc); fclose(fc); }
+        if (fs) { fwrite(rope_sin,4,(size_t)seq_full*VAE_ROPE_DIM,fs); fclose(fs); }
+        fprintf(stderr,"ROPE dumped %d x %d\n", seq_full, VAE_ROPE_DIM);
+    }
 
     /* GPU buffers */
     wubumm_vk_buf_t *gpu_x = wubumm_vk_buf_create(vk, x_bytes, 0);

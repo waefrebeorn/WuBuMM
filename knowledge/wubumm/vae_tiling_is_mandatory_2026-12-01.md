@@ -381,3 +381,35 @@ the fault is the projection, our rope table, or the attention itself.
 Also worth noting from the reference block (vae.py:355-360): norm1/norm2 are real RMSNorm modules with
 elementwise_affine=True, and scale1/scale2 are separate per-block Parameters -- so the tiny 3e-3 scales measured
 in C11 are a genuine property of this checkpoint, not a loading bug.
+
+## The rope table itself differs (both tables now on disk, compared numerically)
+
+Dumped ours (H3_DUMP_ROPE=1 -> build/c11_rope_cos.bin, c11_rope_sin.bin, 1797 x 48) and compared with the
+reference table (build/ref_rope.npy, shape (1,1797,1,24,2,2), 24 2x2 rotation matrices per token):
+
+    cos table, ours vs ref (first 24 angles)      cos 0.528798
+    angle pair 0, token 0     ref 0.895750   ours 0.897598   (~0.2% off)
+    angle pair 8, token 0     ref 0.392612   ours 0.392699   (~0.02% off)
+    angle pair 1, token 0     ref -3.030383  ours 1.837899   (unrelated)
+
+Two conclusions, both measured:
+  * the ANGLE VALUES are nearly right at pairs 0 and 8 (0.2% and 0.02%), so the frequency formula and the
+    coordinate scale are essentially correct -- this is not a wrong-theta bug;
+  * pair 1 is completely different at token 0, and our angles INCREASE with pair index (0.8976 -> 1.8379)
+    where the reference decreases (0.8958 -> ... -> 0.3926 at pair 8). Increasing-with-i means the angle
+    sequence is not monotone in the same way as the reference, i.e. the PAIR-TO-AXIS / PAIR-ORDER mapping is
+    wrong, not the frequency.
+  * pairing convention: applying the reference's own angles with split-half pairing scores cos 0.615 while
+    consecutive pairing scores 0.060, so split-half is our correct convention and the remaining disagreement is
+    the axis/order mapping inside compute_rope.
+
+Also worth noting for the next pass: `ours` q at 0.615 with ref angles means even a perfect table will not fix
+q until the pair order is right.
+
+## Artifacts now available for a pure-offline session (no GPU)
+    build/ref_x0.npy           exact block-0 input (cos 1.000000)
+    build/ref_rope.npy         reference rope table (1797, 24, 2, 2)
+    build/c11_rope_cos/sin.bin our rope table (1797 x 48)
+    build/c11_q0/k0/v0.bin     our post-rope q/k/v (1797 x 32 x 64)
+    build/ref_block0_attn.npy  reference attention output
+    tools/cmp_rope.py pattern  (build/cmp_rope.py) computes q/k from weights and scores conventions
