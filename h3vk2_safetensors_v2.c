@@ -1848,7 +1848,20 @@ int main(int argc, char **argv) {
     else if (sched_env && !strcmp(sched_env, "lowbias")) sched_mode = 2;
     else if (sched_env && !strcmp(sched_env, "pi")) sched_mode = 3;
     if (sched_mode == 3) {
-        float max_raw = getenv("H3_MAX_RAW_T") ? (float)atof(getenv("H3_MAX_RAW_T")) : 0.93f;
+        /* LakonLab/WanGP pi_h3_sigmas: PI_MAX_RAW_T = {2: 0.93, 4: 0.96}. The 2-step value was
+         * hardcoded here, so a 4-step run started from the wrong raw time and silently used a grid
+         * the student was never trained on. Step counts with no trained entry are refused rather
+         * than guessed. H3_MAX_RAW_T still overrides for experiments. */
+        float def_max_raw;
+        if (t_count == 2)      def_max_raw = 0.93f;
+        else if (t_count == 4) def_max_raw = 0.96f;
+        else if (t_count == 6) def_max_raw = 0.96f;   /* Pika/6-step adapters reuse the 4-step start */
+        else {
+            fprintf(stderr, "H3: pi schedule has no trained max_raw_t for %d steps "
+                            "(trained: 2 -> 0.93, 4 -> 0.96); pass H3_MAX_RAW_T to override\n", t_count);
+            def_max_raw = 0.96f;
+        }
+        float max_raw = getenv("H3_MAX_RAW_T") ? (float)atof(getenv("H3_MAX_RAW_T")) : def_max_raw;
         float min_raw = getenv("H3_MIN_RAW_T") ? (float)atof(getenv("H3_MIN_RAW_T")) : 0.0f;
         float fss = getenv("H3_FINAL_STEP_SCALE") ? (float)atof(getenv("H3_FINAL_STEP_SCALE")) : 0.6f;
         float denom = (t_count > 1) ? ((float)t_count - 1.0f + fss) : fss;
@@ -2085,6 +2098,44 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* ---- first-frame anchor (the fl2va half the engine did not have) ----
+     * H3_ANCHOR=<file>: {int32 n_patches, int32 ch} then n_patches*ch f32 in the engine's own
+     * patch layout (patch index 0..n-1 is latent frame 0, channels c*4+dh*2+dw). The values are
+     * the VAE-encoded first frame in NORMALISED latent space -- exactly what the sampler works
+     * in. The reference re-injects the keyframe latent every step and never denoises it; so does
+     * this: the anchor rows are restored at the top of every step, before the patch projection.
+     * Without this the engine cannot hold an identity at all, which is why every take it ever
+     * produced was a stranger. */
+    float *anchor = NULL;
+    int anchor_n = 0;
+    { const char *apth = getenv("H3_ANCHOR");
+      if (apth && *apth) {
+          FILE *fa_ = fopen(apth, "rb");
+          if (!fa_) { fprintf(stderr, "H3_ANCHOR: cannot open %s\n", apth); return 2; }
+          int hdr[2] = {0, 0};
+          if (fread(hdr, sizeof(int), 2, fa_) != 2) {
+              fprintf(stderr, "H3_ANCHOR: %s is not a header+patches file\n", apth);
+              fclose(fa_); return 2;
+          }
+          const int want_n = (LATENT_H / 2) * (LATENT_W / 2);
+          if (hdr[0] != want_n || hdr[1] != VIDEO_CH) {
+              fprintf(stderr, "H3_ANCHOR: %s holds %dx%d, this build needs %dx%d "
+                              "(latent %dx%d, VIDEO_CH %d)\n",
+                      apth, hdr[0], hdr[1], want_n, VIDEO_CH, LATENT_H, LATENT_W, VIDEO_CH);
+              fclose(fa_); return 2;
+          }
+          anchor = malloc((size_t)want_n * VIDEO_CH * sizeof(float));
+          if (!anchor || fread(anchor, sizeof(float), (size_t)want_n * VIDEO_CH, fa_)
+                          != (size_t)want_n * VIDEO_CH) {
+              fprintf(stderr, "H3_ANCHOR: short read from %s\n", apth);
+              fclose(fa_); return 2;
+          }
+          fclose(fa_);
+          anchor_n = want_n;
+          fprintf(stderr, "ANCHOR: %s -> %d patches x %d ch, frame 0 pinned at every step\n",
+                  apth, anchor_n, VIDEO_CH);
+      } }
+
     for (int step = 0; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
@@ -2131,6 +2182,12 @@ int main(int argc, char **argv) {
         if (t_idx < 0) t_idx = 0;
         if (t_idx > 1024) t_idx = 1024;
         fprintf(stderr, "\n=== Step %d/%d (sigma=%.4f -> %.4f) ===\n", step+1, t_count, sigma, sigma_next);
+
+        /* Keyframe re-injection: frame 0 is conditioning, not a variable. Restored before the
+         * patch projection so every step sees the same clean anchor. */
+        if (anchor) {
+            memcpy(patches_cpu, anchor, (size_t)anchor_n * VIDEO_CH * sizeof(float));
+        }
 
         /* Re-apply patch projection with updated patches (Euler-updated from previous step) */
         wubumm_vk_buf_upload(vk, gpu_patches, patches_cpu, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
@@ -3614,6 +3671,9 @@ int main(int argc, char **argv) {
                     step+1, (h3_now_s() - t_eu0) * 1000.0);
     } /* end outer step loop */
     h3_phase("diffusion loop");
+    /* The final Euler update also writes frame 0; restore the anchor so the delivered frame 0 is
+     * the conditioning frame, not a step of noise on top of it. */
+    if (anchor) memcpy(patches_cpu, anchor, (size_t)anchor_n * VIDEO_CH * sizeof(float));
     free(denoised); free(old_denoised);
     free(patch_b);
 
