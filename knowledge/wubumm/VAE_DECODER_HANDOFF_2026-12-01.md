@@ -674,3 +674,22 @@ Plumbing fixed this pass (all real defects, all committed):
   are arguments, verified against `(filesize/4 - 2)/24` tokens, and a mismatch is a hard error.
 * the tile script tiles the **WIDTH** axis now (`z[t0:t0+CH, :, w0:w0+TILE, :]`), matching the real
   (C, T, H=16, W=28) geometry.
+
+## 26. 2 steps = a real face; 8 steps = junk. The checkpoint is 2-step distilled and must be sampled at 2.
+
+Same prompt ("a man's face, cinematic portrait, warm rim light"), same seed 42, same T=7/H=16/W=28, decoded by
+**ComfyUI/torch on the RAW latent** so the reference does its own normalisation:
+
+    2-step latent  -> a recognisable face: eyes, nose, beard, warm rim light. mean 0.245 sd 0.353
+    8-step latent  -> blocky mush, no face
+    1-step latent  -> blocky mush (this is what every clip so far was built from)
+
+So `minimax_h3_pi2step_f16` is a **distilled 2-step** model and both 1 and 8 steps fall off its trained
+trajectory. That is the whole "creepy man mosaic face" story: the engine was never decoding a finished sample.
+
+Remaining defect, now clearly separated: the 2-step face still carries a **16-px block grid with RGB fringing**,
+and it is present in **ComfyUI's own decode** of our latent. Since the reference decoder is the reference, the
+latent itself carries token-scale structure it should not -- i.e. the sampler is writing a latent whose layout or
+per-token content is not what the VAE expects. Next isolation step (not guessed): obtain a ComfyUI-produced
+latent for the same prompt/seed and diff it against ours channel-by-channel and by layout -- a channel
+permutation and a spatial layout error both look exactly like this and both are cheap to distinguish that way.
