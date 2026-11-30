@@ -1408,3 +1408,26 @@ Consequence: running our pi-distilled adapter at 8 steps puts it on a grid it wa
 why 8 steps looked worse than 2 and not better. The step-count lever is not "more steps = better" for this checkpoint;
 it is "stay on the trained grid (2 or 4)". Testing 4 as the legitimate alternative to 2 is the honest experiment, and
 any claim about 20/50 steps applies only to the base (non-distilled) model.
+
+## 50. 20 steps on the pi-H3 adapter destroys the image -- off-grid confirmed by eye AND by the numbers inverting
+
+Ran `--steps 20` on the same prompt/seed as the 2-step take. Measured on frame 11:
+
+    steps=2   contrast(sd) 0.245   hf energy 0.7194   clipped 2.45%
+    steps=8   contrast(sd) 0.271   hf energy 0.6317   clipped 0.64%
+    steps=20  contrast(sd) 0.246   hf energy 0.5648   clipped 0.02%
+
+By those scalars 20 steps is the cleanest (least high-frequency energy, almost no clipping). By eye it is destroyed:
+the subject is a **solid black silhouette** with no facial detail, green/blue glitch blocks at the edges, and garble
+along the bottom of the frame. The 2-step take is the only coherent portrait of the three.
+
+This is the second time in one session that the spectral scalars ranked a worse image higher, and both times the
+direction was the same: the "cleanest" numbers belonged to the most degraded frame. The scalars do not measure
+detail -- they measure how much of the signal has been eaten.
+
+Root cause is already in the engine: the delivery path ships pi-H3 adapters distilled for the pi-Flow grid at 2 and 4
+steps (`PI_MAX_RAW_T = {2: 0.93, 4: 0.96}`). Anything else is off-grid. 8 and 20 both land off-grid, so both degrade,
+and 20 degrades catastrophically.
+
+NEXT EXPERIMENT (not more steps): **4 steps**, the only other trained grid point. Prediction to test: 4 should be at
+least as coherent as 2 and may resolve the 16 px lattice better, because it is a grid the student actually saw.
