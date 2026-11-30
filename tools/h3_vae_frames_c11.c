@@ -71,17 +71,26 @@ int main(int argc, char **argv) {
     int out_frames = h3v_temporal_frame_count(T);
     if (out_frames <= 0) { free(pat); return 4; }
 
-    /* Only single-chunk plans are assembled here: multi-chunk plans need a per-chunk decode
-     * (the transformer must see only that chunk's tokens), which lives in the decoder, not here.
-     * For the production T=7 there is exactly one chunk. */
+    /* The plan's chunk field only matters when the DECODER ran per chunk: there, each chunk's token
+     * array holds just that chunk, so the frames of chunk k cannot be read out of a chunk-0 buffer.
+     * Our decoder runs the whole sequence in ONE pass (all T*H*W tokens, verified above), so every
+     * frame's source token is present and the assembly below -- which indexes tokens globally as
+     * t = fr / SUB_FRAMES -- is well defined for any chunk count.
+     *
+     * So the guard is coverage, not chunk count: refuse only when the buffer cannot supply the frames. */
     int max_chunk = 0;
     for (int i = 0; i < nseg; i++) if (segs[i].chunk > max_chunk) max_chunk = segs[i].chunk;
-    if (max_chunk != 0) {
-        fprintf(stderr, "T=%d needs %d chunks; this assembler handles the single-chunk case (T<=7).\n",
-                T, max_chunk + 1);
+    if (max_chunk != 0 && tokens < expect_tokens) {
+        fprintf(stderr,
+                "T=%d spans %d chunks and the buffer holds %d of %d tokens; a per-chunk decode "
+                "must supply every chunk before the frames can be assembled.\n",
+                T, max_chunk + 1, tokens, expect_tokens);
         free(pat);
         return 4;
     }
+    if (max_chunk != 0)
+        fprintf(stderr, "note: assembling a single-pass decode across %d chunk spans (full sequence "
+                        "present: %d tokens)\n", max_chunk + 1, tokens);
 
     const int fh = 16 * H, fw = 16 * W;
     const size_t frame_elems = (size_t)3 * fh * fw;
@@ -124,7 +133,12 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            wpos++;
+            /* Parity manifest: every output frame names the raw frame it came from, so a reference
+             * implementation can be compared 1:1 without re-deriving the temporal plan (the plan DROPS
+             * frames -- 148 raw -> 124 -- and comparing in raw order gave a false cos 0.212). */
+            if (getenv("H3_FRAME_MANIFEST"))
+                fprintf(stderr, "MAP %d %d %d %d\n", wpos, fr, t, s);
+           wpos++;
         }
     }
 

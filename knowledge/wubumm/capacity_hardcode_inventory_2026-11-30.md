@@ -187,3 +187,30 @@ The unpatchifier accepts the 16576 x 3072 shape now, but only assembles one temp
 frames. T=37 needs the chunked path: decode chunk, overlap the seam, assemble, then the frames file. That
 is a real feature gap, not a bug, and it refuses with the arithmetic rather than writing a truncated
 video -- which is the behaviour we want.
+
+## 1:1 sweep with a flag that names the stage -- first stage VERIFIED, second one named
+
+The 16-pixel mosaic in the decoded frames looked like an unpatchifier bug. It is not. H3_FRAME_MANIFEST=1
+makes the assembler emit `MAP <out_frame> <raw_frame> <t> <s>` for every frame, and comparing against the
+ComfyUI basis -- output.view(B,T,H,W,C,pt,p,p).permute(0,4,1,5,2,6,3,7), i.e. dst[c, t*pt+s, h*p+ph,
+w*p+pw] = tok[t,h,w,c,s,ph,pw] -- gives:
+
+    frames 124   cos 1.000000000   max|d| 0.000e+00
+
+exactly, in both channels and patch statistics. So unpatchify is 1:1 and the mosaic is upstream.
+
+WHY THE MANIFEST MATTERS (the sweep lesson): the first comparison, done in raw frame order, reported
+cos 0.212 and would have sent me hunting a transposition bug that does not exist. The temporal plan DROPS
+frames (148 raw -> 124), so raw order and output order are different sequences. **A 1:1 check must be
+driven by the same plan the code uses, not by an assumed order** -- otherwise the flag lies in the FAIL
+direction, which is just as damaging as lying in the PASS direction.
+
+VERIFIED 1:1 so far, in flow order:
+    latent normalise      max|d| 0.000e+00        (bit-identical)
+    post_quant_conv       cos 0.99999994          (f32 accumulation only; decoder applies it, driver skips)
+    unpatchify            cos 1.000000000         (max|d| 0.000e+00, manifest-driven)
+
+NOT YET 1:1, and now precisely located -- the decoder's own token output:
+    proj_out / transformer output layout   UNCHECKED against a reference decoder
+That is where the mosaic lives. The next check needs a stage dump from the C11 decoder (token 0's 3072
+values) compared against torch on the same latent; that is a GPU run and should be ONE block, not 36.
