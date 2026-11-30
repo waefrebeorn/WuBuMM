@@ -28,25 +28,33 @@ is therefore not evidence. It is a suspect claim, and re-testing it is step 1.
 
 ## Ladder (each rung is a gate, not a wish)
 
-- **G0 — path is live.** A take through our own binaries today, at the shipped geometry.
-  Gate: mp4 exists, 22 frames, frames are not noise, prompt moves it.
-- **G1 — geometry is build-time.** `-DLATENT_T=13` compiles, the T=7 golden latent is
-  byte-identical after the refactor (negative control: the old binary's `eebe29c5…`).
-- **G2 — T=13 actually works.** 2-step T=13 take with the *verified* encoder.
-  Gate: prompt-swap sensitivity (two prompts, same seed -> different picture) and a
-  decoded take a human would call a shot, not a hallucination.
-- **G3 — portrait.** `LATENT_H=28, LATENT_W=16` -> 256x448 native vertical, same token
-  count as G2, so the cost is already known.
-- **G4 — 5.17 s in one take (optional, expensive).** T=32 at 480x864 = 12,960 patches
-  (~13k rows, ~8x the rows, ~66x the attention work). Only after G2/G3, and only with
-  the tiled attention path measured first.
-- **G5 — the film.** N takes -> cut on the word grid -> song master -> captions ->
-  delivery gate (fps, duration, no text collisions).
+- **G0 — path is live.** ✅ `build/obama/takes_eng/S01_probe.mp4` — 448x256, 22 frames, white
+  studio, hands seating a dark crown, prompt steered it. TE 136 s, probe 43.9 s, 2-step 46.5 s.
+- **G1 — geometry is build-time.** ✅ `-DLATENT_T` compiles; T=7 old vs new build, same text,
+  1 step: both `sha256 6c4a9073…`. Negative control: T=13 refuses to compile (`C1189`).
+- **G2 — T=12 actually works.** ✅ 39 frames, 1.63 s, 1344 patches, 2 steps in 47.4 s.
+  Latent 1344x24 mean -0.2277 std 2.5567 nan 0; decoded `T12_probe_video.mp4` shows a man in a
+  white studio lowering a crown onto his head across all 39 frames — coherent, photographic,
+  no drift. **The 0.92 s ceiling is gone.**
+  Also found here: `H3_AUDIO_ROWS` was being silently clamped to the compiled value, which
+  built a 1493-token rope table while claiming 1549. Fixed and announced (commit `7b568a1`).
+- **G3 — portrait.** `build/h3vk2_pi_tiled_p37.exe` = T=37, latent 28x16 → 256x448, 124 frames,
+  4144 patches, 414 audio rows. In flight.
+- **G4 — 5.17 s in one take.** T=37 native; 480x864 (latent 30x54) is 14,985 patches and is
+  **not** attempted yet — measure G3's step time first.
+- **G5 — the film.** 12 takes → `tools/slopcannon_assemble.py` (slot warp, concat, song master,
+  gate table) → captions from `tools/mv_type.py`.
 
-Decode note: `tools/make_take.py` uses the **reference** torch VAE, which handles any T
-via ComfyUI's own chunking. The C11 frame assembler (`h3_vae_frames_c11.c`) refuses
-multi-chunk (`T<=7`), so engine-side decode of T>7 is separate work — it is a speed task,
-not a blocker for the film.
+Decode: CPU fp32 vs GPU fp16 of the same T=12 latent agree to mean |Δ| 0.06/255, p99 1 LSB,
+max 12/255 (cos 0.99899 on 8-bit pixels). GPU fp16 is what the reference itself runs, so that
+is the delivery path; CPU fp32 stays available as the slow oracle.
+
+## Known gap that will show in the film
+
+The engine has **no image conditioning**: `src/wubumm_h3_control.h` defines a ControlNet branch
+whose forward pass returns -1 (deliberately unimplemented), and nothing injects a first-frame
+latent. So identity cannot come from the 8 refs yet. Until fl2va lands, the cut mixes engine
+takes (world, motion, the chair ring, the basement) with the reference stills for likeness.
 
 ## Why this ordering
 

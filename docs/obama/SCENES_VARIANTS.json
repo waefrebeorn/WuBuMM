@@ -1,0 +1,45 @@
+{
+ "_note": "Per-scene overrides for the engine take loop. (1) Cast coherence: the refs pack is NOT one person (R01 is a shaven short-haired man's nose crop, R09 is half a face; only R03/R06 are the crowned long-haired man), so every scene anchors to R03_crown and the prompt sets shot size. (2) Degenerate-sample breakers: 'a perfect ring' / 'high angle on the circle' let the 2-step sampler lock into a symmetric mandala and freeze. vehicle() reads event/motion/look only, so anti-symmetry goes into LOOK. Applied in memory via --variants; SCENES_LOCAL.json stays the record of intent.",
+ "S02": {
+  "ref": "R03_crown",
+  "event": "White plastic chairs slide in from off-frame one at a time, badly, and stop at uneven distances around him; one chair arrives tipped over and stays tipped.",
+  "motion": "0.0-1.5 one chair scrapes in from the left and stops short; 1.5-3.0 two more arrive from different directions, one too close to the camera; 3.0-4.2 a fourth drops in behind him and bounces once; 4.2-5.0 everything stops, dust hanging in the air.",
+  "look": "White void, wide shot, 24mm, slow push-in, hard top light. Chairs at different distances and angles, none evenly spaced, one tipped over. He is centred and small. The chairs are scattered and uneven: not a ring, not a circle, not a radial pattern, not a mandala, not symmetric."
+ },
+ "S11": {
+  "ref": "R03_crown",
+  "event": "He conducts the scattered chairs with both arms; each chair swivels a different amount, one over-rotates and squeaks, and they end up facing him at slightly different angles.",
+  "motion": "0.0-1.6 both arms up, conducting; 1.6-3.0 chairs swivel one after another by different amounts, one tips and catches itself; 3.0-4.2 he conducts harder, singing; 4.2-5.0 everything stops, the chairs facing him but not lined up.",
+  "look": "Backyard, high angle looking down, 24mm, hard sun. Chairs scattered with uneven spacing, long shadows at different angles. Not a circle, not a ring, not a radial pattern, not symmetric."
+ },
+ "S01": {
+  "ref": "R03_crown"
+ },
+ "S03": {
+  "ref": "R03_crown"
+ },
+ "S04": {
+  "ref": "R03_crown"
+ },
+ "S05": {
+  "ref": "R03_crown"
+ },
+ "S06": {
+  "ref": "R03_crown"
+ },
+ "S07": {
+  "ref": "R03_crown"
+ },
+ "S08": {
+  "ref": "R03_crown"
+ },
+ "S09": {
+  "ref": "R03_crown"
+ },
+ "S10": {
+  "ref": "R03_crown"
+ },
+ "S12": {
+  "ref": "R03_crown"
+ }
+}

@@ -71,9 +71,20 @@ def main():
                          "frame 0, so the text must describe THAT person or the take morphs away "
                          "from its own first frame by shot 30 (measured 2026-11-29).")
     ap.add_argument("--world", default=None, help="override plan['world']")
+    ap.add_argument("--variants", default=None,
+                    help="JSON {scene_id: {field: new_text}} applied in memory. Used to break a "
+                         "degenerate sample: a highly symmetric description ('a perfect ring') can "
+                         "collapse into a radial pattern, and asymmetry in the words fixes it "
+                         "without touching the sampler.")
     a = ap.parse_args()
 
     plan = json.load(open(a.plan, encoding="utf-8"))
+    if a.variants:
+        var = json.load(open(a.variants, encoding="utf-8"))
+        for sc in plan["scenes"]:
+            if sc["id"] in var:
+                sc.update(var[sc["id"]])
+                print(f"variant applied to {sc['id']}: {', '.join(var[sc['id']].keys())}")
     if a.cast_lock:
         plan["cast_lock"] = a.cast_lock
     if a.world:
