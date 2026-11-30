@@ -1458,3 +1458,30 @@ Evidence trail for that hypothesis, in order of strength:
 NEXT: verify the assembled sequence against the reference -- count text tokens vs video tokens vs audio rows and
 compare with what the checkpoint's position/rope layout expects (cf. the register-token discrepancy found in the ONNX
 export, section 46). This is now the highest-value thread; it explains the banding AND the glyphs.
+
+## 52. The user's four defects, measured -- and they are NOT a step-count problem
+
+Eyeball verdict: "weird echoy audio, look like 240p buffering video and ghosty and movement is odd... they all look
+real, so like 1/5 but passing. steps is not the answer." Correct, and the numbers say why:
+
+  * **Bitrate 734 kbps / CRF 17.** The muxer (tools/make_take.py:123) already uses `-crf 17`, so this is NOT starved
+    bitrate -- CRF 17 spends few bits because the CONTENT has little detail and almost no motion. My earlier claim
+    that 734 kbps proved compression starvation was wrong.
+  * **Resolution is really 448x256** (latent 7x16x28, 16 px per token). That is the "240p" complaint, literally.
+  * **Motion is nearly static.** Consecutive-frame cos on the 2-step take averages **0.9894**, with 7 pairs above
+    0.995 (f02->f03 0.9987, f10->f11 0.9986, f11->f12 0.9982, f18->f19 and f19->f20 0.9994). No frame-to-frame jumps
+    at all (min 0.9665) -- so the "ghosty / odd movement" is too LITTLE motion, not discontinuities.
+  * **Audio is a drone, not sound design.** rms 0.2428, zero-crossing rate 0.0378 (very tonal), with a strong
+    self-similarity peak at **17.2 ms (58 Hz, corr 0.48)** = a low hum, and first-half vs second-half correlation only
+    0.16 (no repeated structure). The prompt ("close-up portrait..., warm rim light, cinematic") contains no sound
+    description at all, so the model has nothing to make audio from.
+  * "They all look real" = the model/vae is producing plausible imagery, which is consistent with decode parity
+    0.999604 and with the 16 px lattice being the model's own.
+
+Levers, all already exposed as CLI flags (tools/h3_take.c:175-177, defaults t=7 h=16 w=28):
+  --h/--w  raise latent geometry -> real pixels (320x576 = 1.6x area, 5040 vs 3136 video tokens)
+  --t      more latent frames -> longer clip AND more motion to interpolate
+  prompt   must DESCRIBE the audio if speech/sound is wanted; a silent prompt yields a drone
+
+RTX 2080 SUPER 8 GB with **4059 MiB free** at test time (Camo + apps held 3929 MiB), so ~1.6x token count is the
+safe step; watch for OOM before trying 2x. Nothing here is a decoding or kernel question.
