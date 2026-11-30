@@ -548,3 +548,26 @@ h3v_temporal_frame_count).
 Every stage now has a measured 1:1 number against the reference. What remains for the deliverable is the
 TILING work (7-token temporal chunks, 16x16 spatial tiles, 4-token overlaps) to decode a real 448x256 clip
 instead of one probe tile -- the arithmetic is proven, the orchestration is not yet written.
+
+## TILING VERIFIED: position-invariance and the stitch rule are both measured
+
+1. Position invariance. Decoded a tile taken at an OFFSET (h = 12..27 of the 28-token latent) and compared
+   against the reference decode of that same tile:
+        tile B end-to-end cos 0.999988   rms ref 0.6907 vs c11 0.6904
+   So rope is TILE-LOCAL (coords restart at each tile), the decoder is position-invariant, and a tile can be
+   decoded anywhere -- which is the property that makes tiling legal at all.
+
+2. Stitch rule. Two tiles at h = 0..15 and h = 12..27 (4-token = 64 px overlap) stitched against the
+   reference decode of the whole 7x28x16 latent (448x256, 22 frames):
+        A[0:224] + B[32:256]   cos 0.999964   rms 0.7509 vs ref 0.7511    <- correct
+        A[0:256] + B[64:256]   cos 0.999846
+   i.e. the overlap is split EVENLY: each side keeps half of it (32 px here), no blending needed.
+
+## The working recipe (for the real clip)
+    spatial : tiles of 16 tokens (256 px), overlap 4 tokens (64 px), keep 32 px from each side
+    temporal: chunks of 7 latent tokens, overlap 4 tokens = 16 output frames (from the plan at vae.py:593-612)
+    per tile: denormalise -> 36 blocks (geometry 7,16,16) -> pixel finalise -> place at its offset
+
+Verified rungs: one tile 0.999992, offset tile 0.999988, two tiles stitched 0.999964. The arithmetic is 1:1;
+what is left is looping the recipe over the clip's real geometry (T=37 needs 7 temporal chunks x 2 spatial
+tiles = 14 tile decodes) and writing the stitched sequence out.
