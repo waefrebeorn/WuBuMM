@@ -174,3 +174,40 @@ just the env). Then the stall localises to a specific upload group.
 
 Rule reinforced: print the value of the decision variable, not the env that feeds it. `convrot_env=1`
 told us the env was set, not that the branch was reachable.
+
+## THE INT8 STALL IS IN THE *PLAIN* DEQUANT PATH, NOT IN CONVROT
+
+Run without `H3_CONVROT_GPU` at all (so `dequant_i8_f16`, not my kernel):
+
+    PHASE weights  20505.4 ms
+    Block 1/50: loading...
+    LOADSPLIT block 1 read=205.2ms
+    VK-UPLOAD-STG: ... 80 MB
+    VK-UPLOAD-STG: ... 142 MB
+    <silence>
+
+So the int8 path hangs on the pre-existing dequant, independent of convrot. First block costs 20.5 s of
+`PHASE weights` versus 944 ms on f16 -- 21x -- before it stops.
+
+### And I introduced a bug worth catching now
+`wubumm_st_get_i8_as_f32` refuses anything that is not `ST_DTYPE_I8` (`return -2`), but my U8 patch routed
+`ST_DTYPE_U8` straight into it:
+
+    case ST_DTYPE_I8:
+    case ST_DTYPE_U8:               <-- added by me
+        rc = wubumm_st_get_i8_as_f32(...);   /* returns -2 for U8 */
+
+Every U8 tensor requested as f32 now fails with -2 instead of being handled.
+
+### The decision that must NOT be guessed
+Comfy stores quantised weights as U8. Two conventions are possible and they differ by a constant offset
+per weight:
+  (a) signed reinterpretation: value = (int8_t)byte
+  (b) unsigned centring: value = (int)byte - 128
+Choosing wrong is exactly the cos-0.59 failure already measured once in this project. Determine it from
+the reference implementation (WanGP `minimax_h3_handler.py` / Comfy `comfy/ldm/minimax`) --
+`h3_neg1`/`zero_point` handling -- and then write the answer into the code comment with the file and
+line it came from.
+
+Order: (1) find the convention in the reference, (2) fix `wubumm_st_get_i8_as_f32` for U8 with that
+convention, (3) re-run and expect `UPLOAD block` ~367 MB, (4) only then judge convrot.
