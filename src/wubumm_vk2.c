@@ -3024,6 +3024,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * stops needing a host round-trip (and therefore stops needing a mid-block flush at ~34 ms each). */
     #include "vulkan/h3_vae_qkv_post.h"
     register_shader_named(ctx, "h3_vae_qkv_post_shader", h3_vae_qkv_post, (size_t)h3_vae_qkv_post_size, 6, 6);
+    #include "vulkan/h3_vae_repack.h"
+    register_shader_named(ctx, "h3_vae_repack_shader", h3_vae_repack, (size_t)h3_vae_repack_size, 2, 5);
+    #include "vulkan/gemm_tiled_f16.h"
+    register_shader_named(ctx, "gemm_tiled_f16_shader", gemm_tiled_f16, (size_t)gemm_tiled_f16_size, 3, 6);
 
 
     /* SLA Attention: sparse top-k + linear attention */

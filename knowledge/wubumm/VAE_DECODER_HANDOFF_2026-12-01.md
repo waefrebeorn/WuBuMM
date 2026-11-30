@@ -359,3 +359,28 @@ submissions while the host path was overlapping CPU work with GPU work across ti
 Default therefore stays H3_GPU_QKV=0, and the honest next test is a concurrency sweep (the same flag at 1, 2 and
 4 tiles) rather than assuming per-block timings compose into pool throughput. This is the second time this
 session that an optimisation looked good in isolation and lost at scale -- measure at the level you ship.
+
+## 14. Two values per register: f16 storage GEMM measured 1.7x (the boss's hi/lo point)
+
+New `src/vulkan/gemm_tiled_f16.slang` (8848 B SPIR-V, registered as `gemm_tiled_f16_shader`, 3 buffers,
+push 6, same contract as `gemm_tiled`): A and B are `half` in global and in groupshared memory, accumulation
+stays `float`. Half storage does two things at once -- it packs two values into every 32-bit register (the 2x
+fp16 rate on Turing: 22.30 vs 11.15 TFLOPS FP32-accumulate) and it halves the bytes of every A/B load, which
+doubles arithmetic intensity. Which half of a register holds which value is endianness-determined, so the kernel
+reads `half` and lets the compiler emit paired loads; nothing in it depends on host byte order.
+
+Measured with build/h3_gemm_bench.exe (same buffers, same seeds, only storage differs):
+
+    M=1797 N=2048 K=2048   f32 5.080 ms / 2967.6 GFLOPS   f16 2.950 ms / 5110.3 GFLOPS   1.72x
+    M=1797 N=1797 K=  64   f32 0.337 ms / 1227.7 GFLOPS   f16 0.333 ms / 1242.4 GFLOPS   0.99x
+    M=1797 N=  64 K=1797   f32 0.414 ms /  999.1 GFLOPS   f16 0.298 ms / 1387.2 GFLOPS   1.39x
+
+So the win is where the k-loop is long (the projections: qkv and out-proj, and fc1/fc2 at K=2048), and it is
+neutral at K=64 where the kernel is dominated by fixed costs rather than streamed bytes. Attention-as-GEMM at
+f16 is 32 x (0.333 + 0.298) = 20.2 ms, essentially the same as f32, so f16 pays off in the projections rather
+than in attention.
+
+Next step this unlocks (not yet done): the checkpoint is ALREADY fp16 (`minimax_h3_video_vae_fp16.safetensors`),
+but the engine widens every weight to f32 on upload. Keeping weights f16 end-to-end would halve the 44 MB per
+block weight traffic -- measured at 43.6 ms of the 309 ms block -- and let every projection run on this kernel.
+Gate it exactly like everything else: cos >= 0.999 against the f32 path on a real block, not on random data.

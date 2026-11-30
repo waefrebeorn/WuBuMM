@@ -16,6 +16,17 @@
 #include <windows.h>
 #include "wubumm_vk2.h"
 
+/* float -> IEEE half, so the f16 bench needs no external library (MSVC has no _Float16 in C mode). */
+static unsigned short float_to_half(float f) {
+    unsigned x; memcpy(&x, &f, 4);
+    unsigned sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xffu) - 127 + 15;
+    unsigned mant = x & 0x7fffffu;
+    if (exp <= 0) return (unsigned short)sign;
+    if (exp >= 31) return (unsigned short)(sign | 0x7c00u);
+    return (unsigned short)(sign | ((unsigned)exp << 10) | (mant >> 13));
+}
+
 static double now_s(void) {
     static LARGE_INTEGER f; static int init = 0;
     LARGE_INTEGER c;
@@ -31,19 +42,28 @@ int main(int argc, char **argv) {
 
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
     if (!vk) { fprintf(stderr, "vk create failed\n"); return 1; }
-    int sid = wubumm_vk_shader_id(vk, "gemm_tiled_shader");
-    if (sid < 0) { fprintf(stderr, "gemm_tiled_shader not registered\n"); return 1; }
+    int f16 = (argc > 5 && strcmp(argv[5], "f16") == 0);
+    int sid = wubumm_vk_shader_id(vk, f16 ? "gemm_tiled_f16_shader" : "gemm_tiled_shader");
+    if (sid < 0) { fprintf(stderr, "%s not registered\n", f16 ? "gemm_tiled_f16_shader" : "gemm_tiled_shader"); return 1; }
 
-    size_t ab = (size_t)M * K * sizeof(float);
-    size_t bb = (size_t)K * N * sizeof(float);
-    size_t cb = (size_t)M * N * sizeof(float);
+    size_t esz = f16 ? 2u : 4u;
+    size_t ab = (size_t)M * K * esz;
+    size_t bb = (size_t)K * N * esz;
+    size_t cb = (size_t)M * N * sizeof(float);   /* accumulate output stays f32 either way */
     wubumm_vk_buf_t *A = wubumm_vk_buf_create(vk, ab, 0);
     wubumm_vk_buf_t *B = wubumm_vk_buf_create(vk, bb, 0);
     wubumm_vk_buf_t *C = wubumm_vk_buf_create(vk, cb, 0);
     if (!A || !B || !C) { fprintf(stderr, "buffer alloc failed\n"); return 1; }
-    float *va = malloc(ab), *vb = malloc(bb);
-    for (size_t i = 0; i < (size_t)M * K; i++) va[i] = 0.01f * (float)(i % 97) - 0.48f;
-    for (size_t i = 0; i < (size_t)K * N; i++) vb[i] = 0.01f * (float)(i % 89) - 0.44f;
+    void *va = malloc(ab), *vb = malloc(bb);
+    if (f16) {
+        unsigned short *ha = va, *hb = vb;
+        for (size_t i = 0; i < (size_t)M * K; i++) ha[i] = float_to_half(0.01f * (float)(i % 97) - 0.48f);
+        for (size_t i = 0; i < (size_t)K * N; i++) hb[i] = float_to_half(0.01f * (float)(i % 89) - 0.44f);
+    } else {
+        float *fa = va, *fb = vb;
+        for (size_t i = 0; i < (size_t)M * K; i++) fa[i] = 0.01f * (float)(i % 97) - 0.48f;
+        for (size_t i = 0; i < (size_t)K * N; i++) fb[i] = 0.01f * (float)(i % 89) - 0.44f;
+    }
     wubumm_vk_buf_upload(vk, A, va, ab);
     wubumm_vk_buf_upload(vk, B, vb, bb);
     free(va); free(vb);
@@ -62,8 +82,8 @@ int main(int argc, char **argv) {
     double dt = (now_s() - t0) / (double)iters;
 
     double flop = 2.0 * (double)M * (double)N * (double)K;
-    printf("shape M=%u N=%u K=%u  %.3f ms/iter  %.1f GFLOPS\n",
-           M, N, K, dt * 1e3, flop / dt / 1e9);
+    printf("shape M=%u N=%u K=%u %s  %.3f ms/iter  %.1f GFLOPS\n",
+           M, N, K, f16 ? "f16" : "f32", dt * 1e3, flop / dt / 1e9);
     printf("attn-as-GEMM projection: 32 heads x (QK + AV) = %.0f ms\n",
            32.0 * (2.0 * flop) / (flop / dt) * 1e3 * 0.5 * 2.0);
     return 0;

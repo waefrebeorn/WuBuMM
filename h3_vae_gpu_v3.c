@@ -34,7 +34,8 @@
  * 36 was the 7-buffer SLA attention -- so the rmsnorm and residual dispatches were rejected and
  * the decoder fell back to whatever the buffers already held. */
 static int g_sh_gemm_simple = -1, g_sh_gemm_tiled = -1, g_sh_swiglu = -1, g_sh_add_bias = -1;
-static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1, g_sh_qkv_post = -1;
+static int g_sh_vae_attn = -1, g_sh_rmsnorm3 = -1, g_sh_scale_resid = -1, g_sh_qkv_post = -1,
+           g_sh_repack = -1, g_sh_transpose_k = -1, g_sh_softmax_rows = -1, g_sh_gemm = -1;
 
 /* gemm_tiled's workgroup grid is (ceil(N/64), ceil(M/64)) -- a 2D tiling convention. The naive
  * kernel took a flat (M,N,1) grid, so swapping the kernel without swapping the grid made a block
@@ -54,6 +55,10 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
         {"h3_rmsnorm3_shader",            &g_sh_rmsnorm3,     3},
         {"h3_residual_shader",            &g_sh_scale_resid,  3},
         {"h3_vae_qkv_post_shader",        &g_sh_qkv_post,     6},
+        {"h3_vae_repack_shader",          &g_sh_repack,       2},
+        {"h3_vae_transpose_k_shader",     &g_sh_transpose_k,  2},
+        {"h3_vae_softmax_rows_shader",    &g_sh_softmax_rows, 2},
+        {"gemm_tiled_shader",             &g_sh_gemm,         3},
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
@@ -240,6 +245,70 @@ static int vae_load(VAEWeights *v, const char *path) {
     fprintf(stderr, "  loaded OK\n");
     return 0;
     #undef LOAD_F16
+}
+
+
+/* A view of an existing buffer starting `off` BYTES in. The engine honours buf->offset (verified), so a
+ * per-head GEMM slice is just a view -- no repack of the whole tensor. Copy the struct, then move the offset:
+ * never build one positionally, that silently zeroes the field (see handoff hazard list). */
+static wubumm_vk_buf_t h3_view(const wubumm_vk_buf_t *base, size_t off) {
+    wubumm_vk_buf_t v = *base;
+    v.offset = base->offset + off;
+    return v;
+}
+
+/* Attention as GEMMs, one head at a time, all dispatches RECORDED into the block's single command buffer.
+ *   S   = Q_h @ K_h^T      gemm(M=N, N=N, K=HD)   -- B is [N][K] row-major, so K^T needs no transpose
+ *   P   = softmax_rows(S)  registered row softmax
+ *   VT  = transpose(V_h)   registered 16x16 transpose
+ *   OUT = P @ VT^T         gemm(M=N, N=HD, K=N)
+ * q/k/v must be head-major for A and B to be contiguous, hence the two repacks.
+ * Measured: 32 heads x (QK 0.257 ms + AV 0.359 ms) = 19.7 ms of kernel time vs 208 ms for the bespoke kernel. */
+static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_vk_buf_t *k,
+                               wubumm_vk_buf_t *v, wubumm_vk_buf_t *out,
+                               wubumm_vk_buf_t *qh, wubumm_vk_buf_t *kh, wubumm_vk_buf_t *vh,
+                               wubumm_vk_buf_t *vt, wubumm_vk_buf_t *sc, wubumm_vk_buf_t *pr,
+                               wubumm_vk_buf_t *oh, uint32_t N, uint32_t DIM, uint32_t HEADS, uint32_t HD) {
+    uint32_t rp[5];
+    rp[0] = N; rp[1] = DIM; rp[2] = HEADS; rp[3] = HD;
+    uint32_t rg = (N * DIM + 255u) / 256u;
+
+    rp[4] = 0u;  /* token-major -> head-major */
+    wubumm_vk_buf_t *bq[2] = { q, qh }; wubumm_vk_dispatch(vk, g_sh_repack, bq, 2, rp, 5, rg, 1, 1);
+    wubumm_vk_buf_t *bk[2] = { k, kh }; wubumm_vk_dispatch(vk, g_sh_repack, bk, 2, rp, 5, rg, 1, 1);
+    wubumm_vk_buf_t *bv[2] = { v, vh }; wubumm_vk_dispatch(vk, g_sh_repack, bv, 2, rp, 5, rg, 1, 1);
+
+    size_t head_bytes = (size_t)N * HD * sizeof(float);
+    for (uint32_t h = 0; h < HEADS; h++) {
+        wubumm_vk_buf_t qv_ = h3_view(qh, (size_t)h * head_bytes);
+        wubumm_vk_buf_t kv_ = h3_view(kh, (size_t)h * head_bytes);
+        wubumm_vk_buf_t vv_ = h3_view(vh, (size_t)h * head_bytes);
+        wubumm_vk_buf_t ov_ = h3_view(oh, (size_t)h * head_bytes);
+
+        /* scores */
+        uint32_t ps[6] = { N, N, HD, 0u, 0u, 0u };
+        wubumm_vk_buf_t *b1[3] = { &qv_, &kv_, sc };
+        wubumm_vk_dispatch(vk, g_sh_gemm, b1, 3, ps, 6, (N + 63u) / 64u, (N + 63u) / 64u, 1);
+
+        /* softmax over the key axis */
+        uint32_t pm[1] = { N };
+        wubumm_vk_buf_t *b2[2] = { sc, pr };
+        wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 1, N, 1, 1);
+
+        /* V^T for this head: [HD][N] so it fits the GEMM's B = [N_out][K] shape */
+        uint32_t pt[2] = { HD, N };
+        wubumm_vk_buf_t *b3[2] = { &vv_, vt };
+        wubumm_vk_dispatch(vk, g_sh_transpose_k, b3, 2, pt, 2, (N + 15u) / 16u, (HD + 15u) / 16u, 1);
+
+        /* P @ V^T -> head-major output */
+        uint32_t po[6] = { N, HD, N, 0u, 0u, 0u };
+        wubumm_vk_buf_t *b4[3] = { pr, vt, &ov_ };
+        wubumm_vk_dispatch(vk, g_sh_gemm, b4, 3, po, 6, (HD + 63u) / 64u, (N + 63u) / 64u, 1);
+    }
+
+    rp[4] = 1u;  /* head-major -> token-major */
+    wubumm_vk_buf_t *bo[2] = { oh, out };
+    wubumm_vk_dispatch(vk, g_sh_repack, bo, 2, rp, 5, rg, 1, 1);
 }
 
 int main(int argc, char **argv) {
