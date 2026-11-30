@@ -33,5 +33,12 @@ void main() {
         }
         barrier();
     }
-    out16[pc.dst_elem_offset + grp * 256u + lane] = packHalf2x16(vec2(g[lane], 0.0));
+    /* Store WIDTH: the bound buffer is f16 (2 bytes per element) but the binding is uint[] (4 bytes).
+     * Writing packHalf2x16(...) at a per-element index clobbers two halves and skips the odd ones, so
+     * only even lanes store, packing their own value with their neighbour's. One 4-byte store per pair,
+     * no read-modify-write, no race. */
+    if ((lane & 1u) == 0u) {
+        const uint elem = pc.dst_elem_offset + grp * 256u + lane;
+        out16[elem >> 1] = packHalf2x16(vec2(g[lane], g[lane + 1u]));
+    }
 }

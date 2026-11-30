@@ -139,3 +139,18 @@ correct half selected).
 
 Next run must therefore come AFTER that store-width fix; otherwise a pass would only prove the hang
 is gone, not that the weights are right.
+
+## ATTEMPT 4: store width fixed, symptom unchanged -> the hang is not the store
+
+Store now packs two halves per 4-byte word from even lanes only (`out16[elem>>1] = packHalf2x16(vec2(g[lane], g[lane+1]))`),
+so a pass can no longer be a store-width artifact. With `H3_CONVROT_GPU=1 H3_CONVROT_TRACE=1`, 150 s:
+still **no CONVROT trace line**, i.e. the first dispatch still never returns.
+
+Next hypothesis, and it is now testable in seconds rather than minutes: the dispatch is
+(k/256, rows, 1) = (21, 7168, 1) = ~150k workgroups x 256 threads x 4 barrier stages for qkv alone,
+five such dispatches per block. Either the driver is serialising (slow, not hung) or a barrier group is
+deadlocking. Either way the next run should dispatch ONE small matrix (e.g. 256x256 = 1 workgroup) and
+print rc + elapsed. If 1 workgroup returns, the kernel is correct-but-slow and the fix is granularity;
+if it hangs, the deadlock is in the shader body and the const ST[4] array indexing is the next suspect.
+
+Rule: after two fixes that do not change a symptom, stop fixing and start bisecting the input size.
