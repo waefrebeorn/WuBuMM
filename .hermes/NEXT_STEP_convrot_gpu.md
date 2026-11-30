@@ -78,3 +78,25 @@ Second check if that is not it: confirm the branch is actually taken (a silently
 takes the CPU path and looks identical from the outside).
 
 Rule: do not spend another take on this path until the gate passes.
+
+## LANGUAGE FIX: the int8 path is BROKEN, not slow
+
+The owner is right and the record needed correcting. "Slow" implies a working path with poor
+throughput. What we actually have:
+
+1. **It never produced a latent.** Two attempts, including `H3_CONVROT_GPU=1`, reached block 1 and
+   never advanced — no output file at all. A run that emits nothing has no speed to report.
+2. **The verified record measures it numerically wrong**: the i8 checkpoint was measured at
+   **cos 0.59** (skill `h3-transformer-verified-2026-11`), i.e. broken arithmetic, not a
+   performance-vs-quality tradeoff.
+3. The one concrete cause found: the dequant shader is "no rotation" and the ConvRot inverse never
+   ran on the path, so the weights the GEMM consumed were not the weights the model trained with.
+
+So the honest labels are:
+   f16 checkpoint   WORKS (latent verified, 2177.3 ms/1 step)
+   i8 checkpoint    BROKEN (no output; cos 0.59 when it did run)
+   convrot_i8_f16   UNPROVEN (wired behind H3_CONVROT_GPU=1, so far hangs; barrier bug fixed,
+                    gate not yet passed)
+
+Do not describe the int8 path as "slow" again, and do not ship anything that selects it by default
+until cos >= 0.999 and a latent exists.
