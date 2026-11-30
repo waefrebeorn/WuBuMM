@@ -1296,3 +1296,26 @@ and it is above the 0.999 acceptance bar.
 
 Consequence for the remaining work: to close that last 4e-4 the GEMM path would need an FP32 (or fp32-accumulate
 with fp32 storage) variant -- a performance/accuracy trade, not a bug fix.
+
+## 45. ONNX export fully characterised: same weights, different packaging -- and its input convention is still unsolved
+
+Done properly this time, by reading the graph's initializers rather than eyeballing outputs:
+
+* 441 initializers, **all float16** (`data_type 10`; 1 would be F32).
+* 150 of 441 initializer names map onto official keys after stripping `model.`/`/`, and **all 150 are shape-identical**.
+* Values, read out of the external `.data` via `load_external_data_for_tensor`: `decoder.norm_out.weight` and
+  `decoder.transformer_blocks.0.norm1.weight` both match the official FP32 weights at **cos 1.000000**
+  (maxdiff 0.000244 = one fp16 ulp).
+
+So the ONNX file is the same VAE, fp16-cast. The 0.8414 disagreement is therefore packaging/geometry, not a
+different model. Cross-match of its 28 frames against the official 22 confirms the symptom:
+
+    official frame  0/3/6/9/12/15/18/21  ->  ALL best-match ONNX frame 9 (0.894..0.943)
+
+Every input frame collapsing onto one output frame means the export's output is close to a blurred average -- the
+signature of tokens being fed in a different axis order than the graph expects (the NCHW-vs-NHWC reinterpretation was
+tested and scores 0.4374, so it is not that either). Its expected latent token ordering remains unsolved.
+
+STATUS: the ONNX file is NOT an acceptance gate and is no longer needed as one -- the official FP32 VAE gives a
+definitive 0.999604 against C11 on the same tile. Keep it as a curiosity for graph-level facts (its output being raw
+decoder space is what first proved the ImageNet denorm belongs in VAE.decode), not as a validation target.
