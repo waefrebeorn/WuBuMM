@@ -15,6 +15,10 @@ JOBS="${3:-4}"
 VAE="C:/AI_NVMe/models/h3/vae/minimax_h3_video_vae_fp16.safetensors"
 PY=/c/AI_NVMe/pi3/venv/Scripts/python.exe
 mkdir -p "$OUTDIR"
+# GPU-side qkv post-processing: verified cos 0.999992 on the tile, block 0.341 -> 0.309 s, one record batch.
+export H3_GPU_QKV="${H3_GPU_QKV:-0}"   # default OFF: at 4-way the GPU path measured SLOWER end-to-end
+                                           (3m22s vs 1m19s for the 14-tile clip) even though it is faster
+                                           per block in isolation, so it needs a concurrency-aware re-test 
 
 # One tile = ~152 GFLOPS = 0.6% of the card's fp16 peak: it is latency-bound and leaves the GPU idle.
 # Several tiles at once costs no extra work and fills that idle time, so the default is parallel.

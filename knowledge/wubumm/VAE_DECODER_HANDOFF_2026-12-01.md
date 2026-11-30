@@ -326,3 +326,36 @@ Split profile that motivated it (H3_SPLIT=1 forces a flush at each boundary):
     costs ~34 ms, which is why fewer flushes is worth more than any single kernel tweak right now.
 
 Default remains H3_GPU_QKV unset (host path) until the GPU path is exercised across the full clip.
+
+## 12. Research: when materialised attention is the right answer (and when flash is)
+
+Sources: Dao et al. FlashAttention (2022) IO analysis and its 2026 retrospectives; FlashAttention IO-analysis
+notes at d=64; FlashAttention-4 (arXiv 2603.05451) using hidden 2048 / head_dim 64 -- the exact shape family
+we have.
+
+The rule that decides it is arithmetic intensity versus the machine's FLOP/byte balance:
+    FlashAttention reduces HBM traffic by ~M/d^2 (the SRAM/tile ratio), which is the win when attention is
+    MEMORY-bound; Dao et al. measure naive attention at d=64 spending 60-80% of wall-clock on S/P traffic.
+    On this card in FP32, balance = 11.15 TFLOPS / 496 GB/s = 22 FLOP/byte. Our attention-as-GEMM intensity is
+    30.9 FLOP/byte (measured: 0.827 GFLOP per head against 26.8 MB), i.e. just ABOVE balance -> compute-bound,
+    and the GEMM bench confirms it by sustaining 1151-1610 GFLOPS on exactly these shapes.
+
+So at N=1797, d=64, fp32 on a 2080 SUPER, MATERIALISED attention-as-GEMM is the correct choice: the score
+matrix costs 2.1 ms of traffic against 9-16 ms of compute. Flash-style tiling would buy little here.
+
+That flips the moment we move to FP16 tensor cores: balance becomes 89.2 TFLOPS / 496 GB/s = 180 FLOP/byte,
+materialised attention then becomes deeply memory-bound, and flash tiling (online softmax, 64-256 wide blocks --
+our BM=BN=64 already matches the usual choice) becomes mandatory rather than optional.
+
+Sequencing consequence: GEMM-attention first (fp32, now), flash only when fp16/tensor cores land. Doing flash
+in fp32 now would optimise the smaller term.
+
+## 13. Regression caught at clip scale: GPU qkv path is slower in the pool
+Per block in isolation H3_GPU_QKV=1 measures 0.309 s vs 0.341 s. But the 14-tile clip at 4-way took
+**3 m 22 s with it enabled versus 1 m 19.5 s without** (per-tile 33 s vs 21 s). So the GPU path hurts once four
+tiles contend, most likely because the extra dispatch per head-block serialises against the other processes'
+submissions while the host path was overlapping CPU work with GPU work across tiles.
+
+Default therefore stays H3_GPU_QKV=0, and the honest next test is a concurrency sweep (the same flag at 1, 2 and
+4 tiles) rather than assuming per-block timings compose into pool throughput. This is the second time this
+session that an optimisation looked good in isolation and lost at scale -- measure at the level you ship.
