@@ -517,3 +517,34 @@ from tokens to RGB. That is where the mosaic's last trace lives, and it is now t
 ## Systemic hazard worth an audit
 Positional struct literals for wubumm_vk_buf_t silently mis-assign fields (offset never set). grep the
 codebase for `{...->buffer,...->memory,...` style views and convert to designated initialisers.
+
+## THE MOSAIC IS DEAD: C11 VAE pipeline is 1:1 end to end on a tile
+
+    tile 7x16x16 -> 22 frames of 256x256
+    cos vs reference decode     0.999992
+    rms  ref 0.8069   c11 0.8068
+    frame-0 smoothness  ref 0.0723   c11 0.0725      (the mosaic read 0.39-0.42)
+
+The last link was the pixel finalise, which the frames tool simply did not do (vae.py:643-644, 657-660):
+
+    pixel = clamp(raw * IMAGENET_STD[c] + IMAGENET_MEAN[c], 0, 1)
+    mean {0.485, 0.456, 0.406}   std {0.229, 0.224, 0.225}
+
+Without it the frames carried the decoder's raw scale: rms 2.3497 vs 0.8069 (2.9x) and smoothness 0.4159.
+With it, everything matches.
+
+Build note: the frames tool needs -Isrc AND src/wubumm_vae_temporal.c on the link line (h3v_temporal_plan,
+h3v_temporal_frame_count).
+
+## Complete verified chain, this session
+    post_quant        cos 1.000000    (denormalise, not normalise: raw*std+mean)
+    block input       cos 1.000000    (embed + suffix + rope ids)
+    rope angles       max |d| 0.0027 rad  (freq = 100^(-2k/16), 8 pairs per axis)
+    attention         cos 0.999992    (compared against the module's POST-to_out output)
+    block 0           cos 0.999996
+    proj_out (36)     cos 0.999992
+    frames            cos 0.999992    (with the ImageNet finalise)
+
+Every stage now has a measured 1:1 number against the reference. What remains for the deliverable is the
+TILING work (7-token temporal chunks, 16x16 spatial tiles, 4-token overlaps) to decode a real 448x256 clip
+instead of one probe tile -- the arithmetic is proven, the orchestration is not yet written.
