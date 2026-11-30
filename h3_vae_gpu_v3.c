@@ -262,6 +262,11 @@ int main(int argc, char **argv) {
         for (int k = 0; k < VAE_LATENT; k++) sum += latents[s*VAE_LATENT+k]*w->post_quant_w[c*VAE_LATENT+k];
         latents_pq[s*VAE_LATENT+c] = sum;
     } free(latents);
+    /* Stage dump for 1:1 bisection against the reference's post_quant_conv output. */
+    if (getenv("H3_DUMP_PQ")) {
+        FILE *dp = fopen("build/c11_pq.bin", "wb");
+        if (dp) { fwrite(latents_pq, sizeof(float), (size_t)seq_lat*VAE_LATENT, dp); fclose(dp); }
+    }
 
     /* Geometry was `int lt=7, lh=16, lw=28` -- hardcoded, so this decoder could only ever render one
      * resolution and silently produced 3136 tokens (7x16x28) for a 16576-token latent. It is now read

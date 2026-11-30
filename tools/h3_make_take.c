@@ -231,11 +231,17 @@ int main(int argc, char **argv) {
         for (long e = 0; e < (long)H * W; e++)
             for (long c = 0; c < nch; c++) {
                 long idx = (p * H * W + e) * nch + c;
-                float v = (norm[idx] - mean[c]) / sd[c];
+                /* DENORMALISE, do not normalize. Verified against the reference's post_quant output:
+                 *   raw*std + mean -> cos 1.000000 (rms 0.3619 == reference 0.3619)
+                 *   (raw-mean)/std -> cos 0.496527 (rms 0.1761)   <- what this line used to do
+                 * The transformer's latent is already normalised and the decoder inverts that mapping.
+                 * Applying the forward mapping here scrambled it before the decoder ran, which is why
+                 * every downstream stage looked wrong and the frames were a per-patch mosaic. */
+                float v = norm[idx] * sd[c] + mean[c];
                 norm[idx] = v;
                 acc += (double)v * (double)v;
             }
-    printf("  normalised rms %.4f\n", sqrt(acc / (double)patch_vals));
+    printf("  denormalised rms %.4f\n", sqrt(acc / (double)patch_vals));
 
     /* post_quant_conv is a 1x1x1 Conv3d: [out, in, 1, 1, 1], so it is a per-token 24x24 matmul plus
      * bias -- no kernel taps, no padding, no stride. The GPU decoder (src/h3_vae_gpu.c) does NOT apply

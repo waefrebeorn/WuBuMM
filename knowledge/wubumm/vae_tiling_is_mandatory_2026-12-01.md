@@ -89,3 +89,31 @@ tiled ViT3DDecoder, so whole-clip decode is invalid for it no matter how it is i
    (h3v_temporal_plan / h3v_temporal_frame_count in src/wubumm_vae_temporal.c).
 4. Gate: cos >= 0.999 against build/pyref_raw.f32 (124 frames from the working reference, already on disk).
    That file is the ground truth this whole thread was missing.
+
+## ROOT CAUSE FOUND: the latent was being normalised when it must be DENORMALISED
+
+The driver did `(raw - mean)/std`. The decoder needs `raw*std + mean`. Verified directly against the
+reference's post_quant_conv output on the same tile:
+
+    raw*std + mean   cos 1.000000   rms 0.3619 == reference 0.3619
+    (raw-mean)/std   cos 0.496527   rms 0.1761            <- what the code did
+    raw as-is        cos 0.889812
+    raw/std          cos 0.618061
+    (raw-mean)*std   cos 0.898654
+
+The transformer's latent is already normalised; the VAE inverts that mapping. Applying the forward mapping
+scrambled the latent BEFORE the first decoder op, so every later stage was garbage by construction and the
+frames came out as a per-patch mosaic. Nothing in the 36 blocks was ever the primary fault.
+
+After the fix, C11's own post_quant stage dump matches the reference:
+    cos 1.000000   rms 0.3619 == 0.3619   ref[0][:4] [0.1671 -0.3784 -0.0645 -0.373]
+                                          c11[0][:4] [0.1672 -0.3783 -0.0645 -0.3731]
+
+## Where the remaining error is (measured, not guessed)
+End-to-end frames on the single tile: cos 0.743858 (was 0.655847), frame-0 smoothness c11 0.4064 vs
+reference 0.0723. So the input path is now exact and the divergence is INSIDE the 36 blocks (or norm_out /
+proj_out) -- the only stages left. Next bisection step: dump C11's block-0 output and compare with
+build/ref_block0.npy (already on disk, shape (1,1797,2048), rms 0.0324).
+
+The single-tile harness is the whole reason this was findable: 7x16x16, 1.4 s/block, 36 blocks in ~51 s,
+with a matching reference output on disk.
