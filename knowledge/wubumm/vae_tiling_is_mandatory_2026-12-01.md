@@ -172,3 +172,38 @@ So the remaining suspects inside block 0 are:
 Next concrete step: hook the reference's attention module for block 0 and dump its output, then dump the
 matching buffer in C11 (the gpu_attn buffer already exists at h3_vae_gpu_v3.c:299). That isolates whether
 the fault is inside attention or in what surrounds it, with one 1.4 s run.
+
+## Attention stage: two concrete defects, one of them a hardcoded ceiling
+
+Dumped C11's attention output for block 0 (new H3_DUMP_ATTN=1, gpu_attn at h3_vae_gpu_v3.c:415) against
+the reference's hooked transformer_blocks.0.attn output:
+
+    ref (1,1797,2048) rms 1.613198
+    c11 (1,1797,2048) rms 0.000000   -> every element zero
+
+So the attention contribution reaching the residual stream is ZERO. That is exactly consistent with block0
+being cos 0.943752 with a slightly LARGER rms than the reference (0.034162 vs 0.032435): the stream is
+x + out_proj(0) rather than x + real attention.
+
+Not a missing wait: added wubumm_vk_wait() before the readback and the result is still all zeros, and the
+same readback gives valid data for gpu_x (block dumps) and gpu_qkv. Not a load failure: the resolver prints
+SHADER h3_vae_attention_gpu_shader id=35 bufs=4 want=4 OK. The shader body itself does write:
+Out[o_offset + d] = acc * gsum for d < HDIM, with o_offset = qi*STRIDE + h*HDIM.
+
+### The hardcoded ceiling, independent of the above
+src/vulkan/h3_vae_attention_gpu.slang:22
+
+    groupshared float sh_scores[3141];   // "Max seq = 3141, but we allocate for worst case"
+
+31 groupshared floats cap the token count at 3141 per attention call. Our 7x16x16 tile is 1797 and fits,
+but the full-sequence decode (16581 tokens) indexed past it -- an out-of-bounds groupshared write, which is
+an ADDITIONAL independent reason the full-sequence path could never be correct. This is a hardcoded limit
+that must be derived from the shader's own MAX or replaced with a tiled online-softmax implementation; the
+number belongs in the host, not baked into a shader constant.
+
+### Next step (ordered)
+1. Why is Out zero? Check gpu_attn's creation flags against a buffer whose readback is known good
+   (h3_vae_gpu_v3.c:304, wubumm_vk_buf_create(vk, x_bytes, 0)), and confirm the descriptor at binding 3 is
+   that buffer -- e.g. dispatch a shader that writes a constant into gpu_attn and read it back. If the
+   buffer is not writable/host-visible the fix is its flags, not the shader.
+2. Replace sh_scores[3141] with a host-passed MAX or online softmax so tiling is not capped at 3141.

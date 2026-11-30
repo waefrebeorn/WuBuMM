@@ -414,6 +414,13 @@ int main(int argc, char **argv) {
                          (uint32_t)(VAE_HEADS*VAE_HEAD_DIM),(uint32_t)seq_full};
           wubumm_vk_buf_t *b[]={gpu_q,gpu_k,gpu_v,gpu_attn};
           wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1); }
+        /* Stage dump for 1:1 bisection of the attention itself vs build/ref_block0_attn.npy. */
+        if (bl==0 && getenv("H3_DUMP_ATTN")) {
+            FILE *fa = fopen("build/c11_attn0.bin", "wb");
+            wubumm_vk_wait(vk);
+            if (fa) { wubumm_vk_buf_download(vk, gpu_attn, cpu, x_bytes);
+                      fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
+        }
 
         /* Output proj */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0,0};
@@ -473,6 +480,7 @@ int main(int argc, char **argv) {
             char dp[256];
             snprintf(dp, sizeof dp, "build/c11_block%d.bin", bl);
             FILE *fb = fopen(dp, "wb");
+            wubumm_vk_wait(vk);
             if (fb) { wubumm_vk_buf_download(vk, gpu_x, cpu, x_bytes); fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fb); fclose(fb); }
         }
 
