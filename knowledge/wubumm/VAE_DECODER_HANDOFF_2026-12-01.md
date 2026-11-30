@@ -807,3 +807,55 @@ compare the tensor it actually decodes against `z[:, :, :-3]` and the padded var
 
 Measurement note for whoever repeats this: the token buffer must be assembled with the reference permute before any
 frame-level comparison; comparing tokens-as-frames produces plausible-but-meaningless cosines.
+
+## 31. ROOT CAUSE: the reference decoder is windowed, and rope ids are WINDOW-LOCAL with modular wrap
+
+`comfy/ldm/minimax/vae.py:443-500` (class `NonCausalViT3DDecoder`, docstring "Sol-H3-VAE decoder"):
+
+> Attention is local: 16x16-token spatial windows over 5-latent temporal windows (odd layers shift both by half a
+> window), plus 5 global tokens per native 5-latent block that attend to their whole block and are visible to every
+> window of it. **Rope ids are window-local.** Tokens live in block-major rows.
+
+Constructor defaults: `window=16, block=5, time_shift=2, frames_to_trim=3, num_register_tokens=4` (-> num_global 5),
+`ring=2`, `heads=32, dim_head=64`, `rope_theta=100.0`, `rope_dim_ratio=0.75` (rope dim 48), `num_layers=24`.
+
+The rope ids are NOT global normalised positions. They are built per axis with a **modulus and offset**, per pass:
+
+    for s, st in ((0, 0), (window // 2, time_shift)):            # two passes; odd layers use the shifted one
+        axes = [ ((arange(n) + o) % m + 0.5) / m * 2 - 1
+                 for n, o, m in ((T, st, block), (H, s, window), (W, s, window)) ]
+        ids = zeros(...);  ids[block_major_rows] = meshgrid(*axes)
+        # global rows keep 0 -> no rotation
+
+So: time coordinate modulus **5** (block) with offset 2 on the shifted pass; height/width modulus **16** (window)
+with offset 8 on the shifted pass. Coordinates wrap inside each window and always live in [-1, 1).
+
+**What we do instead (h3_vae_gpu_v3.c:104-125):** global normalised coordinates over the whole latent —
+`w = 2*(i+0.5)/lw - 1` with `lw = 28`, `t = 2*(i+0.5)/lt - 1` with `lt = 7` — and a single pass, and full attention
+over all tokens. Three divergences at once:
+
+1. **modulus**: ours spans the whole extent (28 / 7), reference wraps at 16 / 5
+2. **shift pass**: reference has two id tables (0 and half-window), we have one
+3. **locality**: reference attends within 16x16x5 windows plus 5 global rows; we attend globally
+
+This explains the measured decay precisely (section 30): early tokens still agree (their window-local ids happen to
+be close to ours), and the error grows with distance as the wrapped ids and the missing window isolation diverge --
+collapse near the end of the first temporal block, recovery in the overlap where the latent is nearly duplicate.
+
+Note the CPU path (`src/wubumm_h3_vae.c:485-515`) additionally has the wrong frequency exponent (`2i/48` instead of
+the reference's step `2*n_dim/dim` = `2i/16`); the GPU path already carries the fix and a comment recording the
+2.75 rad -> 1e-7 angle check. The CPU file is dead code for our takes but must be corrected so it cannot be revived
+wrong.
+
+### The work, specified (not started)
+1. Build **two** rope id tables per geometry: `(s=0, st=0)` and `(s=window/2, st=time_shift)`, each with the modular
+   wrap above; global rows get id 0 (no rotation). Even/odd block layers pick table 0 / table 1.
+2. Row layout **block-major**: for each temporal block b (5 latent tokens), its `5*H*W` tokens in (t,y,x) order,
+   then its 5 global rows. `starts[b] = min(b*5, T)*H*W + b*5`.
+3. Attention per layer over windows: spatial 16x16 (shifted by 8 on odd layers) x temporal 5 (shifted by 2), with
+   the block's 5 global rows visible to every window of that block and able to attend to the whole block.
+4. `frames_to_trim=3` and the 17+5 frame plan already match (section 29).
+5. Gate: per-frame cos >= 0.999 against `build/raw28_ref.f32` for the same take, and the same for a 16x16 tile.
+
+Until (1)-(3) are in, the weave cannot go away by tuning: it is the signature of decoding with the wrong positional
+frame of reference.
