@@ -24,8 +24,11 @@
 #include <stdint.h>
 #include "wubumm_vae_temporal.h"
 
-#define VAE_OUT_CH   3072
-#define SUB_T          3          /* 4 temporal sub-frames per token */
+/* 3072 is not a magic number: it is RGB x sub-frames x patch pixels. Written out so a change to the
+ * patch geometry cannot leave this constant silently describing the old model. */
+#define VAE_RGB        3
+#define VAE_OUT_CH   (VAE_RGB * SUB_FRAMES * PATCH)
+#define SUB_T          3          /* temporal taps the unpatchifier walks (SUB_FRAMES-1 per token) */
 #define PATCH        256          /* 16*16 spatial per token */
 #define SUB_FRAMES     4          /* vae_ratio_t */
 
