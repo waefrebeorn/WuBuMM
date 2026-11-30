@@ -3317,6 +3317,10 @@ uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id) {
 static wubumm_vk_batch_t *g_rec = NULL;
 
 void wubumm_vk_record_begin(wubumm_vk_ctx_t *ctx) {
+    /* H3_NO_RECORD=1 disables batching entirely, so every dispatch submits and completes on its own. This is
+     * a debugging switch: buffered readback of a recorded-but-unsubmitted dispatch returns zeros, so any
+     * per-stage dump/comparison needs this off. Do not use it for timing -- it is the slow path by design. */
+    if (getenv("H3_NO_RECORD")) return;
     if (g_rec) return;
     g_rec = wubumm_vk_batch_begin(ctx);
 }
@@ -3691,7 +3695,11 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     /* Strong barrier: flush ALL GPU caches (Turing L2 needs this for coherency) */
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    /* dst must include SHADER_WRITE: a pass that WRITES a buffer another pass also wrote is a
+     * write-after-write hazard, which a READ-only destination mask does not order. That is the shape of
+     * this pipeline (score -> softmax -> PV all write overlapping scratch), and the reason the batched path
+     * has been documented as racy (maxdiff 57 vs 6e-5 per dispatch) since before the attention work. */
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(b->cmd,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

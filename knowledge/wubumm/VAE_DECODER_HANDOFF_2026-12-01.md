@@ -507,3 +507,35 @@ stride bugs. Fix the dump readback first; do not guess at the transpose conventi
 
 State: `H3_ATTN_GEMM` default OFF, baseline verified 0.999992, and the 1.8x is waiting behind a correctness fix
 worth roughly 5 s per tile (19 -> 14 s) -- the biggest single win currently on the table.
+
+## 20. Attention-as-GEMM is BIT-EXACT in isolation; the block still lands at 0.9915 (1 block) -- next trap named
+
+Isolate-then-compare did its job: with per-stage dumps actually working, the attention stage of the GEMM path
+is **exact**:
+
+    attn_true_ref (bespoke shader)  vs  attn_gemm_rec (32 per-head GEMMs, batched)
+    overall cos 1.000000, maxdiff 0.00000, every one of 32 heads 1.00000
+
+So the transpose convention, the repack direction, the per-head view offsets, the 1/sqrt(d) scale and batch
+coherence are all CORRECT for attention. None of the three suspects from section 19 was guilty.
+
+Yet the finished block still diverges, deterministically:
+    1 block, gemm     vs  1 block, baseline   cos 0.991550  maxdiff 1.236
+    1 block, gemm, no-record                  cos 0.991550   (identical -- NOT a race)
+    36 blocks                                 cos 0.862918   (identical with and without record)
+
+Identical to six decimals across record/no-record means the difference is **deterministic code-path, not
+scheduling**. Since the attention output feeding out-proj is provably identical, the difference must be in what
+runs around it. The named next step: dump the block output immediately after out-proj on both paths and diff --
+that splits "attention is fine but its result is not the thing out-proj reads" from "out-proj/ff diverge".
+
+Diagnostic plumbing added this pass (all kept, all useful):
+* `H3_DUMP_ATTN` now calls `wubumm_vk_record_flush()` before the download (a recorded-but-unsubmitted dispatch
+  downloads as zeros), and `H3_NO_RECORD=1` disables batching entirely for stage-level debugging.
+* Beware the env-var trap that cost a cycle here: `H3_ATTN_GEMM=` (empty) is STILL SET -- `getenv` returns "".
+  One "reference" dump was actually the GEMM path for exactly this reason. Use `env -u VAR` for a true baseline.
+* Batch barrier destination mask now includes `VK_ACCESS_SHADER_WRITE_BIT` (write-after-write ordering), which
+  the READ-only mask did not cover; this did not change the result but is correct.
+
+Status unchanged where it counts: `H3_ATTN_GEMM` default OFF, baseline 0.999992, and the measured 1.8x
+(0.339 -> 0.188-0.195 s/block, tile 19 -> 14 s) is waiting behind a deterministic post-attention difference.
