@@ -36,7 +36,8 @@ def run(cmd, **kw):
 
 def probe(path):
     r = run(["ffprobe", "-v", "error", "-show_entries",
-             "format=duration:stream=codec_type,width,height,nb_frames,avg_frame_rate",
+             "format=duration:stream=codec_type,codec_name,width,height,nb_frames,"
+             "avg_frame_rate,sample_rate,channels",
              "-of", "json", path])
     return json.loads(r.stdout or "{}")
 

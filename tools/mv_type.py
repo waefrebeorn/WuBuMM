@@ -74,8 +74,16 @@ def main() -> int:
         out.append(f"Dialogue: 0,{ts(chunk[0]['start'])},{ts(cap_end)},Sub,,0,0,0,,{cap}")
         for k, o in enumerate(chunk):
             st = o["start"]
-            en = chunk[k + 1]["start"] if k + 1 < len(chunk) else o["end"]
-            en = max(en, st + 0.12)
+            has_next = k + 1 < len(chunk)
+            # A word may never overlap the next one. The old line forced a 0.12 s minimum
+            # duration and then extended past the next word's onset, which is exactly how two
+            # big words ended up on screen at once (measured 50.14/50.24 and 55.62/55.72).
+            if has_next:
+                en = min(chunk[k + 1]["start"], max(o["end"], st + 0.12))
+                en = max(en, st + 0.02)
+                en = min(en, chunk[k + 1]["start"] - 0.001)
+            else:
+                en = max(o["end"], st + 0.12)
             out.append(f"Dialogue: 1,{ts(st)},{ts(en)},Word,,0,0,0,,{{\\fscx112\\fscy112\\t(0,80,\\fscx100\\fscy100)}}{o['w'].upper()}")
 
     # the end card used to start at end-5.0 and collided with the final word event (measured: "FOUND"

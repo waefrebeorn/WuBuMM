@@ -84,6 +84,9 @@ def main():
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"],
                     help="cuda decodes with fp16 weights (5.2 GB fits an 8 GB card); cpu is the "
                          "fp32 reference path and is ~20x slower")
+    ap.add_argument("--no-tiling", action="store_true",
+                    help="disable the VAE's spatial decode tiling (tile 256 / overlap 64). On a "
+                         "256x448 take the untiled path has no seams to hide flat gradients behind")
     args = ap.parse_args()
     dev = torch.device(args.device)
     dtype = torch.float16 if args.device == "cuda" else torch.float32
@@ -98,6 +101,8 @@ def main():
     print(f"  latent {args.latent}: normalised rms {np.sqrt((norm ** 2).mean()):.4f}")
 
     vae = load_vae(dtype).to(dev)
+    if args.no_tiling:
+        vae.tiling = False
     z = torch.from_numpy(np.ascontiguousarray(norm.transpose(3, 0, 1, 2))).unsqueeze(0).to(dev).to(dtype)
     with torch.no_grad():
         out = vae.decode(z).float()[0].cpu().numpy()          # [3, F, H, W] in [0,1]

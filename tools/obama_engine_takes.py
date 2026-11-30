@@ -128,6 +128,7 @@ def main():
                "--local-te", "--engine", a.engine,
                "--t", str(a.t), "--h", str(a.h), "--w", str(a.w),
                "--steps", str(a.steps), "--seed", str(a.seed + n), "--out", out,
+               "--keep-latent",
                "--log", os.path.join(a.takes, sid + ".log")]
         if anchor:
             cmd += ["--anchor", anchor]

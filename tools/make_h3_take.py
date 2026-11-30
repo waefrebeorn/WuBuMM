@@ -105,6 +105,10 @@ def main():
     ap.add_argument("--log", default=None, help="stream every stage to this file as well")
     ap.add_argument("--anchor", default=None,
                     help="first-frame anchor .bin from tools/h3_first_frame.py (fl2va conditioning)")
+    ap.add_argument("--keep-latent", action="store_true",
+                    help="copy the sampled latent next to the take (<out>_latent.bin). A take whose "
+                         "latent is gone cannot be re-decoded when a decode setting looks wrong.")
+    ap.add_argument("--no-tiling", action="store_true", help="decode the VAE untiled")
     args = ap.parse_args()
 
     frames, audio_rows, patches = geometry(args.t, args.h, args.w)
@@ -140,10 +144,16 @@ def main():
     out = "build/out_auto.bin"
     run([args.engine, args.ckpt, str(args.steps), out],
         env={**env, "H3_SPEC_ROPE": "1"}, label=f"4/4 {args.steps}-step sample", log=lg)
+    if args.keep_latent:
+        import shutil
+        shutil.copyfile(out, args.out + "_latent.bin")
 
-    run([PY, "tools/make_take.py", out, "--audio", "build/h3_dit_audio_latent.bin",
-         "--fps", "24", "--out", args.out, "--h", str(args.h), "--w", str(args.w),
-         "--device", args.decode_device], label="decode + mux", log=lg)
+    dec = [PY, "tools/make_take.py", out, "--audio", "build/h3_dit_audio_latent.bin",
+           "--fps", "24", "--out", args.out, "--h", str(args.h), "--w", str(args.w),
+           "--device", args.decode_device]
+    if args.no_tiling:
+        dec.append("--no-tiling")
+    run(dec, label="decode + mux", log=lg)
     print(f"\nwrote {args.out}.mp4")
 
 
