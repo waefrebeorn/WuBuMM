@@ -1042,3 +1042,38 @@ sourcing the constants from the VAE's `pixel_mean`/`pixel_std` buffers rather th
 2. To close the 0.999 gate, run the ladder INSIDE the worst block (23): compare qkv -> rope output -> attention
    output -> out-proj -> ffn separately, and find which sub-stage introduces the ~1%. The fused
    `rms_rope_split_half` kernel is the first suspect because our path does RMSNorm and rope in separate passes.
+
+## 37. USER DIRECTIVE: load weights as F16, never widen -- and it is also the likeliest way to close the 1%
+
+"The user's words": **"all F 32 should be loaded as F 16 using our high low register"**.
+
+The widening chain in the VAE binary, traced:
+
+    LOAD_F16(name, dst, cnt)  ->  h3vk2_wload_f32_direct()            (src/h3vk2_wload.c:74)
+                              ->  case ST_DTYPE_F16: wubumm_st_get_f16_as_f32()
+
+so every F16 weight is decoded to a float array in RAM, uploaded as 4 bytes/element, and multiplied by f32
+activations. There are **18 LOAD_F16 call sites** in `h3_vae_gpu_v3.c`, covering x_embedder, qkv, out-proj, ff1/ff2,
+norm_out, proj_out and post_quant. Cost: 2x weight VRAM, 2x PCIe, and a widening pass per load.
+
+Everything needed to stop is already present:
+* `wubumm_st_get_f16_raw()` (src/wubumm_safetensors.c:521) returns a pointer straight into the mmap -- no copy, no
+  widening (proven earlier on the H3 transformer: weights 70.3 ms -> 40.6 ms when qkv switched to zero-copy).
+* `gemm_tiled_f16_shader` is registered in this very binary as `g_sh_gemm_f16` (h3_vae_gpu_v3.c:77) and is already
+  used by an f16 qkv path at :617.
+* `h3_cast_f16_shader` (`g_sh_cast`) exists to convert f32 activations to half on the GPU, which is the missing half
+  of a mixed-precision dispatch: activation -> cast -> gemm_tiled_f16 against *raw* half weights.
+
+Mechanics per site: upload `wubumm_st_get_f16_raw()` bytes (2 B/elem, no widening), cast the f32 activation once per
+block, dispatch `g_sh_gemm_f16`. The hi/lo register pairing (two halves per 32-bit register, endian-independent) is
+what makes the half path fast on sm_75 rather than a scalar-conversion loop.
+
+**Why this is not just an optimisation:** it also changes the arithmetic to match the reference, which computes this
+decoder in fp16. Our f32 widening is *higher* precision than the model was distilled and validated in, and the
+measured 0.985-0.9999 residual is constant-absolute noise of exactly that kind. So this directive is simultaneously
+the memory/speed win and the plausible route to the 0.999 gate -- but it must be re-verified stage by stage, because
+it changes every number downstream.
+
+Also in this pass: the dead window-rope helper now carries a header saying it is dead, that the checkpoint is
+ViT3DDecoder with global ids, and the measured numbers for both (0.7105 vs 0.7083), so it cannot be mistaken for
+live code again.

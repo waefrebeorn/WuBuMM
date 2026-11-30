@@ -131,13 +131,11 @@ static void compute_rope(float *cos_out, float *sin_out,
 }
 
 
-/* ---- Window-local rotary ids (comfy/ldm/minimax/vae.py:494-500, class NonCausalViT3DDecoder) ----
- * The reference does NOT use global positions. Per axis it uses a modulus and an offset, in two passes:
- *   ((arange(n) + o) % m + 0.5) / m * 2 - 1     m = latent block (time), m = window (height, width)
- * pass A: s=0,        st=0            (even layers)
- * pass B: s=window/2, st=time_shift   (odd layers -- "odd layers shift both by half a window")
- * Global rows keep id 0 (no rotation). Verified against the reference code executed literally: max|diff| 5.96e-08.
- * Named constants rather than literals: these are model hyperparameters of the distilled Sol-H3 decoder.
+/* ---- DEAD CODE, NOT USED. Kept only so the numbers stay checkable.
+ * This builds the window-local modular ids of NonCausalViT3DDecoder (the "Sol-H3-VAE" class). Our checkpoint is
+ * ViT3DDecoder, which uses create_token_ids GLOBAL ids (see compute_rope above), and that is what the decoder
+ * actually runs: `rp` is pinned to 0. Measured both ways on the same take: modular ids 0.7105, global ids 0.7083.
+ * Do NOT re-enable this without first confirming the checkpoint grew noncausal/window/block keys in its metadata.
  */
 #define VAE_WINDOW       16   /* NonCausalViT3DDecoder(window=16)          */
 #define VAE_LATENT_BLOCK  5   /* NonCausalViT3DDecoder(block=5)            */
