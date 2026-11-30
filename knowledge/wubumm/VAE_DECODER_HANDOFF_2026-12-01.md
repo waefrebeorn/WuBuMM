@@ -426,3 +426,25 @@ Three attempts to get here, and the two failures are the lesson:
 
 The general rule: **when a cheaper representation already exists in the source file, converting it twice is a
 cost with no destination.** Extend the same accessor to out-proj, fc1 and fc2 to get this on every projection.
+
+## 17. A patch that silently no-ops is as dangerous as a wrong push constant
+
+Attempting to extend zero-copy f16 to the out-proj GEMM produced **cos 0.960178** against a clean 0.999992
+baseline. The cause was not precision and not the f16 kernel:
+
+* the edit that rewired the *dispatch* never matched its anchor, so it silently did nothing (`str.replace`
+  with no assertion);
+* the edit that changed the *upload* did match, so with `H3_F16OUT=1` the weights were uploaded only into the
+  half buffer while the still-f32 GEMM read `gpu_bout_w`, which was **never filled** -- uninitialized VRAM as
+  weights. Deterministic, repeatable, and completely unrelated to fp16.
+
+Two rules from this:
+1. **Every scripted source edit must assert that it changed something.** A no-op `replace` that prints
+   "wired" is the same failure class as registering a 6-uint shader with `push_size 4`: silent, and it makes
+   the next measurement meaningless. (The qkv f16 path was verified; the out-proj one never existed.)
+2. **A buffer that a dispatcher reads must be filled on every path that reaches it.** Skipping the f32 upload
+   because "we will use the half copy" is only safe once the f32 consumer is actually gone.
+
+State now: `H3_F16QKV=1` verified (0.334 s, cos 0.999992). `H3_F16OUT` exists but the out-proj GEMM is NOT
+wired to it -- the f32 weight buffer is always filled, so the flag is inert and harmless. Wiring it properly is
+a fresh, small job with the acceptance test being cos >= 0.999 on a real tile.

@@ -171,6 +171,7 @@ typedef struct {
     float *bn1[VAE_BLOCKS], *bn2[VAE_BLOCKS];
     float *bqkv_w[VAE_BLOCKS], *bqkv_b[VAE_BLOCKS];
     const uint16_t *bqkv_wh[VAE_BLOCKS];   /* zero-copy fp16 view, H3_F16QKV only */
+    const uint16_t *bout_wh[VAE_BLOCKS];   /* zero-copy fp16 view, H3_F16OUT only */
     float *bout_w[VAE_BLOCKS], *bout_b[VAE_BLOCKS];
     float *bw1_w[VAE_BLOCKS], *bw1_b[VAE_BLOCKS];
     float *bw2_w[VAE_BLOCKS], *bw2_b[VAE_BLOCKS];
@@ -253,6 +254,7 @@ static int vae_load(VAEWeights *v, const char *path) {
         v->bqkv_wh[i] = getenv("H3_F16QKV") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.bias",i); LOAD_F16(n,v->bqkv_b[i],3LL*VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_W(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN,VAE_HIDDEN,VAE_HIDDEN);
+        v->bout_wh[i] = getenv("H3_F16OUT") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.bias",i); LOAD_F16(n,v->bout_b[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.weight",i); LOAD_W(n,v->bw1_w[i],(int64_t)VAE_FF_OUT*VAE_HIDDEN,VAE_FF_OUT,VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.bias",i); LOAD_F16(n,v->bw1_b[i],VAE_FF_OUT);
@@ -418,6 +420,10 @@ int main(int argc, char **argv) {
 
     wubumm_vk_buf_t *gpu_bqkv_w = wubumm_vk_buf_create(vk, wqkv_sz, 0);
     int f16qkv = getenv("H3_F16QKV") != NULL;
+    int f16out = getenv("H3_F16OUT") != NULL;
+    size_t nout_w = (size_t)VAE_HIDDEN*VAE_HIDDEN;
+    wubumm_vk_buf_t *gpu_bout_wh = f16out ? wubumm_vk_buf_create(vk, nout_w*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_attn_h = f16out ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
     size_t nqkv_w = (size_t)3*VAE_HIDDEN*VAE_HIDDEN;
     size_t nxact  = (size_t)seq_full*VAE_HIDDEN;
     wubumm_vk_buf_t *gpu_bqkv_wh = f16qkv ? wubumm_vk_buf_create(vk, nqkv_w*2, 0) : NULL;
@@ -481,7 +487,11 @@ int main(int argc, char **argv) {
                    if (ph) { pack_half(w->bqkv_w[bl], nqkv_w, ph); wubumm_vk_buf_upload(vk,gpu_bqkv_wh,ph,nqkv_w*2); free(ph); } }
         }
         wubumm_vk_buf_upload(vk,gpu_bqkv_b,w->bqkv_b[bl],3*VAE_HIDDEN*sizeof(float));
+        /* Always keep the f32 copy filled: the out-proj GEMM still consumes gpu_bout_w. Uploading only the
+         * half buffer while the f32 path reads it produced cos 0.960178 (garbage weights), which is how this
+         * was found. The f16 out-proj GEMM is NOT wired yet -- only qkv is (verified cos 0.999992). */
         wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);
+        if (f16out && w->bout_wh[bl]) wubumm_vk_buf_upload(vk,gpu_bout_wh,(void*)w->bout_wh[bl],nout_w*2);
         wubumm_vk_buf_upload(vk,gpu_bout_b,w->bout_b[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_bw1_w,w->bw1_w[bl],ww1_sz);
         wubumm_vk_buf_upload(vk,gpu_bw1_b,w->bw1_b[bl],VAE_FF_OUT*sizeof(float));
