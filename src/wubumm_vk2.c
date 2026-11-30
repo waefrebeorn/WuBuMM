@@ -3058,6 +3058,13 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * resolve new kernels by name with wubumm_vk_shader_id() and treat this block as frozen. */
     #include "vulkan/gemm_i8_rb_shader.h"
     register_shader(ctx, gemm_i8_rb_shader, (size_t)gemm_i8_rb_shader_size, 4, 6);
+    /* Fused int8 dequant + ConvRot inverse (the CPU oracle is wubumm_convrot_group256; the GPU
+     * arithmetic was proven against it by ROT_SELFTEST, max_rel 9.6e-4 vs f16 eps ~5e-4).
+     * Registered only: nothing dispatches it yet. Wiring it in place of the CPU dequant+rotate in
+     * src/h3vk2_blockw.c is the next step, gated on cos >= 0.999 vs the f16 latent and
+     * PHASE blocks < 2177 ms. 4 buffers, 4 push constants. */
+    #include "vulkan/convrot_i8_f16_shader.h"
+    register_shader(ctx, convrot_i8_f16_shader, (size_t)convrot_i8_f16_shader_size, 3, 4);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
