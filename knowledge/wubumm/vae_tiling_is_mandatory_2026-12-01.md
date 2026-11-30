@@ -50,3 +50,42 @@ tile reading: coords/dim_size where dim_size is the size the model is actually f
     post_quant     cos 0.99999994
     unpatchify     cos 1.000000000 (max|d| 0.000e+00, manifest-driven)
     full-sequence decode   WRONG BY CONSTRUCTION (mosaic; cos 0.1957 vs reference)
+
+## The tiling parameters, read from the reference (not guessed)
+
+comfy/ldm/minimax/vae.py:577-583 defaults on the fp16 VAE we are using:
+    clip_length=17, token_drop=3, tile_size=256, tile_overlap_min=64, tiling=True
+
+and the derivations at :593-612:
+    vae_ratio      = prod(space_down)                = 16      (px per token)
+    vae_ratio_t    = prod(time_down)                 = 4       (frames per latent token)
+    frame_pre_padding = (-clip_length) % vae_ratio_t
+    tokens_chunk_size = ceil(clip_length / vae_ratio_t)
+    token_overlap     = (-token_drop) % tokens_chunk_size
+    frame_overlap     = max(token_overlap * vae_ratio_t - frame_pre_padding, 0)
+
+The hook measurement pins the EFFECTIVE temporal chunk at **7 latent tokens** (post_quant (1,24,7,16,16)),
+which with vae_ratio_t=4 means clip_length=28, giving:
+    tokens_chunk_size 7, token_overlap 4, frame_overlap 16
+i.e. consecutive chunks share 4 latent tokens and 16 output frames, which is exactly the overlap the
+temporal plan already models.
+
+AND THE SPATIAL HALF, which we had completely missed: tile_size 256 px with tile_overlap_min 64 px =
+16x16 tokens per tile with 4 tokens of overlap. Our decode never tiled spatially at all -- a 448x256
+image decoded in one 16581-token sequence instead of two 1797-token tiles plus overlap.
+
+## Also relevant, and it explains the confusion
+:627 documents a SECOND decoder variant: "Sol-H3-VAE: a distilled decoder that takes the whole clip at
+once, no tiling or temporal chunking" (noncausal_decoder=True, NonCausalViT3DDecoder). Whole-clip decode
+is valid ONLY for that distilled model. We are running minimax_h3_video_vae_fp16.safetensors, which is the
+tiled ViT3DDecoder, so whole-clip decode is invalid for it no matter how it is implemented.
+
+## Implementation spec for the C11 decoder
+1. Split the latent into temporal chunks of 7 tokens with 4-token overlap, and spatial tiles of 16x16
+   tokens with 4-token overlap (256 px tiles, 64 px overlap).
+2. Per tile: prepend/append the 5 suffix tokens (4 register + 1 cls), compute RoPE with N = tile dims
+   (7 temporal, 16, 16), run the 36 blocks, norm_out (LayerNorm), proj_out.
+3. Discard the overlapped edges when stitching, on the same plan the assembler already expresses
+   (h3v_temporal_plan / h3v_temporal_frame_count in src/wubumm_vae_temporal.c).
+4. Gate: cos >= 0.999 against build/pyref_raw.f32 (124 frames from the working reference, already on disk).
+   That file is the ground truth this whole thread was missing.
