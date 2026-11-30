@@ -63,36 +63,39 @@ static float *read_tile(const char *dir, int t0, int h0, int *nfr) {
     return buf;
 }
 
-/* Assemble one temporal chunk: place each spatial tile's columns into the canvas, cross-fading the leading
- * overlap of every tile (after the first) against the previous tile's tail. */
-static void assemble_row(float *out, float **parts, int nfr, int ntiles, const cut_t *vc,
+/* Assemble one temporal chunk. Tiles are laid along the WIDTH axis: the latent is (C, T, H=16, W=28),
+ * the frame is 256x448 landscape, and the 28-token W axis is the one that gets split into tiles. Laying
+ * them down the height axis instead produces a portrait frame with the picture transposed -- which is what
+ * made the clip look like a broken interlaced signal twice. */
+static void assemble_row(float *out, float **parts, int nfr, int ntiles, const cut_t *hc,
                          int Hpx, int Wpx) {
-    for (int ty = 0; ty < ntiles; ty++) {
-        int width    = FR_TILE - vc[ty].ov * SCALE;      /* rows this tile contributes */
-        int start_y  = vc[ty].start * SCALE;
-        int blend_y  = (ty == 0) ? 0 : vc[ty - 1].ov * SCALE;
-        const float *a = parts[ty];
+    for (int tx = 0; tx < ntiles; tx++) {
+        int width   = FR_TILE - hc[tx].ov * SCALE;       /* columns this tile contributes */
+        int start_x = hc[tx].start * SCALE;
+        int blend_x = (tx == 0) ? 0 : hc[tx - 1].ov * SCALE;
+        const float *a = parts[tx];
         for (int f = 0; f < nfr; f++) {
             for (int c = 0; c < 3; c++) {
                 const float *src = a + (((size_t)f * 3 + c) * FR_TILE) * FR_TILE;
-                float *dstc = out + (((size_t)f * 3 + c) * Hpx) * Wpx + (size_t)start_y * Wpx;
-                for (int y = 0; y < width; y++)
-                    memcpy(dstc + (size_t)y * Wpx, src + (size_t)y * FR_TILE, (size_t)Wpx * sizeof(float));
+                float *dstc = out + (((size_t)f * 3 + c) * Hpx) * Wpx + start_x;
+                for (int y = 0; y < Hpx; y++)
+                    memcpy(dstc + (size_t)y * Wpx, src + (size_t)y * FR_TILE, (size_t)width * sizeof(float));
             }
         }
-        if (!blend_y) continue;
-        const float *l = parts[ty - 1];
+        if (!blend_x) continue;
+        const float *l = parts[tx - 1];
         for (int f = 0; f < nfr; f++) {
             for (int c = 0; c < 3; c++) {
                 const float *head = a + (((size_t)f * 3 + c) * FR_TILE) * FR_TILE;
                 const float *tail = l + (((size_t)f * 3 + c) * FR_TILE) * FR_TILE
-                                      + (size_t)(FR_TILE - blend_y) * FR_TILE;
-                float *dstc = out + (((size_t)f * 3 + c) * Hpx) * Wpx + (size_t)start_y * Wpx;
-                for (int y = 0; y < blend_y; y++) {
-                    float w = (float)y / (float)blend_y;   /* match the reference ramp exactly */
-                    for (int x = 0; x < Wpx; x++)
+                                      + (size_t)(FR_TILE - blend_x);
+                float *dstc = out + (((size_t)f * 3 + c) * Hpx) * Wpx + (size_t)start_x;
+                for (int y = 0; y < Hpx; y++) {
+                    for (int x = 0; x < blend_x; x++) {
+                        float w = (float)x / (float)blend_x;
                         dstc[(size_t)y * Wpx + x] = tail[(size_t)y * FR_TILE + x] * (1.0f - w)
                                                   + head[(size_t)y * FR_TILE + x] * w;
+                    }
                 }
             }
         }
@@ -100,14 +103,14 @@ static void assemble_row(float *out, float **parts, int nfr, int ntiles, const c
 }
 
 static int do_stitch(const char *dir, int T, int H, int W, const char *outpath) {
-    cut_t vc[64];
-    int ntiles = split_tiles(H, TILE_TOK, TILE_TOK - TSTEP, vc, 64);
+    cut_t hc[64];
+    int ntiles = split_tiles(W, TILE_TOK, TILE_TOK - TSTEP, hc, 64);   /* tiles split the WIDTH */
     int nchunks = 0;
     for (int t = 0; t + CH_TOK <= T; t += CSTEP) nchunks++;
     int Hpx = H * SCALE, Wpx = W * SCALE;
     printf("canvas: %d frames/chunk x %d chunks, %d x %d px (axis2=height)\n", CH_TOK * 4 - 22 + 22, nchunks, Hpx, Wpx);
     printf("spatial tiles: %d ->", ntiles);
-    for (int i = 0; i < ntiles; i++) printf(" [start=%d ov=%d]", vc[i].start, vc[i].ov);
+    for (int i = 0; i < ntiles; i++) printf(" [start=%d ov=%d]", hc[i].start, hc[i].ov);
     printf("\n");
 
     size_t row_elems = (size_t)(CH_TOK * 4 - 6) * 3 * Hpx * Wpx;   /* 22 frames */
@@ -124,7 +127,7 @@ static int do_stitch(const char *dir, int T, int H, int W, const char *outpath) 
         int nfr = 0;
         for (int i = 0; i < ntiles; i++) {
             int tf = 0;
-            parts[i] = read_tile(dir, t0, vc[i].start, &tf);
+            parts[i] = read_tile(dir, t0, hc[i].start, &tf);
             if (i == 0) nfr = tf; else if (tf != nfr) { fprintf(stderr, "tile frame count mismatch\n"); return 1; }
         }
         if (nfr < MAIN_FR + HELD_FR) {
@@ -132,7 +135,7 @@ static int do_stitch(const char *dir, int T, int H, int W, const char *outpath) 
             return 1;
         }
         memset(row, 0, row_elems * sizeof(float));
-        assemble_row(row, parts, nfr, ntiles, vc, Hpx, Wpx);
+        assemble_row(row, parts, nfr, ntiles, hc, Hpx, Wpx);
         for (int i = 0; i < ntiles; i++) free(parts[i]);
 
         if (chunk == 0) {

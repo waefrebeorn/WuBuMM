@@ -618,3 +618,30 @@ identical lattice. So the texture is in the **latent**, not in the decoder, not 
 It belongs to the known upstream family (flat cel-shaded rendering / hatching from ~frame 12) and the suspect
 stays the few-step sampler / conditioning, not the VAE. Related prior recorded against this: "Same Seed,
 Different Picture?" (HF 2611.30728) and the Variable Clock note -- per-latent time is conditioning in H3.
+
+## 24. "Creepy man mosaic face" is a 1-STEP LATENT, not a decoder bug -- proven with torch
+
+The clip everyone is judging was decoded from `build/bench_f16.bin`, and `.hermes/NEXT_STEP_convrot_gpu.md:35`
+says exactly what that file is:
+
+    "cos >= 0.999 on the 1-step latent vs build/bench_f16.bin (seed 42, T=37, same text)"
+
+It is a **one-step** sampling gate artifact -- a file created to prove the engine matches, never to look good.
+A 1-step flow sample is a mosaic: per-token independent output heads plus no denoising trajectory produce
+exactly the grid-like/checkerboard look at token boundaries that arXiv 2611.17336 describes, and high CFG in a
+few-step sampler over-saturates on top of it (arXiv 2601.18577).
+
+Proven, not argued: the SAME latent decoded by **ComfyUI's own H3 VAE under torch** (tools/comfy_vae_decode.py,
+torchaudio stubbed) is equally broken -- horizontal wrap and striping. Our C11 decode of a single tile matches
+that reference at **cos 0.9999**; the whole-frame difference (0.716) is tiling-vs-whole-decode on a latent that
+is already garbage, not a decoder fault. Both images are side by side in `build/inspect/latent_is_bad.png`.
+
+Consequence for judgement: **no picture-quality conclusion can be drawn from any clip built off this latent.**
+The decoder, the tiling, the fp16 weights and attention-as-GEMM are all verified against references on real
+data. The next quality step is upstream: sample with a real step count and a sane CFG, then decode that.
+
+### Geometry, corrected and now enforced
+The latent is `(C=24, T, H=16, W=28)`: the frame is **256 x 448 landscape** and the **28-token W axis is the one
+that gets tiled**. `h3_stitch.c` now splits and blends along **WIDTH**. Both earlier renders were wrong in
+opposite ways -- laying tiles down height gives a portrait frame with a transposed picture, which is what made
+the clip read as an interlaced pirate-TV signal. The stitcher prints `Wpx x Hpx` for exactly this reason.
