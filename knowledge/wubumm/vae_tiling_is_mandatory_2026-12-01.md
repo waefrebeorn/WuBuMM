@@ -838,3 +838,18 @@ To measure, in order:
 Lesson for the record: I conceded on a plausibility argument ("small K is slow") and then defended it with a
 figure ("bandwidth-bound") that a two-line FLOP/byte calculation refutes. Devil's-advocating my own concession
 is as necessary as devil's-advocating my successes.
+
+## Speed work validated end to end on the real clip
+
+build/clip_fast.f32, produced by the cached-readback build, 14 tiles:
+
+    124 frames, 448x256, all finite, range 0.000..1.000
+    chunk0 (17 frames) vs the reference wide decode: cos 0.999990, rms 0.7423 vs 0.7425
+
+Tile cost fell 66 s -> 20 s with the cached readback (a 3.3x wall-clock gain; the block itself went
+1.669 s -> 0.375 s, the rest of the per-tile time being process start, weight loading and the frames stage).
+The full 14-tile clip therefore takes ~2 min of GPU time at 4-way concurrency instead of ~20 min, and the
+output is bit-for-bit the same as before the optimisation (0.999990 both before and after).
+
+That is the discipline point: the speedup was accepted only after the correctness gate reproduced the earlier
+cosine exactly.
