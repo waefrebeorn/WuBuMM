@@ -3019,7 +3019,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     #include "vulkan/h3_vae_transpose_k.h"
     register_shader_named(ctx, "h3_vae_transpose_k_shader", h3_vae_transpose_k, (size_t)h3_vae_transpose_k_size, 2, 2);
     #include "vulkan/h3_vae_softmax_rows.h"
-    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 1);
+    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 2);
     /* GPU qkv post-processing: deinterleave + per-head RMSNorm + split-half rope in one pass, so the block
      * stops needing a host round-trip (and therefore stops needing a mid-block flush at ~34 ms each). */
     #include "vulkan/h3_vae_qkv_post.h"

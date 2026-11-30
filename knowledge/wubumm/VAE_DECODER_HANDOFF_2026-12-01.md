@@ -470,3 +470,40 @@ What this settles:
   (5.08 ms kernel vs 208 ms phase), fewer flushes, and the unbuilt `h3_attn_gemm_block`.
 * Any wall-clock figure must come from a run whose tile count is verified **and** whose GPU was not shared with
   my own concurrent profiling -- both of today's bogus numbers came from runs that violated one of those.
+
+## 19. Attention-as-GEMM: 1.8x faster, NOT yet correct (cos 0.9616) -- three suspects, dumps broken
+
+Wiring the long-dormant `h3_attn_gemm_block()` behind `H3_ATTN_GEMM=1` gives a real, large speedup:
+
+    bespoke attention shader   block 0.339 s   ff1 phase 243.7 ms   tile 19 s
+    attention-as-GEMM          block 0.188 s   ff1 phase  82.8 ms   tile 14-15 s     (1.8x block)
+
+But it does not reproduce the reference: **cos 0.961579** against the f32 baseline's 0.999992. So it stays
+default-OFF until it is exact. "1.8x faster and slightly different" is not a win, it is a different model.
+
+Found and fixed along the way (both real, both kept):
+* `h3_vae_softmax_rows` had **no 1/sqrt(head_dim) scale** at all -- three passes (max, sum, normalise) all read
+  raw scores. Added `params[1] = asuint(scale)` and scaled in all three passes; push_size 1 -> 2. The bespoke
+  attention shader scales, the GEMM path did not, so scores were 8x too large at d=64. Cos moved only
+  0.962472 -> 0.961579, so **scaling was not the main defect** -- it was still a genuine bug worth fixing.
+* `H3_DUMP_ATTN` wrote **all zeros** for BOTH paths once record-batching landed: the dump downloaded a buffer
+  whose dispatch had only been RECORDED, never submitted. Added `wubumm_vk_record_flush()` before the download
+  -- and it STILL returns zeros, so the readback itself is also broken under record mode and the debug path
+  needs its own fix before any per-head comparison is possible.
+
+Remaining suspects, in order, for the 0.9616:
+1. **`h3_vae_transpose_k` convention.** It is called with `{HD, N}` to turn a head-major `v` of shape `[N][HD]`
+   into `[HD][N]` for the GEMM's `B = [N_out][K]` contract. If the kernel's params mean "source is [D][N], give
+   me [N][D]" then the source shape is transposed the wrong way and V is scrambled while Q/K stay correct --
+   which would leave most of the signal intact, exactly as observed.
+2. **per-head view offsets.** `head_bytes = N*HD*sizeof(float)` assumes the repack emits `[head][N][HD]`; if it
+   emits `[N][head][HD]` the views slice the wrong axis.
+3. **repack direction flag.** `rp[4]=0` token->head-major and `=1` the reverse; if the semantics are inverted
+   the output repack undoes the input repack.
+
+Method that would settle it in one run (blocked by the dump): dump Q, K, V, scores and probs for head 0 only and
+compare each stage against a numpy reference -- the same isolate-then-compare ladder that found the Q6_K and
+stride bugs. Fix the dump readback first; do not guess at the transpose convention from reading the kernel.
+
+State: `H3_ATTN_GEMM` default OFF, baseline verified 0.999992, and the 1.8x is waiting behind a correctness fix
+worth roughly 5 s per tile (19 -> 14 s) -- the biggest single win currently on the table.

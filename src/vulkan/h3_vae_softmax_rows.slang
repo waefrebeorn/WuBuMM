@@ -9,7 +9,7 @@
 #define TG 256
 [[vk::binding(0)]] StructuredBuffer<float> S;
 [[vk::binding(1)]] RWStructuredBuffer<float> P;
-[[vk::push_constant]] uint params[1];
+[[vk::push_constant]] uint params[2];   // { N, asuint(scale) }
 
 groupshared float sh[TG];
 
@@ -17,13 +17,14 @@ groupshared float sh[TG];
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint row = gid.x;
     uint N = params[0];
+    float scale = asfloat(params[1]);   /* 1/sqrt(head_dim); without it the scores are sqrt(d)x too large */
     uint t = gtid.x;
     if (row >= N) return;
     const uint base = row * N;
 
     // pass 1: max
     float m = -1.0e30;
-    for (uint i = t; i < N; i += TG) m = max(m, S[base + i]);
+    for (uint i = t; i < N; i += TG) m = max(m, S[base + i] * scale);
     sh[t] = m;
     GroupMemoryBarrierWithGroupSync();
     for (uint s = TG / 2; s > 0; s >>= 1) {
@@ -35,7 +36,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     // pass 2: sum of exp(x - max)
     float sum = 0.0;
-    for (uint i2 = t; i2 < N; i2 += TG) sum += exp(S[base + i2] - gmax);
+    for (uint i2 = t; i2 < N; i2 += TG) sum += exp(S[base + i2] * scale - gmax);
     sh[t] = sum;
     GroupMemoryBarrierWithGroupSync();
     for (uint s2 = TG / 2; s2 > 0; s2 >>= 1) {
@@ -45,5 +46,5 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float inv = 1.0 / sh[0];
 
     // pass 3: normalise
-    for (uint i3 = t; i3 < N; i3 += TG) P[base + i3] = exp(S[base + i3] - gmax) * inv;
+    for (uint i3 = t; i3 < N; i3 += TG) P[base + i3] = exp(S[base + i3] * scale - gmax) * inv;
 }

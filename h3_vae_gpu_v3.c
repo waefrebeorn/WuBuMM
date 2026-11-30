@@ -312,9 +312,10 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
         wubumm_vk_dispatch(vk, g_sh_gemm, b1, 3, ps, 6, (N + 63u) / 64u, (N + 63u) / 64u, 1);
 
         /* softmax over the key axis */
-        uint32_t pm[1] = { N };
+        float scl = 1.0f / sqrtf((float)HD); uint32_t sbits; memcpy(&sbits, &scl, 4);
+        uint32_t pm[2] = { N, sbits };
         wubumm_vk_buf_t *b2[2] = { sc, pr };
-        wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 1, N, 1, 1);
+        wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 2, N, 1, 1);
 
         /* V^T for this head: [HD][N] so it fits the GEMM's B = [N_out][K] shape */
         uint32_t pt[2] = { HD, N };
@@ -399,6 +400,17 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_n1_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_n2_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    /* attention-as-GEMM scratch: head-major q/k/v/o plus per-head scores/probs and a V^T staging buffer */
+    int attn_gemm = getenv("H3_ATTN_GEMM") != NULL;
+    size_t aqkv_b = (size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
+    size_t asc_b  = (size_t)seq_full*seq_full*sizeof(float);
+    wubumm_vk_buf_t *gpu_qh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_kh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_vh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_oh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_vt = attn_gemm ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HEAD_DIM*sizeof(float), 0) : NULL;
+    wubumm_vk_buf_t *gpu_sc = attn_gemm ? wubumm_vk_buf_create(vk, asc_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_pr = attn_gemm ? wubumm_vk_buf_create(vk, asc_b, 0) : NULL;
     wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, hd_bytes, 0);
     wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, hd_bytes, 0);
     wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, hd_bytes, 0);
@@ -611,16 +623,25 @@ int main(int argc, char **argv) {
           /* H3_ATTN_OUT_TMP routes the attention output to a known-good scratch buffer so we can tell
            * "binding 3 never receives b[3]" apart from "the shader writes nothing anywhere". */
           wubumm_vk_buf_t *attn_out = getenv("H3_ATTN_OUT_TMP") ? gpu_tmp : gpu_attn;
+          if (attn_gemm && g_sh_repack >= 0 && g_sh_transpose_k >= 0 && g_sh_softmax_rows >= 0 && g_sh_gemm >= 0) {
+              h3_attn_gemm_block(vk, gpu_q, gpu_k, gpu_v, attn_out,
+                                 gpu_qh, gpu_kh, gpu_vh, gpu_vt, gpu_sc, gpu_pr, gpu_oh,
+                                 seq_full, (uint32_t)(VAE_HEADS*VAE_HEAD_DIM), VAE_HEADS, VAE_HEAD_DIM);
+          } else {
           wubumm_vk_buf_t *b[]={gpu_q,gpu_k,gpu_v,attn_out};
           int arc = wubumm_vk_dispatch(vk,SHADER_VAE_ATTN_GPU,b,4,p,6,seq_full,VAE_HEADS,1);
           if (getenv("H3_DBG_ATTN"))
               fprintf(stderr,"ATTN bl=%d id=%d rc=%d groups=(%u,%u,1) out=%s\n",bl,SHADER_VAE_ATTN_GPU,arc,seq_full,VAE_HEADS,attn_out==gpu_attn?"gpu_attn":"gpu_tmp");
           if (bl==0 && getenv("H3_DUMP_ATTN")) {
+              /* record mode means the dispatch is RECORDED, not submitted: without a flush the download
+               * reads a buffer that has never run, i.e. zeros. That is exactly what this dump returned
+               * (rms 0.000000 for both paths) until the flush was added. */
+              wubumm_vk_record_flush(vk);
               FILE *fa = fopen("build/c11_attn0.bin", "wb");
               wubumm_vk_wait(vk);
               if (fa) { wubumm_vk_buf_download(vk, attn_out, cpu, x_bytes);
                         fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
-          } }
+          } } }
 
         if (getenv("H3_SPLIT")) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
         QueryPerformanceCounter(&pb);
