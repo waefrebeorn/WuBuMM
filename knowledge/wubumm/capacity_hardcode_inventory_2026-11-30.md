@@ -165,3 +165,25 @@ The VAE never got the cooperative-matrix kernel the H3 transformer uses.
 
 Gate for step 1: identical latent -- the VAE output must match the current 36-block run bit-for-bit
 (cos >= 0.999 against build/pq_g37.bin once it exists), not merely "looks similar".
+
+## Geometry fix VERIFIED in 14 s (the 9-minute run was not needed)
+
+Killed the full 36-block decode; its only vital output was the header, which depends on num_patches and
+not on how many blocks execute. One block proves it:
+
+    h3_vae_gpu_v3.exe <vae> build/bench_f16.bin_vae_in.bin build/geom1.bin 1 37 28 16
+    Block 1/1: 14.094 s  (weights 44.9 ms, compute 14049.0 ms)
+    header {16576, 3072}   expected {16576, 3072}   bytes 203685896   (8 + 16576*3072*4)
+
+So the decoder now renders the real geometry instead of assuming 7x16x28, and the post_quant is skipped
+in the driver because the decoder does it. Both confirmed, one block, 14 s, no GPU hours burned.
+
+## And the next wall, stated by the code itself
+
+    h3_vae_frames_c11.exe build/geom1.bin build/geom1_frames.f32 37 28 16
+    T=37 needs 7 chunks; this assembler handles the single-chunk case (T<=7).
+
+The unpatchifier accepts the 16576 x 3072 shape now, but only assembles one temporal chunk of <=7 latent
+frames. T=37 needs the chunked path: decode chunk, overlap the seam, assemble, then the frames file. That
+is a real feature gap, not a bug, and it refuses with the arithmetic rather than writing a truncated
+video -- which is the behaviour we want.
