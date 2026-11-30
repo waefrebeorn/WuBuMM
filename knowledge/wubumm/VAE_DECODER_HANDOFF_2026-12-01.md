@@ -1112,3 +1112,56 @@ cosine.
    widened copies entirely. Purely a load-time win; parity must stay bit-identical.
 3. Expect the FFN dispatch switch to shift the cosines (it changes arithmetic to half precision), which is precisely
    the point -- re-read the block ladder afterwards rather than assuming.
+
+## 39. ONLINE RESEARCH PASS: independent confirmation of the architecture, the FP32-weights fact, and the published name for "hi/lo register" GEMM
+
+### Independent confirmation (FastVideo MLX port of `fastvideo/models/vaes/minimax_h3_video.py`, itself parity-validated
+against diffusers) -- every structural choice we implemented is listed there verbatim:
+
+> "Decoder: 1x1x1 post_quant_conv, then a 36-layer ViT -- per-head Q/K RMSNorm, three-axis rotary embedding (theta 100,
+> rotary width 48 of 64 head dims), register tokens plus a final zero class token, SwiGLU feed-forward, residual scale
+> vectors, **FP32 norm accumulation**, final LayerNorm, output projection, and **channel-major unpatchification**
+> (temporal patch 4, spatial patch 16x16) -- with the exact clip chunking (clip_length=17, token_drop=3), frame
+> pre-padding, overlap blending, tail trimming..."
+
+That independently validates: 36 layers, rope theta 100 with 48/64 width, 4 register tokens + 1 zero class, SwiGLU,
+per-layer residual scales, final LayerNorm (not RMS), channel-major unpatchify, and the 17/3 chunk plan. It also
+confirms the decoder we targeted -- and implicitly confirms that the windowed NonCausalViT3DDecoder of section 31 is a
+different, later model.
+
+### The fact that changes the parity gate
+> "**Released weights are FP32**; the loader streams shards so peak memory stays bounded, and can optionally store
+> bf16/fp16 after callers have **measured the dtype drift against the FP32 acceptance gate**."
+
+Our checkpoint is `minimax_h3_video_vae_fp16.safetensors` -- an fp16 copy. So one of two things is true for our
+0.985-0.9999 residual, and they must be separated before more block-level archaeology:
+1. the residual is our arithmetic (ordering/rounding), or
+2. the residual is inherent to the **fp16 weight file** we are both loading -- in which case chasing 1:1 against this
+   file is chasing the wrong target, and the gate should be measured against the **FP32 release**.
+
+Cheap discriminator, next session: decode the same latent with an FP32 VAE checkpoint if one is obtainable, and/or
+compare our f32-widened weights against torch's widened weights elementwise (they must be bit-identical since both
+widen the same fp16 file -- if they are, the weights are exonerated and the residual is arithmetic).
+
+### "high low register" is a published technique -- and it is exactly what the user asked for
+The instruction "all F32 should be loaded as F16 using our high low register" matches the split-precision GEMM line of
+work (Markidis et al. 2018; **Ootomo & Yokota, "Recovering single precision accuracy from Tensor Cores"**;
+SGEMM-cube, arXiv 2507.23387): decompose each FP32 operand into **two FP16 values**, hi = f16(x) and
+lo = f16(x - hi), then
+
+    A@B  ~=  Ah@Bh + Ah@Bl + Al@Bh           (the Al@Bl term is dropped; it is below fp32 epsilon)
+
+This recovers near-FP32 accuracy on FP16 tensor cores at FP16 throughput. In our case the *weights* are already FP16 in
+the file (nothing to split), so the win is on the **activation** side: split the f32 activation into hi/lo, run two
+FP16 GEMMs against the stored half weights, and get f32-activation accuracy with half-precision storage and tensor
+core speed. That is the principled replacement for the current "widen every weight to f32 and run an f32 GEMM" path,
+and it is both the memory/speed win and a route to closing the cosine gap.
+
+Also worth noting from the same source: **"FP32 norm accumulation"** is called out explicitly, i.e. the RMSNorm/
+LayerNorm statistics must stay f32 even when everything around them is half. Our code already accumulates norms in
+f32 -- keep it that way when the rest goes half.
+
+### Focused next actions (ranked)
+1. Exonerate or convict the weights: elementwise compare our widened weights to torch's widened weights.
+2. Split-fp16 GEMM for the FFN and attention linears (hi/lo activation), replacing widened f32 weights.
+3. Only then re-attack the block-23 residual with the block ladder.
