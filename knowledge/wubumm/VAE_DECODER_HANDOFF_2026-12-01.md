@@ -750,3 +750,28 @@ Next step, named and narrow: mirror `_decode_temporal_chunks` / `_decode_tempora
 `_decode_temporal_pad_frames` (comfy/ldm/minimax/vae.py:834-902) in `tools/h3_vae_frames_c11.c` +
 `src/wubumm_h3_vae.c` -- specifically pad_tokens, num_chunks, and how the overlap region is recomputed -- and gate
 on per-frame cos >= 0.999 for all 22 frames of a single tile.
+
+## 29. CORRECTION to section 28: the temporal plan matches the reference exactly -- the difference is in raw pixels
+
+Read the reference properly before believing my own summary:
+
+    _decode_temporal_chunks(7):  pseudo = 7 + token_drop(3) = 10;  pad = (-10) % 5 = 0;
+                                 num_chunks = 10 // 5 - 1 = 1        -> ONE chunk
+    clip_z = z[0 : 5 + token_overlap(2)] = z[0:7]                     -> the whole clip
+    clip_dec = 28 raw frames (7 tokens x vae_ratio_t 4)
+    split_count = 2;  chunk_dec = 5 * 4 = 20
+      j=0: frames [0,20)  minus frame_pre_padding(3) = 17 written
+      j=1: frames [20,28) minus frame_pre_padding(3) = 5 held, written last
+    total = 22
+
+Our plan is **17 main + 5 held = 22**, identical. So section 28's "chunk overlap" conclusion was wrong -- there is
+no overlap recompute for T=7 because there is only one chunk. `blend()` never runs.
+
+What the per-frame numbers actually show is a **static-content illusion**: frames 0-4 and 17-21 agree because they
+are near-static (any two similar frames score high), while frames 5-16 carry the motion and expose the real
+difference. The decoder differs in raw pixel values across the board; the frame selection is fine.
+
+Next step, precise: dump our **28 raw frames before frame selection** and compare them against the reference's
+`clip_dec` for the same `clip_z` (call `_adaptive_decode` directly in a small torch probe rather than going through
+`decode()`), so pixel generation is compared without the 17+5 selection in the way. Diff raw-to-raw, frame by
+frame.
