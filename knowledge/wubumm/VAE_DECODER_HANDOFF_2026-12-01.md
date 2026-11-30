@@ -1189,3 +1189,29 @@ Ranked next actions, replacing the previous list:
 3. Only then judge our 0.998997 against the correct gate, and use the block ladder on whichever pair disagrees.
 Note the graph may already include post_quant and the pixel denormalisation -- inspect its inputs/outputs before
 assuming, because the ONNX export decides where the clip and the `pixel_mean/std` live.
+
+## 41. Independent ONNX reference obtained and running -- and it is fp16, not fp32
+
+`lihaoyun6/MiniMax-H3-VAE-ONNX` downloaded to `/d/wubummtmp/onnx` (4.85 GB). Facts established by running it:
+
+* graph input `latent_tile`: `[batch, 24, 7, 16, 16]`, **dtype float16** (my "4.85 GB == fp32" inference was wrong --
+  the file is fp16 with extra constants; the first run failed with `Unexpected input data type ... expected
+  (tensor(float16))`).
+* exactly 1 `Conv` (post_quant, so the graph takes the latent AFTER post_quant's input, i.e. the raw latent), 36
+  `Softmax`, 36 `Sigmoid` (SwiGLU), 7301 nodes.
+* output is 28 raw frames `[1,3,28,256,256]` in **raw decoder space** (range -3.64..3.30, mean -0.912), i.e. the graph
+  does NOT apply the ImageNet denormalisation -- that matches `ViT3DDecoder.forward`, and confirms the denorm belongs
+  to `VAE.decode`, which is exactly where our frames tool has it.
+
+Comparison on the same tile (raw latent slice W 0..16), ours denormalised vs ONNX denormalised:
+
+    C11 vs ONNX(fp16): mean cos 0.841435, min 0.744954
+    C11 vs torch(fp16): tokens 0.998997, pixels 0.9603
+
+So ONNX disagrees with us MORE than torch does. Until the frame mapping is known to be aligned that number means
+little: the ONNX export may trim/chunk differently (its 28 raw frames may not correspond to our 17+5 plan at all), and
+it may be a quantised export. Next: inspect the graph's tail (does it slice frames? does it chunk?) rather than
+assuming the mapping, then re-compare frame-to-frame.
+
+Everything else from the disk work stands: 57.5 GB free, `tools/clean_build.sh` and `tools/encode_mv.sh` committed,
+and the colour-correct encode verified at round-trip cos 0.999193.
