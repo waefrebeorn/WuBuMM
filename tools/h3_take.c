@@ -205,6 +205,13 @@ int main(int argc, char **argv) {
     g_log = o.log;
     env_set("H3_NO_DEBUG", "1");
     setenv_int("H3_AUDIO_ROWS", o.audio_rows);
+    /* Geometry must be exported BEFORE the stages run: stage 2 (the 1-step probe) is what WRITES build/c_cos_sin.bin,
+     * and its token count is text + audio + video patches. Setting H3_VIDEO_PATCHES after the probe made the table
+     * always use the 784-patch default, which was correct only at the 16x28 default geometry -- any --h/--w produced
+     * a table the spec-rope stage then rejected with a negative text_len. */
+    setenv_int("H3_VIDEO_PATCHES", o.patches);
+    setenv_int("H3_LATENT_H", o.h);
+    setenv_int("H3_LATENT_W", o.w);
     if (o.have_seed) setenv_int("H3_SEED", o.seed);
     if (o.anchor) env_set("H3_ANCHOR", o.anchor);
 
@@ -226,11 +233,7 @@ int main(int argc, char **argv) {
     if ((rc = take_stage("2/4 1-step probe (writes c_cos_sin.bin; rope depends on text_len)", cmd)) != 0)
         return rc;
 
-    setenv_int("H3_VIDEO_PATCHES", o.patches);
-    /* The spec-rope builder derives every position from the latent grid, so it must be told the grid instead of
-     * assuming the 16x28 default: with --h/--w it would write rope for the wrong geometry. */
-    setenv_int("H3_LATENT_H", o.h);
-    setenv_int("H3_LATENT_W", o.w);
+    /* Geometry was exported before the stages (see the block after H3_AUDIO_ROWS); it must not be re-set here. */
     snprintf(cmd, sizeof cmd, "\"%s\" \"tools/build_spec_rope.py\"", PY);
     if ((rc = take_stage("3/4 spec rotary for the audio rows", cmd)) != 0) return rc;
 
