@@ -217,3 +217,39 @@ orthogonal — the shader's own comment derives this) or folded into the weight 
 widens it.
 
 Gate before it counts: cos vs the f16 latent >= 0.999 **and** PHASE blocks < 2177 ms.
+
+## INVENTORY: the CPU is still a calculator (measured 2026-11-30)
+
+Your call: "CPU should be a pure memory accelerator." Audit of where the engine still does *math* on
+the CPU in the live path:
+
+| # | what | where | shapes (T=37 take, 351 text tokens) | cost |
+|---|---|---|---|---|
+| 1 | `condition_proj` GEMM | `src/wubumm_h3_text.c:225/229` | 351 x 5120 x 5376 | part of ~150 s "PHASE text" |
+| 2 | refiner block qkv | `:265/269` | 351 x 5376 x 21504 | " |
+| 3 | refiner block out_proj | same file | 351 x 7168 x 5376 | " |
+| 4 | refiner fc1 / fc2 | same file | 351 x 5376 x 28672 / 3584 | " |
+| 5 | per-head QK RMSNorm + attention | same file | 351 tokens, 56 heads | " |
+| 6 | int8 dequant + ConvRot (CPU) | `src/h3vk2_blockw.c:86,141,167,194` | 420 MB/block | measured >3x whole-run slowdown |
+| 7 | LoRA merge at load | `h3vk2_pi3.c` | per-tensor | load time only |
+
+Ten CPU GEMM/normalisation call sites in the text path alone. That is 150 s of OpenMP on problems
+whose every tile shape is a GEMM this engine already runs on the GPU (`gemm_simple`, `gemm_coopmat`,
+and now `convrot_i8_f16` for the rotated-int8 case).
+
+**What CPU should keep:** the streaming/loader role it is already good at — page-cache reads, pinned
+staging, prefetch windows (measured gap mean 0.5 ms, max 0.7 ms: that part is done), plus hashing and
+integrity checks, which are memory-bound by nature.
+
+**Port order by payoff:** (1) text refiner + condition_proj to GPU GEMM — a 150 s -> seconds win on
+every distinct prompt, and prompts are per-scene, so it is paid 12 times over; (2) int8 dequant+rotate
+to GPU (`convrot_i8_f16.slang`, compiled, selftest-passed arithmetic) which unlocks the 21 GB
+checkpoint; (3) LoRA merge to GPU (load-time only, lowest value).
+
+Instruments for the gate: `PHASE text` in the engine log must fall below ~10 s without changing the
+embedding bytes (compare `PROV text_embedding ... fp=`), and `PHASE blocks` must fall below 2177 ms
+with cos >= 0.999 for the int8 path.
+
+### Selftest note (passed tonight)
+`ROT_SELFTEST: PASS  rows=8 cols=1024 max_abs=6.872e-03 max_rel=9.580e-04 (f16 eps ~5e-4)` — the GPU
+rotation matches the CPU butterfly within f16 precision, which is the precondition for porting item 6.
