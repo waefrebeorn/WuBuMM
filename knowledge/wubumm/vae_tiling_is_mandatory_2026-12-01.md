@@ -776,3 +776,31 @@ the four steps per head inside the block, then gate on cos >= 0.999 against the 
 bf16 quality. Directionally identical to what we just built (attention expressed as GEMMs) and the natural
 next step after it: quantise the KV cache and the score matmuls, which the engine already has machinery for
 (gemm_i8_rb, convrot_i8_f16, ST_DTYPE_U8).
+
+## Wiring reality-check for attention-as-GEMM (found before writing the loop)
+
+gemm_tiled.slang's push constants are {M, N, K, offset_A, offset_B, offset_C} -- three ELEMENT OFFSETS, not
+leading dimensions. So a per-head GEMM can only work if that head's Q/K/V slice is CONTIGUOUS.
+
+Our q/k/v are token-major ([token][head][dim]), so head h's slice is strided and NOT contiguous. Two options:
+  a) repack to head-major on the host after the rope step (same total bytes, 14.7 MB per tensor, so the upload
+     does not grow) and slice by offset h*N*D. Cheap and keeps the rest of the code untouched.
+  b) teach the GEMM kernel a leading dimension. Cleaner long term, but it touches the shader every GEMM uses.
+
+The honest performance caveat, stated before spending GPU runs on it: QK^T here has K = head_dim = 64 and
+AV has N = 64. A 64-deep K loop is 1 tile iteration, so those GEMMs are bandwidth-bound and will NOT
+automatically hit the 178 GFLOPS the out-proj GEMM reaches at K=2048. Projecting attention-as-GEMM at 178
+GFLOPS (148 ms) was optimistic; a realistic band is 40-100 GFLOPS, i.e. 260-660 ms -- possibly no better than
+the current 385 ms shader.
+
+That flips the ordering again, and this time on arithmetic rather than taste:
+  1. COALESCE THE V READ in the existing shader (pass 3 strides V by 2048 floats). Same algorithm, no new
+     kernels, and it is the actual defect: 26.4 GFLOP at 68 GFLOPS is far below what even a modest SIMD kernel
+     achieves when the loads are contiguous.
+  2. FLASH-STYLE TILING (block the K loop, running max/sum) -- streams V once and removes the 3141 ceiling.
+  3. Only if those plateau, revisit GEMM-per-head (kernels are built and registered, so the option stays open).
+  4. Then quantise the KV (ZenAttention shape).
+
+So: attention-as-GEMM is built and available, but the measurement that justified it (68 vs 178 GFLOPS) does not
+survive the K=64/N=64 shape analysis. Coalescing the existing kernel is the cheaper, likelier win and should be
+measured first -- otherwise we would be swapping a 385 ms kernel for an unknown one and calling it faster.
