@@ -97,15 +97,20 @@ int main(int argc, char **argv) {
     const char *output_path = argc > 3 ? argv[3] : "E:/WuBuMM/build/music3_hidden_states.bin";
     int max_frames = argc > 4 ? atoi(argv[4]) : 100;
     /* This used to be `if (max_frames > MAX_FRAMES) max_frames = MAX_FRAMES;` -- a SILENT clamp. A
-     * song longer than the compiled-in ceiling rendered a truncated clip and said nothing, which is
-     * the worst outcome for "all media must make": the file exists, so it looks like success.
-     * The frame buffers in this tool are still sized from MAX_FRAMES, so the honest behaviour is to
-     * refuse loudly. The real fix is to allocate every buffer from max_frames (audit group
-     * "capacity: magic byte budget"); until then this cannot lie. */
+     * song longer than the ceiling rendered a truncated clip and said nothing, which is the worst
+     * outcome for "all media must make": the file exists, so it looks like success.
+     *
+     * Correction to an earlier note here: it claimed the frame buffers in this tool are sized from
+     * MAX_FRAMES. They are not -- no array in this program (or anywhere in the repo) is sized by
+     * MAX_FRAMES. The model is loaded for exactly n_tokens + max_frames + 64, i.e. sized from the
+     * request. So this ceiling is a deliberate POLICY limit on render length, not a buffer bound,
+     * and it is named as such below. The real capacity limit is the model's context, which the
+     * loader enforces when it allocates that sequence. */
     if (max_frames > MAX_FRAMES) {
         fprintf(stderr,
-                "music3_generate: %d frames requested but the buffers are sized for %d. Refusing to "
-                "render a truncated clip -- pass a smaller frame count or size the buffers from it.\n",
+                "music3_generate: %d frames requested; this build's policy ceiling is %d frames "
+                "(~30 s). Refusing to render a truncated clip. Raise the ceiling deliberately if you "
+                "truly need a longer render -- it is a policy limit, not a buffer bound.\n",
                 max_frames, MAX_FRAMES);
         return 2;
     }
