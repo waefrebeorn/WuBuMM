@@ -21,7 +21,9 @@ mkdir -p "$OUTDIR"
 T=37; H=28; W=16
 
 TILE=16; TOV=4; TSTEP=$((TILE-TOV))      # 12 tokens step, tiles at 0 and 12
-CH=7;  COV=4;  CSTEP=$((CH-COV))         # 3 tokens step
+CH=7;  CSTEP=5                           # 7-token chunks with a 5-token step = 7 chunks for T=37;
+                                         # this is H3V_TOKENS_CHUNK_SIZE from src/wubumm_vae_temporal.c,
+                                         # verified by build/h3_plan_dump.exe 37 -> 7 chunks, 124 frames
 HOFFS=$(seq 0 $TSTEP $((H-TILE)))
 TOFFS=$(seq 0 $CSTEP $((T-CH)))
 echo "temporal chunks: $(echo $TOFFS | wc -w)   spatial tiles/row: $(echo $HOFFS | wc -w)   concurrency: $JOBS"

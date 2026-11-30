@@ -650,3 +650,35 @@ coopmat would have optimised 0.8% of the time. The measured priority is:
 
 Concurrency measured honestly: 4-way = ~19 s/tile effective (8 tiles / 150 s) vs 82 s/tile serial; 6-way was
 slower, and one 6-way run segfaulted the engine. 4 is the correct pool size for this CPU.
+
+## VAE PORT IS 1:1 -- the hatching is UPSTREAM of the VAE (in the latent)
+
+Compared our stitched 448x256 clip against the ComfyUI reference decode of the same latent, then LOOKED at both:
+
+    chunk0 first 17 frames vs reference wide   cos 0.999990   rms 0.7423 vs 0.7425
+    frame 0 mean |ours - ref|                  0.00298
+    side-by-side render: visually the SAME image, INCLUDING the heavy diagonal cross-hatch
+
+So the cross-hatch/dither pattern is not a decoder bug: the reference decoder produces it from the same input.
+It is present in the latent that comes out of the sampler, i.e. upstream (2-step / conditioning path), which
+matches the earlier suspicion of a flat cel-shaded render from ~frame 12.
+
+## Correction to an earlier claim in this file
+The "two tiles stitched cos 0.999964" reported earlier was a FALSE PASS: it compared a (448,256) array against
+a reference (256,448) -- equal element counts, so the ravel-based cosine returned a number instead of an error.
+Axes: a tile frame is (frames, 3, 256, 256) and the H token axis is axis 2, so a 28-token wide decode is
+(frames, 3, 448, 256), NOT (frames, 3, 256, 448). After fixing the axis the real number is cos 0.999990.
+Rule: a cosine over raveled arrays silently accepts shape mismatches -- assert shapes before comparing.
+
+## Tiling + assembly now match the reference implementations
+* spatial: replicated nihui/h3-ncnn-vulkan src/vae_tiles.cpp -- stride = tile-overlap, slack distributed,
+  each tile contributes tile.w - overlap_i, leading blend region cross-faded linearly (weight = x/blend_x).
+* temporal: driven by h3v_temporal_plan() via tools/h3_plan_dump.c -- T=37 gives 7 chunks of
+  [raw 3..20) main + [raw 23..28) held], blend_frames 5, TOTAL_OUTPUT 124 == EXPECTED 124.
+* assembled clip: 124 frames, 448x256 -- the plan's exact count.
+
+## DMA / speed (unchanged, still the real limiter)
+Per block: qkv GPU 12.4 ms, host round-trip 1269.7 ms, block 1581 ms. 88.3 MB of traffic at ~35 MB/s
+effective. Moving deinterleave+rope+qk-norm onto the GPU is worth ~15x; coopmat GEMM would optimise 0.8%.
+4-way tile concurrency measured 19 s/tile vs 82 s serial; 6-way is worse (CPU contended) and one 6-way run
+segfaulted.
