@@ -77,6 +77,131 @@ static void js_escape(const char *s, char *out, size_t cap) {
     out[o] = 0;
 }
 
+/* ---------------- content-hash cache ---------------- */
+
+/* Key = stage name + stage version + every parameter + the content digest of every file parameter.
+ * Files above 64 MiB are digested as size + first/last 1 MiB and labelled "sampled", because hashing
+ * a 40 GB checkpoint on every plan run would cost more than the run itself; the label travels with
+ * the entry so a caller can tell the two apart instead of assuming. */
+#define CACHE_FILE_SUFFIX ".wubumm-cache.tsv"
+#define SMALL_FILE_LIMIT (64LL * 1024 * 1024)
+
+static void sha_hex(const void *p, size_t n, char out[65]) {
+    uint8_t d[32];
+    wubu_sha256_buf(p, n, d);
+    hex32(d, out);
+}
+
+static int file_digest(const char *path, char out[65], const char **kind) {
+    long long n = file_size(path);
+    if (n < 0) return -1;
+    if (n <= SMALL_FILE_LIMIT) {
+        uint8_t d[32];
+        if (wubu_sha256_file(path, d) != 0) return -1;
+        hex32(d, out);
+        *kind = "content";
+        return 0;
+    }
+    /* sampled: size + head + tail */
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    static unsigned char buf[2u << 20];
+    size_t head = fread(buf, 1, 1u << 20, f);
+    fseek(f, (long)(n - (long long)(1u << 20)), SEEK_SET);
+    size_t tail = fread(buf + head, 1, 1u << 20, f);
+    fclose(f);
+    uint8_t d[32];
+    char szbuf[32];
+    int szn = snprintf(szbuf, sizeof(szbuf), "%lld:", n);
+    /* hash size then the two windows, in one buffer so the digest is unambiguous */
+    static unsigned char joined[(2u << 20) + 64];
+    memcpy(joined, szbuf, (size_t)szn);
+    memcpy(joined + szn, buf, head + tail);
+    wubu_sha256_buf(joined, (size_t)szn + head + tail, d);
+    hex32(d, out);
+    *kind = "sampled";
+    return 0;
+}
+
+static const char *FILE_PARAMS[] = { "path", "from", "in", "input" };
+
+static void build_cache_key(const char *op, const wjson_value *s, const char *version,
+                            char key[65], const char **kind_out) {
+    static char acc[4096];
+    size_t o = 0;
+    const char *kind = "content";
+    o += (size_t)snprintf(acc + o, sizeof(acc) - o, "op=%s;v=%s;", op, version);
+    for (size_t i = 0; i < wjson_count(s) && o < sizeof(acc) - 200; i++) {
+        const char *k = s->keys[i];
+        const wjson_value *v = &s->values[i];
+        char tmp[512] = {0};
+        if (v->type == WJSON_STRING) snprintf(tmp, sizeof(tmp), "%s", v->string ? v->string : "");
+        else if (v->type == WJSON_NUMBER) snprintf(tmp, sizeof(tmp), "%.17g", v->number);
+        else if (v->type == WJSON_BOOL) snprintf(tmp, sizeof(tmp), v->boolean ? "true" : "false");
+        else snprintf(tmp, sizeof(tmp), "<%d>", (int)v->type);
+        int is_file = 0;
+        for (size_t fp = 0; fp < sizeof(FILE_PARAMS) / sizeof(FILE_PARAMS[0]); fp++)
+            if (!strcmp(k, FILE_PARAMS[fp]) && v->type == WJSON_STRING) is_file = 1;
+        if (is_file) {
+            char dig[65]; const char *fk = "content";
+            if (file_digest(tmp, dig, &fk) == 0) {
+                o += (size_t)snprintf(acc + o, sizeof(acc) - o, "%s=%s:%s;", k, fk, dig);
+                if (fk[0] == 's') kind = "sampled";
+            } else {
+                o += (size_t)snprintf(acc + o, sizeof(acc) - o, "%s=MISSING;", k);
+            }
+        } else {
+            o += (size_t)snprintf(acc + o, sizeof(acc) - o, "%s=%s;", k, tmp);
+        }
+    }
+    sha_hex(acc, o, key);
+    if (kind_out) *kind_out = kind;
+}
+
+/* Flat TSV next to the plan: "<key>\t<cached result json>". Line-oriented on purpose: it is
+ * inspectable with any tool, and a corrupt line is skipped rather than aborting a run. */
+static const char *cache_lookup(const char *plan_path, const char *key, char *out, size_t cap) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s%s", plan_path, CACHE_FILE_SUFFIX);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char line[4096];
+    const char *hit = NULL;
+    while (fgets(line, sizeof(line), f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab || (size_t)(tab - line) != 64) continue;
+        if (strncmp(line, key, 64) != 0) continue;
+        char *v = tab + 1;
+        size_t L = strlen(v);
+        while (L && (v[L - 1] == '\n' || v[L - 1] == '\r')) v[--L] = 0;
+        snprintf(out, cap, "%s", v);
+        hit = out;
+        break;
+    }
+    fclose(f);
+    return hit;
+}
+
+static void cache_store(const char *plan_path, const char *key, const char *result) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s%s", plan_path, CACHE_FILE_SUFFIX);
+    /* rewrite without the old key so the file does not grow across iterations */
+    char tmpp[1060];
+    snprintf(tmpp, sizeof(tmpp), "%s.tmp", path);
+    FILE *in = fopen(path, "rb"), *out = fopen(tmpp, "wb");
+    if (!out) return;
+    if (in) {
+        char line[4096];
+        while (fgets(line, sizeof(line), in))
+            if (strncmp(line, key, 64) != 0) fputs(line, out);
+        fclose(in);
+    }
+    fprintf(out, "%s\t%s\n", key, result);
+    fclose(out);
+    remove(path);
+    rename(tmpp, path);
+}
+
 /* ---------------- stage registry ---------------- */
 
 typedef struct {
@@ -130,6 +255,10 @@ static int stage_copy(const wjson_value *s, char *msg, size_t cap) {
     return 0;
 }
 
+/* Bump when a stage's semantics change: it is part of every cache key, so a behaviour change can
+ * never be served from an entry produced by the old behaviour. */
+#define STAGE_VERSION "1"
+
 static const stage_t STAGES[] = {
     {"hash_file",   "stream a file through SHA-256 and report size", {"path"}, stage_hash_file},
     {"check_model", "open a safetensors, refuse truncation, verify geometry", {"path"}, stage_check_model},
@@ -158,7 +287,7 @@ static int cmd_describe(void) {
     return 0;
 }
 
-static int cmd_run(const char *plan_path) {
+static int cmd_run(const char *plan_path, int use_cache) {
     wjson_doc doc;
     if (wjson_parse_file(&doc, plan_path) != 0) {
         fprintf(stderr, "PLAN ERROR: %s: %s\n", plan_path, doc.error);
@@ -178,24 +307,42 @@ static int cmd_run(const char *plan_path) {
         char msg[1024] = {0};
         char esc[1400];
         int rc;
-        if (!op) { snprintf(msg, sizeof(msg), "stage %zu has no 'op'", i); rc = 2; }
-        else {
-            const stage_t *st = find_stage(op);
-            if (!st) { snprintf(msg, sizeof(msg), "unknown stage '%s'", op); rc = 2; }
+        int from_cache = 0;
+        char key[65] = {0};
+        const char *key_kind = "content";
+        if (op) build_cache_key(op, s, STAGE_VERSION, key, &key_kind);
+        if (op && use_cache) {
+            char hit[2048];
+            if (cache_lookup(plan_path, key, hit, sizeof(hit))) {
+                snprintf(msg, sizeof(msg), "%s", hit);
+                rc = 0;
+                from_cache = 1;
+            } else rc = -1000;      /* sentinel: not cached, run it */
+        } else rc = -1000;
+
+        if (rc == -1000) {
+            if (!op) { snprintf(msg, sizeof(msg), "stage %zu has no 'op'", i); rc = 2; }
             else {
-                int missing = 0;
-                for (int k = 0; k < 4 && st->required[k]; k++) {
-                    if (!wjson_get(s, st->required[k])) {
-                        snprintf(msg, sizeof(msg), "stage '%s' missing required '%s'", op, st->required[k]);
-                        missing = 1; break;
+                const stage_t *st = find_stage(op);
+                if (!st) { snprintf(msg, sizeof(msg), "unknown stage '%s'", op); rc = 2; }
+                else {
+                    int missing = 0;
+                    for (int k = 0; k < 4 && st->required[k]; k++) {
+                        if (!wjson_get(s, st->required[k])) {
+                            snprintf(msg, sizeof(msg), "stage '%s' missing required '%s'", op, st->required[k]);
+                            missing = 1; break;
+                        }
                     }
+                    rc = missing ? 2 : st->run(s, msg, sizeof(msg));
                 }
-                rc = missing ? 2 : st->run(s, msg, sizeof(msg));
             }
+            if (rc == 0 && use_cache && op) cache_store(plan_path, key, msg);
         }
         js_escape(msg, esc, sizeof(esc));
-        printf("    {\"index\":%zu,\"op\":\"%s\",\"status\":%d,\"result\":\"%s\"}%s\n",
-               i, op ? op : "", rc, esc, i + 1 < wjson_count(stages) ? "," : "");
+        printf("    {\"index\":%zu,\"op\":\"%s\",\"status\":%d,\"cached\":%s,\"key\":\"%.12s\","
+               "\"key_kind\":\"%s\",\"result\":\"%s\"}%s\n",
+               i, op ? op : "", rc, from_cache ? "true" : "false", key, key_kind, esc,
+               i + 1 < wjson_count(stages) ? "," : "");
         if (rc) rc_total = rc;
     }
     printf("  ]\n}\n");
@@ -205,9 +352,18 @@ static int cmd_run(const char *plan_path) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "describe")) return cmd_describe();
-    if (argc >= 3 && !strcmp(argv[1], "run")) return cmd_run(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "run")) {
+        int use_cache = 1;
+        const char *plan = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--no-cache")) use_cache = 0;
+            else if (!plan) plan = argv[i];
+        }
+        if (!plan) { fprintf(stderr, "run: missing plan path\n"); return 2; }
+        return cmd_run(plan, use_cache);
+    }
     fprintf(stderr,
             "usage: %s describe\n"
-            "       %s run <plan.json>\n", argv[0], argv[0]);
+            "       %s run <plan.json> [--no-cache]\n", argv[0], argv[0]);
     return 2;
 }
