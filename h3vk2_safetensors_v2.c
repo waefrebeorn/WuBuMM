@@ -487,13 +487,33 @@ if (gpu_dequant && bw->qkv_i8) {
     wubumm_vk_upload_add(vk, norm2_w, bw->norm2, H*sizeof(float));
     wubumm_vk_upload_end(vk);
     if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before the dequant dispatches */
-/* dequantize what we just landed, then compute */
+/* dequantize what we just landed, then compute
+ *
+ * H3_CONVROT_GPU=1 swaps the plain dequant for the fused dequant + ConvRot inverse, which is what
+ * lets an int8+ConvRot checkpoint be used without paying CPU dequant and rotation per block.
+ * Opt-in, because an unnecessary un-rotation is catastrophic: a checkpoint measured earlier carries
+ * comfy_quant markers around weights that are NOT rotated, and un-rotating those drove a layer to
+ * cos 0.0615. The gate before this becomes the default: cos >= 0.999 vs the f16 latent and
+ * PHASE blocks < 2177 ms. Note k is an ELEMENT count while the row stride is in BYTES. */
+    const int convrot_gpu = getenv("H3_CONVROT_GPU") != NULL;
     for (int qi = 0; qi < 3; qi++) {
         uint32_t dp[] = {(uint32_t)(qi*IH*H), 0, (uint32_t)(IH*H), (uint32_t)H};
-        wubumm_vk_buf_t *db[] = {i8_qkv, sc_qkv, qi==0?bq:(qi==1?bk:bv)};
+        wubumm_vk_buf_t *dst = qi==0?bq:(qi==1?bk:bv);
+        if (convrot_gpu)
+            wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, dst, (uint32_t)(qi*IH*H), 0,
+                                     (uint32_t)H, (uint32_t)IH, (uint32_t)H);
+        else {
+        wubumm_vk_buf_t *db[] = {i8_qkv, sc_qkv, dst};
         wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db, 3, dp, 4,
                            ((uint32_t)(IH*H)+255)/256, 1, 1);
+        }
     }
+    if (convrot_gpu) {
+        wubumm_vk_convrot_i8_f16(vk, i8_out, sc_out, bo, 0, 0, (uint32_t)H, (uint32_t)IH, (uint32_t)H);
+        wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, bfg, 0, 0, (uint32_t)H, (uint32_t)(2*FD), (uint32_t)H);
+        wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, bf1, (uint32_t)(FD*H), 0, (uint32_t)H, (uint32_t)FD, (uint32_t)H);
+        wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, bf2, 0, 0, (uint32_t)FD, (uint32_t)H, (uint32_t)FD);
+    } else {
     { uint32_t dp[]={0,0,(uint32_t)(IH*H),(uint32_t)IH};
       wubumm_vk_buf_t *db[]={i8_out,sc_out,bo};
       wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(IH*H)+255)/256,1,1); }
@@ -506,6 +526,7 @@ if (gpu_dequant && bw->qkv_i8) {
     { uint32_t dp[]={0,0,(uint32_t)(FD*H),(uint32_t)FD};
       wubumm_vk_buf_t *db[]={i8_fc2,sc_fc2,bf2};
       wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
+    }
                 } else {
 h3vk2_ub_begin(ub, vk);
 /* F16 widen bookkeeping: sc_elem is the element cursor into scratch_f16. */
