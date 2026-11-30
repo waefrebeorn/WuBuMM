@@ -100,3 +100,25 @@ So the honest labels are:
 
 Do not describe the int8 path as "slow" again, and do not ship anything that selects it by default
 until cos >= 0.999 and a latent exists.
+
+## GATE ATTEMPT 2 FAILED (after the barrier fix): same stall, so the barrier was necessary but not sufficient
+
+Evidence: `H3_CONVROT_GPU=1` on the int8 checkpoint still stops at
+`Block 1/50: loading...` -> `LOADSPLIT block 1 read=203.4ms` -> the two `VK-UPLOAD-STG` lines, then
+nothing. No latent file. Identical to attempt 1, which means the hang is NOT (only) the divergent
+barrier.
+
+Next three checks, in this order (cheapest first, each is one run):
+1. Confirm the branch is taken -- print at the dispatch site. If `gpu_dequant` is false the CPU path
+   runs and looks identical, and we would be debugging the wrong code.
+2. Check the dispatch for a validation error: `VK_LAYER_KHRONOS_validation` with
+   `VK_INSTANCE_LAYERS`, or simply whether `wubumm_vk_dispatch` returns non-zero. My wrapper returns
+   -1 on a bad k or an unregistered shader and the call site currently IGNORES the return value --
+   that is a real defect regardless of the hang and should be fixed first.
+3. Shared-memory size: the shader declares `shared float g[256]` = 1 KB per workgroup, fine; but the
+   dispatch is (k/256, rows, 1) = (21, 7168, 1) for qkv -- 150k workgroups per matrix, each doing 4
+   barrier stages. If the driver is serialising rather than hanging this will simply be slow; measure
+   with a single small matrix first (e.g. one 256x256) instead of the full block.
+
+Rule: a fix that does not change the symptom is not evidence of a cause. Report attempt 2 as failed,
+do not call it progress.
