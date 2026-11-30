@@ -243,6 +243,13 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
                          const uint32_t *push_constants, uint32_t push_count,
                          uint32_t gx, uint32_t gy, uint32_t gz);
 int wubumm_vk_batch_submit(wubumm_vk_batch_t *b);  /* submits + waits + frees */
+
+/* Record-mode wrapper: while a record session is open, wubumm_vk_dispatch() RECORDS instead of submitting,
+ * so a whole block becomes one command buffer with ONE fence wait. This targets the measured gap between a
+ * kernel's standalone time (out-proj 5.08 ms) and its in-block phase time (84.5 ms). Flush before anything
+ * that needs results on the host (downloads, readbacks). */
+void wubumm_vk_record_begin(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_record_flush(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
 
 /* `act` = 1 asks for a fused ReLU. `act_done` is set to 1 only if the kernel actually applied

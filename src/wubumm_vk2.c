@@ -3302,11 +3302,30 @@ uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id) {
     return ctx->shaders[shader_id].num_buffers;
 }
 
+/* Record mode: dispatches issued while this is non-NULL are recorded, not submitted. */
+static wubumm_vk_batch_t *g_rec = NULL;
+
+void wubumm_vk_record_begin(wubumm_vk_ctx_t *ctx) {
+    if (g_rec) return;
+    g_rec = wubumm_vk_batch_begin(ctx);
+}
+void wubumm_vk_record_flush(wubumm_vk_ctx_t *ctx) {
+    (void)ctx;
+    if (!g_rec) return;
+    wubumm_vk_batch_t *b = g_rec;
+    g_rec = NULL;
+    wubumm_vk_batch_submit(b);
+}
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
                        uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_dispatch_count++;
+    if (g_rec) {   /* batch mode: record into the phase's command buffer */
+        wubumm_vk_batch_add(g_rec, shader_id, buffers, n_buffers, push_constants, push_count, gx, gy, gz);
+        return 0;
+    }
     /* HOSTGAP: attribute the ~72 ms/block of host work that sits BETWEEN dispatches but is not
      * inside dispatch() itself (that totals only 2.9 ms). Times the interval since the previous
      * dispatch returned and names the shader that follows, so the offending host call is

@@ -905,3 +905,32 @@ close there; a second batch can cover attention..residual). Gate: cos >= 0.999 a
 ## Clip wall-clock, measured
 14 tiles at 4-way concurrency: 1 m 19.5 s total (done t30_h12 at 21 s), then 124 frames stitched, verified
 cos 0.999990 against the reference. Before the cached-readback fix the same work took ~20 minutes.
+
+## Dispatches batched into one command buffer per phase: verified, 2.1x on the middle of the block
+
+Added a record-mode wrapper to the engine (wubumm_vk_record_begin/flush). While a session is open,
+wubumm_vk_dispatch() RECORDS into a single wubumm_vk_batch instead of submitting, so a phase becomes one
+command buffer and one fence wait. Two sessions per block, because the qkv readback needs the GEMM's results:
+
+    block start: record_begin -> [rmsnorm, qkv gemm, bias add] -> record_flush -> download
+    after upload: record_begin -> [attention, out-proj, ff1, swiglu, ff2, residuals] -> record_flush
+
+Measured on the tile, 36 blocks:
+
+    phase (attn + outproj + ff1)   494 ms of separate submit+waits  ->  237.6 ms as one flush   (2.1x)
+    block                           0.375 s  ->  0.341 s  (weights 43.6, qkv stage ~57, flush 237.6)
+    output vs reference             cos 0.999992, rms 0.8068 vs 0.8069
+
+The per-dispatch harness cost the GEMM bench exposed (out-proj 5.08 ms standalone vs 84.5 ms as a phase) is
+therefore real and now halved; what remains inside the 237.6 ms is genuine GPU work, with the bespoke attention
+kernel as its largest term.
+
+## The commodity insight worth keeping: everything is a GEMM, so everything belongs in one batch
+The qkv download is the ONLY thing forcing a flush mid-block. Move deinterleave + rope + qk-norm onto the GPU
+(the plan already recorded) and the entire block becomes record_begin -> [all dispatches] -> record_flush:
+one submission, one wait, for a 36-block tile. That single change merges the two biggest outstanding wins
+(no host round-trip AND no mid-block sync) and it is the same edit that makes attention-as-GEMM cheap to slot
+in, because a GEMM is just one more dispatch in the same buffer.
+
+Order now: (1) GPU-side rope/norm -> whole block in one batch; (2) attention-as-GEMM (19.7 ms measured vs the
+bespoke kernel) as three dispatches inside that batch; (3) int4 KV per ZenAttention.

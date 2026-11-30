@@ -372,6 +372,7 @@ int main(int argc, char **argv) {
 
         /* Upload block weights */
         LARGE_INTEGER t_up0, t_up1, t_cmp0;
+        wubumm_vk_record_begin(vk);
         QueryPerformanceCounter(&t_up0);
         wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
         wubumm_vk_buf_upload(vk,gpu_bqkv_b,w->bqkv_b[bl],3*VAE_HIDDEN*sizeof(float));
@@ -423,6 +424,7 @@ int main(int argc, char **argv) {
          * finished writing, so Q/K/V upload as zeros, attention produces zeros, and the block degenerates
          * to x + out_proj(0). That was the whole reason block 0 sat at cos 0.9438 with a LARGER rms than
          * the reference instead of matching it. */
+        wubumm_vk_record_flush(vk);   /* qkv readback needs the GEMM results */
         LARGE_INTEGER tq0,tq1,tq2; QueryPerformanceCounter(&tq0);
         wubumm_vk_wait(vk);
         wubumm_vk_buf_download(vk,gpu_qkv,cpu,qkv_bytes);
@@ -467,6 +469,7 @@ QueryPerformanceCounter(&td3);
         free(cq);free(ck);free(cv);
 
         LARGE_INTEGER pa,pb,pc,pd; QueryPerformanceCounter(&pa);
+        wubumm_vk_record_begin(vk);
         /* GPU Attention */
         { uint32_t p[]={0,(uint32_t)seq_full,(uint32_t)VAE_HEADS,(uint32_t)VAE_HEAD_DIM,
                          (uint32_t)(VAE_HEADS*VAE_HEAD_DIM),(uint32_t)seq_full};
@@ -571,6 +574,7 @@ QueryPerformanceCounter(&td3);
           wubumm_vk_buf_t *b[]={gpu_x,gpu_s2,gpu_tmp};
           wubumm_vk_dispatch(vk,SHADER_SCALE_RESIDUAL,b,3,p,4,(seq_full*VAE_HIDDEN+255)/256,1,1); }
 
+        wubumm_vk_record_flush(vk);
         QueryPerformanceCounter(&pd);
         if (bl==0 && getenv("H3_PROF")) {
             double ff=(double)freq.QuadPart;
