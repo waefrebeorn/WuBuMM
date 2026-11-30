@@ -775,3 +775,35 @@ Next step, precise: dump our **28 raw frames before frame selection** and compar
 `clip_dec` for the same `clip_z` (call `_adaptive_decode` directly in a small torch probe rather than going through
 `decode()`), so pixel generation is compared without the 17+5 selection in the way. Diff raw-to-raw, frame by
 frame.
+
+## 30. With the reference's own unpatchify applied to OUR tokens, the error is structured in time
+
+`h3_vae_gpu_v3`'s output file is the **token** buffer `int32{3136,3072}` + `3136*3072` floats, not frames. Reading
+it as frames was my error in section 29 and produced the meaningless "static, all frames match ref frame 1" result.
+
+Assembling OUR tokens with the reference's exact unpatchify
+(`tok.view(T,H,W,C,pt,p,p).permute(3,0,4,1,5,2,6)`, C=3, pt=4, p=16) and comparing frame-by-frame to the
+reference's raw `_adaptive_decode` output:
+
+    frames  0- 3  cos 0.963 0.962 0.962 0.930      token 0
+    frames  4- 7  cos 0.922 0.931 0.921 0.894      token 1
+    frames  8-11  cos 0.748 0.766 0.756 0.730      token 2
+    frames 12-15  cos 0.411 0.431 0.417 0.401      token 3
+    frames 16-19  cos 0.115 0.127 0.112 0.103      token 4   <-- collapse
+    frames 20-23  cos 0.936 0.946 0.946 0.908      token 5
+    frames 24-27  cos 0.869 0.885 0.882 0.862      token 6
+
+Monotone decay across tokens 0-4, collapse at token 4 (**the last token of the 5-token chunk**), then recovery at
+tokens 5-6 (the 2-token overlap region). That is a **temporal boundary/padding difference at the chunk edge**, not
+a spatial or ordering bug: the unpatchify layout is confirmed correct (it is the reference's own), and the early
+tokens agree to 0.96.
+
+Prime suspect, straight from the source: the reference drops trailing tokens before decoding
+(`if self.token_drop > 0: z = z[:, :, :-self.token_drop]`, vae.py:830-831, token_drop=3) and pads by repeating the
+LAST token (`pad_z = z[:, :, -1:].repeat(1,1,pad_tokens,1,1)`, vae.py:912-913). If our decoder applies neither, or
+applies them at the wrong end, the chunk's temporal window is shifted by up to `token_drop` tokens -- worst exactly
+at the chunk's last token and invisible in the overlap. Next: instrument our decoder's `z` preparation for T=7 and
+compare the tensor it actually decodes against `z[:, :, :-3]` and the padded variant.
+
+Measurement note for whoever repeats this: the token buffer must be assembled with the reference permute before any
+frame-level comparison; comparing tokens-as-frames produces plausible-but-meaningless cosines.
