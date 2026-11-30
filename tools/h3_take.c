@@ -164,7 +164,6 @@ int main(int argc, char **argv) {
     o.ckpt = CKPT;
     o.decode_device = "cuda";
     o.t = 7; o.h = 16; o.w = 28;
-
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         /* every option below that takes a value requires one: a missing value used to be read as
@@ -197,6 +196,22 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (take_geometry(o.t, o.h, o.w, &o) != 0) return 2;
+
+    /* Geometry is COMPILE-TIME in the engine: h3vk2_safetensors_v2.c has #define LATENT_T 7 / LATENT_H 16 / LATENT_W 28,
+     * NUM_PATCHES falls out of them (784), and the header enforces LATENT_T = 5k+2 with even H and W. So --t/--h/--w
+     * cannot change the engine's token count; they only change what the downstream stages EXPECT, and the mismatch
+     * surfaces three stages later as "table too short" (875 - 74 - 1260 = -459) which blames the wrong component.
+     * Refuse here and name the real remedy instead. */
+    if (o.t != 7 || o.h != 16 || o.w != 28) {
+        fprintf(stderr,
+                "h3_take: --t %d --h %d --w %d is not the geometry this engine was compiled for.\n"
+                "  The engine bakes LATENT_T/LATENT_H/LATENT_W at compile time (defaults 7/16/28 -> 256x448, 784\n"
+                "  patches), so a different geometry needs a rebuilt engine:\n"
+                "    gcc ... -DLATENT_H=%d -DLATENT_W=%d ... (LATENT_T must be 5k+2, H and W even)\n"
+                "  and the suffix convention already used for variants (h3vk2_pi_tiled_p37.exe). Then pass the same\n"
+                "  geometry here so the stages agree with the binary.\n", o.t, o.h, o.w, o.h, o.w);
+        return 2;
+    }
 
     printf("GEOMETRY %dx%dx%d -> %dx%d px, %d frames, %d audio rows, %d video patches\n",
            o.t, o.h, o.w, o.w * 16, o.h * 16, o.frames, o.audio_rows, o.patches);
