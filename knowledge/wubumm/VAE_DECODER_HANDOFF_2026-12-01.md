@@ -1,0 +1,245 @@
+# H3 VAE decoder — worker handoff (verified state, hazards, speed plan)
+
+Written at the end of a long session that took the C11/Vulkan VAE decoder from **mosaic garbage to a 1:1 match
+with the ComfyUI reference**, and from **20 minutes per clip to 80 seconds**. Everything below is measured
+unless explicitly marked as a projection. Read the hazards section before touching a shader.
+
+Repo: `waefrebeorn/WuBuMM`. Binaries live in `build/`, sources as noted.
+
+---
+
+## 1. Verified state — the gate table
+
+Each stage was bisected against a reference tensor dumped from the real ComfyUI VAE, so these are comparisons
+of live tensors, not estimates.
+
+| stage | measurement | status |
+|---|---|---|
+| latent denormalisation | `raw*std + mean` → post_quant `cos 1.000000`, rms 0.3619 == reference | ✅ |
+| block-0 input (embed + suffix + rope ids) | `cos 1.000000`, rms 0.034162 == 0.034162 | ✅ |
+| rope angle table | max abs diff **0.0027 rad** vs the reference's own table | ✅ |
+| attention (post `to_out`) | `cos 0.999992` vs `ref_block0_attn.npy` | ✅ |
+| block 0 output | `cos 0.999996` | ✅ |
+| decoder `proj_out`, 36 blocks | `cos 0.999992`, rms 2.2927 vs 2.2930 | ✅ |
+| frames (pixel finalise incl.) | `cos 0.999992`, smoothness 0.0725 vs 0.0723 | ✅ |
+| full tiled clip 448×256×124 | `cos 0.999990`, rms 0.7423 vs 0.7425 | ✅ |
+
+Artifacts to compare against (already on disk, no GPU needed to reproduce most checks):
+
+```
+build/ref_x0.npy            block-0 input, exact
+build/ref_rope.npy          reference rope table (1,1797,1,24,2,2)
+build/ref_block0.npy        block-0 output
+build/ref_block0_attn.npy   attention module output (POST to_out, rms 1.6132)
+build/ref_proj_out.npy      decoder output tokens
+build/pywide_raw.f32        reference decode of 7x28x16 (448x256, 22 frames)
+build/pytile_raw.f32        reference decode of a single 7x16x16 tile (256x256, 22 frames)
+build/c11_outproj0.bin      our out-proj output, the gate for attention changes
+```
+
+**The mosaic is dead.** The heavy diagonal cross-hatch visible in frames is **present in the reference decoder's
+own output from the same latent** (frame-0 mean |ours − ref| = 0.00298). It is upstream of the VAE — sampler /
+conditioning — not a decoder bug. Do not "fix" the decoder to chase it.
+
+---
+
+## 2. Defects found and fixed (each cost hours; all are silent-failure classes)
+
+1. **Latent was normalised instead of denormalised.** Driver did `(raw-mean)/std`; the decoder needs
+   `raw*std + mean` (cos 1.000000 vs 0.496527). The transformer's latent is already normalised; the VAE
+   inverts that mapping. Fix in `tools/h3_make_take.c`.
+2. **Embedded shader headers are the build input, not the `.spv`.** `src/vulkan/<name>_shader.h` holds SPIR-V
+   as a `uint32` array; the `.spv` on disk was stale by months, so every shader edit was silently ignored.
+   Regenerate the header from a fresh `slangc` run.
+3. **`register_shader` push size must equal the shader's declared param count.** The attention shader declares
+   `params[6]` but was registered with `push_size 4`: `STRIDE` and `N` arrived as ZERO, the token loops never
+   ran, and attention output was **exactly 0.0** for every element. Silent: no validation error, `rc=0`.
+4. **`SV_DispatchThreadID` used as a group-local id.** `uint d = tid.x` with `qi = gid.x` meant `d` ran to
+   `256*N` and `if (d < HDIM)` only fired for group 0. Use `SV_GroupThreadID`.
+5. **Missing `wubumm_vk_wait` before a readback.** The qkv download read a buffer the GEMM had not finished.
+6. **Wrong shader registered for the residual.** `h3_residual_shader.h` is generated from `h3_residual.slang`
+   (a different kernel) while every call site expected `h3_scale_residual.slang` (`X += Scale[i%hidden] *
+   Residual[i]`). The block was a **no-op**: output byte-identical to input.
+7. **Rope exponent**: `freq[k] = 100^(-2k/48)` must be `100^(-2k/16)` — eight pairs **per axis** over a 16-dim
+   base. Angle error fell 2.75 rad → 0.0027 rad. Pairing is split-half (0.615 vs 0.208 for consecutive).
+8. **Positional struct literals for `wubumm_vk_buf_t` silently drop the offset.** The struct is
+   `{buffer, memory, size, alloc, mapped, offset, arena_cursor, is_arena}`, but views were built as
+   `{buf, mem, size, NULL, 0, 0, 0}` → `offset` stayed 0, so gate and up pointed at the same memory.
+   **Always use designated initialisers.**
+9. **Pixel finalise missing.** `pixel = clamp(raw*IMAGENET_STD[c] + IMAGENET_MEAN[c], 0, 1)` with
+   mean `{0.485,0.456,0.406}`, std `{0.229,0.224,0.225}`. Without it frames read 2.9× too large.
+10. **Uncached readback staging.** Staging was `HOST_VISIBLE|HOST_COHERENT` (uncached); reading 44.2 MB from
+    write-combined memory runs at **35 MB/s** → 1239 ms per block. Requesting
+    `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` takes it to **~4 GB/s → 10.8 ms**.
+
+---
+
+## 3. Tiling recipe (verified against two independent implementations)
+
+The model **must** be decoded in 256 px tiles. A full-sequence decode is invalid by construction (rope is
+tile-local; `groupshared float sh_scores[3141]` in the old attention shader also caps N).
+
+```
+spatial : 16-token (256 px) tiles, 4-token (64 px) overlap
+          split_tiles(): stride = tile - overlap, slack DISTRIBUTED across tiles
+          copy_tiles(): each tile contributes tile.w - overlap_i; its leading blend region is
+          CROSS-FADED linearly against the previous tile's tail (weight = x/blend_x)
+          -> replicated from nihui/h3-ncnn-vulkan src/vae_tiles.cpp
+temporal: driven by h3v_temporal_plan() -- never guess a trim
+          T=37 -> 7 chunks, each: main raw[3,20) = 17 frames + held raw[23,28) = 5 frames,
+          blend_frames 5, TOTAL_OUTPUT 124 == EXPECTED 124
+per tile: denormalise -> 36 blocks (geometry 7,16,16) -> pixel finalise -> place at offset
+```
+
+Reality check that a stitch is right: compare against the reference with **matching shapes**. A raveled cosine
+over a `(448,256)` vs `(256,448)` pair returns a number instead of an error — that produced a **false 0.999964**
+earlier. A tile frame is `(frames, 3, 256, 256)` and the H token axis is **axis 2**, so a 28-token wide decode is
+`(frames, 3, 448, 256)`.
+
+Tools:
+
+```
+tools/h3_vae_tiled_decode.sh   tile pool (default 4-way; ~20 s/tile after the readback fix)
+tools/h3_stitch_tiles.py       plan-driven spatial + temporal assembly
+tools/h3_plan_dump.c           prints h3v_temporal_plan() as CSV (build it, it is the ground truth)
+tools/h3_gemm_bench.c          times the tiled GEMM on arbitrary shapes
+```
+
+---
+
+## 4. Speed: measured profile and what each fix bought
+
+```
+readback (staging cached)      1239 ms/block  ->  10.8 ms        verified cos 0.999992
+block                           1.669 s       ->  0.341 s
+tile (4-way pool)                66 s         ->  20 s
+full clip, 14 tiles              ~20 min      ->  1 m 19.5 s    124 frames, cos 0.999990
+```
+
+Clean per-block profile now (`H3_PROF=1`):
+
+```
+weights 43.6 ms | qkv stage ~57 ms (gpu 17.8, dl 10.7, deint 11.1, rope+norm 9.5, up 8.3)
+mid-block flush 237.6 ms  (attention + out-proj + ff1, ONE submission)
+```
+
+**GEMM kernel throughput, measured on the real shapes** (`h3_gemm_bench.exe`):
+
+```
+M=1797 N=2048 K=2048 (out-proj)   5.082 ms   2966 GFLOPS
+M=1797 N=1797 K=  64 (QK^T)       0.257 ms   1610 GFLOPS
+M=1797 N=  64 K=1797 (AV)         0.359 ms   1151 GFLOPS
+```
+
+Two conclusions from that table:
+* attention expressed as two GEMMs costs **32 × (0.257 + 0.359) = 19.7 ms**, versus the bespoke attention
+  shader's **385 ms** (~19×), and it removes the `groupshared[3141]` ceiling;
+* the out-proj GEMM is **5.08 ms standalone but 84.5 ms as a block phase** — 16× of that phase was
+  submit/wait harness, which is why batching it into one submission cut the mid-block segment 494 → 237.6 ms.
+
+Method rule: **when a phase costs X and its kernel alone costs X/16, the phase is measuring the harness.**
+
+---
+
+## 5. Batching: how it works now
+
+`wubumm_vk_record_begin(ctx)` / `wubumm_vk_record_flush(ctx)` in `src/wubumm_vk2.{h,c}`. While a session is
+open, `wubumm_vk_dispatch()` **records** into one `wubumm_vk_batch` instead of submitting. Two sessions per
+block, because the qkv readback needs results:
+
+```
+block start : record_begin -> [rmsnorm, qkv gemm, bias add] -> flush -> download/deinterleave/rope/upload
+after upload: record_begin -> [attention, out-proj, ff1, swiglu, ff2, residuals] -> flush
+```
+
+**The qkv download is the only reason for a mid-block flush.** Put deinterleave + rope + qk-norm on the GPU and
+the whole block becomes one submission — that is the single highest-value edit outstanding, and it also makes
+attention-as-GEMM free to slot in (one more dispatch in the same buffer).
+
+---
+
+## 6. The "everything is a GEMM" plan, with shapes and expected wins
+
+Ordered by measured value per unit of work. Shapes are for one tile (N=1797, d=2048, ff=8192, heads=32,
+head_dim=64).
+
+| step | today | as GEMMs | expected |
+|---|---|---|---|
+| qkv projection | 17.8 ms (already a GEMM) | keep | — |
+| deinterleave + rope + qk-norm | **~20 ms CPU + 88 MB round-trip** | 2 small kernels (rope+norm fused, per-head RMS) | round-trip to ~0, whole block one batch |
+| attention | **385 ms** | `KT=transpose(K)`, `S=Q@KT` (1610 GFLOPS), `P=softmax_rows(S)`, `OUT=P@V` (1151 GFLOPS) | **19.7 ms** (+ softmax pass) |
+| out-proj | 5.08 ms kernel | already a GEMM | — |
+| fc1 / fc2 | in the 237.6 ms flush | already GEMMs | batching only |
+| residuals / bias / swiglu | small kernels | fold into GEMM epilogues (bias/scale-residual) | fewer dispatches |
+| layer norms | small kernels | fuse with the following GEMM's A-load | one dispatch less per norm |
+
+Kernels for attention-as-GEMM **already exist and are registered**:
+`src/vulkan/h3_vae_transpose_k.slang` (1688 B SPIR-V) and `h3_vae_softmax_rows.slang` (4580 B), registered as
+`h3_vae_transpose_k_shader` / `h3_vae_softmax_rows_shader`. They are not yet wired into the block.
+
+Wiring notes so nobody rediscovers them the hard way:
+* `gemm_tiled.slang` push constants are `{M, N, K, offset_A, offset_B, offset_C}` — **element offsets, no
+  leading dimension**. A per-head GEMM needs that head's Q/K/V contiguous, so repack to **head-major** after the
+  rope step (same 14.7 MB per tensor; the upload does not grow). Alternatively add an `lda` parameter to the
+  shared GEMM kernel.
+* score/prob scratch is `N*N` floats = 12.9 MB each at N=1797; process a few heads at a time rather than all 32.
+* gate every change on `cos >= 0.999` against `build/c11_outproj0.bin`, and assert shapes before any cosine.
+
+---
+
+## 7. CPU as memory accelerator / multiplexer
+
+The CPU should own staging, ordering and scheduling — never arithmetic. Concretely, the CPU's jobs are:
+
+1. **Page-cache reads + pinned staging** for weights (`H3_STG_CACHED=1` already measured bit-identical and
+   13.2 vs 4.3 GB/s).
+2. **Prefetch the next block's weights** while the current block's dispatches are in flight — the record/flush
+   split already gives a natural overlap window.
+3. **Multiplex tiles**: 4-way is the measured optimum on this Ryzen 5 3600. 6-way was *slower* (GPU 30% util,
+   throughput 50 s/tile vs 19 s/tile) because the per-block host path occupies a core, and one 6-way run
+   segfaulted. Do not exceed physical cores while any host-side work remains in the block.
+4. Once rope/norm move to the GPU, re-measure the pool size — the CPU stops being the contended resource and a
+   wider pool may become correct.
+5. **Never** quote a bandwidth without bytes and time on the same line, and verify VRAM with `nvidia-smi`
+   rather than assuming.
+
+---
+
+## 8. Build + verify recipe
+
+```bash
+# decoder (MSVC + Vulkan SDK 1.4.357.0)
+cmd //c build_h3_vae_gpu_v3.bat          # -> build/h3_vae_gpu_v3.exe
+
+# frames + plan + bench
+gcc -std=c11 -O2 -Isrc -o build/h3_vae_frames_c11.exe tools/h3_vae_frames_c11.c src/wubumm_vae_temporal.c -lm
+gcc -std=c11 -O2 -Isrc -o build/h3_plan_dump.exe     tools/h3_plan_dump.c     src/wubumm_vae_temporal.c -lm
+cmd //c build_gemm_bench.bat
+
+# one tile, 36 blocks, then frames, then the numeric gate
+./build/h3_make_take.exe build/tile0_raw.bin --h 16 --w 16
+./build/h3_vae_gpu_v3.exe <vae.safetensors> build/tile0_raw.bin_vae_in.bin build/tile0.bin 36 7 16 16
+./build/h3_vae_frames_c11.exe build/tile0.bin build/tile0.f32 7 16 16
+# compare to build/pytile_raw.f32 -> expect cos >= 0.999
+```
+
+Profiling switches: `H3_PROF=1` (phase timings), `H3_DBG_ATTN=1` (qkv rms, scale rms), `H3_DUMP_BLOCK0`,
+`H3_DUMP_ATTN`, `H3_DUMP_X0`, `H3_DUMP_ROPE`, `H3_DUMP_QKV`, `H3_FRAME_MANIFEST=1`.
+
+Process hygiene: tile pools spawn child engine processes; `taskkill //F //IM` does **not** work through MSYS —
+use `cmd.exe /c "taskkill /F /PID <pid>"`. Before rebuilding, kill any `h3_vae_gpu_v3.exe` or the linker fails
+with `LNK1104`. Leftover pools also recreate stale tiles.
+
+---
+
+## 9. Hazard checklist before editing anything
+
+* [ ] Did I regenerate the embedded `*_shader.h` after editing the `.slang`?
+* [ ] Does the `register_shader` push size equal the shader's declared param count?
+* [ ] Are buffer views built with **designated initialisers**?
+* [ ] Does any cosine compare arrays whose shapes I have **asserted** first?
+* [ ] Did the change alter a number that should be identical? Identical-to-6-decimals after a real change means
+      the knob is inert — not that it needs more tuning.
+* [ ] Is a phase's cost dominated by submit/wait rather than arithmetic? Check with `h3_gemm_bench` first.
+* [ ] Is the reference hook capturing the stage I think it is? A module hook captures the module's `forward()`,
+      not the inner sub-op (this cost a full detour chasing a "broken" attention that was fine).
