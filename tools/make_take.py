@@ -29,7 +29,9 @@ sys.path.insert(0, "C:/AI_NVMe/pi3/ComfyUI_core")
 
 VAE = "C:/AI_NVMe/models/h3/vae/minimax_h3_video_vae_fp16.safetensors"
 AUDIO_VAE = "D:/code/Wan2GP/ckpts/MiniMax-H3-audio_vae_fp32.safetensors"
-LATENT_T, LATENT_H, LATENT_W, LATENT_C = 7, 16, 28, 24
+# Only the default GRID is a default; the channel count is a property of the VAE and is read
+# from it (latents_mean has one entry per latent channel), never assumed.
+LATENT_H, LATENT_W = 16, 28
 
 
 def vae_stats():
@@ -94,8 +96,12 @@ def main():
     mean, std = vae_stats()
     raw = np.fromfile(args.latent, dtype=np.float32)
     rows = raw.size - 2
-    t_lat = rows // (args.h * args.w * LATENT_C)
-    body = raw[2:].reshape(t_lat, args.h, args.w, LATENT_C)
+    latent_c = int(mean.size)          # 24 for H3; asked of the VAE, not typed here
+    if rows % (args.h * args.w * latent_c):
+        raise SystemExit(f"latent has {rows} values after the 2-word header, which is not a whole "
+                         f"number of {args.h}x{args.w}x{latent_c} patches -- wrong --h/--w or wrong VAE")
+    t_lat = rows // (args.h * args.w * latent_c)
+    body = raw[2:].reshape(t_lat, args.h, args.w, latent_c)
     # engine file is denormalised; undo it so the wrapper's internal denorm is applied once
     norm = (body - mean.reshape(1, 1, 1, -1)) / std.reshape(1, 1, 1, -1)
     print(f"  latent {args.latent}: normalised rms {np.sqrt((norm ** 2).mean()):.4f}")
