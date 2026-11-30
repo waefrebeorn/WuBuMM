@@ -2997,7 +2997,12 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     register_shader(ctx, vae_attention_shader, (size_t)sizeof(vae_attention_shader), 4, 4);
     /* VAE Attention GPU — chunked for TDR, push={start_q,end_q,HEADS,HDIM,STRIDE,N} */
     #include "vulkan/h3_vae_attention_gpu_shader.h"
-    register_shader(ctx, h3_vae_attention_gpu_shader, (size_t)h3_vae_attention_gpu_shader_size, 4, 4);
+    /* push is {start_q,end_q,HEADS,HDIM,STRIDE,N} = SIX uints (see the shader's push_constant
+     * params[6]). This was registered with push_size 4, so STRIDE and N arrived as ZERO in the shader:
+     * the token loops never executed, sh_sum stayed 0, and the attention output was exactly 0.0 for
+     * every element -- which is why block 0 read cos 0.943752 as x + out_proj(0) instead of matching
+     * the reference. The push size must equal the shader's declared param count. */
+    register_shader(ctx, h3_vae_attention_gpu_shader, (size_t)h3_vae_attention_gpu_shader_size, 4, 6);
     /* SLA Attention: sparse top-k + linear attention */
     #include "vulkan/h3_sla_attention_shader.h"
     register_shader(ctx, h3_sla_attention_shader, (size_t)h3_sla_attention_shader_size, 7, 8);

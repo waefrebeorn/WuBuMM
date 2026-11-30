@@ -235,3 +235,32 @@ buffer the caller passes at b[3]. Next test, cheapest first: dispatch the same s
 known-good scratch buffer (gpu_tmp) and dump THAT -- if gpu_tmp is nonzero the binding order is fine and
 gpu_attn is the problem; if it is also zero the shader writes nothing anywhere and the pipeline/descriptor
 needs inspecting. Do not touch anything downstream until gpu_attn holds nonzero data.
+
+## THE ZERO-WRITE ROOT CAUSE: the shader was registered with the wrong push-constant size
+
+src/wubumm_vk2.c:3000 registered h3_vae_attention_gpu_shader with push_size 4 while the shader declares
+`[[vk::push_constant]] uint params[6]` = {start_q, end_q, HEADS, HDIM, STRIDE, N}. A pipeline layout whose
+push range is 16 bytes delivers only params[0..3]; params[4] (STRIDE) and params[5] (N) arrive as ZERO.
+With N = 0 the token loops never execute, thread 0 sums an empty score array, sh_sum = 0, gsum = 1/(0+1e-10),
+and every output element is exactly 0.
+
+Proof, in order:
+    push_size 4, no fallbacks : attention rms 0.000000, all zero  -> HEADS was 0 too, early-out at line 35
+    push_size 4, fallbacks    : attention rms 0.033387             -> exactly mean(V) = 1.3/sqrt(1797); all
+                                                                    scores equal because STRIDE/N were 0
+    push_size 6, no fallbacks : attention rms 1.040824             -> the shader finally computes real attention
+
+Fix: register with push_size 6. The push size must equal the shader's declared param count, and a mismatch is
+silent -- no validation error, rc=0, plausible-looking zeros. This class (registered metadata disagreeing with
+the shader's own declaration) should be checked for every entry in the registry, not just this one.
+
+## Still open after the fix
+    attn  block0: cos 0.006693, rms ref 1.613198 vs c11 1.040824
+    block0      : unchanged at cos 0.943752, rms 0.034162 vs 0.032435
+
+Two facts to resolve next:
+  1. attention is now non-zero but uncorrelated with the reference, so the attention VALUES are still wrong
+     (head layout, rope pairing, or the qk-norm application order) even though the plumbing works;
+  2. block0 did NOT move at all while its attention dump changed drastically, which means the block's
+     residual does not consume gpu_attn as assumed -- check which buffer the out-proj GEMM actually reads
+     (there may be a second attention path, e.g. vae_attention_shader / h3_sla_attention_shader, still in use).
