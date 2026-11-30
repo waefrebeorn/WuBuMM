@@ -167,3 +167,34 @@ Edits reverted (`git checkout -- src/wubumm_vk2.c`); no dead preference passes l
 DECIDE: closed as ALREADY OPTIMAL. Not a lever. The remaining weight cost is the *bytes* and the
 *dequant*, not the memory class -- which points back to fusing dequant into the GEMM (never
 materialise f16) and to adaLN's 39%.
+
+## WHERE THE 944 ms/block ACTUALLY GOES (measured, f16 checkpoint, seed 42)
+
+    LOADSPLIT block 1 read=5.2ms          <- page cache: nothing
+    DP block 1 desc=0.5 rec=0.8 submit=1.2 wait=697.1 clean=0.6 ms
+    DP block 2 desc=0.5 rec=1.0 submit=2.4 wait=687.2 clean=0.6 ms
+    DP block 3 ...                        wait=683.5 ms   (steady 683-697 ms for all 50 blocks)
+
+So of ~944 ms measured for the "weights" phase, **~687 ms is `wait`** -- the GPU queue. Everything the
+CPU does (describe 0.5, record 0.8, submit 1.1, clean 0.6) is under 3 ms. Disk is 0-5 ms.
+
+`wait` is the GPU-side work for a block's weights: the transfer into VRAM and, on a quantised checkpoint,
+the dequant. 50 blocks x 687 ms = **34 s per step spent inside that wait**, against 34 ms/block of actual
+transformer compute (PHASE blocks 1683 ms / 50).
+
+### Why this points at bytes, not FLOPs
+On the f16 checkpoint there is no dequant at all, yet the wait is still 687 ms -- so it is dominated by
+moving ~400 MB of weights per block, i.e. ~0.58 GB/s effective, which is far below even this box's
+measured staging copy (2.9 GB/s) and DMA (3.7 GB/s). Two independent ways to cut it, both exact:
+
+  * **fewer bytes**: int8 is 1 byte/weight instead of 2 -> the same wait for half the weights. Blocked
+    today by the int8 upload stall, not by maths.
+  * **no materialisation**: with a fused dequant-in-GEMM (gemm_i8_rb.slang, already written) the f16 copy
+    is never created, so the 2-byte write + 2-byte read per weight collapse to a single 1-byte read.
+
+### The honest caveat
+A 687 ms `wait` that changes little between blocks smells like a serialised transfer rather than
+saturating bandwidth. Before rewriting anything: print bytes moved and the effective GB/s inside that
+wait. If it is 0.58 GB/s while the hardware can do 3.7 GB/s, the fix is the transfer path (chunking,
+one submit for the block, overlapping the next block's upload with this block's compute) -- not the
+kernel. Measure the rate first; a kernel rewrite cannot fix a transfer that is 6x under bandwidth.
