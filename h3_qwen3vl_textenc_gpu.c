@@ -100,18 +100,38 @@ static inline float bf16_to_f32(uint16_t h) {
 static int parse_manifest(QwenModel *m, const char *mp) {
     FILE *f = fopen(mp, "r");
     if (!f) return -1;
-    m->tinfos = calloc(2000, sizeof(TensorInfo));
+    /* Capacity grows with the manifest. A fixed 2000-entry array was indexed with no bounds check, so a larger
+     * checkpoint manifest wrote past the end of the allocation. */
+    size_t tinfos_cap = 256;
+    m->tinfos = calloc(tinfos_cap, sizeof(TensorInfo));
+    if (!m->tinfos) { fclose(f); return -1; }
     m->n_tinfos = 0;
     char line[4096];
     TensorInfo *cur = NULL;
     while (fgets(line, sizeof(line), f)) {
         char *p;
         if ((p = strstr(line, "\"name\""))) {
+            if (m->n_tinfos >= tinfos_cap) {
+                size_t nc = tinfos_cap * 2;
+                TensorInfo *nt = realloc(m->tinfos, nc * sizeof(TensorInfo));
+                if (!nt) { fclose(f); return -1; }
+                m->tinfos = nt; tinfos_cap = nc;
+            }
             cur = &m->tinfos[m->n_tinfos++];
             memset(cur, 0, sizeof(TensorInfo));
             p = strchr(strchr(p, ':'), '"') + 1;
             char *e = strchr(p, '"');
-            if (e) { int len = (int)(e - p); if (len > 255) len = 255; memcpy(cur->name, p, len); cur->name[len] = 0; }
+            if (e) {
+                int len = (int)(e - p);
+                /* Validate, never truncate: a shortened name resolves to a DIFFERENT tensor, silently. */
+                if (len >= (int)sizeof cur->name) {
+                    fprintf(stderr, "parse_manifest: tensor name is %d chars, field holds %zu\n",
+                            len, sizeof cur->name);
+                    fclose(f);
+                    return -1;
+                }
+                memcpy(cur->name, p, len); cur->name[len] = 0;
+            }
         }
         if (!cur) continue;
         if ((p = strstr(line, "\"dtype\""))) {
