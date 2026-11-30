@@ -154,3 +154,23 @@ print rc + elapsed. If 1 workgroup returns, the kernel is correct-but-slow and t
 if it hangs, the deadlock is in the shader body and the const ST[4] array indexing is the next suspect.
 
 Rule: after two fixes that do not change a symptom, stop fixing and start bisecting the input size.
+
+## BREAKTHROUGH + WHERE THE STALL ACTUALLY IS (2026-11-30)
+
+`DEQ block 0: path=INT8 gpu_dequant=1 qkv_i8=0000021B62BF7040 convrot_env=1`
+
+The U8 dtype fix restored the int8 path: `qkv_i8` is non-NULL and the int8 branch is taken for the
+first time. That is the real repair; everything before it was debugging code that never executed.
+
+But `H3_CONVROT_GPU=1` (even with `H3_CONVROT_PROBE=1`, which prints inside the wrapper BEFORE any
+dispatch) emits **no CONVROT line**. The wrapper is never entered, so the stall is UPSTREAM of the
+convrot dispatch -- at the weight upload / submit stage (the `VK-UPLOAD-STG: ... 80 MB / 142 MB` lines
+are the last output). The five `SHADER_DEQUANT_I8` sites (lines 512-536) sit after that upload, so the
+convrot branch cannot be the cause of this stall and cannot have been tested yet.
+
+Next instrument, one run: print before and after each submit in the block-0 weight upload
+(`VK-UPLOAD begin/end block 0`, sizes, and elapsed), plus `convrot_gpu` itself at the DEQ line (not
+just the env). Then the stall localises to a specific upload group.
+
+Rule reinforced: print the value of the decision variable, not the env that feeds it. `convrot_env=1`
+told us the env was set, not that the branch was reachable.

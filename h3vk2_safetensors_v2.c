@@ -465,6 +465,9 @@ static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const Bl
         wubumm_audit_on = 1;
     } else wubumm_audit_on = 0;
 if (gpu_dequant && bw->qkv_i8) {
+    if (getenv("H3_CONVROT_TRACE"))
+        fprintf(stderr, "DEQ block %d: path=INT8 gpu_dequant=%d qkv_i8=%p convrot_env=%d\n",
+                bl, gpu_dequant, (void *)bw->qkv_i8, getenv("H3_CONVROT_GPU") != NULL);
     /* 2026-11-26: ONE submit for the whole block's weights.
      * The old path did 8 x (vkQueueSubmit + vkQueueWaitIdle) per
      * block, serializing 385 MB of copies against every dequant
