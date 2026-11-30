@@ -60,8 +60,13 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         }
         free(tmp); tmp = NULL; free(sc); sc = NULL;
     } else {
-    if (h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
-    if (h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) return -1;
+    /* The int8 weight read was issued TWICE here (identical call, adjacent lines). Besides doubling
+     * the page-cache traffic per block it hides failures: the second call can fail while the first
+     * succeeded, so the buffer looks loaded and the error vanishes. One call, checked. */
+    if (h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) {
+        fprintf(stderr, "BLOCKW: qkv int8 load failed for block %d (%s)\n", bi, name);
+        return -1;
+    }
     if (getenv("H3_DUMP_W0") && bi == 0) {
         long hs = 0, ts = 0;
         const size_t nq = (size_t)3 * wq_bytes;
