@@ -143,12 +143,100 @@ def rotate_half(x):
     return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
 
 
+def encode_batch(prompts, outs, dev, dtype, label=""):
+    """Encode N prompts in ONE pass over the checkpoint.
+
+    The cost of a prompt is not the transformer, it is streaming the 40 GB checkpoint through
+    the reader once per prompt (~130 s measured). Inverting the loops -- weights fetched once
+    per layer, applied to every prompt -- makes 12 prompts cost about what 1 costs. The
+    per-prompt arithmetic is identical to the single-prompt path, so the outputs must be
+    bit-identical; gate any change to this function against `main()`'s single-prompt output.
+
+    Debug dumps (build/our_te_*.bin) are deliberately not written here: they are per-prompt
+    artefacts of the differential hunt, and overwriting them from a batch would be a lie.
+    """
+    from tokenizers import Tokenizer
+    tk = Tokenizer.from_file(TOK)
+    ids = [tk.encode(p).ids[:2048] for p in prompts]
+    Ts = [len(i) for i in ids]
+    print('%s prompt tokens: %s' % (label, Ts), flush=True)
+
+    r = Reader(CK)
+    emb_q = torch.from_numpy(r.tensor('model.embed_tokens.weight', np.int8).copy()).float()
+    emb_s = torch.from_numpy(r.tensor('model.embed_tokens.weight_scale').copy()).float().reshape(-1, 1)
+    hs, ropes = [], []
+    for i, _ids in enumerate(ids):
+        idx = torch.tensor(_ids, dtype=torch.long)
+        hs.append((emb_q[idx] * emb_s[idx]).to(dev, dtype))
+        ropes.append(rope_tables(Ts[i], dev, dtype))
+    del emb_q, emb_s
+    t0 = time.time()
+
+    scale = HD ** -0.5
+    for L in range(50):
+        pre = 'model.layers.%d.' % L
+        w_in = torch.from_numpy(r.f32(pre + 'input_layernorm.weight')).to(dev, dtype)
+        w_pa = torch.from_numpy(r.f32(pre + 'post_attention_layernorm.weight')).to(dev, dtype)
+        w_qn = torch.from_numpy(r.f32(pre + 'self_attn.q_norm.weight')).to(dev, dtype)
+        w_kn = torch.from_numpy(r.f32(pre + 'self_attn.k_norm.weight')).to(dev, dtype)
+        Wq = dequant_linear(r, pre + 'self_attn.q_proj', dev, dtype)
+        Wk = dequant_linear(r, pre + 'self_attn.k_proj', dev, dtype)
+        Wv = dequant_linear(r, pre + 'self_attn.v_proj', dev, dtype)
+        Wo = dequant_linear(r, pre + 'self_attn.o_proj', dev, dtype)
+        Wg = dequant_linear(r, pre + 'mlp.gate_proj', dev, dtype)
+        Wu = dequant_linear(r, pre + 'mlp.up_proj', dev, dtype)
+        Wd = dequant_linear(r, pre + 'mlp.down_proj', dev, dtype)
+        pqs_o = torch.from_numpy(r.f32(pre + 'self_attn.o_proj.pre_quant_scale')).to(dev, dtype)
+        pqs_d = torch.from_numpy(r.f32(pre + 'mlp.down_proj.pre_quant_scale')).to(dev, dtype)
+
+        for i in range(len(hs)):
+            h = hs[i]
+            Tp = Ts[i]
+            cos, sin = ropes[i]
+            x = rmsnorm(h, w_in)
+            q = (x @ Wq.T).view(Tp, NH, HD)
+            k = (x @ Wk.T).view(Tp, NKV, HD)
+            v = (x @ Wv.T).view(Tp, NKV, HD)
+            qn = rmsnorm(q, w_qn)
+            kn = rmsnorm(k, w_kn)
+            q = qn * cos[:, None, :] + rotate_half(qn) * sin[:, None, :]
+            k = kn * cos[:, None, :] + rotate_half(kn) * sin[:, None, :]
+            k = k.repeat_interleave(NH // NKV, dim=1)
+            vt = v.repeat_interleave(NH // NKV, dim=1)
+            scores = torch.einsum('thd,shd->hts', q, k) * scale
+            _cm = torch.triu(torch.ones(Tp, Tp, dtype=torch.bool, device=scores.device), 1)
+            scores = scores.masked_fill(_cm[None], float('-inf'))
+            att = torch.softmax(scores.float(), dim=-1).to(dtype)
+            o = torch.einsum('hts,shd->thd', att, vt).reshape(Tp, NH * HD)
+            h = h + ((o * pqs_o) @ Wo.T)
+            x = rmsnorm(h, w_pa)
+            h = h + (((torch.nn.functional.silu(x @ Wg.T)) * (x @ Wu.T)) * pqs_d) @ Wd.T
+            hs[i] = h
+        del Wq, Wk, Wv, Wo, Wg, Wu, Wd, w_in, w_pa, w_qn, w_kn
+        if L < 3 or L % 10 == 9 or L == 49:
+            print('layer %2d done  rms %s  (%.0fs)'
+                  % (L, ' '.join('%.3f' % float(x.float().pow(2).mean().sqrt()) for x in hs),
+                     time.time() - t0), flush=True)
+
+    for i, out_path in enumerate(outs):
+        out = hs[i].float().cpu().numpy()
+        os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
+        out.astype(np.float32).tofile(out_path)
+        with open(out_path.replace('.bin', '_meta.txt'), 'w') as f:
+            f.write('shape=%dx%d\ndtype=float32\n' % (out.shape[0], out.shape[1]))
+        print('wrote %s  (rms %.4f, %d tokens)' % (out_path, float(np.sqrt((out ** 2).mean())), out.shape[0]))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('prompt')
+    ap.add_argument('prompt', nargs='?', default=None)
     ap.add_argument('out', nargs='?', default='build/text_embeds_raw.bin')
     ap.add_argument('--raw', action='store_true', help='no chat template')
     ap.add_argument('--cpu', action='store_true')
+    ap.add_argument('--batch', default=None,
+                    help='JSON list of prompts: encode all of them in one checkpoint pass')
+    ap.add_argument('--out-dir', default=None, help='with --batch: one <i>.bin per prompt')
     args = ap.parse_args()
     # MEASURED against ComfyUI's MiniMaxH3TEModel_: H3 applies NO chat template -- the prompt is
     # tokenized raw (10 tokens for "a lone guitarist on a rooftop at sunset, cinematic", matching the
@@ -158,6 +246,15 @@ def main():
 
     dev = torch.device('cpu' if args.cpu else 'cuda')
     dtype = torch.bfloat16 if dev.type == 'cuda' else torch.float32
+
+    if args.batch:
+        import json as _json
+        prompts = _json.load(open(args.batch, encoding='utf-8'))
+        out_dir = args.out_dir or 'build/te_batch'
+        outs = [os.path.join(out_dir, '%02d.bin' % i) for i in range(len(prompts))]
+        return encode_batch(prompts, outs, dev, dtype, label='batch')
+    if not args.prompt:
+        ap.error('prompt is required unless --batch is given')
 
     from tokenizers import Tokenizer
     tk = Tokenizer.from_file(TOK)

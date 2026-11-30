@@ -49,13 +49,14 @@ def vae_stats():
     return out["latents_mean"], out["latents_std"]
 
 
-def load_vae():
+def load_vae(dtype=torch.float32):
     from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
     f = open(VAE, "rb")
     n = struct.unpack("<Q", f.read(8))[0]
     hdr = json.loads(f.read(n))
     base = 8 + n
     sd = {}
+    np_t = np.float16 if dtype == torch.float16 else np.float32
     for k, v in hdr.items():
         if k == "__metadata__":
             continue
@@ -63,13 +64,13 @@ def load_vae():
         f.seek(base + a)
         raw = f.read(b - a)
         dt = {"F16": np.float16, "F32": np.float32}[v["dtype"]]
-        sd[k] = torch.from_numpy(np.frombuffer(raw, dtype=dt).astype(np.float32).reshape(v["shape"]).copy())
+        sd[k] = torch.from_numpy(np.frombuffer(raw, dtype=dt).astype(np_t).reshape(v["shape"]).copy()).to(dtype)
     f.close()
     vae = MiniMaxH3VideoVAE()
     missing, unexpected = vae.load_state_dict(sd, strict=False)
     if missing or unexpected:
         print(f"  WARNING vae load: missing {len(missing)} unexpected {len(unexpected)}")
-    return vae.eval()
+    return vae.eval().to(dtype)
 
 
 def main():
@@ -80,7 +81,12 @@ def main():
     ap.add_argument("--fps", type=int, default=22)
     ap.add_argument("--h", type=int, default=LATENT_H, help="latent height (default 16 -> 256 px)")
     ap.add_argument("--w", type=int, default=LATENT_W, help="latent width  (default 28 -> 448 px)")
+    ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"],
+                    help="cuda decodes with fp16 weights (5.2 GB fits an 8 GB card); cpu is the "
+                         "fp32 reference path and is ~20x slower")
     args = ap.parse_args()
+    dev = torch.device(args.device)
+    dtype = torch.float16 if args.device == "cuda" else torch.float32
 
     mean, std = vae_stats()
     raw = np.fromfile(args.latent, dtype=np.float32)
@@ -91,10 +97,10 @@ def main():
     norm = (body - mean.reshape(1, 1, 1, -1)) / std.reshape(1, 1, 1, -1)
     print(f"  latent {args.latent}: normalised rms {np.sqrt((norm ** 2).mean()):.4f}")
 
-    vae = load_vae()
-    z = torch.from_numpy(np.ascontiguousarray(norm.transpose(3, 0, 1, 2))).unsqueeze(0)
+    vae = load_vae(dtype).to(dev)
+    z = torch.from_numpy(np.ascontiguousarray(norm.transpose(3, 0, 1, 2))).unsqueeze(0).to(dev).to(dtype)
     with torch.no_grad():
-        out = vae.decode(z).float()[0].numpy()          # [3, F, H, W] in [0,1]
+        out = vae.decode(z).float()[0].cpu().numpy()          # [3, F, H, W] in [0,1]
     frames = out.transpose(1, 0, 2, 3)
     print(f"  video {frames.shape} range [{frames.min():.3f}, {frames.max():.3f}]")
 

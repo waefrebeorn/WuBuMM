@@ -45,9 +45,36 @@ def geometry(t, h, w):
     return frames, audio_rows, patches
 
 
-def run(cmd, env=None, label=""):
-    print(f"\n== {label or cmd[0]}")
+def run(cmd, env=None, label="", log=None):
+    """Run a stage. With `log`, stream output live to stdout AND the log file.
+
+    Streaming matters: with capture_output the whole take is silent for minutes and a stuck
+    phase cannot be told apart from slow work. And H3_NO_DEBUG belongs here, not in a hand-typed
+    command: the engine's debug path downloads every buffer and is ~80x slower (docs/STATUS.md).
+    """
+    print(f"\n== {label or cmd[0]}", flush=True)
     e = {**os.environ, **(env or {})}
+    e.setdefault("H3_NO_DEBUG", "1")
+    if log:
+        fh = open(log, "a", encoding="utf-8")
+        fh.write(f"\n== {label}\n")
+        p = subprocess.Popen(cmd, cwd=REPO, env=e, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, bufsize=1)
+        tail = []
+        for line in p.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            fh.write(line)
+            fh.flush()
+            tail = (tail + [line.rstrip()])[-6:]
+        p.wait()
+        fh.write(f"== rc={p.returncode}\n")
+        fh.close()
+        if p.returncode != 0:
+            print(f"   FAILED rc={p.returncode}")
+            sys.exit(p.returncode)
+        return
+
     r = subprocess.run(cmd, cwd=REPO, env=e, capture_output=True, text=True)
     tail = (r.stdout or "").strip().splitlines()[-3:] + (r.stderr or "").strip().splitlines()[-3:]
     for line in tail:
@@ -64,13 +91,18 @@ def main():
     ap.add_argument("--out", default="build/take")
     ap.add_argument("--skip-te", action="store_true", help="reuse build/text_embeds_raw.bin")
     ap.add_argument("--local-te", action="store_true",
-                    help="use our own C11-side encoder instead of ComfyUI (verified cos 0.999988044)")
+                    help="(default behaviour, kept for old callers) use our own encoder")
+    ap.add_argument("--comfy-te", action="store_true",
+                    help="opt-in A/B: use the ComfyUI text stack on :8189 (cos 0.0009 vs reference)")
     ap.add_argument("--engine", default=ENGINE)
     ap.add_argument("--ckpt", default=CKPT)
     ap.add_argument("--t", type=int, default=7, help="latent frames (must be 5k+2)")
     ap.add_argument("--h", type=int, default=16, help="latent height (pixels = h*16)")
     ap.add_argument("--w", type=int, default=28, help="latent width  (pixels = w*16)")
     ap.add_argument("--seed", type=int, default=None, help="H3_SEED; omit for the engine default")
+    ap.add_argument("--decode-device", default="cuda", choices=["cpu", "cuda"],
+                    help="cuda = the reference's own fp16 VAE path; cpu = fp32, ~20x slower")
+    ap.add_argument("--log", default=None, help="stream every stage to this file as well")
     args = ap.parse_args()
 
     frames, audio_rows, patches = geometry(args.t, args.h, args.w)
@@ -81,31 +113,33 @@ def main():
     if args.seed is not None:
         env["H3_SEED"] = str(args.seed)
 
+    lg = args.log
+
     if not args.skip_te:
-        if args.local_te:
-            # Our encoder, not ComfyUI's. Verified against the reference conditioning at
-            # cos 0.999988044 (build/text_probe_causal.bin vs ref_cond_raw.pt), so the pipeline no
-            # longer needs a ComfyUI server on :8189 to prompt.
-            _te = "build/text_embeds_raw.bin"
-            run([PY, "tools/h3_encode_text.py", args.prompt, _te], label="1/4 text conditioning (local)")
+        if args.comfy_te:
+            # Opt-in only. The ComfyUI text stack produced conditioning that disagreed with the
+            # reference at cos 0.0009; the local encoder is at cos 0.999988044. Keep this path
+            # for A/B work, never as the default.
+            run([PY, "tools/h3_te_server.py", args.prompt], label="1/4 text conditioning (ComfyUI)", log=lg)
         else:
-            run([PY, "tools/h3_te_server.py", args.prompt], label="1/4 text conditioning")
+            run([PY, "tools/h3_encode_text.py", args.prompt, "build/text_embeds_raw.bin"],
+                label="1/4 text conditioning (local, cos 0.999988044 vs reference)", log=lg)
 
     probe = "build/out_probe_auto.bin"
-    run([args.engine, args.ckpt, "1", probe], env=env,
+    run([args.engine, args.ckpt, "1", probe], env=env, log=lg,
         label="2/4 1-step probe (writes c_cos_sin.bin; the rope table depends on text_len)")
 
     run([PY, "tools/build_spec_rope.py"],
-        env={**env, "H3_VIDEO_PATCHES": str(patches)},
+        env={**env, "H3_VIDEO_PATCHES": str(patches)}, log=lg,
         label="3/4 spec rotary for the audio rows")
 
     out = "build/out_auto.bin"
     run([args.engine, args.ckpt, str(args.steps), out],
-        env={**env, "H3_SPEC_ROPE": "1"}, label=f"4/4 {args.steps}-step sample")
+        env={**env, "H3_SPEC_ROPE": "1"}, label=f"4/4 {args.steps}-step sample", log=lg)
 
     run([PY, "tools/make_take.py", out, "--audio", "build/h3_dit_audio_latent.bin",
-         "--fps", "24", "--out", args.out, "--h", str(args.h), "--w", str(args.w)],
-        label="decode + mux")
+         "--fps", "24", "--out", args.out, "--h", str(args.h), "--w", str(args.w),
+         "--device", args.decode_device], label="decode + mux", log=lg)
     print(f"\nwrote {args.out}.mp4")
 
 

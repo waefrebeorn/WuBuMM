@@ -87,7 +87,8 @@ def main():
         cmd = [PY, os.path.join(HERE, "make_h3_take.py"), text,
                "--local-te", "--engine", a.engine,
                "--t", str(a.t), "--h", str(a.h), "--w", str(a.w),
-               "--steps", str(a.steps), "--seed", str(a.seed + n), "--out", out]
+               "--steps", str(a.steps), "--seed", str(a.seed + n), "--out", out,
+               "--log", os.path.join(a.takes, sid + ".log")]
         print(f"\n### {sid} -> {out}.mp4  ({frames} frames, {a.w*16}x{a.h*16})")
         r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
         dt = time.time() - t0
