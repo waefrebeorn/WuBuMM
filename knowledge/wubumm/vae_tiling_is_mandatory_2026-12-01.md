@@ -571,3 +571,29 @@ instead of one probe tile -- the arithmetic is proven, the orchestration is not 
 Verified rungs: one tile 0.999992, offset tile 0.999988, two tiles stitched 0.999964. The arithmetic is 1:1;
 what is left is looping the recipe over the clip's real geometry (T=37 needs 7 temporal chunks x 2 spatial
 tiles = 14 tile decodes) and writing the stitched sequence out.
+
+## Tiled decode orchestrator: spatial done, temporal needs the plan's hold/blend
+
+tools/h3_vae_tiled_decode.sh decodes the real latent tile by tile (11 temporal chunks x 2 spatial tiles for
+T=37/H=28) into build/tiles/t{t0}_h{h0}.f32, ~90 s per tile, 22 tiles.
+
+tools/h3_stitch_tiles.py stitches them. Its SPATIAL rule is the verified one (drop KEEP from the accumulated
+row and the same KEEP from the new tile, i.e. the even split of the 64 px overlap that measured cos 0.999964).
+
+Its TEMPORAL rule is deliberately marked NAIVE: it drops 8 frames from the tail and 8 from the head of the next
+chunk. That is NOT the reference's rule. src/wubumm_vae_temporal.c:h3v_temporal_plan documents the real one:
+
+  * the clip is decoded in chunks of H3V_TOKENS_CHUNK_SIZE plus H3V_TOKEN_OVERLAP
+  * each chunk is split into H3V_SPLIT_COUNT pieces of H3V_CHUNK_DEC frames
+  * every split drops H3V_FRAME_PRE_PADDING frames at its head
+  * a split j>0 of a non-final chunk is HELD (blend material for the next chunk's head), NOT output;
+    only the final chunk writes its held overlap out
+  * the next chunk's first H3V_FRAME_OVERLAP frames blend with that held tail
+
+So correct temporal assembly = walk h3v_temporal_plan() segment by segment, and for each non-overlap segment
+with blend_frames > 0, blend the first blend_frames frames with the previously held tail. Anything simpler
+miscounts frames -- the plan's own comment records that counting held parts as output overstated every extra
+chunk by frame_overlap.
+
+Next step: make the stitcher consume h3v_temporal_plan() (it is already C11 and already returns exactly the
+segments, raw ranges, is_overlap and blend_frames) instead of the naive 8/8 split.
