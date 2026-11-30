@@ -1319,3 +1319,29 @@ tested and scores 0.4374, so it is not that either). Its expected latent token o
 STATUS: the ONNX file is NOT an acceptance gate and is no longer needed as one -- the official FP32 VAE gives a
 definitive 0.999604 against C11 on the same tile. Keep it as a curiosity for graph-level facts (its output being raw
 decoder space is what first proved the ImageNet denorm belongs in VAE.decode), not as a validation target.
+
+## 46. ONNX cannot validate C11: the export disagrees with the very checkpoint it was exported from
+
+Established by probing the graph instead of comparing end results:
+
+| stage | ONNX vs torch/official | evidence |
+|---|---|---|
+| all 150 name+shape-matched weights | **identical**, cos >= 0.999, **0 differ** | read out of the external .data by offset |
+| `post_quant_conv` output | **cos 1.000000** | conv3d with the same weight/bias |
+| `x_embedder` output | **cos 1.000000** (THW token order) | Linear(24->2048) on the raw latent |
+| final `pixel_tile` | **0.8414** | 22-frame comparison |
+
+So the input convention is right (raw latent, THW token order, NCHW output -- NCHW beat NHWC 0.841 vs 0.489), the first
+two layers are exact, and the same weights are present. The divergence is inside the graph's own later computation.
+
+The smoking gun for an export bug rather than a convention problem: ONNX grows the token axis to **1797** after
+x_embedder (1792 latent tokens + 5), while the checkpoint's `decoder.register_tokens` is **(1, 4, 2048)** -- i.e. 4
+register tokens. 1792 + 4 = 1796, not 1797. The official torch path lands at 0.999604 against our C11 with 4.
+
+CONCLUSION: this ONNX file is not a valid oracle. It disagrees with the official FP32 VAE (0.8414) even though it
+carries identical weights, so "C11 vs ONNX = 0.84" is evidence about the export, not about our decoder. C11 vs the
+official FP32 checkpoint remains the acceptance gate, and it passes at 0.999604 / min 0.999443.
+
+Kept as reusable technique: to interrogate any ONNX export, append ValueInfoProto entries for internal node outputs to
+`graph.output` and re-save with external data resolved relative to the same directory -- that yields per-layer probes
+(`/decoder/transformer_blocks.0/attn/to_qkv/Add_output_0`, etc.) without touching the weights.
