@@ -253,3 +253,20 @@ with cos >= 0.999 for the int8 path.
 ### Selftest note (passed tonight)
 `ROT_SELFTEST: PASS  rows=8 cols=1024 max_abs=6.872e-03 max_rel=9.580e-04 (f16 eps ~5e-4)` — the GPU
 rotation matches the CPU butterfly within f16 precision, which is the precondition for porting item 6.
+
+## CORRECTION to the CPU inventory (checked before porting)
+
+The 4-step run printed `PHASE text 14998.4 ms` — **15 s**, not 150 s. The ~136 s I folded into that
+line is the **Qwen3-VL text encoder**, a separate stage (`tools/h3_encode_text.py`, run as "1/4 text
+conditioning"), which never appears in `PHASE text`. So:
+
+| stage | measured | porting value |
+|---|---|---|
+| Qwen3-VL TE (separate process) | ~136 s | largest single win, but it is its own binary and may already be GPU-bound |
+| refiner + condition_proj (10 CPU GEMM sites) | ~15 s total | real but modest: seconds |
+| int8 dequant+ConvRot per block | >3x whole run | still the biggest structural win |
+
+Revised port order: **int8 dequant+rotate on GPU first** (already compiled, arithmetic selftest-passed,
+gate: cos >= 0.999 and blocks < 2177 ms), then the TE stage's own device residency, then the refiner
+GEMMs. Rule this earns: do not attribute a phase's cost to the phase that *runs before* it — check
+which stage the timer wraps before optimising it.
