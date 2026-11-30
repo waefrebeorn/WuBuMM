@@ -8,41 +8,47 @@
 #
 # Tiling is legal because the decoder is position-invariant with tile-local rope
 # (offset tile verified cos 0.999988; two tiles stitched 0.999964).
-set -euo pipefail
+set -uo pipefail
 LATENT="${1:-build/bench_f16.bin}"
 OUTDIR="${2:-build/tiles}"
+JOBS="${3:-4}"
 VAE="C:/AI_NVMe/models/h3/vae/minimax_h3_video_vae_fp16.safetensors"
 PY=/c/AI_NVMe/pi3/venv/Scripts/python.exe
 mkdir -p "$OUTDIR"
 
-# geometry of the latent
-read -r T H W <<<"$($PY -c "
-import numpy as np,struct
-d=open('$LATENT','rb').read(); r,c=struct.unpack('<ii',d[:8])
-print(r//(28*16) if r==37*28*16 else 0, 28, 16)" 2>/dev/null | head -1)"
+# One tile = ~152 GFLOPS = 0.6% of the card's fp16 peak: it is latency-bound and leaves the GPU idle.
+# Several tiles at once costs no extra work and fills that idle time, so the default is parallel.
 T=37; H=28; W=16
 
 TILE=16; TOV=4; TSTEP=$((TILE-TOV))      # 12 tokens step, tiles at 0 and 12
 CH=7;  COV=4;  CSTEP=$((CH-COV))         # 3 tokens step
 HOFFS=$(seq 0 $TSTEP $((H-TILE)))
 TOFFS=$(seq 0 $CSTEP $((T-CH)))
-echo "temporal chunks: $(echo $TOFFS | wc -w)   spatial tiles/row: $(echo $HOFFS | wc -w)"
+echo "temporal chunks: $(echo $TOFFS | wc -w)   spatial tiles/row: $(echo $HOFFS | wc -w)   concurrency: $JOBS"
 
-for t0 in $TOFFS; do
-  for h0 in $HOFFS; do
-    tag="t${t0}_h${h0}"
-    [ -f "$OUTDIR/$tag.f32" ] && { echo "skip $tag (done)"; continue; }
-    $PY -c "
+one_tile() {
+  local t0=$1 h0=$2 tag="t$1_h$2" t0s=$SECONDS
+  [ -f "$OUTDIR/$tag.f32" ] && { echo "skip $tag (done)"; return 0; }
+  $PY -c "
 import numpy as np,struct
 d=open('$LATENT','rb').read(); r,c=struct.unpack('<ii',d[:8])
 z=np.frombuffer(d[8:],dtype=np.float32).reshape($T,$H,$W,24)
 sub=z[$t0:$t0+$CH, $h0:$h0+$TILE, :, :].reshape(-1,24)
-open('$OUTDIR/$tag.raw','wb').write(struct.pack('<ii',sub.shape[0],24)+sub.tobytes())"
-    ./build/h3_make_take.exe "$OUTDIR/$tag.raw" --h 16 --w 16 >/dev/null 2>&1
-    ./build/h3_vae_gpu_v3.exe "$VAE" "$OUTDIR/$tag.raw_vae_in.bin" "$OUTDIR/$tag.tok" 36 7 16 16 >/dev/null 2>&1
-    ./build/h3_vae_frames_c11.exe "$OUTDIR/$tag.tok" "$OUTDIR/$tag.f32" 7 16 16 >/dev/null 2>&1
-    rm -f "$OUTDIR/$tag.raw" "$OUTDIR/$tag.raw_vae_in.bin" "$OUTDIR/$tag.tok"
-    echo "done $tag"
+open('$OUTDIR/$tag.raw','wb').write(struct.pack('<ii',sub.shape[0],24)+sub.tobytes())" || return 1
+  ./build/h3_make_take.exe "$OUTDIR/$tag.raw" --h 16 --w 16 >/dev/null 2>&1 || return 1
+  ./build/h3_vae_gpu_v3.exe "$VAE" "$OUTDIR/$tag.raw_vae_in.bin" "$OUTDIR/$tag.tok" 36 7 16 16 >/dev/null 2>&1 || return 1
+  ./build/h3_vae_frames_c11.exe "$OUTDIR/$tag.tok" "$OUTDIR/$tag.f32" 7 16 16 >/dev/null 2>&1 || return 1
+  rm -f "$OUTDIR/$tag.raw" "$OUTDIR/$tag.raw_vae_in.bin" "$OUTDIR/$tag.tok"
+  echo "done $tag ($((SECONDS-t0s))s)"
+}
+
+running=0
+for t0 in $TOFFS; do
+  for h0 in $HOFFS; do
+    one_tile "$t0" "$h0" &
+    running=$((running+1))
+    if [ "$running" -ge "$JOBS" ]; then wait -n 2>/dev/null || wait; running=$((running-1)); fi
   done
 done
-echo "ALL TILES DONE"
+wait
+echo "ALL TILES DONE: $(ls "$OUTDIR"/*.f32 2>/dev/null | wc -l) tiles"

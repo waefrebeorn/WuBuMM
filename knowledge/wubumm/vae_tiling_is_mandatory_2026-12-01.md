@@ -597,3 +597,30 @@ chunk by frame_overlap.
 
 Next step: make the stitcher consume h3v_temporal_plan() (it is already C11 and already returns exactly the
 segments, raw ranges, is_overlap and blend_frames) instead of the naive 8/8 split.
+
+## Performance ceiling, computed (RTX 2080 SUPER: 89.2 TFLOPS FP16 tensor, 11.15 TFLOPS FP32)
+
+Per tile-block (1797 tokens, d=2048, ff=8192):  linear 180.9 + attention 26.5 = 207.3 GFLOP
+    36 blocks per tile            7.464 TFLOP
+    22 tiles (our schedule)     164.218 TFLOP
+    unique clip work             60.069 TFLOP     -> our schedule wastes 2.73x on overlap
+    measured now                 152 GFLOPS      -> 1080 s (18 min), which is what we observe
+
+Ceiling table (unique work / achieved rate):
+    our current 152 GFLOPS        395 s
+    FP32 peak 11.15 TFLOPS          5.4 s      <- 73x above where the kernel sits
+    v6 coopmat measured 17%        3.95 s
+    FP16 tensor peak 89.2 TFLOPS   0.67 s
+
+So there are exactly two independent levers, and they multiply:
+  1. KERNEL. 152 GFLOPS is 1.4% of this card's FP32 peak alone. The tiled f32 GEMM is starving the SMs at
+     1797-row M, and the per-block CPU-side qkv deinterleave + rope + qk-norm sits serialised in the middle.
+     The engine already contains wubumm_vk_gemm_coopmat_v6 (recorded at 17% of tensor peak) and the weights are
+     natively f16 in the safetensors -- we convert them to f32 for nothing.
+  2. REDUNDANCY. 2.73x of the work is overlap recompute: 11 temporal chunks x 7 tokens = 77 token-passes for 37
+     unique tokens (2.08x) and 2 spatial tiles x 16 = 32 for 28 (1.14x). Decoding temporal chunks at step 7
+     instead of 3 would cut that to ~1.3x, at the cost of seams that the plan's blend step exists to avoid.
+
+Achieved this session without touching the kernel: 4-way tile concurrency, because a single tile leaves the GPU
+99% idle. Measured 8 tiles in 150 s (~19 s/tile effective) versus 82 s/tile serial, i.e. 4.3x for zero extra
+work. That is the honest "use what is idle" win; the 73x kernel win is still on the table.
