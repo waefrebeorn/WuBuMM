@@ -99,6 +99,21 @@ are not seed-faithful, a take can drift mid-clip for reasons that look like a mo
 **Status:** SPEC'D — read before further sampler work; testable directly (same seed, same prompt, two runs, does
 frame 12 differ? then does a low-res-first schedule fix it?).
 
+### Variable Clock LoRA — "each latent covers N seconds", native slow motion
+`https://x.com/Machinedelusion/status/2127245483479576692` -> `https://huggingface.co/MATLOWAI/MiniMax-H3-Variable-Clock`
+A LoRA that tells H3 how much real time each latent frame represents, so slow-motion stretches are generated
+directly rather than retimed in post. The authors describe the results as mixed.
+**WuBuMM needs:** two things, one practical and one diagnostic.
+1. Practical: music videos want slow passages rendered at a slower apparent rate without frame duplication. If
+   the clock is a conditioning input, our C11 pipeline has to carry it through prompt/conditioning and the
+   temporal plan -- and our tiler must respect it, because a chunk boundary that ignores the per-latent clock
+   would splice two different time bases together.
+2. Diagnostic: it establishes that per-latent time is a *conditioning* variable in H3, not a constant. That is
+   relevant to the unexplained change from ~frame 12: if temporal semantics are conditioned rather than fixed,
+   an incorrect or missing clock signal can change content mid-clip while every kernel stays bit-exact.
+**Status:** SPEC'D. Do not adopt until the slow-motion need is real for a given take, and treat "mixed results"
+as the authors' own verdict; the diagnostic point is usable immediately.
+
 ---
 
 ## B. Attention / kernel engineering (researched, with numbers)
