@@ -352,3 +352,32 @@ We already hold the exact reference block INPUT (ref_x0.npy, cos 1.000000) and t
 reference q and k in numpy from (x0, to_qkv.weight/bias, pre_norm, rope table) and compare them against our
 cq/ck after apply_rope_qk_norm. That isolates whether the divergence is in the projection (norm gamma / bias),
 in the rope pairing/frequencies, or in the RMSNorm eps -- with no GPU run at all.
+
+## Offline q/k reconstruction: the rope table is the missing input, not the projection
+
+Added H3_DUMP_QKV=1 (persists build/c11_q0.bin, c11_k0.bin, c11_v0.bin -- post-rope, post-headnorm, 3680256
+floats each) so the reference q/k can be compared with no GPU run.
+
+Reconstructed reference q in numpy from ref_x0 (exact input), norm1.weight as the fused activation gamma,
+attn.to_qkv.weight/bias and a per-head RMSNorm (eps 1e-5, affine off), then tried every plausible weight
+orientation:
+
+    no-gamma W[in,out]  +0.005766      gamma W[in,out]  +0.005265
+    no-gamma W[out,in]  -0.046452      gamma W[out,in]  -0.047614
+
+All ~0, and that is EXPECTED rather than alarming: our dumped q is POST-ROPE while the reconstruction is
+PRE-ROPE, and rope rotates 48 of 64 dims, so the two have no reason to correlate. The exercise is only
+meaningful once the exact rope table is used.
+
+Guessing the rope coordinates (flat index vs (t,h,w), theta 100, scale 1 vs 2*pi) topped out at cos 0.319,
+which is not a measurement -- it is a guess with a number attached.
+
+## Next step (cheap, exact)
+Hook the reference's rotary_pos_emb directly: register_forward_pre_hook on decoder.transformer_blocks.0 and
+take args[1], dump it as ref_rope.npy. Then apply the reference's own table to the reconstructed q/k and
+compare against build/c11_q0.bin. That removes every guessing variable at once and says definitively whether
+the fault is the projection, our rope table, or the attention itself.
+
+Also worth noting from the reference block (vae.py:355-360): norm1/norm2 are real RMSNorm modules with
+elementwise_affine=True, and scale1/scale2 are separate per-block Parameters -- so the tiny 3e-3 scales measured
+in C11 are a genuine property of this checkpoint, not a loading bug.

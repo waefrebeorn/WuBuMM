@@ -430,6 +430,15 @@ wubumm_vk_buf_upload(vk,gpu_q,cq,hd_bytes);
             fprintf(stderr,"QKV rms q=%.6f k=%.6f v=%.6f\n",
                     sqrt(sq/(double)nq), sqrt(sk/(double)nq), sqrt(sv/(double)nq));
         }
+        /* H3_DUMP_QKV: persist the post-rope q/k/v of block 0 so the reference q/k can be reconstructed
+         * offline (from ref_x0 + to_qkv weights + rope table) without needing another GPU run. */
+        if (bl==0 && getenv("H3_DUMP_QKV")) {
+            struct { const char *p; const float *d; } dmp[] = {
+                {"build/c11_q0.bin", cq}, {"build/c11_k0.bin", ck}, {"build/c11_v0.bin", cv} };
+            for (int m=0;m<3;m++) { FILE *fq=fopen(dmp[m].p,"wb");
+                if (fq) { fwrite(dmp[m].d,4,(size_t)hd_bytes/4,fq); fclose(fq); } }
+            fprintf(stderr,"QKV dumped: q0 k0 v0 (%zu floats each)\n", hd_bytes/4);
+        }
         free(cq);free(ck);free(cv);
 
         /* GPU Attention */
