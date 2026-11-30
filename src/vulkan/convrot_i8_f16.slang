@@ -15,7 +15,6 @@ void main() {
     const uint lane = gl_LocalInvocationID.x;
     const uint grp  = gl_WorkGroupID.x;
     const uint row  = gl_WorkGroupID.y;
-    if (row >= pc.rows) return;
     const uint bi = pc.src_byte_offset + row * pc.row_stride_bytes + grp * 256u + lane;
     int iv = int((packed[bi >> 2] >> ((bi & 3u) * 8u)) & 0xFFu);
     if (iv >= 128) iv -= 256;
