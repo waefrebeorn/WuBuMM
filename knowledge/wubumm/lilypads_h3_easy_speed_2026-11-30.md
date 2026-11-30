@@ -198,3 +198,33 @@ saturating bandwidth. Before rewriting anything: print bytes moved and the effec
 wait. If it is 0.58 GB/s while the hardware can do 3.7 GB/s, the fix is the transfer path (chunking,
 one submit for the block, overlapping the next block's upload with this block's compute) -- not the
 kernel. Measure the rate first; a kernel rewrite cannot fix a transfer that is 6x under bandwidth.
+
+## THE TRANSFER IS NOT SLOW. My 0.58 GB/s INFERENCE WAS WRONG.
+
+Instrumented run (f16, seed 42):
+
+    TIMING block 1  load+upload=253.19ms  compute=1073.66ms  dispatches=32
+      UPLOAD block 1  735.0 MB
+      DP block 1  desc=0.5 rec=1.0 submit=1.4 wait=698.6 clean=0.6 ms
+    TIMING block 2  load+upload=156.64ms  compute=1062.24ms
+      UPLOAD block 2  735.0 MB
+    TIMING block 3  load+upload=153.85ms  compute=1056.08ms
+      UPLOAD block 3  735.0 MB
+
+735 MB per block in ~154 ms = **4.8 GB/s**, which is at/above this box's measured DMA rate of 3.7 GB/s.
+So the upload is already near bandwidth and there is NO 6x headroom to reclaim. The "0.58 GB/s" in the
+previous section came from me assuming ~400 MB when the real figure is 735 MB -- a guess, not a
+measurement, and the measurement contradicts it.
+
+What this changes:
+  * Chunking / overlapping the transfer would buy little: at 4.8 GB/s the 50-block stream of 36.75 GB
+    already takes ~7.7 s/step and cannot go much below that on this PCIe link.
+  * **The only lever that scales with the remaining wait is BYTES.** int8 halves 735 MB -> ~367 MB per
+    block, and since we are AT bandwidth that is a genuine ~2x on the dominant stream, not a rounding
+    error. That is the case for finishing the int8 path.
+  * Fusing dequant into the GEMM still removes the 2-byte write + 2-byte read materialisation, but on a
+    pure-f16 checkpoint there is nothing to dequantise, so this lever applies to the QUANTISED path only.
+
+### Rule added
+Never state a bandwidth without printing the byte count next to the time in the same line. My
+0.58 GB/s claim was "time divided by a remembered size", which is how a slowdown gets invented.
