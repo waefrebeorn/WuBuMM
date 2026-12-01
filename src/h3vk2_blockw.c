@@ -300,7 +300,13 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     if (wubumm_st_get_bf16_as_f32(st, name, bw->norm_k, d->HDIM) < 0)
         fprintf(stderr, "WARN: failed to load %s\n", name);
 
-    free(tmp); free(sc);
+    /* Ownership: when gpu_dequant is set, bw->qkv_i8 took the tmp allocation (line ~89) and
+     * h3vk2_blockw_free() releases it. Freeing it here left bw->qkv_i8 dangling, so every upload
+     * copied freed heap -- a use-after-free that happened to survive on the release CRT (freed pages
+     * stayed readable) and faulted on the debug heap, and a double-free when blockw_free ran. It is
+     * also a silent corruption risk in release: the block could be reallocated under the copy. */
+    if (bw->qkv_i8 != (const int8_t *)tmp) free(tmp);
+    free(sc);
     return 0;
 }
 

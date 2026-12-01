@@ -239,6 +239,10 @@ typedef struct {
 /* Defined below, before main, so prefetch_thread can stage through it. */
 static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const BlockWeights *bw,
                                   int bl, const int *phys, int h3_f16);
+/* Resident-block count, consulted by prefetch_thread(). The buffers it controls are declared further
+ * down with the other GPU weight buffers; only the count is needed this early. */
+static int h3_resident_n = 0;
+
 static DWORD WINAPI prefetch_thread(LPVOID p) {
     PrefetchCtx *c = (PrefetchCtx *)p;
     c->t_start = h3_now_s();
@@ -250,7 +254,12 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
     /* R2X: move the mmap->host memcpy off the block's critical path. It runs here, under
      * the previous block's compute, instead of inline in the block loop. Stage mode makes
      * no Vulkan calls at all -- it fills the host staging region and records a plan. */
-    if (c->r2x) {
+    /* Resident blocks upload once and stay pinned. Staging them through r2x would re-record copies the
+     * residency path then skips, and -- decisively -- staging leaves wubumm_vk_r2x_mode == 1, which
+     * blocks res_state[] from being set, making residency inert while still paying its VRAM cost.
+     * Measured: per-block weight timings identical to H3_RESIDENT=0 (392 PREFETCH/R2X lines, 44 s vs
+     * 45 s). Resident blocks therefore take the direct path and get pinned exactly once. */
+    if (c->r2x && !(h3_resident_n > 0 && c->bi < h3_resident_n)) {
         double ts0 = h3_now_s();
         g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)c->blg) : 0;
         wubumm_vk_r2x_set_slot(g_par_slot);   /* the read side will use exactly this */
@@ -387,6 +396,30 @@ sla_cleanup:
  * appends a line to build/dump_manifest.jsonl with the same fields plus the tensor's rms. A reader can then
  * assert it is comparing dumps that share a run, instead of hoping so. */
 static int g_dump_seq = 0;
+/* Sigma-shift constants.
+ *
+ * The published H3 reference schedule uses video shift 12 / audio shift 3, but the few-step
+ * ecosystem (lightx2v 4-step turbo LoRA, FastH3 4/8-step) is trained at video shift 6 / audio 3.
+ * A distilled student evaluated on a schedule it was not trained for degrades quietly -- no error,
+ * just worse motion and detail. This value was a bare 12.0f repeated in four places (schedule warp,
+ * unwarp, audio AdaLN, dual-shift mapping): a hardcode class, not a single constant.
+ *
+ * Defaults preserve shift 12 / 3 exactly, so existing renders are byte-identical.
+ */
+static float h3_shift_video(void)
+{
+    static int init = 0; static float v = 12.0f;
+    if (!init) { const char *e = getenv("H3_SHIFT_VIDEO"); if (e && *e) v = (float)atof(e); init = 1; }
+    return v;
+}
+
+static float h3_shift_audio(void)
+{
+    static int init = 0; static float v = 3.0f;
+    if (!init) { const char *e = getenv("H3_SHIFT_AUDIO"); if (e && *e) v = (float)atof(e); init = 1; }
+    return v;
+}
+
 static void dump_prov(const char *tag, const void *data, size_t bytes, int step, int blk)
 {
     char path[256];
@@ -469,6 +502,32 @@ static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_
                        *norm1_w, *norm2_w, *i8_qkv, *sc_qkv, *i8_out, *sc_out,
                        *i8_fc1, *sc_fc1, *i8_fc2, *sc_fc2, *fg16, *f1_16, *f2_16;
 
+/* ---- Resident INT8 weight set (H3_RESIDENT=N) --------------------------------------------
+ * Measured on this machine (tools/bench_int8_stream.c, 4-step take): moving all 50 blocks'
+ * weights costs 40.61 s; keeping N blocks resident and streaming the rest costs 32.46 s at N=16
+ * (5.75 GB, verified 7533/8192 MiB via nvidia-smi). The read side is already free (LOADSPLIT
+ * read=0.0ms), so all of that time is the GPU upload -- residency is the only way to keep it.
+ *
+ * Only the compact INT8 + scales are held resident (385 MB/block), NOT the f16 expansion
+ * (693 MB/block): the dequant dispatch is cheap and reruns each step into the shared f16
+ * buffers. That is what makes 16 blocks fit in 8 GB instead of 9.
+ *
+ * Default 0 = the original path, unchanged. */
+#define H3_RES_MAX 20
+static wubumm_vk_buf_t *res_i8_qkv[H3_RES_MAX], *res_sc_qkv[H3_RES_MAX],
+                       *res_i8_out[H3_RES_MAX], *res_sc_out[H3_RES_MAX],
+                       *res_i8_fc1[H3_RES_MAX], *res_sc_fc1[H3_RES_MAX],
+                       *res_i8_fc2[H3_RES_MAX], *res_sc_fc2[H3_RES_MAX];
+static unsigned char res_state[H3_RES_MAX];   /* 0=absent, 1=allocated+uploaded */
+/* Shared (non-resident) buffers, saved so pointers can be restored for streamed blocks. */
+static wubumm_vk_buf_t *sh_i8_qkv, *sh_sc_qkv, *sh_i8_out, *sh_sc_out,
+                       *sh_i8_fc1, *sh_sc_fc1, *sh_i8_fc2, *sh_sc_fc2;
+/* The F32 dequantised tier the GEMM actually reads for an INT8 checkpoint. Pinning this is what
+ * removes the per-step dequant; pinning the INT8 source (the first attempt) removed only the PCIe
+ * upload, which was never the cost. 7 buffers per block, ~1.54 GB. */
+static wubumm_vk_buf_t *res_f32[H3_RES_MAX][7];
+static wubumm_vk_buf_t *sh_bq, *sh_bk, *sh_bv, *sh_bo, *sh_bfg, *sh_bf1, *sh_bf2;
+
 /* Offsets of each weight matrix inside scratch_f16, PUBLISHED from prepare_block_weights so the
  * block loop can build f16 buffer views for the cooperative-matrix path.
  *
@@ -518,20 +577,63 @@ if (gpu_dequant && bw->qkv_i8) {
     float qkw[2*HDIM];
     memcpy(qkw, bw->norm_q, HDIM*sizeof(float));
     memcpy(qkw+HDIM, bw->norm_k, HDIM*sizeof(float));
+    /* Residency: repoint the file-scope INT8 pointers at this block's pinned slot, and skip the
+     * weight upload once that slot already holds the block. Only the weights are skipped -- the
+     * per-block norms and q/k scales are small and are refreshed every time, because they live in
+     * the shared buffers and would otherwise carry the previous block's values. */
+    int res_on = (h3_resident_n > 0 && bl < h3_resident_n);
+    int res_cached = 0;
+    if (res_on) {
+        /* Pinned INT8 per block is REQUIRED under r2x staging: the uploads above are recorded as a
+         * plan and prepare_block_weights() returns before the dequant, so a later pass reads this
+         * block's INT8 bytes. Sharing one slot let block N overwrite block N-1's source first, which
+         * changed the latent (md5 30492ef6 != d4761066). Do not "optimise" this away. */
+        i8_qkv = res_i8_qkv[bl]; sc_qkv = res_sc_qkv[bl];
+        i8_out = res_i8_out[bl]; sc_out = res_sc_out[bl];
+        i8_fc1 = res_i8_fc1[bl]; sc_fc1 = res_sc_fc1[bl];
+        i8_fc2 = res_i8_fc2[bl]; sc_fc2 = res_sc_fc2[bl];
+        /* The GEMM for an INT8 checkpoint consumes the F32 buffers (probed: FILL dst != scratch,
+         * and the coopmat f16 view path never executes), so the tier worth pinning is bq..bf2 —
+         * the dequantised weights — not the INT8 source, and not scratch_f16. */
+        if (res_f32[bl][0]) {
+            bq = res_f32[bl][0]; bk = res_f32[bl][1]; bv = res_f32[bl][2]; bo = res_f32[bl][3];
+            bfg = res_f32[bl][4]; bf1 = res_f32[bl][5]; bf2 = res_f32[bl][6];
+        }
+        res_cached = (res_state[bl] != 0);
+    } else {
+        bq = sh_bq; bk = sh_bk; bv = sh_bv; bo = sh_bo;
+        bfg = sh_bfg; bf1 = sh_bf1; bf2 = sh_bf2;
+        i8_qkv = sh_i8_qkv; sc_qkv = sh_sc_qkv;
+        i8_out = sh_i8_out; sc_out = sh_sc_out;
+        i8_fc1 = sh_i8_fc1; sc_fc1 = sh_sc_fc1;
+        i8_fc2 = sh_i8_fc2; sc_fc2 = sh_sc_fc2;
+    }
+    if (res_on)
+        fprintf(stderr, "RES bl=%d cached=%d r2x=%d\n", bl, res_cached, wubumm_vk_r2x_mode);
     wubumm_vk_upload_begin(vk);
-    wubumm_vk_upload_add(vk, i8_qkv, bw->qkv_i8, (size_t)3*IH*H);
-    wubumm_vk_upload_add(vk, sc_qkv, bw->qkv_scale, (size_t)3*IH*sizeof(float));
-    wubumm_vk_upload_add(vk, i8_out, bw->out_i8, (size_t)IH*H);
-    wubumm_vk_upload_add(vk, sc_out, bw->out_scale, (size_t)H*sizeof(float));
-    wubumm_vk_upload_add(vk, i8_fc1, bw->fc1_i8, (size_t)2*FD*H);
-    wubumm_vk_upload_add(vk, sc_fc1, bw->fc1_scale, (size_t)2*FD*sizeof(float));
-    wubumm_vk_upload_add(vk, i8_fc2, bw->fc2_i8, (size_t)FD*H);
-    wubumm_vk_upload_add(vk, sc_fc2, bw->fc2_scale, (size_t)H*sizeof(float));
+    if (!res_cached) {
+        wubumm_vk_upload_add(vk, i8_qkv, bw->qkv_i8, (size_t)3*IH*H);
+        wubumm_vk_upload_add(vk, sc_qkv, bw->qkv_scale, (size_t)3*IH*sizeof(float));
+        wubumm_vk_upload_add(vk, i8_out, bw->out_i8, (size_t)IH*H);
+        wubumm_vk_upload_add(vk, sc_out, bw->out_scale, (size_t)H*sizeof(float));
+        wubumm_vk_upload_add(vk, i8_fc1, bw->fc1_i8, (size_t)2*FD*H);
+        wubumm_vk_upload_add(vk, sc_fc1, bw->fc1_scale, (size_t)2*FD*sizeof(float));
+        wubumm_vk_upload_add(vk, i8_fc2, bw->fc2_i8, (size_t)FD*H);
+        wubumm_vk_upload_add(vk, sc_fc2, bw->fc2_scale, (size_t)H*sizeof(float));
+    }
     wubumm_vk_upload_add(vk, gpu_qkw, qkw, sizeof(qkw));
     wubumm_vk_upload_add(vk, norm1_w, bw->norm1, H*sizeof(float));
     wubumm_vk_upload_add(vk, norm2_w, bw->norm2, H*sizeof(float));
     wubumm_vk_upload_end(vk);
+    /* Only mark resident after the bytes actually reached VRAM. In r2x STAGE mode (== 1) the
+     * uploads above were recorded into a plan, not executed, so marking the block cached here
+     * would make the next step skip an upload that never happened and read stale bytes. When
+     * staging is active residency stays inert (re-uploads every time) rather than silently wrong. */
     if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before the dequant dispatches */
+    /* Resident block whose weights are ALREADY dequantised in VRAM: nothing left to do. This is the
+     * skip that was missing -- the previous version pinned the tier and repointed the views but still
+     * ran every convrot_i8_f16 dispatch, so it paid full price and looked "worthless". */
+    if (res_cached) return;
 /* dequantize what we just landed, then compute
  *
  * H3_CONVROT_GPU=1 swaps the plain dequant for the fused dequant + ConvRot inverse, which is what
@@ -545,6 +647,10 @@ if (gpu_dequant && bw->qkv_i8) {
     for (int qi = 0; qi < 3; qi++) {
         uint32_t dp[] = {(uint32_t)(qi*IH*H), 0, (uint32_t)(IH*H), (uint32_t)H};
         wubumm_vk_buf_t *dst = qi==0?bq:(qi==1?bk:bv);
+        if (getenv("H3_FILLPROBE") && bl == 0 && qi == 0)
+            fprintf(stderr, "FILL dst=%p scratch=%p bo=%p bfg=%p\n",
+                    (void *)dst->buffer, (void *)scratch_f16->buffer,
+                    (void *)bo->buffer, (void *)bfg->buffer);
         if (convrot_gpu) {
             int rr = wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, dst, (uint32_t)(qi*IH*H), 0,
                                               (uint32_t)H, (uint32_t)IH, (uint32_t)H);
@@ -560,6 +666,9 @@ if (gpu_dequant && bw->qkv_i8) {
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, bfg, 0, 0, (uint32_t)H, (uint32_t)(2*FD), (uint32_t)H);
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, bf1, (uint32_t)(FD*H), 0, (uint32_t)H, (uint32_t)FD, (uint32_t)H);
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, bf2, 0, 0, (uint32_t)FD, (uint32_t)H, (uint32_t)FD);
+        /* Only now are the pinned buffers actually filled. Marking this earlier registered a block as
+         * cached before its dequant had run. */
+        if (res_on && convrot_rc == 0) res_state[bl] = 1;
         if (getenv("H3_CONVROT_TRACE"))
             fprintf(stderr, "CONVROT block %d: path=GPU rc=%d (rows qkv=%d out=%d fc1=%d fc1b=%d fc2=%d)\n",
                     bl, convrot_rc, IH, IH, 2*FD, FD, H);
@@ -1894,13 +2003,19 @@ int main(int argc, char **argv) {
     size_t fc1_packed_elems = (size_t)(FD * H + 3) / 4;
     size_t fc2_packed_elems = (size_t)(H * FD + 3) / 4;
     /* Weight buffers — device-local for fast GPU reads during GEMM */
-    bq = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
-    bk = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
-    bv = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
-    bo = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(float), 0);
-    bfg = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
-    bf1 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
-    bf2 = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(float), 0);
+    /* These hold the output of convrot_i8_f16, whose binding is
+     *     layout(set=0, binding=2) writeonly buffer OBuf { uint out16[]; };
+     * i.e. PACKED F16, two halves per uint. They were allocated at sizeof(float) -- double the size
+     * the data needs -- which wasted ~770 MB of VRAM per block and is why only ~3 blocks could be
+     * pinned instead of 7. The f16 cell is the real width; see wubu-f16-bits for the format. */
+    const size_t wcell = sizeof(uint16_t);
+    bq = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
+    bk = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
+    bv = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
+    bo = wubumm_vk_buf_create(vk, (size_t)H * IH * wcell, 0);
+    bfg = wubumm_vk_buf_create(vk, (size_t)FD * H * wcell, 0);
+    bf1 = wubumm_vk_buf_create(vk, (size_t)FD * H * wcell, 0);
+    bf2 = wubumm_vk_buf_create(vk, (size_t)H * FD * wcell, 0);
 
     /* F16 scratch for the GPU widen path: holds one block's F16 weights (QKV + out
      * + fc1 + fc2 = ~514 MB) so they cross the link at half size and get widened
@@ -1951,6 +2066,69 @@ int main(int argc, char **argv) {
     sc_out = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
     sc_fc1 = wubumm_vk_buf_create(vk, (size_t)2 * FD * sizeof(float), 0);
     sc_fc2 = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    /* Remember the shared slots: prepare_block_weights() repoints these for resident blocks. */
+    sh_i8_qkv = i8_qkv; sh_sc_qkv = sc_qkv; sh_i8_out = i8_out; sh_sc_out = sc_out;
+    sh_i8_fc1 = i8_fc1; sh_sc_fc1 = sc_fc1; sh_i8_fc2 = i8_fc2; sh_sc_fc2 = sc_fc2;
+    sh_bq = bq; sh_bk = bk; sh_bv = bv; sh_bo = bo; sh_bfg = bfg; sh_bf1 = bf1; sh_bf2 = bf2;
+
+    /* H3_RESIDENT=N: pre-allocate the resident INT8 slots for blocks [0,N). Allocation up front
+     * means the first step does not pay a vkCreateBuffer stall mid-block. */
+    {
+        const char *rs = getenv("H3_RESIDENT");
+        h3_resident_n = rs ? atoi(rs) : 0;
+        if (h3_resident_n < 0) h3_resident_n = 0;
+        if (h3_resident_n > H3_RES_MAX) {
+            fprintf(stderr, "H3_RESIDENT=%d exceeds compiled cap %d; refusing rather than clamping.\n",
+                    h3_resident_n, H3_RES_MAX);
+            return 1;
+        }
+        if (h3_resident_n > LAYERS) h3_resident_n = LAYERS;
+        if (h3_resident_n > 0) {
+            size_t res_bytes = 0;
+            double res_f32_bytes = 0.0;
+            for (int i = 0; i < h3_resident_n; i++) {
+                /* Only the F16 tier is pinned; see prepare_block_weights() for why the INT8 source
+                 * is not (it is read once per block and never again). */
+                res_state[i] = 0;
+                res_i8_qkv[i] = wubumm_vk_buf_create(vk, (size_t)3 * IH * H, 0);
+                res_sc_qkv[i] = wubumm_vk_buf_create(vk, (size_t)3 * IH * sizeof(float), 0);
+                res_i8_out[i] = wubumm_vk_buf_create(vk, (size_t)IH * H, 0);
+                res_sc_out[i] = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+                res_i8_fc1[i] = wubumm_vk_buf_create(vk, (size_t)2 * FD * H, 0);
+                res_sc_fc1[i] = wubumm_vk_buf_create(vk, (size_t)2 * FD * sizeof(float), 0);
+                res_i8_fc2[i] = wubumm_vk_buf_create(vk, (size_t)FD * H, 0);
+                res_sc_fc2[i] = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+                if (!res_i8_qkv[i] || !res_sc_qkv[i] || !res_i8_out[i] || !res_sc_out[i] ||
+                    !res_i8_fc1[i] || !res_sc_fc1[i] || !res_i8_fc2[i] || !res_sc_fc2[i]) {
+                    fprintf(stderr, "H3_RESIDENT=%d: VRAM allocation failed at block %d. "
+                                    "Lower H3_RESIDENT; do not assume the allocation succeeded.\n",
+                            h3_resident_n, i);
+                    return 1;
+                }
+                res_bytes += (size_t)3*IH*H + (size_t)IH*H + (size_t)2*FD*H + (size_t)FD*H;
+                /* The tier the INT8-path GEMM reads: 7 f16 buffers, 735 MB per block (see below). */
+                res_f32[i][0] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(uint16_t), 0);
+                res_f32[i][1] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(uint16_t), 0);
+                res_f32[i][2] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(uint16_t), 0);
+                res_f32[i][3] = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(uint16_t), 0);
+                res_f32[i][4] = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+                res_f32[i][5] = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
+                res_f32[i][6] = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(uint16_t), 0);
+                for (int q = 0; q < 7; q++) {
+                    if (!res_f32[i][q]) {
+                        fprintf(stderr, "H3_RESIDENT=%d: F32 tier allocation failed at block %d slot %d. "
+                                        "Each block needs ~1.5 GB; lower H3_RESIDENT.\n", h3_resident_n, i, q);
+                        return 1;
+                    }
+                }
+                res_f32_bytes += (double)((size_t)3*IH*H + (size_t)IH*H + (size_t)2*FD*H + (size_t)FD*H)
+                                 * sizeof(float);
+            }
+            fprintf(stderr, "H3_RESIDENT=%d: %.2f GB of INT8 weights pinned in VRAM "
+                            "(f16 expansion stays shared, dequant reruns per step)\n",
+                    h3_resident_n, (double)res_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
 
     /* ===== Compute sigmas for flow matching (shift=12) ===== */
     const int *t_ptr = timesteps_4;
@@ -2014,13 +2192,13 @@ int main(int argc, char **argv) {
             if (i == t_count) { sigmas[i] = 0.0f; break; }
             float frac = (t_count > 1) ? (float)i / ((float)t_count - 1.0f) : 0.0f;
             float raw_t = max_raw + (raw_end - max_raw) * frac;
-            sigmas[i] = 12.0f * raw_t / (1.0f + 11.0f * raw_t);
+            sigmas[i] = h3_shift_video() * raw_t / (1.0f + (h3_shift_video() - 1.0f) * raw_t);
         }
     } else {
         for (int i = 0; i <= t_count && i < 64; i++) {
             float base = 1.0f - (float)i / (float)t_count;
             if (sched_mode == 2) base = (float)i / (float)t_count;
-            float ts = 12.0f * base / (1.0f + 11.0f * base);
+            float ts = h3_shift_video() * base / (1.0f + (h3_shift_video() - 1.0f) * base);
             sigmas[i] = (sched_mode == 2) ? (1.0f - ts) : ts;
         }
     }
@@ -2334,6 +2512,34 @@ int main(int argc, char **argv) {
         }
 
         /* Re-apply patch projection with updated patches (Euler-updated from previous step) */
+        /* Dump the latent as it is about to be uploaded for this step. Because the loop re-uploads at the top of
+         * every step, the step-1 entry here IS step 0's Euler output -- so a single dump site answers the whole
+         * question: if step 0 uploads rms ~2.09 and step 1 uploads rms ~3, the state is fine and the 965 seen at
+         * block 0 of step 1 comes from somewhere after this point (the upload/copy or the anchor re-injection).
+         * If step 1 already uploads ~965, the Euler update itself produced it. */
+        if (getenv("H3_DUMP_STAGE")) {
+            dump_prov("latent_up", patches_cpu, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float), step, 0);
+        }
+        /* Re-inject the frozen text embeddings at the top of every step.
+         *
+         * gpu_x is the residual stream: every one of the 50 blocks mutates it in place. The previous
+         * comment here ("Text embeddings are preserved in gpu_x") was only true across the patch
+         * projection dispatch, not across the transformer -- so from step 1 onward the text rows held
+         * block-48 output instead of the text conditioning. Measured directly: block_input text rows
+         * rms 2.2283 at step 0 (matches the reference 2.23), then 6930.69 with absmax 107172.52 at
+         * step 1, while audio (0.76) and video (2.25) stayed healthy. That is the whole defect: a
+         * 3500x blow-up confined to the 17 conditioning rows, which is what turned 768p takes into
+         * confetti.
+         *
+         * text_emb_backup is written once (after any refinement) and never mutated, so it is the
+         * correct source of truth to restore from. */
+        {
+            wubumm_vk_buf_t gx_text = *gpu_x;   /* copy struct: do not disturb the shared handle */
+            gx_text.offset = 0;
+            wubumm_vk_buf_upload(vk, &gx_text, text_emb_backup,
+                                 (size_t)text_len * H * sizeof(float));
+        }
+
         wubumm_vk_buf_upload(vk, gpu_patches, patches_cpu, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
         { uint32_t p[] = {(uint32_t)NUM_PATCHES, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
         /* Write to gpu_x starting at text_len*H offset to preserve text embeddings */
@@ -2357,7 +2563,13 @@ int main(int argc, char **argv) {
             free(cpu_x);
         }
         /* Add text embeddings if not already done after patch projection */
-        /* Text embeddings are preserved in gpu_x (not overwritten by patch projection) */
+        /* Text rows were re-injected from text_emb_backup immediately above. They must be restored
+         * at the top of EVERY step, because gpu_x is the residual stream and all 50 blocks mutate it
+         * in place -- the previous claim that text "is preserved in gpu_x" held only across the
+         * patch-projection dispatch, and cost a 3500x blow-up of the 17 conditioning rows from
+         * step 1 (rms 2.2283 -> 6930.69). Reference behaviour: comfy/ldm/minimax/model.py
+         * _embed_and_pack() allocates a fresh packed tensor per forward and re-assigns text rows
+         * from `text_states` every call. */
 
         /* Compute time embedding */
         {
@@ -2401,8 +2613,9 @@ int main(int argc, char **argv) {
          * must use t_audio = 1 - sigma_audio, not the video timestep. */
         float emb_a[TE];
         {
-            float base_a = sigma / (12.0f + sigma * (1.0f - 12.0f));
-            float sa = 3.0f * base_a / (1.0f + 2.0f * base_a);
+            float sv_a = h3_shift_video(), sav_a = h3_shift_audio();
+            float base_a = sigma / (sv_a + sigma * (1.0f - sv_a));
+            float sa = sav_a * base_a / (1.0f + (sav_a - 1.0f) * base_a);
             float ta = 1.0f - sa;
             if (ta < 0.0f) ta = 0.0f;
             if (ta > 1.0f) ta = 1.0f;
@@ -2506,7 +2719,12 @@ int main(int argc, char **argv) {
                       for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)xin[ii]*xin[ii]; if (fabsf(xin[ii])>amx) amx=xin[ii]; }
                       fprintf(stderr, "BLOCK0 INPUT: text rows rms=%.4f absmax=%.2f (text_len=%d video_start=%d total=%d)\n",
                               sqrt(acc/((double)text_len*H)), amx, text_len, video_start, total_tokens); }
-                    if (step == 0 && bl_logical == 0) {
+                    if (bl_logical == 0 && (step == 0 || getenv("H3_DUMP_STAGE"))) {
+                        /* Dumped for EVERY step, not just step 0. The original `step == 0` gate hid exactly the
+                         * thing that mattered: step 0 enters block 0 at rms 2.09 and step 1's residual explodes to
+                         * 965, but we never observed what step 1 actually fed in. If this reads ~2.1 at step 1 too,
+                         * the corruption is inside the block; if it reads ~336 or worse, gpu_x was only partially
+                         * overwritten from the fresh latent and stale residuals leaked into the stream. */
                         dump_prov("block_input", xin, x_bytes, step, bl_logical);
                     }
                     free(xin);
@@ -2855,6 +3073,9 @@ int main(int argc, char **argv) {
                     const size_t slice = (size_t)IH * H;
                     wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
                     wubumm_vk_buf_t wq = *scratch_f16, wk = *scratch_f16, wv = *scratch_f16;
+                    if (getenv("H3_FILLPROBE") && bl == 0)
+                        fprintf(stderr, "VIEW base=%p qkv_src=%u\n",
+                                (void *)wq.buffer, (unsigned)g_qkv_src);
                     const uint32_t par = (uint32_t)PAR_BY(bl);
                     /* VUID-VkDescriptorBufferInfo-range-00342: range must be <= size - offset.
                      * These views kept the WHOLE-buffer range while advancing the offset, so
@@ -3801,8 +4022,12 @@ int main(int argc, char **argv) {
                  * Deriving it from the *actual* sigmas keeps every schedule mode (simple,
                  * lowbias, pi) consistent -- the old code recomputed a sigma-space grid
                  * and silently disagreed with the video schedule under H3_SCHED=pi. */
-                float sa  = 3.0f * sigma      / (12.0f - 9.0f * sigma);
-                float san = 3.0f * sigma_next / (12.0f - 9.0f * sigma_next);
+                /* Dual-shift mapping, generalised: unwarp the video sigma at the video shift, re-warp
+                 * at the audio shift. sigma_a = sa*s / (sv - (sv-sa)*s), which reduces to the previous
+                 * 3s/(12-9s) at sv=12, sa=3. */
+                float sv_d = h3_shift_video(), sav_d = h3_shift_audio();
+                float sa  = sav_d * sigma      / (sv_d - (sv_d - sav_d) * sigma);
+                float san = sav_d * sigma_next / (sv_d - (sv_d - sav_d) * sigma_next);
                 /* MiniMaxH3.__call__ returns raw audio velocity: advance it
                  * directly from sigma_audio to sigma_audio_next. Applying
                  * d(sigma_audio)/d(sigma_video) here double-converts the

@@ -362,6 +362,21 @@ int main(int argc, char **argv) {
         memcpy(packed + (size_t)i * H3_HIDDEN, text_embeds + (size_t)i * text_dim, H3_HIDDEN * sizeof(float));
     free(text_embeds);
 
+    /* Snapshot the conditioning rows.
+     *
+     * `packed` is one persistent buffer that forward_block mutates in place for EVERY token row, and
+     * the Euler update below runs over the whole buffer. Without re-injection the text rows denoise
+     * themselves: they accumulate the model's own output instead of staying the frozen conditioning.
+     * Measured on the sibling path (h3vk2_safetensors_v2.c) as text rms 2.2283 -> 6930.69 by step 1,
+     * while audio and video stayed healthy -- a 3500x blow-up confined to the conditioning rows, which
+     * is what turned 768p renders into confetti. The reference cannot exhibit this because
+     * comfy/ldm/minimax/model.py _embed_and_pack() allocates a fresh packed tensor on every forward
+     * and re-assigns the text rows from `text_states` each call. Re-inject from this snapshot at the
+     * top of every step so this path matches that. */
+    float *text_backup = malloc((size_t)seq * H3_HIDDEN * sizeof(float));
+    if (!text_backup) { fprintf(stderr, "OOM: text_backup\n"); return 1; }
+    memcpy(text_backup, packed, (size_t)seq * H3_HIDDEN * sizeof(float));
+
     /* Initialize video latents with noise */
     srand(42);
     for (int i = seq; i < total_tokens; i++)
@@ -428,6 +443,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < (size_t)total_tokens * H3_HIDDEN; i++)
             packed[i] = x_before[i] + dt * (packed[i] - x_before[i]);
 
+        /* Restore the conditioning rows before the next step's forward pass. This must happen AFTER
+         * the Euler update: that update runs over the whole buffer, so leaving it here would move the
+         * text rows too. Re-injecting at the end of each step means every forward pass sees the same
+         * frozen text, which is what the reference guarantees structurally. */
+        memcpy(packed, text_backup, (size_t)seq * H3_HIDDEN * sizeof(float));
+
         free(x_before);
     }
 
@@ -461,7 +482,7 @@ int main(int argc, char **argv) {
     fclose(f);
     printf("[H3] Saved %s (%d x %d)\n", output_path, num_video, H3_VIDEO_PATCH);
 
-    free(packed); free(token_tags); free(pos_ids);
+    free(packed); free(token_tags); free(pos_ids); free(text_backup);
     free(rot_cos); free(rot_sin); free(adaln_idx);
     free(video_latents);
     return 0;

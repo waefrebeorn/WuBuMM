@@ -1,0 +1,112 @@
+# MiniMax-H3 community recipes (Dec 2026) — ConvRot INT8, fused turbo, style LoRA
+
+Verified 2026-12-01 from primary sources. Everything below is quoted from the artifact or its source code;
+nothing here is inferred from a filename.
+
+## 1. ConvRot INT8 / W8A8 — the scheme that fits our 8 GB Turing card
+
+Source: `Comfy-Org/comfy-quants` → `src/comfy_quants/formats/convrot.py` and
+`docs/formats/int8_tensorwise.md`; paper *ConvRot: Rotation-Based Plug-and-Play 4-bit Quantization for
+Diffusion Transformers* (arXiv 2512.03673).
+
+**What ConvRot is (from the docstring, not guessed):** group-wise **regular**-Hadamard rotation of each
+weight row block, so channel outliers spread across the int8 grid instead of clipping.
+
+- Regular H4 (note: **no all-ones column**) =
+  `[[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]]`; larger sizes are Kronecker powers of H4, normalized by
+  `1/sqrt(size)`. Size must be a **power of four** (4, 16, 64, 256 …). `CONVROT_GROUP_SIZE = 256`.
+- Weight (offline): `W_rot = (W.view(out, in/gs, gs) @ H.T).reshape(out, in)`
+- Activation (online): `x_rot = (x.view(..., in/gs, gs) @ H).reshape(...)`
+- Scale: **per output channel**, `scale = clamp(w.abs().amax(dim=-1,keepdim=True).float()/127, min=1e-30)`,
+  fp32 shape `[out, 1]`; `q = round(w / scale).clamp(-128,127).to(int8)`, division at the weight dtype.
+- Checkpoint format `int8_tensorwise` (ComfyUI ≥ 0.27). Marker JSON:
+  `{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}`.
+  Side tensors only: `<layer>.weight` (int8), `<layer>.weight_scale` (fp32 `[out,1]`), `<layer>.comfy_quant`.
+  No input scale; bias stays unquantized.
+- **W8A8**: activations are dynamically row-quantized (and rotated) inside the kernel at runtime.
+- **Hardware: SM ≥ 7.5.** Turing (our RTX 2080 SUPER, sm_75) is supported and uses INT8 IMMA — it is *not*
+  Blackwell-gated like MXFP8/NVFP4.
+
+**What this means for WuBuMM.** Our current INT8 path stores weights int8 but dequantizes to fp32 and runs an
+fp32 GEMM, so it never touches IMMA — that is why INT8 residency measured net-negative on 8 GB: we paid the
+conversion and got no tensor-core throughput. ConvRot W8A8 is the missing half: with the rotation folded into
+the weights offline and the activation rotated+row-quantized online, the GEMM becomes `int8 × int8 → int32`
+on IMMA (sm_75), and the accuracy loss that made plain per-channel INT8 unacceptable goes away because the
+rotation removes the outliers *before* quantization.
+
+Scope of quantization actually used by the H3 community checkpoints: **only the four heavy Linears per
+block** (`qkv_proj`, `out_proj`, `fc1`, `fc2`), everything else BF16/F32. 50 blocks in the pruned `fl2va`
+transformer.
+
+**Caveat (measured, from the format doc):** comfy-kitchen 0.2.12–0.2.14 divide in fp32 rather than at weight
+dtype, differing by at most ±1 int8 code; scales are identical. Only ≥ 0.2.15 reproduces the artifact
+bit-exactly.
+
+## 2. H3 fused turbo INT8 recipe and timings
+
+Source: `MATLOWAI/minimax-h3-fused-turbo-int8-convrot` model card, `8a8dffa`.
+
+- One 21 GB single-file checkpoint: pruned `fl2va` transformer with a **rank-1024 SVD of the
+  (`ref2va` − `fl2va`) weight delta** fused in, so one partition serves first/last-frame *and* reference
+  conditioning.
+- LoRAs merged before quantization: lightx2v FL2VA Turbo 8-step v1.0 at 1.0 (rank-24 resize) and Mystic v2.0
+  at 0.7. One quantisation pass after the merge — not a quantised base with float deltas patched on.
+- Timings, 1152×640 × 243 frames (10 s), SLA sparse attention, RTX PRO 6000 96 GB, all resident:
+
+  | steps | wall |
+  |---|---|
+  | 4 | 76 s |
+  | 6 | 80 s |
+  | 8 | 103 s |
+  | 25 | 292 s |
+
+- "4 + 4 de-rope" (jerk oracle → time smear → seeded V2V → pass 2) ≈ 374 s cold and only spends steps on
+  flagged frames.
+- Merging beats live-LoRA stacking for memory: ComfyUI keeps an unpatch backup of every patched weight, so
+  200 patched layers on a 21 GB model costs another ~21 GB (68.9 GB peak live vs 47.8 GB baked, same wall
+  time).
+
+**Transferable:** bake LoRAs into weights before quantizing; quantize the merged model once; per-block scope
+of four linears; the timing ladder is our scaling reference for a 96 GB card → 8 GB card.
+
+## 3. H3 Style-Transfer LoRA (Ashmotv)
+
+Source: `Ashmotv/H3-Style-Transfer-LoRA` model card.
+
+- Ref2VA LoRA: give a style reference (image or video) + a plain content prompt → new video in that style,
+  not the reference's subject.
+- Files/strengths: DS-1080 (DiffSynth, rank 16) at **1.0**; v1.1-1600 (AI-Toolkit, rank 4) at **1.25–1.6**
+  alone, or **0.75** when stacked with DS-1080.
+- Prompt format (must match training): `Styl3_transf3r, Use <Picture 1> as the exact style reference.` then
+  `integrated_multimodal_description: [Shot 1] <shot type> captures <subject + action + environment>.
+  <motion>. The camera <camera move>.` Adding a few style keywords in the prompt helps.
+- "Fewer steps weaken the style" (8 steps weaker than 28). Settings used: 28 steps, `res_multistep`/`beta`,
+  672×384 × 73 frames, `ref_image_size: match`.
+- Merge math for the experimental rank-concatenations: `B = [B_ds | B_v11]`, `A = [w_ds·A_ds ; w_v11·A_v11]`
+  with per-layer weights; `balanced` = equal energy per layer; `latetame2` = DS 1.0/v1.1 0.5 in blocks 0–16,
+  DS 0.6/v1.1 0.9 in 17–49. The two LoRAs are near-orthogonal per layer (cos ≈ 0), which is why plain rank
+  concatenation works.
+- Training: 420 image pairs + 40 video pairs (×3), pairs share style but differ in subject/setting, captions
+  describe content only. DS recipe: rank 16, AdamW, lr 1e-4, ≤768² images, video 672×384×73, **audio loss
+  weight 0**, 1080 steps ≈ 10 s/step on H100.
+- Block-band note (community, Banodoco): H3 blocks 0–19 associate with motion; image-only LoRAs are often
+  trained on blocks 20–49 to preserve motion.
+
+## 4. Character / face replacement (post-processing references)
+
+Source: @cocktailpeanut, 2026-11-30.
+
+- **FaceFusion** — fastest face-only swap into an existing video.
+- **Maestro / WanGP with ViggleAnimate** — swaps the whole character, more control than face-only.
+- Both distributed through Pinokio.
+
+Recorded as *reference implementations*, not as dependencies: WuBuDesk builds rather than links where it can,
+but knowing the two-tier split (face-only vs full-character) is the useful part for MV post.
+
+## 5. What does NOT transfer
+
+- The 21 GB single-file and 96 GB residency figures: we run 8 GB, so the residency/offload strategy must be
+  ours (r2x staging + per-block INT8) — the *quantization format* transfers, the *fit* does not.
+- SLA sparse attention and DyRoPE are ComfyUI node features; nothing about them is published here beyond
+  names, so nothing is claimed about them.
+- The de-rope two-pass needs a jerk oracle implementation that is not published in these cards.

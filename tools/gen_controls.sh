@@ -38,7 +38,7 @@ STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # tag | LATENT_T | LATENT_H | LATENT_W | engine exe
 GEOMS="
-448|7|16|28|build/h3vk2_pi_tiled.exe
+448|7|16|28|build/h3vk2_pi_tiled_448.exe
 768|7|48|84|build/h3vk2_pi_tiled_768.exe
 "
 

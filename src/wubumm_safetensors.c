@@ -349,8 +349,17 @@ wubumm_st_t *wubumm_st_open(const char *path) {
                 }
             }
             st_tensor_info_t *ti = &st->tensors[st->num_tensors++];
-            strncpy(ti->name, tname, 255);
-            ti->name[255] = '\0';
+            /* Copy the full name. The field is `char name[320]`; truncating at a hardcoded 255
+             * silently shortened longer names, and every later lookup still "succeeded" against a
+             * different tensor -- a corruption that surfaces far from here. Refuse instead. */
+            size_t name_len = strlen(tname);
+            if (name_len >= sizeof(ti->name)) {
+                fprintf(stderr, "wubumm_st: tensor name length %zu exceeds field capacity %zu: %.64s...\n",
+                        name_len, sizeof(ti->name), tname);
+                wubumm_st_close(st);
+                return NULL;
+            }
+            memcpy(ti->name, tname, name_len + 1);
             ti->dtype = parse_dtype(dtype_str);
             ti->ndim = ndim;
             memcpy(ti->shape, shape, (size_t)ndim * sizeof(int64_t));

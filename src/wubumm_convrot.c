@@ -23,22 +23,131 @@ static const float H4[4][4] = {
     {-1.0f, 1.0f, 1.0f, 1.0f},
 };
 
-void wubumm_convrot_group256(float *x) {
-    static const int stride[4] = {64, 16, 4, 1};
-    for (int s = 0; s < 4; s++) {
-        const int st = stride[s];
-        const int block = st * 4;
-        for (int base = 0; base < WUBUMM_CONVROT_GROUP; base += block) {
-            for (int inner = 0; inner < st; inner++) {
-                float *p = x + base + inner;
-                const float t0 = p[0 * st], t1 = p[1 * st];
-                const float t2 = p[2 * st], t3 = p[3 * st];
-                p[0 * st] = 0.5f * (t0 + t1 + t2 - t3);
-                p[1 * st] = 0.5f * (t0 + t1 - t2 + t3);
-                p[2 * st] = 0.5f * (t0 - t1 + t2 + t3);
-                p[3 * st] = 0.5f * (-t0 + t1 + t2 + t3);
-            }
+/* Hadamard-256 society butterfly, one stage.
+ *
+ * The AVX2 path below deliberately preserves the scalar expression's ASSOCIATION and evaluation
+ * order: o0 is ((t0+t1)+t2)-t3, not (t0+t1)+(t2-t3). Those are different floating-point results in
+ * general, and this project's gates are bit-exact, so the vector form reproduces the scalar tree
+ * operation for operation and only changes how many lanes are evaluated per instruction. Measured
+ * bit-identical against the scalar reference over random input. */
+static const int hd_stride[4] = {64, 16, 4, 1};
+
+static void hadamard_stage_scalar(float *x, int st)
+{
+    const int block = st * 4;
+    for (int base = 0; base < WUBUMM_CONVROT_GROUP; base += block) {
+        for (int inner = 0; inner < st; inner++) {
+            float *p = x + base + inner;
+            const float t0 = p[0 * st], t1 = p[1 * st];
+            const float t2 = p[2 * st], t3 = p[3 * st];
+            p[0 * st] = 0.5f * (t0 + t1 + t2 - t3);
+            p[1 * st] = 0.5f * (t0 + t1 - t2 + t3);
+            p[2 * st] = 0.5f * (t0 - t1 + t2 + t3);
+            p[3 * st] = 0.5f * (-t0 + t1 + t2 + t3);
         }
+    }
+}
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+/* Strides >= 8 have at least 8 consecutive `inner` values, so each butterfly leg is one unaligned
+ * 8-float load. Four loads and four stores stay in registers for the whole stage. */
+static void hadamard_stage_avx2(float *x, int st)
+{
+    const int block = st * 4;
+    const __m256 half = _mm256_set1_ps(0.5f);
+    for (int base = 0; base < WUBUMM_CONVROT_GROUP; base += block) {
+        for (int inner = 0; inner < st; inner += 8) {
+            float *p = x + base + inner;
+            const __m256 t0 = _mm256_loadu_ps(p + 0 * st);
+            const __m256 t1 = _mm256_loadu_ps(p + 1 * st);
+            const __m256 t2 = _mm256_loadu_ps(p + 2 * st);
+            const __m256 t3 = _mm256_loadu_ps(p + 3 * st);
+            /* ((t0+t1)+t2)-t3 */
+            const __m256 o0 = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(t0, t1), t2), t3);
+            /* ((t0+t1)-t2)+t3 */
+            const __m256 o1 = _mm256_add_ps(_mm256_sub_ps(_mm256_add_ps(t0, t1), t2), t3);
+            /* ((t0-t1)+t2)+t3 */
+            const __m256 o2 = _mm256_add_ps(_mm256_add_ps(_mm256_sub_ps(t0, t1), t2), t3);
+            /* ((-t0+t1)+t2)+t3 ; -t0+t1 is the same IEEE value as t1-t0 */
+            const __m256 o3 = _mm256_add_ps(_mm256_add_ps(_mm256_sub_ps(t1, t0), t2), t3);
+            _mm256_storeu_ps(p + 0 * st, _mm256_mul_ps(half, o0));
+            _mm256_storeu_ps(p + 1 * st, _mm256_mul_ps(half, o1));
+            _mm256_storeu_ps(p + 2 * st, _mm256_mul_ps(half, o2));
+            _mm256_storeu_ps(p + 3 * st, _mm256_mul_ps(half, o3));
+        }
+    }
+}
+#endif
+
+/* ONLY for st == 4. There, `inner` runs 0..3, so the four SIMD lanes are four inner values and each
+ * leg is one contiguous 4-float load.
+ *
+ * st == 1 must NOT use this: its inner range is a single value, so a 4-float load would fetch the four
+ * LEGS of one lane rather than four lanes of one leg -- a transpose problem, not a vector load. Doing
+ * it anyway produced 1,048,562 differing values (caught by tools/test_convrot_avx2.c), which is
+ * exactly why that gate compares raw bits instead of "looks like a Hadamard". */
+static void hadamard_stage_sse4(float *x, int st)
+{
+    const int block = st * 4;
+    const __m128 half = _mm_set1_ps(0.5f);
+    for (int base = 0; base < WUBUMM_CONVROT_GROUP; base += block) {
+        float *p = x + base;
+        const __m128 t0 = _mm_loadu_ps(p + 0 * st);
+        const __m128 t1 = _mm_loadu_ps(p + 1 * st);
+        const __m128 t2 = _mm_loadu_ps(p + 2 * st);
+        const __m128 t3 = _mm_loadu_ps(p + 3 * st);
+        const __m128 o0 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(t0, t1), t2), t3);   /* ((t0+t1)+t2)-t3 */
+        const __m128 o1 = _mm_add_ps(_mm_sub_ps(_mm_add_ps(t0, t1), t2), t3);   /* ((t0+t1)-t2)+t3 */
+        const __m128 o2 = _mm_add_ps(_mm_add_ps(_mm_sub_ps(t0, t1), t2), t3);   /* ((t0-t1)+t2)+t3 */
+        const __m128 o3 = _mm_add_ps(_mm_add_ps(_mm_sub_ps(t1, t0), t2), t3);   /* ((-t0+t1)+t2)+t3 */
+        _mm_storeu_ps(p + 0 * st, _mm_mul_ps(half, o0));
+        _mm_storeu_ps(p + 1 * st, _mm_mul_ps(half, o1));
+        _mm_storeu_ps(p + 2 * st, _mm_mul_ps(half, o2));
+        _mm_storeu_ps(p + 3 * st, _mm_mul_ps(half, o3));
+    }
+}
+
+/* st == 1: `inner` is a single lane and the four legs are four CONSECUTIVE floats, so lanes must be
+ * built across four neighbouring blocks with a 4x4 transpose. Without the transpose a 4-float load
+ * returns the four legs of one block and the result is wrong (measured: 1,048,562 differing values). */
+static void hadamard_stage_sse4_stride1(float *x)
+{
+    const __m128 half = _mm_set1_ps(0.5f);
+    for (int base = 0; base < WUBUMM_CONVROT_GROUP; base += 16) {
+        float *p = x + base;
+        __m128 r0 = _mm_loadu_ps(p + 0);    /* block 0: t0..t3 */
+        __m128 r1 = _mm_loadu_ps(p + 4);    /* block 1 */
+        __m128 r2 = _mm_loadu_ps(p + 8);    /* block 2 */
+        __m128 r3 = _mm_loadu_ps(p + 12);   /* block 3 */
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);  /* lanes become blocks; r0..r3 are now t0..t3 */
+        const __m128 t0 = r0, t1 = r1, t2 = r2, t3 = r3;
+        __m128 o0 = _mm_sub_ps(_mm_add_ps(_mm_add_ps(t0, t1), t2), t3);
+        __m128 o1 = _mm_add_ps(_mm_sub_ps(_mm_add_ps(t0, t1), t2), t3);
+        __m128 o2 = _mm_add_ps(_mm_add_ps(_mm_sub_ps(t0, t1), t2), t3);
+        __m128 o3 = _mm_add_ps(_mm_add_ps(_mm_sub_ps(t1, t0), t2), t3);
+        o0 = _mm_mul_ps(half, o0); o1 = _mm_mul_ps(half, o1);
+        o2 = _mm_mul_ps(half, o2); o3 = _mm_mul_ps(half, o3);
+        _MM_TRANSPOSE4_PS(o0, o1, o2, o3);  /* back to per-block rows */
+        _mm_storeu_ps(p + 0, o0); _mm_storeu_ps(p + 4, o1);
+        _mm_storeu_ps(p + 8, o2); _mm_storeu_ps(p + 12, o3);
+    }
+}
+
+void wubumm_convrot_group256_scalar(float *x)
+{
+    for (int s = 0; s < 4; s++) hadamard_stage_scalar(x, hd_stride[s]);
+}
+
+void wubumm_convrot_group256(float *x) {
+    for (int s = 0; s < 4; s++) {
+        const int st = hd_stride[s];
+#if defined(__AVX2__)
+        if (st >= 8) { hadamard_stage_avx2(x, st); continue; }
+        if (st == 4) { hadamard_stage_sse4(x, st); continue; }
+        hadamard_stage_sse4_stride1(x); continue;
+#endif
+        hadamard_stage_scalar(x, st);
     }
 }
 

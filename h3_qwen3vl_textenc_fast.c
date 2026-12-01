@@ -116,7 +116,7 @@ static void gqa_attention(float *Q, float *K, float *V, float *out, int seq,
             /* Compute scores */
             float scores[MAX_SEQ_LEN];
             float max_score = -1e30f;
-            for (int ki = 0; ki <= ki; ki++) {  /* causal: only up to qi */
+            for (int ki = 0; ki <= qi; ki++) {  /* causal: only up to qi */
                 float s = 0.0f;
                 for (int d = 0; d < head_dim; d++)
                     s += qh[qi * head_dim + d] * kh[ki * head_dim + d];
@@ -126,14 +126,14 @@ static void gqa_attention(float *Q, float *K, float *V, float *out, int seq,
             }
             /* Softmax */
             float sum_exp = 0.0f;
-            for (int ki = 0; ki <= ki; ki++) {
+            for (int ki = 0; ki <= qi; ki++) {
                 scores[ki] = expf(scores[ki] - max_score);
                 sum_exp += scores[ki];
             }
             /* Weighted sum of values */
             for (int d = 0; d < head_dim; d++) {
                 float val = 0.0f;
-                for (int ki = 0; ki <= ki; ki++)
+                for (int ki = 0; ki <= qi; ki++)
                     val += scores[ki] / sum_exp * vh[ki * head_dim + d];
                 oh[qi * head_dim + d] = val;
             }

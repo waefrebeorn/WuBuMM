@@ -26,6 +26,12 @@ static int s_has_coopmat_nv = 0;
  * shader (wrong output, no error) if the registry ever shifted. */
 static int g_conv2d_tae_id = -1;
 static int vk_dispatch_strict = 0;
+
+/* Forward declaration: up_pipe_on() is used by wubumm_vk_upload_reserve() around line 503 but was
+ * defined at line 1209. Compilers older than C23 only warned about the implicit declaration, so this
+ * was latent breakage; GCC 16 defaults to C23 where it is a hard error, which is what stopped
+ * h3vk2_i8.c from linking against this file standalone. */
+static int up_pipe_on(void);
 void wubumm_vk_set_strict(int on) { vk_dispatch_strict = on; }
 static int g_conv2d_tae_tiled_id = -1;
 static int g_conv2d_tae_tiled8_id = -1;
@@ -393,6 +399,12 @@ static int up_pending = 0;            /* copies recorded into the current region
 static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
     if (upload_stg_buf && upload_stg_size >= need) return 0;
     if (upload_stg_buf) {
+        /* Destroying a buffer that a pending/submitted copy still references is undefined behaviour
+         * and manifests as a segfault inside the driver, right after this function reports the new
+         * allocation -- which is exactly how the block-1 crash presented. up_flush() submits but does
+         * not necessarily complete, so drain the device first. Growth is rare (twice per run), so the
+         * stall is irrelevant next to correctness. */
+        if (upload_dev) vkDeviceWaitIdle(upload_dev);
         vkUnmapMemory(upload_dev, upload_stg_mem);
         vkDestroyBuffer(upload_dev, upload_stg_buf, NULL);
         vkFreeMemory(upload_dev, upload_stg_mem, NULL);
@@ -405,7 +417,8 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
     bi.size = upload_stg_size;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     set_staging_sharing(ctx, &bi, fams_stg);
-    if (vkCreateBuffer(ctx->device, &bi, NULL, &upload_stg_buf) != VK_SUCCESS) return -1;
+    VkResult _stg_cr = vkCreateBuffer(ctx->device, &bi, NULL, &upload_stg_buf);
+    if (_stg_cr != VK_SUCCESS) return -1;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(ctx->device, upload_stg_buf, &mr);
     VkMemoryAllocateInfo ai = {0};
@@ -491,9 +504,25 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
                 dev_local ? "DEVICE_LOCAL(BAR/write-combined -> SLOW for CPU)" : "system-RAM",
                 wc ? "not-host-cached" : "host-cached", upload_stg_size >> 20);
     }
-    if (vkAllocateMemory(ctx->device, &ai, NULL, &upload_stg_mem) != VK_SUCCESS) return -1;
-    vkBindBufferMemory(ctx->device, upload_stg_buf, upload_stg_mem, 0);
-    vkMapMemory(ctx->device, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
+    /* Instrumented: the block-1 upload segfaults right after this function's own report line, so each
+     * Vulkan call states its result. Without this the fault was indistinguishable between
+     * vkAllocateMemory, vkBindBufferMemory and vkMapMemory. */
+    VkResult _stg_am = vkAllocateMemory(ctx->device, &ai, NULL, &upload_stg_mem);
+    if (_stg_am != VK_SUCCESS) {
+        fprintf(stderr, "STG: vkAllocateMemory FAILED rc=%d want=%zu mbuf_req=%zu\n",
+                (int)_stg_am, upload_stg_size, (size_t)mr.size);
+        return -1;
+    }
+    fprintf(stderr, "STG: alloc ok size=%zu req=%zu mt=%u\n",
+            upload_stg_size, (size_t)mr.size, ai.memoryTypeIndex);
+    VkResult _stg_bd = vkBindBufferMemory(ctx->device, upload_stg_buf, upload_stg_mem, 0);
+    if (_stg_bd != VK_SUCCESS) { fprintf(stderr, "STG: vkBindBufferMemory FAILED rc=%d\n", (int)_stg_bd); return -1; }
+    VkResult _stg_mp = vkMapMemory(ctx->device, upload_stg_mem, 0, upload_stg_size, 0, &upload_stg_ptr);
+    if (_stg_mp != VK_SUCCESS) { fprintf(stderr, "STG: vkMapMemory FAILED rc=%d\n", (int)_stg_mp); return -1; }
+    fprintf(stderr, "STG: map ok ptr=%p\n", (void *)upload_stg_ptr);
+    /* The region is brand new and empty: any byte offset recorded against the previous mapping is
+     * meaningless now, so the used counter must restart at 0 with the buffer. */
+    upload_stg_used = 0;
     upload_dev = ctx->device; upload_queue = ctx->queue; upload_pool = ctx->cmd_pool;
     return 0;
 }
@@ -520,6 +549,11 @@ size_t wubumm_vk_upload_capacity(void) {
     if (up_cap) return up_cap;
     return upload_stg_size;
 }
+
+/* Identity handle for the readback/copy shader. Numeric ids are assigned in registration order, so any inserted
+ * shader silently re-points every literal id after it. */
+static int g_shader_readback = -1;
+int wubumm_vk_shader_readback(void) { return g_shader_readback; }
 
 
 /* ===========================================================================
@@ -1185,11 +1219,20 @@ static int stg_copy_threads(void) {
 }
 
 /* Copy src->dst using up to H3_STG_THREADS workers; inline for small copies. */
+/* Fixed-size worker arrays below; the requested parallelism must be clamped to their length or the
+ * loop writes past the stack. This was the block-1 segfault: stg_copy_threads() reports the machine's
+ * core count (more than 16 here), so the first transfer >= 32 MB -- the 115 MB qkv tensor -- corrupted
+ * the stack inside this function. It presented as a silent 9-second crash with every size in bounds
+ * and no Vulkan error, which is why it survived so many investigations. */
+#define STG_MAX_WORKERS 16
+
 static void stg_copy_run(void *dst, const void *src, size_t bytes) {
     int n = stg_copy_threads();
+    if (n > STG_MAX_WORKERS) n = STG_MAX_WORKERS;
     if (n <= 1 || bytes < (32u << 20)) { memcpy(dst, src, bytes); return; }
-    HANDLE th[16];
-    stg_copy_job_t job[16];
+    HANDLE th[STG_MAX_WORKERS];
+    stg_copy_job_t job[STG_MAX_WORKERS];
+    for (int i = 0; i < STG_MAX_WORKERS; i++) th[i] = NULL;
     size_t chunk = bytes / (size_t)n;
     for (int i = 0; i < n; i++) {
         job[i].src = (const uint8_t *)src + (size_t)i * chunk;
@@ -1299,14 +1342,34 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
                 return;
             }
         }
+        /* up_base[] has exactly two regions. An out-of-range up_slot reads past the array, which is a
+         * silent OOB read that segfaults in the middle of the upload path with no other symptom --
+         * consistent with the crash landing between the staging map and the copy. */
+        if (up_slot < 0 || up_slot > 1) {
+            fprintf(stderr, "UPLOAD: up_slot=%d out of range (expected 0..1) -- resetting to 0\n", up_slot);
+            up_slot = 0;
+        }
         size_t soff = up_base[up_slot] + upload_stg_used;
+        /* Bounds check before the host write. A realloc invalidates every offset recorded against the
+         * previous mapping, and an out-of-range soff here is a plain heap overflow that presents as a
+         * segfault right after the staging log line -- indistinguishable from an allocation failure
+         * without this check naming both numbers. */
+        if (soff + size > upload_stg_size) {
+            fprintf(stderr, "UPLOAD: staged write %zu B at off %zu exceeds region %zu B "
+                            "(slot=%d used=%zu base=%zu) -- refusing\n",
+                    size, soff, upload_stg_size, up_slot, upload_stg_used, up_base[up_slot]);
+            return;
+        }
         /* H3_SKIP_STG=1 is a TIMING PROBE ONLY: it records the copy but never fills the
          * staging region, so the latent output is garbage. It prices what removing route R2
          * (page-cache -> staging, ~770 MB/block of DRAM writes) would be worth, before
          * anybody refactors load_block_weights to read straight into the mapping. */
         if (!getenv("H3_SKIP_STG")) {
             double pt0 = up_now_ms();
+            fprintf(stderr, "STGCPY: src=%p dst=%p size=%zu (soff=%zu stg=%zu)\n",
+                    data, (void *)((uint8_t *)upload_stg_ptr + soff), size, soff, upload_stg_size);
             stg_copy_run((uint8_t*)upload_stg_ptr + soff, data, size);
+            fprintf(stderr, "STGCPY: done size=%zu\n", size);
             up_cpu_ms += up_now_ms() - pt0;
         }
         VkBufferCopy pcopy = {0};
@@ -1343,7 +1406,16 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
     }
     /* Copy data into staging buffer */
     double up_t0 = up_now_ms();
+    fprintf(stderr, "FBCOPY: src=%p size=%zu dst=%p used=%zu stgsz=%zu\n",
+            data, size, (void *)((uint8_t *)upload_stg_ptr + upload_stg_used),
+            upload_stg_used, upload_stg_size);
+    if (upload_stg_used + size > upload_stg_size) {
+        fprintf(stderr, "FBCOPY: out of range (used=%zu size=%zu stgsz=%zu) -- refusing\n",
+                upload_stg_used, size, upload_stg_size);
+        return;
+    }
     stg_copy_run((uint8_t*)upload_stg_ptr + upload_stg_used, data, size);
+    fprintf(stderr, "FBCOPY: done size=%zu\n", size);
     up_cpu_ms += up_now_ms() - up_t0;
     /* Record copy command */
     VkBufferCopy copy = {0};
@@ -1353,7 +1425,19 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
      * made each upload overwrite the previous one at offset 0. */
     copy.dstOffset = dst_off;
     copy.size = size;
+    /* The pipe branch above guards `&& upload_cmd`; this path never did. vkCmdCopyBuffer with a
+     * VK_NULL_HANDLE command buffer is not a recoverable Vulkan error -- it faults inside the
+     * driver, which is exactly the silent 9-second segfault seen at block 1. Check before recording,
+     * and check the destination fits while we are here. */
+    if (!upload_cmd) {
+        fprintf(stderr, "UPLOAD: upload_cmd is NULL (stg_used=%zu size=%zu dst_off=%zu) -- refusing\n",
+                upload_stg_used, size, dst_off);
+        return;
+    }
+    fprintf(stderr, "FB: pre-cmd dstbuf=%p dst_off=%zu size=%zu used=%zu cmd=%p\n",
+            (void *)buf->buffer, dst_off, size, upload_stg_used, (void *)upload_cmd);
     vkCmdCopyBuffer(upload_cmd, upload_stg_buf, buf->buffer, 1, &copy);
+    fprintf(stderr, "FB: post-cmd\n");
     upload_stg_used += size;
     upload_count++;
 }
@@ -3062,7 +3146,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
 
     /* Readback: GPU-to-GPU copy for reliable CPU readback (shader 43) */
     #include "vulkan/readback_shader.h"
-    register_shader(ctx, readback_shader_data, (size_t)readback_shader_size, 2, 1);
+    g_shader_readback = register_shader(ctx, readback_shader_data, (size_t)readback_shader_size, 2, 1);
 
     /* H3 RMSNorm3: separate input/output buffers, supports any hidden dim */
     #include "vulkan/h3_rmsnorm3_shader.h"

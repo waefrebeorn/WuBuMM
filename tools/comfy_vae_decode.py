@@ -22,7 +22,7 @@ import sys
 
 import numpy as np
 
-COMFY = 'D:/engines/ComfyUI'
+COMFY = 'C:/AI_NVMe/pi3/ComfyUI_core'
 sys.path.insert(0, COMFY)
 
 VAE_DEFAULT = 'C:/AI_NVMe/pi3/models/vae/minimax_h3_video_vae_int8_convrot.safetensors'

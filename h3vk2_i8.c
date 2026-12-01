@@ -16,6 +16,23 @@
 #define FD      14336
 #define HEAD_NUM 56
 #define HEAD_DIM 128
+
+/* Byte offset at which the payload of a weight/scale file begins.
+ * tools/export_h3_int8.c writes raw checkpoint bytes with NO container header (and the mmap path
+ * uploads from offset 0), so this is 0. The original 0x28 was a safetensors assumption that made
+ * every scale read 10 floats short: "read 7158 of 7168". Text-embedding .bin files keep their own
+ * 40-byte header and are read separately. */
+#define WEIGHT_HEADER_BYTES 0
+
+/* Shader IDs. These must match the registry in h3vk2_safetensors_v2.c, which is the authority:
+ *   24 = SHADER_H3_ATTN_V6  h3_attention_v6, 4 buffers {q,k,v,out}, push{6} = {sq,eq,HEADS,HDIM,IH,N}
+ *   27 = SHADER_GEMM_I8     gemm_i8 INT8 dequant+GEMM, 4 buffers {A,B_packed,scale,C}, push{6}
+ *
+ * This file previously dispatched shader 24 while commenting "shader 24: INT8 fused" and passing
+ * weight buffers. That ran chunked ATTENTION over INT8 weight bytes, returned nothing, checked no
+ * errors and printed "Done!" -- so every timing it produced measured the wrong kernel. The buffer
+ * layout and push constants below were always right for the INT8 GEMM; only the ID was wrong. */
+#define SHADER_GEMM_I8  27
 #define LAYERS  50
 #define TE      8
 #define ADALN_SZ 32268
@@ -65,7 +82,11 @@ static void load_f32(const char *dir, const char *name, float *dst, size_t n) {
     snprintf(path, 1024, "%s/%s", dir, name);
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "FAIL: %s\n", path); exit(1); }
-    fseek(f, 0x28, SEEK_SET); /* skip safetensors header */
+    /* Our exported weight files are headerless: tools/export_h3_int8.c writes the raw checkpoint
+     * bytes (and the raw scale floats) with no container header, which is also what the mmap path
+     * uploads. The original code skipped 0x28 here because its inputs were safetensors-shaped.
+     * Seeking past a header that does not exist shortened every read by 10 floats. */
+    fseek(f, WEIGHT_HEADER_BYTES, SEEK_SET);
     size_t r = fread(dst, sizeof(float), n, f);
     fclose(f);
     if ((size_t)r != n) { fprintf(stderr, "FAIL: %s (read %zu of %zu)\n", path, r, n); exit(1); }
@@ -77,7 +98,7 @@ static void load_i8(const char *dir, const char *name, int8_t *dst, size_t n) {
     snprintf(path, 1024, "%s/%s", dir, name);
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "FAIL: %s\n", path); exit(1); }
-    fseek(f, 0x28, SEEK_SET);
+    fseek(f, WEIGHT_HEADER_BYTES, SEEK_SET);
     size_t r = fread(dst, 1, n, f);
     fclose(f);
     if ((size_t)r != n) { fprintf(stderr, "FAIL: %s (read %zu of %zu)\n", path, r, n); exit(1); }
@@ -210,12 +231,23 @@ int main(int argc, char **argv) {
                 /* M=seq_padded, N=IH, K=H */
                 uint32_t p[] = {(uint32_t)seq_padded, (uint32_t)IH, (uint32_t)H, 0, 0, 0};
                 wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_w_packed, gpu_w_scale, gpu_qkv};
-                wubumm_vk_dispatch(vk, 24, bufs, 4, p, 6, seq_padded, IH, 1);
+                wubumm_vk_dispatch(vk, SHADER_GEMM_I8, bufs, 4, p, 6, seq_padded, IH, 1);
             }
             /* ... (K, V, Out, FFN similar) */
         }
     }
 
-    fprintf(stderr, "\nDone!\n");
+    /* This program is INCOMPLETE: the block loop implements only the Q GEMM. K/V/out_proj, the
+     * attention call itself, the MLP and the output projection are not written, so nothing here
+     * produces a usable latent -- it never did. Say so loudly instead of printing "Done!", which is
+     * what let an earlier run be mistaken for a working engine. */
+    fprintf(stderr, "\n"
+        "==============================================================\n"
+        "  INCOMPLETE: Q GEMM only. K/V/out/attention/MLP/output are\n"
+        "  NOT implemented. This produces NO usable latent. Any timing\n"
+        "  from it measures weight movement plus one GEMM per block.\n"
+        "  For a valid weight-streaming measurement use\n"
+        "  tools/bench_int8_stream.c, which uploads all 7 groups.\n"
+        "==============================================================\n");
     return 0;
 }

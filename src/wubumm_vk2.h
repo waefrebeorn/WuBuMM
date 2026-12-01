@@ -54,6 +54,10 @@ void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need);
 /* Actual staging capacity, so callers stop guessing a byte budget. Returns the reserved capacity when one exists,
  * otherwise the allocated staging size; 0 before any reserve. */
 size_t wubumm_vk_upload_capacity(void);
+/* Resolve the readback/copy shader by identity instead of a numeric id: ids are assigned in registration order, so
+ * inserting any shader shifts every later one. Four call sites dispatched a literal 42 here and landed on
+ * h3_sla_attention_shader (7 buffers) instead of readback (2 buffers) once ids drifted. */
+int wubumm_vk_shader_readback(void);
 void wubumm_vk_upload_add(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 /* Upload into a specific byte offset of `buf` (several regions of one buffer). */
 void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
