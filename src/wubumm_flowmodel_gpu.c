@@ -107,7 +107,7 @@ int wubumm_flowmodel_gpu_upload_weights(wubumm_flowmodel_t *m) {
             float *tmpf = malloc((nelem)*sizeof(float)); \
             if(!tmpf) { fprintf(stderr, "UP: OOM nelem=%zu\n", (size_t)(nelem)); return -1; } \
             wubumm_bf16_to_f32_row((src), tmpf, (nelem)); \
-            (dst) = wubumm_vk_buf_create(vk, (nelem)*sizeof(float), 1); \
+            /* device-local: persistent weight, read by every GEMM; BAR silently becomes system RAM past 256 MB */             (dst) = wubumm_vk_buf_create(vk, (nelem)*sizeof(float), 0); \
             if (!(dst)) { fprintf(stderr, "UP: buf_create(host-vis) fail nelem=%zu\n", (size_t)(nelem)); free(tmpf); return -1; } \
             wubumm_vk_buf_upload(vk, (dst), tmpf, (nelem)*sizeof(float)); \
             free(tmpf); \

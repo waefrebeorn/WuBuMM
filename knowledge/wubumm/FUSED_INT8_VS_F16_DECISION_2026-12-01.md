@@ -92,3 +92,12 @@ Results are bit-identical (same max rel err to the digit); only placement change
 
 Lesson worth keeping: `wubumm_vk_buf_create(ctx, size, 1)` is only "host visible" until the BAR window fills, after which
 it silently becomes system RAM. Any large buffer that is read per-iteration by the GPU must be created with flag 0.
+
+## Same trap in the flow-model weights
+
+`src/wubumm_flowmodel_gpu.c`'s `UP_BF16_F32` macro uploaded every weight with `host_visible=1`: six `d x d` f32
+matrices per layer, so for d=3072 that is ~37 MB each and the BAR window is exhausted after a handful of them — the rest
+became system RAM and every flow-model GEMM read its weights over PCIe. Changed to device-local (upload already stages).
+
+Why it matters more here than in `wubumm_gpu_gemm`: those buffers are *persistent* weights read on every denoise step,
+so the penalty is paid per step per layer rather than once per call.
