@@ -199,6 +199,18 @@ if [ -f tools/tok_stream_parity.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_
     else bad; tail -12 "$BUILD/tok_stream_parity.log"; fi
 else echo "SKIP (no stream parity harness)"; fi
 
+echo "--- cost: spawn+load, encode, batch decode, one-id-per-frame decode"
+if [ -f tools/tok_bench.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    set +e
+    "$PY" tools/tok_bench.py --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf "%s" "$BUILD/wubumm_tok_encode.exe")" --encode-n 100 --decode-n 100 --step-n 600 --floor-step-us 100 --floor-encode-us 3000 >"$BUILD/tok_bench.log" 2>&1
+    RC=$?
+    set -e
+    CR=$(printf '\r')
+    if [ "$RC" -eq 0 ]; then
+        tr -d "$CR" <"$BUILD/tok_bench.log" | grep -a -E "^spawn|^encode|^decode|^stream==|BENCH"
+    else bad; tr -d "$CR" <"$BUILD/tok_bench.log" | tail -8; fi
+else echo "SKIP (no bench harness)"; fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then
