@@ -144,6 +144,24 @@ static void encode_reply(const wubu_tok_tables *t, const char *buf, size_t want,
     free(ids);
 }
 
+#if defined(_WIN32)
+#include <windows.h>
+/* QPC, not clock(): 27 us per decode is far below clock()'s 1 ms tick, so a coarse clock would report the benchmark as
+ * noise. */
+static double wubu_now_s(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+#else
+static double wubu_now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (efence_ignore_startup) efence_ignore_startup();
     wubu_binary_stdio();
@@ -157,12 +175,13 @@ int main(int argc, char **argv) {
                 argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
-    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, stream = 0, repeat = 1,
+    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, stream = 0, repeat = 1, bench = 0,
         serve = !strcmp(argv[2], "--serve"), serve_decode = !strcmp(argv[2], "--serve-decode"),
         serve_both = !strcmp(argv[2], "--serve-both");
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--decode")) decode = 1;
+        else if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--skip-special")) skip_special = 1;
         else if (!strcmp(argv[i], "--stream")) stream = 1;
         else if (!strcmp(argv[i], "--strip-nl")) strip_nl = 1;
@@ -192,6 +211,74 @@ int main(int argc, char **argv) {
     static wubu_tok_tables t;
     if (wubu_tok_load(&t, js, jn) != 0) { fprintf(stderr, "parse failed\n"); return 2; }
     free(js);
+
+    /* Cost of the decode path with no pipe in the way. The engine links this header, so this -- not the serve loop's
+     * ~19 us/frame -- is what a sampler step actually pays. Reports batch and one-id-at-a-time, and proves they agree:
+     * a benchmark whose two paths disagree is measuring something other than what the engine runs. */
+    if (bench) {
+        size_t tn = 0;
+        char *ts = slurp(argv[2], &tn);
+        if (!ts) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
+        int32_t *ids = NULL;
+        size_t n_ids = 0;
+        const char *perr = NULL;
+        if (parse_ids(ts, tn, &ids, &n_ids, &perr) != 0) { fprintf(stderr, "bench: %s\n", perr); free(ts); return 2; }
+        free(ts);
+        if (n_ids == 0) { fprintf(stderr, "bench: no ids\n"); free(ids); return 2; }
+        wubu_detok_entry *tab = NULL;
+        uint32_t n_tab = 0;
+        if (wubu_detok_index(&t, &tab, &n_tab) != 0) { free(ids); return 2; }
+        int reps = repeat > 1 ? repeat : 200;
+        size_t need = wubu_detok_bytes_needed(tab, n_tab, ids, n_ids) + 8u;
+        char *text = (char *)malloc(need);
+        char *joined = (char *)malloc(need + 64u);
+        if (!text || !joined) { free(text); free(joined); free(tab); free(ids); return 2; }
+        size_t ref_n = wubu_bpe_detok(tab, n_tab, ids, n_ids, 0, text);
+        if (ref_n == (size_t)-1) { fprintf(stderr, "bench: an id has no entry in the vocabulary\n"); free(text); free(joined); free(tab); free(ids); return 1; }
+
+        double t0 = wubu_now_s(), t1;
+        for (int r = 0; r < reps; r++) (void)wubu_bpe_detok(tab, n_tab, ids, n_ids, 0, text);
+        t1 = wubu_now_s();
+        double dt = t1 - t0;
+        double calls = (double)reps, nid = (double)n_ids;
+        printf("batch        %8.2f us/frame   %7.3f us/id   %8.0f ids/s    (%d ids x %d reps)\n",
+               dt * 1e6 / calls, dt * 1e6 / (calls * nid), nid * calls / dt, (int)n_ids, reps);
+
+        wubu_detok_stream st;
+        st.pend = NULL;
+        st.n = 0;
+        st.cap = 0;
+        size_t jn = 0;
+        char payload[32];
+        t0 = wubu_now_s();
+        for (int r = 0; r < reps; r++) {
+            for (size_t k = 0; k < n_ids; k++) {
+                int pl = snprintf(payload, sizeof payload, "%d", ids[k]);
+                char *chunk = NULL;
+                const char *cerr = NULL;
+                long cn = wubu_detok_frame(tab, n_tab, payload, (size_t)pl, 0, &st, &chunk, &cerr);
+                if (cn < 0) {
+                    fprintf(stderr, "bench: %s\n", cerr ? cerr : "frame error");
+                    free(chunk); free(st.pend); free(text); free(joined); free(tab); free(ids);
+                    return 1;
+                }
+                if (r == 0 && cn > 0) { memcpy(joined + jn, chunk, (size_t)cn); jn += (size_t)cn; }
+                free(chunk);
+            }
+        }
+        t1 = wubu_now_s();
+        double dt2 = t1 - t0;
+        double toks = calls * nid;
+        printf("one id/step  %8.2f us/token   %7.3f us/id   %8.0f tokens/s  (pending ids re-decoded each step)\n",
+               dt2 * 1e6 / toks, dt2 * 1e6 / toks, toks / dt2);
+        printf("stream==batch %s\n", (jn == ref_n && memcmp(joined, text, ref_n) == 0) ? "yes" : "NO");
+        free(st.pend);
+        free(joined);
+        free(text);
+        free(tab);
+        free(ids);
+        return 0;
+    }
 
     /* Decode: ids in, text out. The file (or stdin) holds whitespace-separated ids. This direction exists because the
      * engine streams tokens to a user; a tokenizer that can only encode cannot answer what it just produced. */

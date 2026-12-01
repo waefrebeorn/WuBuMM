@@ -210,6 +210,18 @@ if [ -f tools/tok_bench.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.e
         tr -d "$CR" <"$BUILD/tok_bench.log" | grep -a -E "^spawn|^encode|^decode|^stream==|BENCH"
     else bad; tr -d "$CR" <"$BUILD/tok_bench.log" | tail -8; fi
 else echo "SKIP (no bench harness)"; fi
+# ... and the same decode with no pipe in the way, which is what the engine pays when it links the header.
+if [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    CR=$(printf '\r')
+    printf '%s' "The quick brown fox jumps over the lazy dog and keeps running through the fields." >"$BUILD/_bench_prompt.txt"
+    if "$BUILD/wubumm_tok_encode.exe" "$TOK_JSON" "$BUILD/_bench_prompt.txt" >"$BUILD/_bench_ids.txt" 2>/dev/null; then
+        if "$BUILD/wubumm_tok_encode.exe" "$TOK_JSON" "$BUILD/_bench_ids.txt" --bench --repeat 300 >"$BUILD/tok_bench_inproc.log" 2>&1; then
+            tr -d "$CR" <"$BUILD/tok_bench_inproc.log" | grep -a -E "^batch|^one id|^stream==batch"
+            grep -aq "stream==batch yes" "$BUILD/tok_bench_inproc.log" || bad
+            awk '/^one id/ { if ($3+0 > 5.0) { print "  FAIL in-process " $3 " us/token exceeds 5"; exit 1 } }' "$BUILD/tok_bench_inproc.log" || bad
+        else bad; tail -5 "$BUILD/tok_bench_inproc.log"; fi
+    else echo "SKIP (could not encode the bench prompt)"; fi
+fi
 
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
