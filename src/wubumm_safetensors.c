@@ -3,11 +3,21 @@
  * Parses JSON header, mmaps data, provides typed tensor access.
  * C11, Windows/MSYS2 compatible.
  */
+/* PrefetchVirtualMemory and WIN32_MEMORY_RANGE_ENTRY are Windows 8+ declarations. They used to arrive only because the
+ * release build passes a /D_WIN32_WINNT flag; a translation unit that needs an API must say so, or every other build
+ * (gates, tests, a fresh checkout) fails on an undeclared type. It must come before the project header, which includes
+ * <windows.h>: once windows.h is in, redefining the macro changes nothing. */
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0602
+#endif
+
 #include "wubumm_safetensors.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+
 
 #if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
 #include <immintrin.h>
