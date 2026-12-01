@@ -56,6 +56,8 @@ static float *final_norm_w;
 static float *final_video_w, *final_video_b;
 /* Latent round trip: rows96 -> hidden (video_patch_proj) and the AdaLN timestep curve. */
 static float *video_patch_w, *video_patch_b, *adaln_table;
+/* The final layer has its own AdaLN (expand_ratio=2, modality_count=1): shift, then scale. */
+static float *final_adaln_w, *final_adaln_b;
 #define H3_ADALN_GRID 1025
 
 /* INT8 GEMV: y = W_int8 * x_fp32 * scale */
@@ -137,183 +139,197 @@ static void rmsnorm(float *x, const float *w, int n) {
 static inline float silu(float x) { return x / (1.0f + expf(-x)); }
 
 /* Forward one H3 block */
+/* ---- block forward, batched over the token dimension ------------------------------------------
+ *
+ * This used to call scalar gemv_i8 once per token per matrix: measured 311.8 s for one step at 21
+ * tokens, which extrapolates to ~21 h for a 5070-token take. gemm_int8_f32_batched (AVX2 FMA,
+ * OpenMP over weight rows, per-row scales, C[s*M + r] token-major) was already in the tree and
+ * unused. Same arithmetic, different loop order -- the whole point of a batched GEMM is that the
+ * weight row is decoded once for all tokens instead of once per token.
+ *
+ * Also fixed here, both against reference/ComfyUI-RH-MiniMax-H3:
+ *   - attention is FULL, not causal: MiniMaxH3DiTBlock.forward calls varlen SDPA with cu_seqlens and
+ *     no causal flag, so every token sees every token in the sequence.
+ *   - the score buffer is bounded by a query block (ncnn uses the same 1024-row cap), so a 12.5k
+ *     token take does not try to allocate seq^2 per head.
+ */
+#define H3_QBLK 1024
+
+static float *sbuf;            /* [n][H + 3IH + IH + H + 2FD] */
+static size_t sbuf_cap;
+static float *scores;          /* [H3_QBLK][n] */
+static size_t scores_cap;
+
+static int ensure_scratch(int n)
+{
+    const size_t per_token = (size_t)H3_HIDDEN + 3u * H3_INNER + H3_INNER + H3_HIDDEN +
+                             2u * H3_FFN;
+    const size_t need = (size_t)n * per_token;
+    if (need > sbuf_cap) {
+        free(sbuf);
+        sbuf = (float *)malloc(need * sizeof(float));
+        if (!sbuf) { sbuf_cap = 0; return -1; }
+        sbuf_cap = need;
+    }
+    const size_t need_scores = (size_t)H3_QBLK * (size_t)n;
+    if (need_scores > scores_cap) {
+        free(scores);
+        scores = (float *)malloc(need_scores * sizeof(float));
+        if (!scores) { scores_cap = 0; return -1; }
+        scores_cap = need_scores;
+    }
+    return 0;
+}
+
+/* ConvRot applies to one activation row at a time (it is a 256-group Hadamard along K). */
+static void rotate_rows(float *buf, int n, int k)
+{
+    for (int s = 0; s < n; s++) wubumm_h3_convrot_rotate(buf + (size_t)s * k, (size_t)k);
+}
+
+extern void gemm_int8_f32_batched(const int8_t *B, const float *scale_b, const float *A, float *C,
+                                  int M, int K, int N);
+
 static void forward_block(h3_block_t *b, float *x, int seq,
                           const float *temb, const int *adaln_idx,
-                          const float *rot_cos, const float *rot_sin) {
-    int H = H3_HIDDEN, IH = H3_INNER, HD = H3_HEAD_DIM, FD = H3_FFN;
-    int heads = H3_HEADS;
+                          const float *rot_cos, const float *rot_sin)
+{
+    const int H = H3_HIDDEN, IH = H3_INNER, HD = H3_HEAD_DIM, FD = H3_FFN;
+    const int heads = H3_HEADS;
 
-    /* AdaLN: project the timestep vector -> 6 * MOD * H params.
-     *
-     * The checkpoint is a CURVE-TABLE build (`adaln_t_table [1025,8]`, `adaln_proj [18H,8]`), and per
-     * reference/ComfyUI-RH-MiniMax-H3 runtime/adaln_curve.py the curve table already contains
-     * silu(time_embedder(t)) -- the low-rank form replaces the embedder AND its activation, so
-     * `apply_silu = not config.use_adaln_curves` == False here. Applying silu again (as this code
-     * used to) feeds adaln_proj a vector it was never trained on. */
-    const float *te_in = temb;
-
-    float *adaln = (float*)malloc(6 * 3 * H * sizeof(float));
-    int nparams = 6 * 3 * H;
-    for (int i = 0; i < nparams; i++) {
+    /* AdaLN: project the timestep curve vector -> 6 * MOD * H params (see h3_time.h for why there is
+     * no silu here: the curve table already contains it). */
+    static float adaln[6 * 3 * H3_HIDDEN];
+    for (int i = 0; i < 6 * 3 * H; i++) {
         double acc = b->ada_b[i];
         const float *wrow = b->ada_w + (size_t)i * H3_TE_DIM;
-        for (int j = 0; j < H3_TE_DIM; j++) acc += wrow[j] * te_in[j];
+        for (int j = 0; j < H3_TE_DIM; j++) acc += wrow[j] * temb[j];
         adaln[i] = (float)acc;
     }
 
-    float *res = (float*)malloc((size_t)seq * H * sizeof(float));
-    float *norm_x = (float*)malloc((size_t)seq * H * sizeof(float));
-    float *q_buf = (float*)malloc((size_t)seq * IH * sizeof(float));
-    float *k_buf = (float*)malloc((size_t)seq * IH * sizeof(float));
-    float *v_buf = (float*)malloc((size_t)seq * IH * sizeof(float));
-    float *attn_out = (float*)calloc((size_t)seq * IH, sizeof(float));
-    float *ff_tmp = (float*)malloc((size_t)seq * FD * sizeof(float));
-    float *xrot = convrot_on ? (float*)malloc((size_t)FD * sizeof(float)) : NULL;
-    if (convrot_on && !xrot) { fprintf(stderr, "OOM: convrot scratch"); return; }
+    if (ensure_scratch(seq) != 0) { fprintf(stderr, "OOM: block scratch for %d tokens\n", seq); abort(); }
+    float *xn = sbuf;
+    float *q = xn + (size_t)seq * H;
+    float *k = q + (size_t)seq * IH;
+    float *v = k + (size_t)seq * IH;
+    float *attn = v + (size_t)seq * IH;
+    float *y = attn + (size_t)seq * IH;
+    float *gu = y + (size_t)seq * H;
 
-    memcpy(res, x, (size_t)seq * H * sizeof(float));
-
-    /* Attention branch: AdaLN -> QKV proj -> attention -> gate -> residual */
+    /* 1. AdaLN on the attention branch: xn = RMSNorm(x) * (1 + scale) + shift */
     for (int s = 0; s < seq; s++) {
-        int idx = adaln_idx[s];
-        const float *smsa = adaln + (size_t)idx * 6 * H;
-        float *xi = x + (size_t)s * H;
-        float *xn = norm_x;
-
-        /* AdaLN: xn = RMSNorm(x) * (1 + scale) + shift */
-        double ss = 0;
+        const float *smsa = adaln + (size_t)adaln_idx[s] * 6 * H;
+        const float *xi = x + (size_t)s * H;
+        float *xo = xn + (size_t)s * H;
+        double ss = 0.0;
         for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
-        float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
-        for (int i = 0; i < H; i++)
-            xn[i] = xi[i] * inv * (1.0f + smsa[H + i]) + smsa[i];
-
-        /* QKV projections (one rotation shared by all three: same contraction length) */
-        const float *xq = xn;
-        if (convrot_on) { wubumm_h3_convrot_rotate_into(xn, xrot, H); xq = xrot; }
-        gemv_i8(b->q_q, b->rs_q, xq, q_buf + (size_t)s * IH, IH, H);
-        gemv_i8(b->q_k, b->rs_k, xq, k_buf + (size_t)s * IH, IH, H);
-        gemv_i8(b->q_v, b->rs_v, xq, v_buf + (size_t)s * IH, IH, H);
+        const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
+        for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * (1.0f + smsa[H + i]) + smsa[i];
     }
+    if (convrot_on) rotate_rows(xn, seq, H);
 
-    /* Per-head: reshape, QK norm, RoPE, attention */
-    int qpkv = H3_HEADS / 8;
-    for (int h = 0; h < H3_HEADS; h++) {
-        float *qh = (float*)malloc((size_t)seq * HD * sizeof(float));
-        float *kh = (float*)malloc((size_t)seq * HD * sizeof(float));
-        float *vh = (float*)malloc((size_t)seq * HD * sizeof(float));
-        float *oh = (float*)malloc((size_t)seq * HD * sizeof(float));
-        float *scores = (float*)malloc((size_t)seq * seq * sizeof(float));
+    /* 2. QKV: one batched GEMM per projection. */
+    gemm_int8_f32_batched(b->q_q, b->rs_q, xn, q, IH, H, seq);
+    gemm_int8_f32_batched(b->q_k, b->rs_k, xn, k, IH, H, seq);
+    gemm_int8_f32_batched(b->q_v, b->rs_v, xn, v, IH, H, seq);
 
-        int kv_head = h / qpkv;
-        for (int s = 0; s < seq; s++) {
-            memcpy(qh + (size_t)s * HD, q_buf + (size_t)s * IH + h * HD, HD * sizeof(float));
-            memcpy(kh + (size_t)s * HD, k_buf + (size_t)s * IH + kv_head * HD, HD * sizeof(float));
-            memcpy(vh + (size_t)s * HD, v_buf + (size_t)s * IH + kv_head * HD, HD * sizeof(float));
-        }
-
-        /* QK norm */
-        for (int s = 0; s < seq; s++) {
-            float *qrow = qh + (size_t)s * HD;
-            float *krow = kh + (size_t)s * HD;
-            double qss = 0, kss = 0;
-            for (int d = 0; d < HD; d++) { qss += (double)qrow[d]*qrow[d]; kss += (double)krow[d]*krow[d]; }
-            float qinv = (float)(1.0/sqrt(qss/HD+1e-5));
-            float kinv = (float)(1.0/sqrt(kss/HD+1e-5));
-            for (int d = 0; d < HD; d++) { qrow[d] = qrow[d]*qinv*b->nq_w[d]; krow[d] = krow[d]*kinv*b->nk_w[d]; }
-        }
-
-        /* RoPE */
-        for (int s = 0; s < seq; s++) {
-            float *qrow = qh + (size_t)s * HD;
-            float *krow = kh + (size_t)s * HD;
-            for (int d = 0; d < HD/2; d++) {
-                float cr = rot_cos[s * H3_ROPE_DIM + d];
-                float sn = rot_sin[s * H3_ROPE_DIM + d];
-                float q0 = qrow[d], q1 = qrow[d + HD/2];
-                qrow[d] = q0*cr - q1*sn; qrow[d + HD/2] = q0*sn + q1*cr;
-                float k0 = krow[d], k1 = krow[d + HD/2];
-                krow[d] = k0*cr - k1*sn; krow[d + HD/2] = k0*sn + k1*cr;
-            }
-        }
-
-        /* Attention */
-        float sc = 1.0f / sqrtf((float)HD);
-        for (int i = 0; i < seq; i++) {
-            for (int j = 0; j <= i; j++) {
-                double dot = 0;
-                for (int d = 0; d < HD; d++) dot += (double)qh[i*HD+d] * kh[j*HD+d];
-                scores[i*seq+j] = (float)dot * sc;
-            }
-            for (int j = i+1; j < seq; j++) scores[i*seq+j] = -1e9f;
-            float mx = scores[i*seq];
-            for (int j = 1; j <= i; j++) if (scores[i*seq+j] > mx) mx = scores[i*seq+j];
-            float sum = 0;
-            for (int j = 0; j <= i; j++) { scores[i*seq+j] = expf(scores[i*seq+j]-mx); sum += scores[i*seq+j]; }
-            float inv_sum = 1.0f / sum;
-            for (int j = 0; j <= i; j++) scores[i*seq+j] *= inv_sum;
-            memset(oh + i*HD, 0, HD * sizeof(float));
-            for (int j = 0; j <= i; j++) {
-                float w = scores[i*seq+j];
-                for (int d = 0; d < HD; d++) oh[i*HD+d] += w * vh[j*HD+d];
-            }
-        }
-
-        /* Gate + write to attn_out */
-        for (int s = 0; s < seq; s++) {
-            int idx = adaln_idx[s];
-            float gate = adaln[idx * 6 * H + 2 * H];  /* gate_msa */
-            for (int d = 0; d < HD; d++)
-                attn_out[s * IH + h * HD + d] += gate * oh[s * HD + d];
-        }
-
-        free(qh); free(kh); free(vh); free(oh); free(scores);
-    }
-
-    /* Output projection: attn_out [seq, IH] -> [seq, H] -> residual */
+    /* 3. Per-head QK RMSNorm + split-half RoPE. */
     for (int s = 0; s < seq; s++) {
-        const float *xo = attn_out + (size_t)s * IH;
-        if (convrot_on) { wubumm_h3_convrot_rotate_into(xo, xrot, IH); xo = xrot; }
-        gemv_i8(b->q_out, b->rs_out, xo, norm_x + (size_t)s * H, H, IH);
-        for (int i = 0; i < H; i++) x[s * H + i] += norm_x[s * H + i];
+        for (int h = 0; h < heads; h++) {
+            float *qr = q + (size_t)s * IH + (size_t)h * HD;
+            float *kr = k + (size_t)s * IH + (size_t)h * HD;
+            double qss = 0.0, kss = 0.0;
+            for (int d = 0; d < HD; d++) { qss += (double)qr[d] * qr[d]; kss += (double)kr[d] * kr[d]; }
+            const float qinv = (float)(1.0 / sqrt(qss / HD + 1e-5));
+            const float kinv = (float)(1.0 / sqrt(kss / HD + 1e-5));
+            for (int d = 0; d < HD; d++) {
+                qr[d] = qr[d] * qinv * b->nq_w[d];
+                kr[d] = kr[d] * kinv * b->nk_w[d];
+            }
+            for (int d = 0; d < HD / 2; d++) {
+                const float cr = rot_cos[s * H3_ROPE_DIM + d];
+                const float sn = rot_sin[s * H3_ROPE_DIM + d];
+                const float q0 = qr[d], q1 = qr[d + HD / 2];
+                qr[d] = q0 * cr - q1 * sn;
+                qr[d + HD / 2] = q0 * sn + q1 * cr;
+                const float k0 = kr[d], k1 = kr[d + HD / 2];
+                kr[d] = k0 * cr - k1 * sn;
+                kr[d + HD / 2] = k0 * sn + k1 * cr;
+            }
+        }
     }
 
-    /* FFN branch */
+    /* 4. Full attention, bounded query blocks. Bit-identical arithmetic to before (double-dot,
+     *    f32 scores, max-subtracted softmax); only the masking and the buffer are different. */
+    const int qpkv = heads / 8;
+    const float ascale = 1.0f / sqrtf((float)HD);
+    for (int h = 0; h < heads; h++) {
+        const int kvh = h / qpkv;
+        for (int q0 = 0; q0 < seq; q0 += H3_QBLK) {
+            const int qn = (seq - q0 < H3_QBLK) ? seq - q0 : H3_QBLK;
+            for (int i = 0; i < qn; i++) {
+                const float *qi = q + (size_t)(q0 + i) * IH + (size_t)h * HD;
+                float *sc_row = scores + (size_t)i * seq;
+                float mx = -INFINITY;
+                for (int j = 0; j < seq; j++) {
+                    const float *kj = k + (size_t)j * IH + (size_t)kvh * HD;
+                    double dot = 0.0;
+                    for (int d = 0; d < HD; d++) dot += (double)qi[d] * kj[d];
+                    const float sv = (float)dot * ascale;
+                    sc_row[j] = sv;
+                    if (sv > mx) mx = sv;
+                }
+                double sum = 0.0;
+                for (int j = 0; j < seq; j++) { const float e = expf(sc_row[j] - mx); sc_row[j] = e; sum += e; }
+                const float inv_sum = (float)(1.0 / sum);
+                float *oi = attn + (size_t)(q0 + i) * IH + (size_t)h * HD;
+                for (int d = 0; d < HD; d++) oi[d] = 0.0f;
+                for (int j = 0; j < seq; j++) {
+                    const float w = sc_row[j] * inv_sum;
+                    if (w == 0.0f) continue;
+                    const float *vj = v + (size_t)j * IH + (size_t)kvh * HD;
+                    for (int d = 0; d < HD; d++) oi[d] += w * vj[d];
+                }
+            }
+        }
+    }
+
+    /* 5. Output projection + gated residual: x += gate_msa * out_proj(attn) */
+    if (convrot_on) rotate_rows(attn, seq, IH);
+    gemm_int8_f32_batched(b->q_out, b->rs_out, attn, y, H, IH, seq);
     for (int s = 0; s < seq; s++) {
-        int idx = adaln_idx[s];
-        const float *smlp = adaln + (size_t)idx * 6 * H + 3 * H;
+        const float gate = adaln[(size_t)adaln_idx[s] * 6 * H + 2 * H];
         float *xi = x + (size_t)s * H;
-        float *xn = norm_x;
-
-        /* AdaLN */
-        double ss = 0;
-        for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
-        float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
-        for (int i = 0; i < H; i++)
-            xn[i] = xi[i] * inv * (1.0f + smlp[H + i]) + smlp[i];
-
-        /* ff1 + ffg */
-        float *gate_up = (float*)malloc((size_t)FD * 2 * sizeof(float));
-        const float *xf = xn;
-        if (convrot_on) { wubumm_h3_convrot_rotate_into(xn, xrot, H); xf = xrot; }
-        gemv_i8(b->q_ff1, b->rs_ff1, xf, gate_up, FD, H);
-        gemv_i8(b->q_ffg, b->rs_ffg, xf, gate_up + FD, FD, H);
-        for (int i = 0; i < FD; i++) gate_up[i] = silu(gate_up[i]) * gate_up[FD + i];
-
-        /* ff2 */
-        const float *xg = gate_up;
-        if (convrot_on) { wubumm_h3_convrot_rotate_into(gate_up, xrot, FD); xg = xrot; }
-        gemv_i8(b->q_ff2, b->rs_ff2, xg, xn, H, FD);
-        free(gate_up);
-
-        /* Gate + residual */
-        float gate = adaln[idx * 6 * H + 5 * H];  /* gate_mlp */
-        for (int i = 0; i < H; i++) xi[i] += gate * xn[i];
+        const float *yi = y + (size_t)s * H;
+        for (int i = 0; i < H; i++) xi[i] += gate * yi[i];
     }
 
-    free(xrot);
-    free(adaln); free(res); free(norm_x);
-    free(q_buf); free(k_buf); free(v_buf);
-    free(attn_out); free(ff_tmp);
+    /* 6. MLP branch: AdaLN(norm2) -> fc1 (gate, up) -> silu(gate)*up -> fc2 -> gated residual */
+    for (int s = 0; s < seq; s++) {
+        const float *smlp = adaln + (size_t)adaln_idx[s] * 6 * H + 3 * H;
+        const float *xi = x + (size_t)s * H;
+        float *xo = xn + (size_t)s * H;
+        double ss = 0.0;
+        for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
+        const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
+        for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * (1.0f + smlp[H + i]) + smlp[i];
+    }
+    if (convrot_on) rotate_rows(xn, seq, H);
+    gemm_int8_f32_batched(b->q_ff1, b->rs_ff1, xn, gu, FD, H, seq);
+    gemm_int8_f32_batched(b->q_ffg, b->rs_ffg, xn, gu + (size_t)seq * FD, FD, H, seq);
+    for (int s = 0; s < seq; s++) {
+        float *g = gu + (size_t)s * FD;
+        const float *u = gu + (size_t)seq * FD + (size_t)s * FD;
+        for (int i = 0; i < FD; i++) g[i] = silu(g[i]) * u[i];
+    }
+    if (convrot_on) rotate_rows(gu, seq, FD);
+    gemm_int8_f32_batched(b->q_ff2, b->rs_ff2, gu, y, H, FD, seq);
+    for (int s = 0; s < seq; s++) {
+        const float gate = adaln[(size_t)adaln_idx[s] * 6 * H + 5 * H];
+        float *xi = x + (size_t)s * H;
+        const float *yi = y + (size_t)s * H;
+        for (int i = 0; i < H; i++) xi[i] += gate * yi[i];
+    }
 }
 
 static int h3_init(const char *dir) {
@@ -352,6 +368,8 @@ static int h3_init(const char *dir) {
     video_patch_w = load_file("video_patch_proj_weight.f32", H3_VIDEO_PATCH * H3_HIDDEN * sizeof(float));
     video_patch_b = load_file("video_patch_proj_bias.f32", H3_HIDDEN * sizeof(float));
     adaln_table = load_file("adaln_t_table.f32", (size_t)H3_ADALN_GRID * H3_TE_DIM * sizeof(float));
+    final_adaln_w = load_file("final_layer_adaln_w.f32", 2u * H3_HIDDEN * H3_TE_DIM * sizeof(float));
+    final_adaln_b = load_file("final_layer_adaln_b.f32", 2u * H3_HIDDEN * sizeof(float));
 
     initialized = 1;
     printf("[H3] Engine ready\n");
@@ -566,19 +584,36 @@ int main(int argc, char **argv) {
             if (bl % 10 == 0) { printf("%d ", bl); fflush(stdout); }
         }
 
-        /* final layer: RMSNorm + 96-wide video head, per video row */
-        for (int r = 0; r < num_video; r++) {
-            const float *hrow = packed + (size_t)(seq + r) * H3_HIDDEN;
-            double ss = 0.0;
-            for (int j = 0; j < H3_HIDDEN; j++) ss += (double)hrow[j] * hrow[j];
-            const float inv = (float)(1.0 / sqrt(ss / H3_HIDDEN + 1e-5));
-            float *out = x0_rows + (size_t)r * H3_VIDEO_PATCH;
-            for (int o = 0; o < H3_VIDEO_PATCH; o++) {
-                const float *w = final_video_w + (size_t)o * H3_HIDDEN;
-                double acc = final_video_b[o];
+        /* Final layer: normed = RMSNorm(h)*(1 + scale) + shift, with shift/scale from the final
+         * layer's own AdaLN projection (reference MiniMaxH3FinalLayer.forward: `shift, scale =
+         * self.adaln_proj(timestep_embedding)`, expand_ratio=2, modality_count=1). Applying only
+         * norm(h)*final_norm_w -- what this path used to do -- drops a timestep-dependent affine that
+         * is 10752 weights wide; it is not an optional detail. */
+        {
+            static float fshift[H3_HIDDEN], fscale[H3_HIDDEN];
+            for (int i = 0; i < H3_HIDDEN; i++) {
+                double a = final_adaln_b[i], b = final_adaln_b[H3_HIDDEN + i];
+                const float *wa = final_adaln_w + (size_t)i * H3_TE_DIM;
+                const float *wb = final_adaln_w + (size_t)(H3_HIDDEN + i) * H3_TE_DIM;
+                for (int j = 0; j < H3_TE_DIM; j++) { a += wa[j] * temb[j]; b += wb[j] * temb[j]; }
+                fshift[i] = (float)a;
+                fscale[i] = (float)b;
+            }
+            static float fnorm[H3_HIDDEN];
+            for (int r = 0; r < num_video; r++) {
+                const float *hrow = packed + (size_t)(seq + r) * H3_HIDDEN;
+                double ss = 0.0;
+                for (int j = 0; j < H3_HIDDEN; j++) ss += (double)hrow[j] * hrow[j];
+                const float inv = (float)(1.0 / sqrt(ss / H3_HIDDEN + 1e-5));
                 for (int j = 0; j < H3_HIDDEN; j++)
-                    acc += (double)(hrow[j] * inv * final_norm_w[j]) * w[j];
-                out[o] = (float)acc;
+                    fnorm[j] = hrow[j] * inv * final_norm_w[j] * (1.0f + fscale[j]) + fshift[j];
+                float *out = x0_rows + (size_t)r * H3_VIDEO_PATCH;
+                for (int o = 0; o < H3_VIDEO_PATCH; o++) {
+                    const float *w = final_video_w + (size_t)o * H3_HIDDEN;
+                    double acc = final_video_b[o];
+                    for (int j = 0; j < H3_HIDDEN; j++) acc += (double)fnorm[j] * w[j];
+                    out[o] = (float)acc;
+                }
             }
         }
 

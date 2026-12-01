@@ -282,6 +282,8 @@ int main(int argc, char **argv)
             {"video_patch_proj.weight",       "video_patch_proj_weight"},
             {"video_patch_proj.bias",         "video_patch_proj_bias"},
             {"adaln_t_table",                 "adaln_t_table"},
+            {"final_layer.adaln_proj.linear.weight", "final_layer_adaln_w"},
+            {"final_layer.adaln_proj.linear.bias",   "final_layer_adaln_b"},
         };
         for (size_t i = 0; i < sizeof model_files / sizeof model_files[0]; i++) {
             const wst_tensor_t *t = wst_find_tensor(ctx, model_files[i].tname);

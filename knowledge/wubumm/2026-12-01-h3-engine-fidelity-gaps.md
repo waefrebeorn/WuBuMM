@@ -63,3 +63,44 @@ where the causal-mask and full-attention fix belongs.
 3. Final-layer AdaLN (`final_layer.adaln_proj`), then the audio heads + audio clock.
 4. Only then: parity numbers against a reference take. Everything above is a precondition for a
    parity claim, not an optional polish pass.
+
+## The conditioning stage, verbatim from the reference (needed to close gap 1 and 2)
+
+`MiniMaxH3DiTModel._encode_condition` (dit/_impl.py:1206-1240):
+
+    text_rows = prompt_embeds[:text_length]        # [T, 5120]
+    projected = condition_proj(text_rows)          # -> [T, 5376]
+    refined   = token_refiner(projected)           # 2 blocks, then RMSNorm
+    # `refined` becomes the text rows of the packed sequence
+
+`MiniMaxH3TokenRefinerBlock.forward` — a plain pre-LN transformer block with **no AdaLN and no RoPE**
+(`rope_cache=None`), full (non-causal) attention over the text tokens only:
+
+    h = h + attn(norm1(h))
+    h = h + mlp(norm2(h))
+    return h
+
+`MiniMaxH3TokenRefiner.forward`: run both blocks, then `final_norm` (RMSNorm, eps 1e-5).
+
+Weights to export (checkpoint shapes, all present):
+    condition_proj.weight [5376,5120] + bias [5376]
+    token_refiner.blocks.{0,1}.attn.qkv_proj.weight [21504,5376]
+    token_refiner.blocks.{0,1}.attn.out_proj.weight [5376,7168]
+    token_refiner.blocks.{0,1}.attn.q_norm.weight [128]
+    token_refiner.blocks.{0,1}.attn.k_norm.weight [128]
+    token_refiner.blocks.{0,1}.mlp.fc1.weight [28672,5376]
+    token_refiner.blocks.{0,1}.mlp.fc2.weight [5376,14336]
+    token_refiner.blocks.{0,1}.norm1.weight [5376]
+    token_refiner.blocks.{0,1}.norm2.weight [5376]
+    token_refiner.final_norm.weight [5376]
+
+The engine's text input contract must change with it: read `[T, 5120]`, not `[T, 5376]`.
+
+## Done since the first run
+
+- `forward_block` is batched over tokens (`gemm_int8_f32_batched`): one step at 21 tokens went
+  **311.8 s -> 7.2 s** (43x), and the result is bit-stable across runs (identical md5).
+- Attention is full, not causal, with a 1024-row query block (the ncnn cap) so scores are bounded.
+- Final-layer AdaLN is wired: `norm(h)*(1+scale)+shift` from `final_layer.adaln_proj` [10752,8].
+- New C tools: `h3_latent_stats` (finiteness/rms/histogram gate) and the engine links statically so a
+  bare `./engine.exe` runs without MSYS DLLs on PATH (libgomp-1.dll bit the first background run).

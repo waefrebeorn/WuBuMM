@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="/c/msys64/mingw64/bin:$PATH"
-cc -std=c11 -O2 -mavx2 -mfma -fopenmp -o build/wubumm_h3_engine.exe \
+cc -std=c11 -O2 -mavx2 -mfma -fopenmp -static -o build/wubumm_h3_engine.exe \
     src/wubumm_h3_engine.c \
     src/wubumm_h3block_q8.c \
     src/wubumm_graph.c \
