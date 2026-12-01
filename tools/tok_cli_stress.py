@@ -10,8 +10,9 @@ Checked here:
   parity    : contents vs the Rust reference through BOTH input routes (file argument and '-' on stdin), including a
               1 MiB payload and raw NUL bytes
   count     : --count must equal the length of the id list, not a re-derived approximation
-  strip-nl  : --strip-nl removes exactly one trailing LF; CRLF behaviour is asserted as it is (leaves the CR), not as one
-              might wish it were
+  strip-nl  : --strip-nl removes exactly ONE line terminator. A CRLF pair counts as one terminator (stripping only the LF
+              would leave a CR the model tokenises as content); a lone CR is not a terminator and survives; "a\n\n" keeps
+              its blank line, because eating all trailing newlines would silently drop intentional whitespace
   repeat    : N runs must yield the same ids as one run, and a nonsensical N must be REJECTED rather than skipped
   refusals  : unknown option, missing prompt, missing tokenizer all exit nonzero with a message
 """
@@ -83,8 +84,17 @@ def main():
     if not ok:
         failures.append("count: rc=%d out=%r err=%r" % (rc_c, out_c[:60], err_c[:80]))
 
-    # --strip-nl: one trailing LF goes, a trailing CR stays. Asserted as implemented; the CR is a documented gap, not a lie.
-    for name, payload, stripped in [("strip-lf", b"abc\n", b"abc"), ("strip-crlf", b"abc\r\n", b"abc\r")]:
+    # --strip-nl removes ONE line terminator: a CRLF pair counts as one, a lone CR is not a terminator, and "a\n\n" keeps
+    # its blank line because stripping every trailing newline would silently eat intentional whitespace.
+    strip_cases = [
+        ("strip-lf", b"abc\n", b"abc"),
+        ("strip-crlf", b"abc\r\n", b"abc"),
+        ("strip-none", b"abc", b"abc"),
+        ("strip-lone-cr", b"abc\r", b"abc\r"),
+        ("strip-one-only", b"abc\n\n", b"abc\n"),
+        ("strip-mid", b"a\r\nb\r\n", b"a\r\nb"),
+    ]
+    for name, payload, stripped in strip_cases:
         p = os.path.join(args.tmp, name + ".bin")
         with open(p, "wb") as f:
             f.write(payload)
@@ -94,6 +104,18 @@ def main():
         print("  %-10s %s (%d ids)" % (name, "OK" if ok else "FAIL", len(got)))
         if not ok:
             failures.append("%s: rc=%d ids=%s expected=%s" % (name, rc, got, want_ids(stripped)))
+
+    # Control: on CRLF input the flag must actually change the answer. If stripping were a no-op this test would pass only
+    # by accident, so compare straight against the unstripped encoding.
+    p = os.path.join(args.tmp, "strip-crlf.bin")
+    rc_plain, out_plain, _ = run(args.bin, args.json, args=[p])
+    rc_strip, out_strip, _ = run(args.bin, args.json, args=[p, "--strip-nl"])
+    plain, stripped_ids = out_plain.split(), out_strip.split()
+    ok = rc_plain == 0 and rc_strip == 0 and plain != stripped_ids and stripped_ids == [str(i) for i in want_ids(b"abc")]
+    print("  %-10s %s (bare encode %d ids vs stripped %d ids)"
+          % ("strip-effect", "OK" if ok else "FAIL", len(plain), len(stripped_ids)))
+    if not ok:
+        failures.append("strip-effect: plain=%s stripped=%s" % (plain, stripped_ids))
 
     # --repeat: same ids as a single run; nonsense values rejected instead of silently doing nothing.
     p = os.path.join(args.tmp, "ascii.bin")

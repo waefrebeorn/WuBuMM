@@ -180,7 +180,14 @@ int main(int argc, char **argv) {
     size_t n = 0;
     char *text = slurp(argv[2], &n);
     if (!text) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
-    if (strip_nl && n && text[n - 1] == '\n') n--;
+    if (strip_nl && n) {
+        /* One line terminator, not one byte. A CRLF file's terminator is two bytes, and stripping only the LF left a CR
+         * that the model then tokenised as content -- the flag appeared to work while silently encoding a stray '\r'.
+         * A lone CR (classic-Mac) is not a terminator and is left alone. Exactly one terminator goes, so "a\n\n" keeps
+         * its blank line: stripping everything would quietly eat intentional trailing whitespace. */
+        if (n >= 2 && text[n - 2] == '\r' && text[n - 1] == '\n') n -= 2;
+        else if (text[n - 1] == '\n') n -= 1;
+    }
 
     size_t idcap = wubu_bpe_max_ids(n);
     int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
