@@ -43,6 +43,19 @@ Build/run:
 Neither test hardcodes the tensor name or geometry: they are arguments, and `K % 256 != 0` is refused rather than
 silently truncated.
 
+## GPU composition, end to end (the one that matters for production)
+
+`tools/bench_fold_real.c` runs the candidate path and not just the identity: rotate the activations on the CPU, feed
+the *unrotated* packed INT8 plus per-row scales to the fused kernel `wubumm_vk_gemm_i8_rb` (so no weight is ever
+un-rotated and no f16 matrix is materialised), then compare to `A · R(Wq)ᵀ` accumulated in double on the CPU.
+
+    real INT8 ConvRot weights: ff.w1  N=128 (of 16384)  K=2048  M=8
+    folded GPU path vs A*R(W)^T reference: rel_L2 7.928388e-07  max|d| 1.133828e-06  rms(ref) 2.686152e-01
+    GPU FOLD PATH MATCHES
+
+Reproduce: `bash tools/run_fold_real.sh` (exit 77 with a SKIP message when the 40 GB checkpoint is not local, so an
+absent file can never read as a pass).
+
 ## What this changes
 
 1. **No ConvRot GEMM kernel is needed.** The plan was a second fused kernel that rotated inside the tile. The fold
@@ -56,7 +69,10 @@ silently truncated.
 
 ## Not yet verified
 
-- The fold in the live decoder/transformer loop (end-to-end latent cos vs the current path). CPU tests prove the
-  identity; the loop still has to be switched and compared.
+- The fold in the live decoder/transformer loop (end-to-end latent cos vs the current path). The identity and the GPU
+  composition are both proven; the loop still has to be switched and the resulting latents compared.
+- Which module should own the activation rotate. `src/h3vk2_wload.c` already has the dequant+rotate helper, but nothing
+  in the tree calls it (`h3vk2_wload_create`/`dequant_rows` have zero callers), so the live loops read weights through
+  some other path and the rotate has to be re-homed rather than toggled.
 - Whether `gemm_i8_rb`'s 64×64 tile is the right shape for the token counts the denoiser actually uses (M=128 is two
   tiles of 64; a 16×64 sketch would waste less). Measure before choosing.
