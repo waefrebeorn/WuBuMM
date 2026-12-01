@@ -124,13 +124,14 @@ def main():
     
     print(f"Prompt: {prompt}")
     
-    # Tokenize using HuggingFace tokenizer
+    # Tokenize: C11 by default (no transformers needed), HF when WUBUMM_TOK_BACKEND=hf, both when =check
     print("Tokenizing...")
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=True)
-    token_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    from wubu_tokenizer import get_tokenizer
+    tokenizer = get_tokenizer()
+    token_ids = tokenizer.encode(prompt)
     seq_len = len(token_ids)
     print(f"Tokens: {seq_len}, ids={token_ids}")
+    print(f"Tokenizer backend: {type(tokenizer).__name__}")
     
     # Open safetensors
     print("Opening safetensors...")

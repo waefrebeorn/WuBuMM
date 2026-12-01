@@ -24,7 +24,8 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 | 4b. added tokens | **done** | `knowledge/wubumm/golden/qwen_tok_added_golden.json` (reference-generated): 16/16; the same 5000-string corpus holds 4066 strings containing them |
 | 5. JSON load of `tokenizer.json` | **done** | `tools/check_tok_json.py`: 151643 vocab, 151387 merges, 0 missing / 0 extra / 0 wrong |
 | 6. production entry point | **done** | `tools/tok_encode.c` -> `build/wubumm_tok_encode.exe`; `knowledge/wubumm/golden/qwen_tok_mv_golden.json`: the 12 real `build/obama/prompts_struct/*.txt` prompts, 3011 ids, 12/12 |
-| 7. replace the Python tokenizer in `qwen3vl_encoder.py` | not started | A/B on the 12 prompts, ids identical |
+| 7. replace the Python tokenizer in `qwen3vl_encoder.py` | **done** | `wubu_tokenizer.py` (c11/hf/check), `tools/check_tokenizer_parity.py`: 59/59 prompts, 6884 ids, 0 divergence |
+| 8. one-command rebuild + gate | **done** | `tools/tok_gate.sh`: builds 5 binaries, runs tables+NFC+json+4 corpora |
 
 Two things the fuzz corpus found that the 12 golden cases could not:
 
@@ -69,6 +70,26 @@ The C11 path is 1.38x faster, which at 1 KB per prompt is not the point: the poi
 Python or `transformers` to turn a prompt into ids. If speed ever matters, the per-segment allocations (`wubu_bpe_encode`
 mallocs five arrays per call) are the obvious first fix — the tokenizer is not on the hot path, so that has not been done.
 
+## Two bugs the A/B found that the goldens could not
+
+Both came from the transport, not the tokenizer, which is why every id-level gate was green while the encoder path was
+wrong. Neither would ever have been caught by another golden corpus.
+
+1. **CRLF on text-mode stdin.** The reference encodes U+000D as token 201. Windows CRT, on text-mode stdio, translates
+   CRLF to LF before the program sees it, so every `` in a prompt read from a CRLF file was deleted in transit and a
+   987-byte MV prompt tokenized to a different id list. Fix: `_setmode(_fileno(stdin), _O_BINARY)` (and stdout) before
+   any reading. Any C tool fed prompts over a pipe on Windows needs this.
+
+2. **Line framing cannot carry a newline.** The first serve protocol was one prompt per line; a prompt containing `
+`
+   (i.e. every CRLF file) silently fell back to one process per encode, paying the 80 ms tokenizer.json parse every
+   time — 80.8 ms measured per encode, against 0.36 ms of actual work. Fix: length-prefixed frames, `"<n>
+"` then n raw
+   bytes. Per-encode latency went 80.8 ms -> 1.08 ms.
+
+Measured after both fixes, 100 encodes of a real MV prompt: C11 1.08 ms median over a live pipe, HF 0.53 ms in-process.
+The C path is ~2x slower per call once loaded and pays ~80 ms once; the reference pays seconds importing torch and
+transformers before its first id. The reason to ship it is dependency removal, not throughput.
 ## The gate (already built, versioned)
 
 `knowledge/wubumm/golden/qwen_tok_golden.json` — 12 reference cases (12 prompts: ASCII, accents, CJK, emoji, empty,

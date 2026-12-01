@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include "wubu_tok_json.h"
 #include "wubu_bpe.h"
 
@@ -37,12 +41,46 @@ static char *slurp(const char *path, size_t *n) {
     return b;
 }
 
+/* Windows CRT translates CRLF on text-mode stdio, which silently deletes every carriage return in a prompt before it
+ * reaches the tokenizer. The reference encodes U+000D as token 201, so a CRLF prompt must not lose it: binary mode,
+ * always, on both directions. */
+static void wubu_binary_stdio(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+}
+
+/* One length line: digits then '\n'. Returns 1 on success, 0 at clean EOF, -1 if malformed. */
+static int read_frame_len(unsigned long *out) {
+    int ch = getchar();
+    if (ch == EOF) return 0;
+    unsigned long v = 0;
+    int any = 0;
+    while (ch != EOF && ch != '\n') {
+        if (ch < '0' || ch > '9') return -1;
+        v = v * 10 + (unsigned long)(ch - '0');
+        any = 1;
+        ch = getchar();
+    }
+    if (!any || ch == EOF) return -1;
+    *out = v;
+    return 1;
+}
+
+static void emit(const int32_t *ids, long k) {
+    for (long i = 0; i < k; i++) printf("%d%s", ids[i], i + 1 == k ? "" : " ");
+    printf("\n");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
+    wubu_binary_stdio();
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <tokenizer.json> <prompt-file|-> [--count] [--strip-nl] [--repeat N]\n", argv[0]);
+        fprintf(stderr, "usage: %s <tokenizer.json> <prompt-file|->|--serve [--count] [--strip-nl] [--repeat N]\n", argv[0]);
         return 2;
     }
-    int count_only = 0, strip_nl = 0, repeat = 1;
+    int count_only = 0, strip_nl = 0, repeat = 1, serve = !strcmp(argv[2], "--serve");
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--strip-nl")) strip_nl = 1;
@@ -55,6 +93,45 @@ int main(int argc, char **argv) {
     static wubu_tok_tables t;
     if (wubu_tok_load(&t, js, jn) != 0) { fprintf(stderr, "parse failed\n"); return 2; }
     free(js);
+
+    /* Serve: length-prefixed frames. A length line, then exactly that many raw bytes, then one reply line of ids.
+     * Line framing cannot carry a prompt containing a newline, and every prompt read from a CRLF file does — the first
+     * version used newline framing and quietly paid the 80 ms load once per encode because of it. */
+    if (serve) {
+        size_t cap = 1 << 16;
+        char *buf = (char *)malloc(cap);
+        if (!buf) return 2;
+        for (;;) {
+            unsigned long want = 0;
+            int st = read_frame_len(&want);
+            if (st == 0) break;
+            if (st < 0) {
+                fprintf(stderr, "malformed frame length\n");
+                free(buf); wubu_tok_tables_free(&t); return 1;
+            }
+            if (want + 2 > cap) {
+                cap = want + 2;
+                char *nb = (char *)realloc(buf, cap);
+                if (!nb) { free(buf); wubu_tok_tables_free(&t); return 2; }
+                buf = nb;
+            }
+            size_t got = fread(buf, 1, (size_t)want, stdin);
+            if (got != (size_t)want) {
+                fprintf(stderr, "short frame: wanted %lu bytes, got %zu\n", want, got);
+                free(buf); wubu_tok_tables_free(&t); return 1;
+            }
+            int32_t *ids = (int32_t *)malloc((want + 1) * sizeof *ids);
+            if (!ids) { free(buf); wubu_tok_tables_free(&t); return 2; }
+            long k = wubu_bpe_encode(&t, buf, (size_t)want, ids, (size_t)want + 1);
+            if (k < 0) { printf("\n"); fflush(stdout); }
+            else if (count_only) { printf("%ld\n", k); fflush(stdout); }
+            else emit(ids, k);
+            free(ids);
+        }
+        free(buf);
+        wubu_tok_tables_free(&t);
+        return 0;
+    }
 
     size_t n = 0;
     char *text = slurp(argv[2], &n);
@@ -74,7 +151,7 @@ int main(int argc, char **argv) {
     double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC / (repeat > 0 ? repeat : 1);
 
     if (count_only) printf("%ld\n", n_ids);
-    else for (long i = 0; i < n_ids; i++) printf("%d%s", ids[i], i + 1 == n_ids ? "\n" : " ");
+    else emit(ids, n_ids);
     if (repeat > 1 || !count_only)
         fprintf(stderr, "%zu bytes, %ld ids, %.3f ms/encode over %d runs\n", n, n_ids, ms, repeat);
 

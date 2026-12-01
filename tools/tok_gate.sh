@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# tok_gate.sh — build and run every tokenizer gate, from scratch, in one command.
+#
+# The gates existed but only as gcc lines retyped by hand each session, which is not a gate: a build nobody can rerun
+# cannot be trusted. This compiles the four test binaries plus the production CLI, then runs the lot against the real
+# tokenizer.json and every golden corpus present.
+#
+#   tools/tok_gate.sh            # build + run
+#   tools/tok_gate.sh --no-build # run only
+#   TOK_JSON=/path/tokenizer.json tools/tok_gate.sh
+#
+# Exit 0 only if every gate passes.
+set -u
+cd "$(dirname "$0")/.." || exit 2
+
+TOK_JSON="${TOK_JSON:-D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json}"
+CC="${CC:-gcc}"
+CFLAGS="-O2 -std=c11 -I src"
+BUILD=build
+mkdir -p "$BUILD"
+
+fail=0
+step() { printf '%-34s' "$1"; }
+ok()   { echo "OK"; }
+bad()  { echo "FAIL"; fail=$((fail + 1)); }
+
+[ -f "$TOK_JSON" ] || { echo "tok_gate: tokenizer.json not found: $TOK_JSON" >&2; exit 3; }
+
+if [ "${1:-}" != "--no-build" ]; then
+    echo "--- build"
+    for t in test_tok_tables test_nfc test_tok_json test_tok_golden; do
+        if ! $CC $CFLAGS "tests/$t.c" -o "$BUILD/$t.exe" 2>"$BUILD/$t.err"; then
+            echo "build failed: $t"; sed -n '1,6p' "$BUILD/$t.err"; exit 1
+        fi
+    done
+    if ! $CC $CFLAGS tools/tok_encode.c -o "$BUILD/wubumm_tok_encode.exe" 2>"$BUILD/tok_encode.err"; then
+        echo "build failed: tok_encode"; sed -n '1,6p' "$BUILD/tok_encode.err"; exit 1
+    fi
+    echo "  4 test binaries + wubumm_tok_encode.exe"
+fi
+
+echo "--- tables and normalisation"
+step "property tables"; "$BUILD/test_tok_tables.exe" >/dev/null 2>&1 && ok || bad
+step "NFC";              "$BUILD/test_nfc.exe"        >/dev/null 2>&1 && ok || bad
+step "tokenizer.json";   "$BUILD/test_tok_json.exe" "$TOK_JSON" >/dev/null 2>&1 && ok || bad
+
+echo "--- golden corpora (C11 vs reference ids)"
+run_corpus() { # label  tsv  [golden-json]
+    local label=$1 tsv=$2 src=${3:-} out n
+    step "$label"
+    if [ -n "$src" ] && [ ! -f "$src" ]; then echo "SKIP (absent)"; return; fi
+    if [ ! -f "$tsv" ]; then
+        [ -n "$src" ] || { echo "SKIP (no corpus)"; return; }
+        "$PY" tools/dump_tok_golden_tsv.py "$src" "$tsv" >/dev/null 2>&1 \
+            || { echo "FAIL (could not build tsv)"; fail=$((fail + 1)); return; }
+    fi
+    out=$("$BUILD/test_tok_golden.exe" "$TOK_JSON" "$tsv" 2>&1 | tr -d '\r')
+    n=$(printf '%s' "$out" | grep -oE '[0-9]+/[0-9]+ cases' | tail -1)
+    case "$out" in
+        *"TOK GOLDEN: OK"*) echo "${n:-OK} (identical)"; ;;
+        *) echo "FAIL"; printf '%s\n' "$out" | grep -iE "fail|mismatch" | head -3; fail=$((fail + 1)) ;;
+    esac
+}
+run_corpus "curated"         "$BUILD/tok_golden.tsv" knowledge/wubumm/golden/qwen_tok_golden.json
+run_corpus "added tokens"    "$BUILD/tok_added.tsv"  knowledge/wubumm/golden/qwen_tok_added_golden.json
+run_corpus "real MV prompts" "$BUILD/tok_mv.tsv"     knowledge/wubumm/golden/qwen_tok_mv_golden.json
+run_corpus "fuzz 5000"       "$BUILD/tok_fuzz5k.tsv"
+
+echo "---"
+if [ "$fail" -eq 0 ]; then echo "TOKENIZER GATE: PASS"; exit 0; fi
+echo "TOKENIZER GATE: FAIL ($fail)"; exit 1
