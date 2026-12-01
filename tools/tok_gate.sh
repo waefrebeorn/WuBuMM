@@ -145,6 +145,31 @@ else
     echo "SKIP (no check-backend tool or python)"
 fi
 
+echo "--- UTF-8 sanitiser: byte-identical to CPython errors=replace"
+if [ -f tools/tok_sanitize_fuzz.py ] && [ -f "$PY" ] && [ -f "$BUILD/detok_sanitize_probe.exe" ]; then
+set +e
+    "$PY" tools/tok_sanitize_fuzz.py --bin "$(cygpath -m "$BUILD/detok_sanitize_probe.exe" 2>/dev/null || printf "%s" "$BUILD/detok_sanitize_probe.exe")" >"$BUILD/tok_sanitize_fuzz.log" 2>&1
+    SF=$?
+    set -e
+    if [ "$SF" -eq 0 ]; then grep -E "^SANITIZER" "$BUILD/tok_sanitize_fuzz.log" | tr -d ""
+    else bad; tail -6 "$BUILD/tok_sanitize_fuzz.log"; fi
+else echo "SKIP (sanitizer probe not built)"; fi
+
+echo "--- decode: ids back to text, against HF's own decode"
+if [ -f tools/tok_decode_parity.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    case "$(uname -s 2>/dev/null)" in
+        MSYS*|CYGWIN*|MINGW*) DP_BIN=$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe") ;;
+        *) DP_BIN="$BUILD/wubumm_tok_encode.exe" ;;
+    esac
+    if "$PY" tools/tok_decode_parity.py --bin "$DP_BIN" >"$BUILD/tok_decode_parity.log" 2>&1; then
+        grep -E "^(  byte-00|  roundtrip-long|  special-skip|DECODE PARITY)" "$BUILD/tok_decode_parity.log" | tr -d '\r'
+    else
+        bad; tail -10 "$BUILD/tok_decode_parity.log"
+    fi
+else
+    echo "SKIP (no decode harness, python or binary)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then

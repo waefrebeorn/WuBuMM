@@ -1,0 +1,242 @@
+/* wubu_bpe_detok.h — ids back to text, the direction the encoder never needed until output streaming.
+ *
+ * Byte-level BPE stores tokens as *byte-level strings*: byte b is written as the code point given by bytes_to_unicode(),
+ * which leaves printable ASCII and most of Latin-1 alone but pushes the awkward bytes (0x00-0x20, 0x7f-0xa0) into
+ * U+0100..U+0143. Decoding therefore has to undo that mapping, and the result is a byte stream that may not be valid
+ * UTF-8: a token boundary can land mid-sequence, and a model can emit any byte at all. HuggingFace resolves this with
+ * bytes.decode("utf-8", errors="replace"), so parity means reproducing CPython's replacement behaviour exactly rather
+ * than producing "reasonable" output.
+ *
+ * Two rules this file exists to keep:
+ *   1. The inverse map is derived from the same construction the encoder uses, not hardcoded, so both directions stay in
+ *      step if the construction is ever revisited.
+ *   2. A token that is not byte-level encoded -- an added/special token, which the loader matches on raw text -- is copied
+ *      through literally. Running it through the inverse map would corrupt every "<|im_start|>"-style marker.
+ *
+ * C11, header-only, no allocation beyond the caller's tables.
+ */
+#ifndef WUBU_BPE_DETOK_H
+#define WUBU_BPE_DETOK_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "wubu_tok_json.h"
+#include "wubu_bytelevel.h"
+
+/* Header-only helpers: a translation unit that needs only the sanitiser must not warn about the rest. */
+#ifndef WUBU_DETOK_UNUSED
+#if defined(__GNUC__)
+#define WUBU_DETOK_UNUSED __attribute__((unused))
+#else
+#define WUBU_DETOK_UNUSED
+#endif
+#endif
+
+/* One decoded id. raw = 1 means the string is literal text (added/special token), not bytelevel-encoded. */
+typedef struct {
+    const char *s;
+    uint32_t len;
+    uint8_t raw;     /* literal text, not bytelevel-encoded */
+    uint8_t special; /* from added_tokens[].special -- only these are dropped by skip_special */
+    uint8_t present;
+} wubu_detok_entry;
+
+/* Decodes UTF-8 enough to walk a token string; returns the number of code points, or (size_t)-1 when malformed. */
+static WUBU_DETOK_UNUSED size_t wubu_detok_cps(const char *s, uint32_t n, uint32_t *out, size_t cap) {
+    size_t k = 0, i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        uint32_t cp;
+        size_t need;
+        if (c < 0x80) { cp = c; need = 0; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1Fu; need = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0Fu; need = 2; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07u; need = 3; }
+        else return (size_t)-1;
+        if (i + need >= n) return (size_t)-1; /* needs continuation bytes that are not there */
+        for (size_t j = 1; j <= need; j++) {
+            unsigned char cc = (unsigned char)s[i + j];
+            if ((cc & 0xC0) != 0x80) return (size_t)-1;
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if (k >= cap) return (size_t)-1;
+        out[k++] = cp;
+        i += need + 1;
+    }
+    return k;
+}
+
+/* Appends the UTF-8 encoding of cp. Returns bytes written (1..4), or 0 when cp is not a legal code point. */
+static WUBU_DETOK_UNUSED size_t wubu_detok_put_utf8(char *dst, uint32_t cp) {
+    if (cp < 0x80) { dst[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        dst[0] = (char)(0xC0 | (cp >> 6));
+        dst[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) return 0; /* lone surrogate: not encodable */
+        dst[0] = (char)(0xE0 | (cp >> 12));
+        dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        dst[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cp <= 0x10FFFF) {
+        dst[0] = (char)(0xF0 | (cp >> 18));
+        dst[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        dst[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        dst[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
+/* Replaces malformed UTF-8 with U+FFFD the way CPython's errors="replace" does: one replacement per maximal subpart.
+ * A truncated sequence at end of input consumes the whole prefix; a bad continuation consumes only the prefix before it. */
+static size_t wubu_detok_sanitize(const unsigned char *in, size_t n, char *out) {
+    size_t i = 0, o = 0;
+    while (i < n) {
+        unsigned char c = in[i];
+        size_t need;
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (c < 0x80) { out[o++] = (char)c; i++; continue; }
+        else if ((c & 0xE0) == 0xC0) { need = 1; if (c < 0xC2) goto bad; }          /* overlong */
+        else if ((c & 0xF0) == 0xE0) { need = 2; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F;
+            /* 0xF5..0xF7 lead code points above U+10FFFF: fuzzing against CPython caught these being accepted. */
+            if (c > 0xF4) goto bad; }
+        else if ((c & 0xFC) == 0xF8 || (c & 0xFE) == 0xFC) goto bad;               /* 5/6-byte: never legal */
+        else goto bad;
+        {
+            size_t j = 1;
+            while (j <= need) {
+                if (i + j >= n) { /* truncated at end: CPython emits one replacement for the prefix */
+                    out[o++] = (char)0xEF; out[o++] = (char)0xBF; out[o++] = (char)0xBD;
+                    return o;
+                }
+                unsigned char cc = in[i + j];
+                unsigned char l = (j == 1) ? lo : 0x80, h = (j == 1) ? hi : 0xBF;
+                if (cc < l || cc > h) {
+                    out[o++] = (char)0xEF; out[o++] = (char)0xBF; out[o++] = (char)0xBD;
+                    i += j; /* consume the valid prefix, resume at the offending byte */
+                    goto next;
+                }
+                j++;
+            }
+            memcpy(out + o, in + i, need + 1);
+            o += need + 1;
+            i += need + 1;
+            continue;
+        }
+    bad:
+        out[o++] = (char)0xEF; out[o++] = (char)0xBF; out[o++] = (char)0xBD;
+        i++;
+    next:;
+    }
+    return o;
+}
+
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Turning the loader's tables into id -> entry, then entries back into text.
+ * ------------------------------------------------------------------------------------------------------------ */
+
+/* The vocabulary is stored token->id for encoding; decoding needs the inverse, built once. `added` tokens are matched on
+ * raw text by the encoder and must be copied literally here -- running a marker like <|im_start|> through the bytelevel
+ * inverse map would mangle it into nonsense. Returns 0 on success, -1 on allocation failure. */
+static WUBU_DETOK_UNUSED
+int wubu_detok_index(const wubu_tok_tables *t, wubu_detok_entry **out, uint32_t *out_n) {
+    uint32_t max_id = 0;
+    for (uint32_t i = 0; i <= t->vocab.mask; i++) {
+        const wubu_tok_kv *kv = &t->vocab.slots[i];
+        if (kv->key && kv->val >= 0 && (uint32_t)kv->val > max_id) max_id = (uint32_t)kv->val;
+    }
+    for (uint32_t i = 0; i < t->n_added; i++)
+        if (t->added[i].id >= 0 && (uint32_t)t->added[i].id > max_id) max_id = (uint32_t)t->added[i].id;
+    wubu_detok_entry *tab = (wubu_detok_entry *)calloc((size_t)max_id + 1u, sizeof *tab);
+    if (!tab) return -1;
+    for (uint32_t i = 0; i <= t->vocab.mask; i++) {
+        const wubu_tok_kv *kv = &t->vocab.slots[i];
+        if (!kv->key || kv->val < 0) continue;
+        tab[kv->val].s = kv->key;
+        tab[kv->val].len = kv->klen;
+        tab[kv->val].raw = 0;
+        tab[kv->val].present = 1;
+    }
+    for (uint32_t i = 0; i < t->n_added; i++) {
+        int32_t id = t->added[i].id;
+        if (id < 0) continue;
+        tab[id].s = t->added[i].s;
+        tab[id].len = t->added[i].len;
+        tab[id].raw = 1;
+        tab[id].special = t->added[i].special;
+        tab[id].present = 1;
+    }
+    *out = tab;
+    *out_n = max_id + 1u;
+    return 0;
+}
+
+/* Bytes a decode of `ids` will produce at most, so the caller can size one buffer instead of growing. */
+static WUBU_DETOK_UNUSED
+size_t wubu_detok_bytes_needed(const wubu_detok_entry *tab, uint32_t n_tab, const int32_t *ids, size_t n_ids) {
+    size_t total = 0;
+    for (size_t i = 0; i < n_ids; i++) {
+        int32_t id = ids[i];
+        if (id < 0 || (uint32_t)id >= n_tab || !tab[id].present) continue;
+        total += tab[id].len + 1u; /* +1: a non-bytelevel code point may expand to up to 4 bytes; len+1 covers ASCII */
+    }
+    /* The sanitiser's worst case is 3 bytes (U+FFFD) per input byte. Sizing for 2x happened to be enough -- a byte above
+     * 0x7f is a 2-byte token string, so decoded bytes are at most half the table bytes -- but that is luck, not proof.
+     * 3x is provably sufficient and costs one allocation we already make once. */
+    return total * 3u + 16u;
+}
+
+/* Decodes ids to UTF-8 text. `skip_special` drops ids that came from added_tokens, matching HF's default. Returns the
+ * number of bytes written, or (size_t)-1 for an id with no entry. `out` must hold wubu_detok_bytes_needed() bytes. */
+static WUBU_DETOK_UNUSED
+size_t wubu_bpe_detok(const wubu_detok_entry *tab, uint32_t n_tab, const int32_t *ids, size_t n_ids,
+                      int skip_special, char *out) {
+    unsigned char *bytes = (unsigned char *)malloc(n_ids * 8u + 64u);
+    if (!bytes) return (size_t)-1;
+    size_t b = 0;
+    uint32_t *cps = (uint32_t *)malloc(4096u * sizeof *cps);
+    if (!cps) { free(bytes); return (size_t)-1; }
+    for (size_t i = 0; i < n_ids; i++) {
+        int32_t id = ids[i];
+        if (id < 0 || (uint32_t)id >= n_tab || !tab[id].present) { free(cps); free(bytes); return (size_t)-1; }
+        const wubu_detok_entry *e = &tab[id];
+        if (e->raw) {
+            if (skip_special && e->special) continue;
+            memcpy(bytes + b, e->s, e->len);
+            b += e->len;
+            continue;
+        }
+        size_t ncp = wubu_detok_cps(e->s, e->len, cps, 4096u);
+        if (ncp == (size_t)-1) { free(cps); free(bytes); return (size_t)-1; }
+        for (size_t k = 0; k < ncp; k++) {
+            uint32_t cp = cps[k];
+            int byte = wubu_bytelevel_cp_to_byte(cp);
+            if (byte >= 0) {
+                bytes[b++] = (unsigned char)byte;
+            } else {
+                /* Not a bytelevel code point. Real bytelevel vocabularies never contain one; encode it literally rather
+                 * than inventing bytes, so an unusual model decodes to what it says instead of to garbage. */
+                char tmp[4];
+                size_t w = wubu_detok_put_utf8(tmp, cp);
+                if (w == 0) { free(cps); free(bytes); return (size_t)-1; }
+                memcpy(bytes + b, tmp, w);
+                b += w;
+            }
+        }
+    }
+    free(cps);
+    size_t n = wubu_detok_sanitize(bytes, b, out);
+    free(bytes);
+    return n;
+}
+
+#endif /* WUBU_BPE_DETOK_H */

@@ -10,6 +10,13 @@
 #define WUBU_TOK_JSON_H
 
 #include <stdint.h>
+
+/* Header-only: a unit that uses the loader must not warn about helpers another unit uses. */
+#if defined(__GNUC__)
+#define WUBU_TOK_UNUSED __attribute__((unused))
+#else
+#define WUBU_TOK_UNUSED
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <string.h>
@@ -34,7 +41,9 @@ typedef struct {
 } wubu_tok_map;
 
 /* Added tokens are matched on the raw text before normalization, and are not in model.vocab. */
-typedef struct { const char *s; uint32_t len; int32_t id; } wubu_tok_added;
+/* `special` mirrors the file's own flag. It is NOT derivable from the name: this vocabulary has 26 added tokens and only
+ * 14 are special, so skipping "everything added" would drop <tool_call> and <|fim_prefix|> that HF keeps. */
+typedef struct { const char *s; uint32_t len; int32_t id; uint8_t special; } wubu_tok_added;
 
 typedef struct {
     wubu_tok_map vocab;    /* token string -> id */
@@ -96,7 +105,7 @@ static int wubu_tok_map_put(wubu_tok_map *m, const char *k, uint32_t klen, int32
     return -1;
 }
 
-static int wubu_tok_map_get(const wubu_tok_map *m, const char *k, uint32_t klen, int32_t *out) {
+static WUBU_TOK_UNUSED int wubu_tok_map_get(const wubu_tok_map *m, const char *k, uint32_t klen, int32_t *out) {
     if (!m->slots) return -1;
     uint32_t i = wubu_tok_hash(k, klen) & m->mask;
     for (uint32_t probes = 0; probes <= m->mask; probes++) {
@@ -264,7 +273,7 @@ static const char *wubu_tok_read_merge(const char **pp, const char *end, wubu_to
 }
 
 /* Loads model.vocab and model.merges. Returns 0 on success. */
-static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
+static WUBU_TOK_UNUSED int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
     memset(t, 0, sizeof *t);
     const char *end = json + len;
     const char *model = wubu_tok_find_key(json, end, "model", &t->arena);
@@ -366,6 +375,7 @@ static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
                 const char *obj = p;
                 const char *content = wubu_tok_find_key(obj, end, "content", &t->arena);
                 const char *idv = wubu_tok_find_key(obj, end, "id", &t->arena);
+                const char *spv = wubu_tok_find_key(obj, end, "special", &t->arena);
                 if (content && *content == '"' && idv) {
                     uint32_t sl = 0;
                     const char *cp2 = content;
@@ -374,6 +384,7 @@ static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
                     t->added[k].s = str;
                     t->added[k].len = sl;
                     t->added[k].id = (int32_t)strtol(idv, NULL, 10);
+                    t->added[k].special = (spv && *spv == 't') ? 1u : 0u; /* "true" vs "false" */
                     k++;
                 }
                 const char *nx = wubu_tok_skip_value(obj, end);
@@ -394,7 +405,7 @@ static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
     return 0;
 }
 
-static void wubu_tok_tables_free(wubu_tok_tables *t) {
+static WUBU_TOK_UNUSED void wubu_tok_tables_free(wubu_tok_tables *t) {
     free(t->added);
     t->added = NULL;
     t->n_added = 0;

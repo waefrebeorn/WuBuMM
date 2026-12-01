@@ -19,6 +19,7 @@
 #endif
 #include "wubu_tok_json.h"
 #include "wubu_bpe.h"
+#include "wubu_bpe_detok.h"
 
 static char *slurp(const char *path, size_t *n) {
     FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
@@ -90,9 +91,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <tokenizer.json> <prompt-file|->|--serve [--count] [--strip-nl] [--repeat N]\n", argv[0]);
         return 2;
     }
-    int count_only = 0, strip_nl = 0, repeat = 1, serve = !strcmp(argv[2], "--serve");
+    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, repeat = 1, serve = !strcmp(argv[2], "--serve");
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
+        else if (!strcmp(argv[i], "--decode")) decode = 1;
+        else if (!strcmp(argv[i], "--skip-special")) skip_special = 1;
         else if (!strcmp(argv[i], "--strip-nl")) strip_nl = 1;
         else if (!strcmp(argv[i], "--repeat")) {
             if (i + 1 >= argc) { fprintf(stderr, "--repeat needs a count\n"); return 2; }
@@ -120,6 +123,41 @@ int main(int argc, char **argv) {
     static wubu_tok_tables t;
     if (wubu_tok_load(&t, js, jn) != 0) { fprintf(stderr, "parse failed\n"); return 2; }
     free(js);
+
+    /* Decode: ids in, text out. The file (or stdin) holds whitespace-separated ids. This direction exists because the
+     * engine streams tokens to a user; a tokenizer that can only encode cannot answer what it just produced. */
+    if (decode) {
+        size_t tn = 0;
+        char *ts = slurp(argv[2], &tn);
+        if (!ts) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
+        int32_t *ids = (int32_t *)malloc((tn + 1u) * sizeof *ids);
+        if (!ids) { free(ts); return 2; }
+        size_t n_ids = 0;
+        for (const char *q = ts; q < ts + tn;) {
+            while (q < ts + tn && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+            if (q >= ts + tn) break;
+            char *endp = NULL;
+            long v = strtol(q, &endp, 10);
+            if (endp == q) { fprintf(stderr, "decode: not an id at byte %ld\n", (long)(q - ts)); free(ts); free(ids); return 2; }
+            if (v < 0 || v > INT32_MAX) { fprintf(stderr, "decode: id out of range: %ld\n", v); free(ts); free(ids); return 2; }
+            ids[n_ids++] = (int32_t)v;
+            q = endp;
+        }
+        free(ts);
+        wubu_detok_entry *tab = NULL;
+        uint32_t n_tab = 0;
+        if (wubu_detok_index(&t, &tab, &n_tab) != 0) { free(ids); return 2; }
+        size_t need = wubu_detok_bytes_needed(tab, n_tab, ids, n_ids);
+        char *text = (char *)malloc(need);
+        if (!text) { free(tab); free(ids); return 2; }
+        size_t got = wubu_bpe_detok(tab, n_tab, ids, n_ids, skip_special, text);
+        free(tab);
+        free(ids);
+        if (got == (size_t)-1) { fprintf(stderr, "decode: an id has no entry in the vocabulary\n"); free(text); return 1; }
+        fwrite(text, 1, got, stdout);
+        free(text);
+        return 0;
+    }
 
     /* Serve: length-prefixed frames. A length line, then exactly that many raw bytes, then one reply line of ids.
      * Line framing cannot carry a prompt containing a newline, and every prompt read from a CRLF file does — the first
