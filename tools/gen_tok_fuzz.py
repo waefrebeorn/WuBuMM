@@ -43,11 +43,20 @@ POOLS = [
 
 WEIGHTS = [30, 12, 14, 10, 6, 6, 6, 5, 3, 3, 4, 2, 8]
 
+# Whole tokens, inserted intact. Sampling single characters from a string of them never yields one: the first attempt at
+# this corpus contained zero added tokens and passed vacuously.
+SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|vision_end|>",
+            "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>",
+            "<|quad_start|>", "<|quad_end|>", "<|vision_pad|>", "<tool_response>", "</tool_response>"]
+
 
 def make_case(rng):
     n = rng.randint(0, 60)
     parts = []
     for _ in range(n):
+        if rng.random() < 0.22:
+            parts.append(rng.choice(SPECIALS))
+            continue
         pool = rng.choices(POOLS, weights=WEIGHTS, k=1)[0]
         if rng.random() < 0.25:
             parts.append(pool if len(pool) <= 4 else pool[rng.randrange(len(pool))])

@@ -19,8 +19,9 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 | 0. NFC normalizer | **done** | `tests/test_nfc.c`: digest over all 1,112,064 code points (4,382,374 bytes, fnv `74f768b9`) plus 4000/4000 random base+mark+Hangul cases vs `unicodedata` |
 | 1. byte-level alphabet | **done** | `tests/test_tok_tables.c`: 256 bytes, both directions, 0 mismatches |
 | 2. Unicode `\p{L}`/`\p{N}` tables | **done** | same binary: all code points, 0 mismatches (677 letter / 144 number ranges) |
-| 3. pre-tokenizer split | **done** | `tests/test_tok_golden.c`: 12/12 golden cases, then 3000/3000 randomised strings |
-| 4. BPE merge loop | **done** | same: id-for-id, `TOK GOLDEN: 3000/3000 cases` |
+| 3. pre-tokenizer split | **done** | `tests/test_tok_golden.c`: 12/12 golden cases, then 5000/5000 randomised strings |
+| 4. BPE merge loop | **done** | same: id-for-id, `TOK GOLDEN: 5000/5000 cases` |
+| 4b. added tokens | **done** | `knowledge/wubumm/golden/qwen_tok_added_golden.json` (reference-generated): 16/16; the same 5000-string corpus holds 4066 strings containing them |
 | 5. JSON load of `tokenizer.json` | **done** | `tools/check_tok_json.py`: 151643 vocab, 151387 merges, 0 missing / 0 extra / 0 wrong |
 | 6. wire into the encoder | not started | ids + embeddings end to end |
 
@@ -33,19 +34,24 @@ Two things the fuzz corpus found that the 12 golden cases could not:
 
 Both were found by measurement, not inspection, and both are now behind a gate.
 
+A third lesson, from building the added-token corpus: the first 5000 strings I generated contained **zero** added tokens, because the generator sampled single characters out of a string that listed them. It passed 5000/5000 vacuously. A gate earns nothing unless the corpus is checked for the thing it is meant to cover, so the corpus now inserts whole tokens and the count is asserted (4066 of 5000).
+
 ## Reproducing the gates
 
 ```
 python tools/gen_unicode_tables.py                     # src/wubu_unicode_tables.h + build/uni_ref.bin
 python tools/gen_nfc_tables.py                         # src/wubu_nfc_tables.h + build/nfc_digest.txt + build/nfc_cases.txt
-python tools/dump_tok_golden_tsv.py                    # build/tok_golden.tsv from the versioned golden
-/d/code/Wan2GP/.venv_win/scripts/python.exe tools/gen_tok_fuzz.py 3000 build/tok_fuzz.tsv   # needs transformers
+python tools/dump_tok_golden_tsv.py knowledge/wubumm/golden/qwen_tok_golden.json build/tok_golden.tsv
+python tools/dump_tok_golden_tsv.py knowledge/wubumm/golden/qwen_tok_added_golden.json build/tok_added.tsv
+/d/code/Wan2GP/.venv_win/scripts/python.exe tools/gen_tok_added_golden.py   # ids for <|im_start|> and friends
+/d/code/Wan2GP/.venv_win/scripts/python.exe tools/gen_tok_fuzz.py 5000 build/tok_fuzz5k.tsv   # needs transformers
 
 gcc -O2 -std=c11 -I src tests/test_tok_tables.c -o build/test_tok_tables.exe && ./build/test_tok_tables.exe
 gcc -O2 -std=c11 -I src tests/test_nfc.c        -o build/test_nfc.exe        && ./build/test_nfc.exe
 gcc -O2 -std=c11 -I src tests/test_tok_golden.c -o build/test_tok_golden.exe
 ./build/test_tok_golden.exe "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json" build/tok_golden.tsv
-./build/test_tok_golden.exe "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json" build/tok_fuzz.tsv
+./build/test_tok_golden.exe "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json" build/tok_added.tsv
+./build/test_tok_golden.exe "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json" build/tok_fuzz5k.tsv
 ```
 
 `build/` is gitignored, so every gate regenerates its inputs from the versioned golden plus the installed tokenizer;

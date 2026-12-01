@@ -1,0 +1,207 @@
+{
+ "kind": "tokenizer_golden",
+ "source": "transformers AutoTokenizer.encode(add_special_tokens=False)",
+ "model_dir": "D:\\code\\Wan2GP\\ckpts\\Qwen3-VL-32B-Instruct",
+ "spec": {
+  "tokenizer_json": {
+   "normalizer": {
+    "type": "NFC"
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": false,
+      "use_regex": false
+     }
+    ]
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   },
+   "added_tokens": 26,
+   "vocab_size": 151643,
+   "merges": 151387
+  }
+ },
+ "cases": [
+  {
+   "kind": "special",
+   "prompt": "<|im_start|>system<|im_end|>hello",
+   "ids": [
+    151644,
+    8948,
+    151645,
+    14990
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|vision_start|><|vision_end|>",
+   "ids": [
+    151652,
+    151653
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|im_start|>",
+   "ids": [
+    151644
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|im_start|> <|im_end|>",
+   "ids": [
+    151644,
+    220,
+    151645
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "a<|im_end|>b",
+   "ids": [
+    64,
+    151645,
+    65
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|im_start|>x",
+   "ids": [
+    151644,
+    87
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|im_start|>é",
+   "ids": [
+    151644,
+    963
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|object_ref_start|>the cat<|object_ref_end|>",
+   "ids": [
+    151646,
+    1782,
+    8251,
+    151647
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|box_start|>(1,2)<|box_end|>",
+   "ids": [
+    151648,
+    7,
+    16,
+    11,
+    17,
+    8,
+    151649
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|endoftext|>plain text after eot",
+   "ids": [
+    151643,
+    20772,
+    1467,
+    1283,
+    384,
+    354
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "text before <tool_response>x</tool_response> text after",
+   "ids": [
+    1318,
+    1573,
+    220,
+    151665,
+    87,
+    151666,
+    1467,
+    1283
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|im_start|><|im_start|><|im_end|>",
+   "ids": [
+    151644,
+    151644,
+    151645
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|vision_pad|><|vision_pad|><|vision_pad|>",
+   "ids": [
+    151654,
+    151654,
+    151654
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "mixed <|quad_start|>多言語 test<|quad_end|> 123",
+   "ids": [
+    56685,
+    220,
+    151650,
+    42140,
+    77144,
+    102819,
+    1273,
+    151651,
+    220,
+    16,
+    17,
+    18
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "<|im_start|>  leading spaces",
+   "ids": [
+    151644,
+    220,
+    6388,
+    12621
+   ]
+  },
+  {
+   "kind": "special",
+   "prompt": "trailing spaces  <|im_end|>",
+   "ids": [
+    376,
+    14277,
+    12621,
+    256,
+    151645
+   ]
+  }
+ ]
+}

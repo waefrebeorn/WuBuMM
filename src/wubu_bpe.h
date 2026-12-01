@@ -200,7 +200,8 @@ static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_to
 /* Tokenizes `text` with the loaded tables. Returns the number of ids, or -1 on error.
  * Applies the tokenizer's normalizer (NFC) before splitting, as the reference does.
  * ids must have room for at least (n_bytes + 1) entries (worst case: one id per byte). */
-static long wubu_bpe_encode(const wubu_tok_tables *t, const char *text, size_t n, int32_t *ids, size_t max_ids) {
+/* One segment: no added tokens inside it, so it goes through NFC, split and BPE. */
+static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, size_t n, int32_t *ids, size_t max_ids) {
     uint32_t *raw = (uint32_t *)malloc((n + 1) * sizeof *raw);
     size_t *raw_off = (size_t *)malloc((n + 2) * sizeof *raw_off);
     if (!raw || !raw_off) { free(raw); free(raw_off); return -1; }
@@ -265,6 +266,43 @@ static long wubu_bpe_encode(const wubu_tok_tables *t, const char *text, size_t n
     free(cps);
     free(offs);
     free(norm);
+    return (long)n_ids;
+}
+
+/* Returns the number of ids, or -1 on error.
+ *
+ * The reference tokenizer extracts `added_tokens` from the *raw* text before normalizing, so a prompt containing
+ * "<|im_start|>" yields that one id (above the model vocab) rather than a dozen byte-level pieces. Segments between
+ * added tokens are the only part that gets NFC + pre-tokenization + BPE. */
+static long wubu_bpe_encode(const wubu_tok_tables *t, const char *text, size_t n, int32_t *ids, size_t max_ids) {
+    size_t n_ids = 0, seg = 0, p = 0;
+    while (p < n) {
+        int32_t hit = -1;
+        size_t hit_len = 0;
+        for (uint32_t a = 0; a < t->n_added; a++) {              /* sorted longest first */
+            const wubu_tok_added *ad = &t->added[a];
+            if (ad->len && ad->len <= n - p && memcmp(text + p, ad->s, ad->len) == 0) {
+                hit = ad->id;
+                hit_len = ad->len;
+                break;
+            }
+        }
+        if (hit < 0) { p++; continue; }
+        if (p > seg) {
+            long k = wubu_bpe_encode_segment(t, text + seg, p - seg, ids + n_ids, max_ids - n_ids);
+            if (k < 0) return -1;
+            n_ids += (size_t)k;
+        }
+        if (n_ids >= max_ids) return -1;
+        ids[n_ids++] = hit;
+        p += hit_len;
+        seg = p;
+    }
+    if (n > seg) {
+        long k = wubu_bpe_encode_segment(t, text + seg, n - seg, ids + n_ids, max_ids - n_ids);
+        if (k < 0) return -1;
+        n_ids += (size_t)k;
+    }
     return (long)n_ids;
 }
 

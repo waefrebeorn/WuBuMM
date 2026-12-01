@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string.h>
 
 typedef struct wubu_tok_arena_chunk {
     struct wubu_tok_arena_chunk *next;
@@ -32,10 +33,15 @@ typedef struct {
     uint32_t mask, n;
 } wubu_tok_map;
 
+/* Added tokens are matched on the raw text before normalization, and are not in model.vocab. */
+typedef struct { const char *s; uint32_t len; int32_t id; } wubu_tok_added;
+
 typedef struct {
     wubu_tok_map vocab;    /* token string -> id */
     wubu_tok_map merges;   /* "left\x01right" -> rank */
     uint32_t n_vocab, n_merges;
+    wubu_tok_added *added; /* sorted longest first, so the first match at a position is the longest */
+    uint32_t n_added;
     wubu_tok_arena arena;
 } wubu_tok_tables;
 
@@ -301,10 +307,67 @@ static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
     }
     t->n_vocab = nv;
     t->n_merges = nm;
+
+    /* added_tokens: ids above the model vocabulary, extracted from raw text ahead of normalization */
+    const char *added = wubu_tok_find_key(json, end, "added_tokens", &t->arena);
+    t->added = NULL;
+    t->n_added = 0;
+    if (added && *added == '[') {
+        uint32_t na = 0;
+        for (const char *p = added + 1;;) {
+            p = wubu_tok_skip_ws(p, end);
+            if (p >= end) return -1;
+            if (*p == ']') break;
+            const char *nx = wubu_tok_skip_value(p, end);
+            if (!nx) return -1;
+            p = nx;
+            na++;
+            p = wubu_tok_skip_ws(p, end);
+            if (p < end && *p == ',') p++;
+        }
+        if (na) {
+            t->added = (wubu_tok_added *)calloc(na, sizeof *t->added);
+            if (!t->added) return -1;
+            uint32_t k = 0;
+            for (const char *p = added + 1; k < na;) {
+                p = wubu_tok_skip_ws(p, end);
+                if (p >= end || *p == ']') break;
+                if (*p != '{') return -1;
+                const char *obj = p;
+                const char *content = wubu_tok_find_key(obj, end, "content", &t->arena);
+                const char *idv = wubu_tok_find_key(obj, end, "id", &t->arena);
+                if (content && *content == '"' && idv) {
+                    uint32_t sl = 0;
+                    const char *cp2 = content;
+                    const char *str = wubu_tok_read_string(&cp2, end, &t->arena, &sl);
+                    if (!str) return -1;
+                    t->added[k].s = str;
+                    t->added[k].len = sl;
+                    t->added[k].id = (int32_t)strtol(idv, NULL, 10);
+                    k++;
+                }
+                const char *nx = wubu_tok_skip_value(obj, end);
+                if (!nx) return -1;
+                p = nx;
+                p = wubu_tok_skip_ws(p, end);
+                if (p < end && *p == ',') p++;
+            }
+            t->n_added = k;
+            for (uint32_t a = 0; a < t->n_added; a++) {          /* longest first */
+                uint32_t best = a;
+                for (uint32_t b = a + 1; b < t->n_added; b++)
+                    if (t->added[b].len > t->added[best].len) best = b;
+                if (best != a) { wubu_tok_added tmp = t->added[a]; t->added[a] = t->added[best]; t->added[best] = tmp; }
+            }
+        }
+    }
     return 0;
 }
 
 static void wubu_tok_tables_free(wubu_tok_tables *t) {
+    free(t->added);
+    t->added = NULL;
+    t->n_added = 0;
     wubu_tok_map_free(&t->vocab);
     wubu_tok_map_free(&t->merges);
     wubu_tok_arena_free(&t->arena);
