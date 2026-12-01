@@ -8,6 +8,7 @@ src/h3vk2_f16.c
 src/h3vk2_pi3.c
 src/h3vk2_dwd.c
 src/h3vk2_sched.c
+src/h3vk2_sol_rope.c
 src/h3_geom.c
 src/h3vk2_wload.c
 src/h3vk2_blockw.c

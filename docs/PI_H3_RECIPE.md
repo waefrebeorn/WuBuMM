@@ -50,3 +50,47 @@ never for output.
   for the short prefix query rows). Our VSA kernels exist but are not wired to that backend.
 - Adapter loading (`load_lakonlab_adapter`) — the C loader applies LoRA deltas with an
   adapter-derived rank, but has not yet been run against a shipped `pi_h3_{2,4}step_dwd_adapter`.
+
+## 4. What the shipped adapters actually contain (inspected, not assumed)
+
+`Lakonik/pi-H3` ships `pi_h3_{2,4}step_dwd_adapter` (3.81 GB) and
+`..._int8_convrot.safetensors` (2.19 GB). Reading the safetensors header of the INT8 file gives:
+
+- **544 tensors**: `blocks.46..49` (the last four transformer blocks) + the whole
+  `dwd_pixel_refiner.*` head. It is a **partition replacement, not a LoRA** — which is why the
+  adapter is gigabytes. Our LoRA path is orthogonal to this file.
+- dtypes: **44 I8 + 44 U8 + 44 F32 scales** (attn/ff weights, ConvRot INT8, per-output-channel
+  F32 `weight_scale`) and **412 F16** (embeddings, norms, small projections).
+- `dwd_head_config` in both configs: `pixel_patch_size [4,32,32]`, `first_frame_pixel_patch_size
+  [1,32,32]`, `first_frame_period 5`, `linear_head false`, `pixel_refiner.type "SolH3DWDHead"`.
+
+**So the shipped DWD head is `SolH3DWDHead`, not the `ConvRefiner` I ported first.** The ConvRefiner
+port stays (it is the generic `DWDHeadMixin` variant and is verified), but it is not the checkpoint
+the pi-H3 adapters carry. Measured head geometry from the tensor shapes:
+
+| tensor | shape | meaning |
+|---|---|---|
+| `feature_expand.weight` | [8192, 5376] | DIM 2048 x 2x2 Sol tokens, from hidden 5376 |
+| `blocks.N.attn.to_qkv.weight` | I8 + scale [6144, 1] | 3 x 2048, 32 heads x 64 |
+| `blocks.N.ff.w1.weight` | I8 + scale [16384, 1] | 2 x 8192 SwiGLU gate/up |
+| `blocks.N.ff.w2.weight` | I8 + scale [2048, 1] in 8192 | SwiGLU down |
+| `register_tokens` | [1, 4, 2048] | NUM_REGISTER_TOKENS 4 (+1 zero class token) |
+| `proj_out.weight` | [3072, 2048] | 3 x 4 x 16 x 16 |
+| `first_frame_proj_out.weight` | [768, 2048] | 3 x 1 x 16 x 16 (FRAMES_TO_TRIM 3) |
+
+Sol decoder constants (`sol_h3/model.py`): `NUM_HEADS 32`, `HEAD_DIM 64`, `DIM 2048`, `FFN_MULT 4`,
+`NUM_LAYERS 24` (head uses the last 8), `NORM_EPS 1e-5`, `ROPE_THETA 100`, `ROPE_DIM 48`,
+`WINDOW 16`, `BLOCK 5`, `T_SHIFT 2`, `TIME_NORM 5`, `PATCH 16`, `PATCH_T 4`, `OUT_CH 3`.
+
+## 5. Sol head port, slice 1 — rotary embedding (`src/h3vk2_sol_rope.{h,c}`)
+
+Exact `_rope` / `_rotate_` port at the real geometry (32 heads x 64, ROPE_DIM 48). Gate
+`build/sol_rope_parity.exe` vs `code/Sana/gen_sol_rope.py`:
+
+| case | cos/sin table rel_L2 | rotation rel_L2 (12,582,912 values) |
+|---|---|---|
+| even layer (s=0, st=0) | 1.529e-08 / 1.882e-08 | 1.821e-08 |
+| odd layer (s=8, st=2) | 1.508e-08 / 1.961e-08 | 1.820e-08 |
+
+Both cos `1.000000000`. Next slices: window/global row machinery (`_partition`, `_window_rows`,
+`_global_rows`), then `SolH3Block`, then `decode` + `_project_pixels`.
