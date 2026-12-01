@@ -348,8 +348,8 @@ long wubu_detok_frame(const wubu_detok_entry *tab, uint32_t n_tab, const char *p
      * the new text can be emitted together with the tail of the old one. Found by fuzzing: the harness compared 400
      * unrelated id lists through one connection against a fresh HF DecodeStream per list, and the leftovers showed up as
      * a Devanagari matra and a replacement char in front of text that had nothing to do with them. */
-    if (st && pn == 1 && payload[0] == 'R') {
-        st->n = 0;
+    if (pn == 1 && payload[0] == 'R') {
+        if (st) st->n = 0;
         char *empty = (char *)malloc(1);
         if (!empty) { *err = "out-of-memory"; return -1; }
         empty[0] = '\0';

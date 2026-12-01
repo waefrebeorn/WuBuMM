@@ -64,6 +64,9 @@ class Both:
     def decode_one(self, token_id):
         return self.send("D", str(token_id).encode())
 
+    def decode_batch(self, ids):
+        return self.send("d", " ".join(str(x) for x in ids).encode())
+
     def reset(self):
         return self.send("D", b"R")
 
@@ -129,7 +132,7 @@ def main():
                     break
             # batch decode of the same ids on the other connection
             want_batch = tok.decode(ids, skip_special_tokens=False).encode("utf-8")
-            got_batch = batch.send("D", " ".join(str(x) for x in ids).encode()) if ids else batch.send("D", b"")
+            got_batch = batch.send("d", " ".join(str(x) for x in ids).encode()) if ids else batch.send("d", b"")
             if isinstance(got_batch, tuple) or got_batch != want_batch:
                 failures.append({"i": i, "kind": "decode-batch", "ids": ids,
                                  "want": want_batch.decode("utf-8", "replace"),

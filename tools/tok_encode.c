@@ -415,10 +415,15 @@ int main(int argc, char **argv) {
             }
             if (tag == 'E') {
                 encode_reply(&t, payload, pn, count_only);
-            } else if (tag == 'D') {
+            } else if (tag == 'D' || tag == 'd') {
+                /* 'D' streams (hold back an incomplete tail, one chunk per step); 'd' is a whole-list decode that must
+                 * match HF's decode() exactly, replacement characters and all. One process has to do both: a generation
+                 * loop wants chunks while a checker wants the batch answer for the same ids, and the two rules differ
+                 * for ids that end mid-character. */
                 char *text = NULL;
                 const char *err = NULL;
-                long tn = wubu_detok_frame(tab, n_tab, payload, pn, skip_special, stream ? &dstream : NULL, &text, &err);
+                long tn = wubu_detok_frame(tab, n_tab, payload, pn, skip_special, (tag == 'D' && stream) ? &dstream : NULL,
+                                           &text, &err);
                 if (tn < 0) {
                     printf("ERR %s\n", err); fflush(stdout);
                 } else {

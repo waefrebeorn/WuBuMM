@@ -269,6 +269,14 @@ else
     echo "SKIP (no fuzz harness)"
 fi
 
+echo "--- engine wrapper API (encode, decode, per-token stream, reset)"
+if [ -f tools/check_wrapper_api.py ] && [ -f "$PY" ]; then
+    step "wrapper encode/decode/stream"
+    if "$PY" tools/check_wrapper_api.py >"$BUILD/wrapper_api.log" 2>&1; then ok; else bad; tr -d "$(printf '')" <"$BUILD/wrapper_api.log" | tail -5; fi
+else
+    echo "SKIP (no wrapper check)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then

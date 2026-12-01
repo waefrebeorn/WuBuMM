@@ -202,8 +202,9 @@ def main():
     b = Client(args.bin, args.json, mode="--serve-both", stream=True)
     st, ids_reply = b.ask_line(b"E" + b"caballero")
     enc_ids = [int(x) for x in ids_reply.split()] if st == "ok" and ids_reply != b"EMPTY" else []
-    st2, text = b.ask(b"D" + " ".join(str(i) for i in enc_ids).encode())
-    ok = st == "ok" and st2 == "ok" and text == b"caballero"
+    st2, text = b.ask(b"d" + " ".join(str(i) for i in enc_ids).encode())  # lowercase d = whole-list decode
+    st3, text2 = b.ask(b"D" + " ".join(str(i) for i in enc_ids).encode())  # uppercase D = streamed
+    ok = st == "ok" and st2 == "ok" and text == b"caballero" and st3 == "ok" and text2 == b"caballero"
     print("  %-16s %s" % ("both-E-then-D", "encode then decode agree" if ok else "BROKEN %r %r" % (ids_reply, text)))
     if not ok:
         failures.append("serve-both E then D: %r %r" % (ids_reply, text))
