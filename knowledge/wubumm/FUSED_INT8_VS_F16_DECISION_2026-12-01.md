@@ -183,3 +183,8 @@ candidates, in order of cost: a newer glslang, slangc's cooperative-matrix path,
 
 Nothing here changes the shipping path: `wubumm_vk_gemm_f16cm` is bench-only, the blob kernels are untouched, and the
 tree is green (24 modules) with the working tree clean at 53aaff9.
+- recompiled for `--target-env vulkan1.3` (SPIR-V 1.6) and `spirv-val --target-env vulkan1.3`: **module validates clean,
+  rc 0**, and still returns -2 on dispatch. So the store is not a spec violation and not a SPIR-V-version issue either;
+  it is how this driver executes that instruction as glslang emits it.
+- the stock v10 and the int8 blob both fail `spirv-val` at the header (1.0 modules using SPV_KHR_vulkan_memory_model),
+  so they were produced by a toolchain whose emission differs from this SDK's glslang in exactly the operand shape above.
