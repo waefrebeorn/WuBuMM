@@ -54,6 +54,12 @@ int wubumm_h3_rope_load_inv_freq(const char *path, float *out, int cap);
  * reads the buffer, it does not recompute it. */
 void wubumm_h3_rope_default_inv_freq(float *out, int n_freq);
 
+/* Build the engine's 96-wide (tokens*96) rotary tables from a take directory. Returns 1 when the
+ * packed layout was used, 0 when it was unavailable and the caller should keep its legacy tables,
+ * -1 when `require` is set and the packed layout is missing or inconsistent. */
+int wubumm_h3_rope_tables_from_dir(const char *dir, int tokens, float *cos_out, float *sin_out,
+                                  int require);
+
 #ifdef __cplusplus
 }
 #endif

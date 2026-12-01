@@ -3,6 +3,7 @@
  */
 #include "wubumm_h3.h"
 #include "wubumm_h3block_q8.h"
+#include "wubumm_h3_rope.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,9 +98,30 @@ static void forward_transformer(float *x, int tokens, float *temb) {
     char path[2048];
     float *rot_cos = (float*)malloc(tokens * 96 * sizeof(float));
     float *rot_sin = (float*)malloc(tokens * 96 * sizeof(float));
-    
+
+    /*
+     * Reference-faithful rotary basis.
+     *
+     * The packed layout gives every row a float64 (t, h, w): the text length offsets the media
+     * clock and the temporal axis advances 5/3 per pixel frame. When a take writes those rows
+     * (<weights_dir>/positions.txt) plus the checkpoint's own rope.inv_freq, the tables come from
+     * them. The fallback below rotates by TOKEN INDEX on a single axis, which is not the model:
+     * spatial rows share a rotation they should not share and the fractional clock is dropped.
+     * H3_ROPE_PACKED=1 makes a missing or mismatched file a hard error, so a run billed as
+     * reference-faithful can never silently take the fallback.
+     */
+    const char *rope_env = getenv("H3_ROPE_PACKED");
+    const int rope_required = rope_env && rope_env[0] && rope_env[0] != '0';
+    int packed = wubumm_h3_rope_tables_from_dir(weights_dir, tokens, rot_cos, rot_sin, rope_required);
+    if (packed < 0) {
+        fprintf(stderr, "h3: aborting instead of running on the legacy token-index rotary basis\n");
+        exit(2);
+    }
+
+    FILE *rf = NULL;
+    if (!packed) {
     snprintf(path, 2048, "%s/inp_rot_cos.f32", weights_dir);
-    FILE *rf = fopen(path, "rb");
+    rf = fopen(path, "rb");
     if (rf) {
         size_t nread = fread(rot_cos, sizeof(float), tokens * 96, rf);
         fclose(rf);
@@ -147,6 +169,7 @@ static void forward_transformer(float *x, int tokens, float *temb) {
                 rot_sin[p*96+d+48] = sinf(angle);
             }
     }
+    }  /* !packed */
     int *adaln_idx = (int*)malloc(tokens * sizeof(int));
     snprintf(path, 2048, "%s/inp_adaln_idx.i32", weights_dir);
     rf = fopen(path, "rb");

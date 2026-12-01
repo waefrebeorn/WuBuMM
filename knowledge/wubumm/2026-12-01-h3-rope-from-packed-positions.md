@@ -50,16 +50,33 @@ path cannot be called reference-faithful.
 - `tools/test_h3_rope.c` (gate stage 8) asserts the fractional clock is not truncated, the axis
   mapping, the duplicated halves, and the error paths.
 
-## Wiring plan for the engine (not done yet — exact, so it is not re-derived)
+## Engine wiring (done)
 
-`src/wubumm_h3.c::forward_transformer` builds `rot_cos/rot_sin` as `tokens*96`:
+`src/wubumm_h3_rope_tables.c::wubumm_h3_rope_tables_from_dir(dir, tokens, cos96, sin96, require)`
+returns **1** packed / **0** keep legacy / **-1** refuse. It is called from the production engine's
+denoise path (`src/wubumm_h3_engine.c`, the `RoPE tables` block), which previously did
+`angle = p * 10000^(-2d/96)` with `p` the token index:
 
-1. After the two mallocs, if `<weights_dir>/positions.txt` loads and its row count == `tokens`:
-   read `<weights_dir>/rope_inv_freq.f32` (16 fp32); build the 48-wide half with
-   `wubumm_h3_rope_freqs`, then `wubumm_h3_rope_duplicate` into the 96-wide tables; skip the legacy
-   block. `H3_ROPE_PACKED=1` must turn a missing/mismatched file into a hard error instead of a
-   silent fallback, because the legacy path is not the model.
-2. Legacy block stays for takes with no positions file (it rotates by token index, one axis —
-   `angle = p * 10000^(-2d/96)`), and should print a one-line warning naming the fallback.
-3. `tools/build_spec_rope.py` then becomes redundant: the whole table comes from the layout instead of
-   patching the audio rows of a table whose video rows are wrong.
+- take ships `<weights_dir>/positions.txt` + `rope_inv_freq.f32`, row count == `total_tokens`
+  -> packed basis, logged as `[H3] RoPE from the packed layout: N rows, 3 axes x 16 freqs`;
+- otherwise the legacy loop runs and now prints `[H3] no packed positions in ... — using the legacy
+  token-index RoPE`;
+- `H3_ROPE_PACKED=1` -> the missing/mismatched case is a hard refusal, not a fallback.
+
+Gate stages added: `rope unit` (loaders + angle law), `engine rope wiring`
+(`tools/check_h3_engine_rope.py` runs the shipped exe's `--rope-check <dir> <tokens>` mode against a
+wired take, a row-count mismatch and a bare take).
+
+## Build recipe for the engine (was undocumented)
+
+`build_h3_engine.sh` — `build_h3_engine.bat` is stale (compiles one file, cannot link). Correct link:
+
+```
+cc -std=c11 -O2 -mavx2 -mfma -o build/wubumm_h3_engine.exe    src/wubumm_h3_engine.c src/wubumm_h3block_q8.c src/wubumm_graph.c    src/wubumm_revolver.c src/gemv_int8_fast.c    src/wubumm_h3_rope.c src/wubumm_h3_rope_tables.c -lm
+```
+
+## Blocker found while trying to run it end to end
+
+`build/h3_q8_weights/` is incomplete: loading fails at `block_0_nq_w.f32` (368 MB present, the file
+absent), so no full engine run is possible until the Q8 export is regenerated. The wiring is
+therefore proven by the unit + `--rope-check` artifacts, not by a render.

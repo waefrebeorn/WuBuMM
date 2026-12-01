@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <time.h>
 
+#include "wubumm_h3_rope.h"
+
 #define H3_HIDDEN     5376
 #define H3_HEADS      56
 #define H3_HEAD_DIM   128
@@ -310,6 +312,28 @@ static int h3_init(const char *dir) {
 
 /* Main entry: run denoising loop with text conditioning */
 int main(int argc, char **argv) {
+    /* --rope-check <take-dir> <tokens>: report which rotary basis a take would use, without loading
+     * any weights. Provided so operators can tell a wired take from a legacy one on the spot, and so
+     * the wiring itself has a runtime artifact in CI. */
+    if (argc >= 4 && strcmp(argv[1], "--rope-check") == 0) {
+        const char *dir = argv[2];
+        int tokens = atoi(argv[3]);
+        float *c = (float *)malloc((size_t)tokens * H3_ROPE_DIM * sizeof(float));
+        float *s = (float *)malloc((size_t)tokens * H3_ROPE_DIM * sizeof(float));
+        if (!c || !s) {
+            fprintf(stderr, "OOM\n");
+            return 1;
+        }
+        int packed = wubumm_h3_rope_tables_from_dir(dir, tokens, c, s, 0);
+        if (packed == 1) {
+            printf("ROPE %s: packed (%d rows, 3 axes x 16 freqs)\n", dir, tokens);
+        } else {
+            printf("ROPE %s: LEGACY token-index basis (no positions.txt or mismatched)\n", dir);
+        }
+        free(c);
+        free(s);
+        return packed == 1 ? 0 : 3;
+    }
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <text_embeds.f32> <output_latents.f32> [num_steps] [height] [width]\n", argv[0]);
         return 1;
@@ -392,18 +416,37 @@ int main(int argc, char **argv) {
     int *pos_ids = malloc((size_t)total_tokens * 3 * sizeof(int));
     for (int i = 0; i < total_tokens; i++) { pos_ids[i*3] = i; pos_ids[i*3+1] = 0; pos_ids[i*3+2] = 0; }
 
-    /* RoPE tables */
+    /* RoPE tables — from the packed layout when the take provides one (see wubumm_h3_rope.h).
+     *
+     * The loop below is the LEGACY basis: token index on a single axis, integer positions. It is
+     * not the model's rotary embedding (three axes, text-length offset, 5/3 pixel-frame clock), so
+     * a take that ships <weights_dir>/positions.txt + rope_inv_freq.f32 replaces it entirely, and
+     * H3_ROPE_PACKED=1 refuses to run without it. */
     float *rot_cos = malloc((size_t)total_tokens * H3_ROPE_DIM * sizeof(float));
     float *rot_sin = malloc((size_t)total_tokens * H3_ROPE_DIM * sizeof(float));
-    for (int p = 0; p < total_tokens; p++)
-        for (int d = 0; d < H3_ROPE_DIM/2; d++) {
-            float freq = 1.0f / powf(10000.0f, (float)(2*d) / (float)H3_ROPE_DIM);
-            float angle = p * freq;
-            rot_cos[p*H3_ROPE_DIM+d] = cosf(angle);
-            rot_cos[p*H3_ROPE_DIM+d+H3_ROPE_DIM/2] = cosf(angle);
-            rot_sin[p*H3_ROPE_DIM+d] = sinf(angle);
-            rot_sin[p*H3_ROPE_DIM+d+H3_ROPE_DIM/2] = sinf(angle);
-        }
+    const char *rope_env = getenv("H3_ROPE_PACKED");
+    const int rope_required = rope_env && rope_env[0] && rope_env[0] != '0';
+    int rope_packed = wubumm_h3_rope_tables_from_dir(weights_dir, total_tokens, rot_cos, rot_sin,
+                                                    rope_required);
+    if (rope_packed < 0) {
+        fprintf(stderr, "[H3] refusing to run on the legacy token-index rotary basis\n");
+        return 1;
+    }
+    if (!rope_packed) {
+        fprintf(stderr, "[H3] no packed positions in %s — using the legacy token-index RoPE\n",
+                weights_dir);
+        for (int p = 0; p < total_tokens; p++)
+            for (int d = 0; d < H3_ROPE_DIM/2; d++) {
+                float freq = 1.0f / powf(10000.0f, (float)(2*d) / (float)H3_ROPE_DIM);
+                float angle = p * freq;
+                rot_cos[p*H3_ROPE_DIM+d] = cosf(angle);
+                rot_cos[p*H3_ROPE_DIM+d+H3_ROPE_DIM/2] = cosf(angle);
+                rot_sin[p*H3_ROPE_DIM+d] = sinf(angle);
+                rot_sin[p*H3_ROPE_DIM+d+H3_ROPE_DIM/2] = sinf(angle);
+            }
+    } else {
+        printf("[H3] RoPE from the packed layout: %d rows, 3 axes x 16 freqs\n", total_tokens);
+    }
 
     /* AdaLN indices */
     int *adaln_idx = malloc((size_t)total_tokens * sizeof(int));

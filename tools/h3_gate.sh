@@ -43,6 +43,7 @@ stage "pack AB vs reference" "$PY" tools/ab_h3_pack.py
 stage "simple vs gen packer" "$PY" tools/ab_h3_pack_simple_vs_gen.py
 stage "rope vs ComfyUI fixture" "$PY" tools/check_h3_rope_fixture.py
 stage "rope unit" ./build/test_h3_rope.exe
+stage "engine rope wiring" python3 tools/check_h3_engine_rope.py
 
 echo "================================================================"
 if [ "$FAILED" -ne 0 ]; then
