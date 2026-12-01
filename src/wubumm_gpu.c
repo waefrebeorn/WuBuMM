@@ -120,9 +120,24 @@ int wubumm_gpu_gemm(wubumm_gpu_t *g, const float *A, const float *B, float *C,
     size_t size_a = (size_t)M * K * sizeof(float);
     size_t size_b = (size_t)N * K * sizeof(float);
     size_t size_c = (size_t)M * N * sizeof(float);
-    wubumm_vk_buf_t *a_buf = wubumm_vk_buf_create(g->vk, size_a, 1);
-    wubumm_vk_buf_t *b_buf = wubumm_vk_buf_create(g->vk, size_b, 1);
-    wubumm_vk_buf_t *c_buf = wubumm_vk_buf_create(g->vk, size_c, 1);
+    /* BAR (host_visible=1) gives the CPU direct access to VRAM without staging, which is a win for small
+     * operands. On this 2080 SUPER the BAR window is ~256 MB, and wubumm_vk_buf_create's fallback chain drops
+     * to plain HOST_VISIBLE (system RAM) when the window is full -- silently. A GEMM whose operands total more
+     * than the window then reads and writes over PCIe: measured 0.2-0.9 GB/s instead of >500 GB/s, an apparent
+     * 9x "shape cliff" that was really just buffer placement. Above the threshold, ask for device-local and
+     * let upload/download do their staging copies. */
+    const size_t bar_limit = (size_t)32 << 20;
+    int hv_a, hv_b, hv_c;
+    if (getenv("WUBUMM_GEMM_BAR_FORCE")) {   /* A/B switch: force the old always-BAR behaviour */
+        hv_a = hv_b = hv_c = 1;
+    } else {
+        hv_a = size_a > bar_limit ? 0 : 1;
+        hv_b = size_b > bar_limit ? 0 : 1;
+        hv_c = size_c > bar_limit ? 0 : 1;
+    }
+    wubumm_vk_buf_t *a_buf = wubumm_vk_buf_create(g->vk, size_a, hv_a);
+    wubumm_vk_buf_t *b_buf = wubumm_vk_buf_create(g->vk, size_b, hv_b);
+    wubumm_vk_buf_t *c_buf = wubumm_vk_buf_create(g->vk, size_c, hv_c);
     if (!a_buf || !b_buf || !c_buf) { if(a_buf)wubumm_vk_buf_destroy(g->vk,a_buf); if(b_buf)wubumm_vk_buf_destroy(g->vk,b_buf); if(c_buf)wubumm_vk_buf_destroy(g->vk,c_buf); return -1; }
     wubumm_vk_buf_upload(g->vk, a_buf, A, size_a);
     wubumm_vk_buf_upload(g->vk, b_buf, B, size_b);

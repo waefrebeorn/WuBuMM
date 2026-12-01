@@ -55,34 +55,40 @@ rotated product compared against an unrotated one looks catastrophically wrong p
 Rule: when two independent implementations disagree with a reference but agree with each other, suspect the reference
 first — and always report a cross-arm cos, because it is invariant to a wrong reference.
 
-## Follow-up: the live f16 kernel is shape-sensitive by up to 9x, and the slow side is fc1
+## Correction: the "9x shape cliff" was a bench bug, but it exposed a real engine bug
 
-`tools/bench_cmat_shapes.c` times `wubumm_vk_gemm_coopmat_v6` at H3's own feed-forward shapes on synthetic f16 data
-(no reference: accuracy is gated elsewhere). After fixing a per-case buffer leak in the bench itself:
+Earlier in this session `tools/bench_cmat_shapes.c` appeared to show the live f16 cooperative-matrix kernel running 9x
+slower on N-major shapes, making fc1 look like it ran at 3% of peak. **That was wrong, and it was wrong because of my
+own allocation choice in the bench**: it created the output buffer with `host_visible=1`, and
+`wubumm_vk_buf_create`'s fallback chain drops to plain host-visible (system RAM) once the ~256 MB BAR window is full.
+The 176 MB vs 235 MB output sizes straddled that window, so the "cliff" was really BAR exhaustion, not shape.
+
+With device-local buffers the same four shapes are consistent and healthy:
 
 | M | N | K | ms | GFLOP/s | % of 43 TFLOP/s peak |
 |---|---|---|---|---|---|
-| 2048 | 14336 | 5376 | 34.1 | 9247 | 21.5% |
-| 2048 | 5376 | 14336 | 115.8 | 2727 | 6.3% |
-| 8192 | 5376 | 14336 | 104.0 | 12144 | 28.2% |
-| 8192 | 14336 | 5376 | 931.2 | 1356 | 3.2% |
+| 8192 | 14336 | 5376 | 78.9 | 16005 | 37.2% |
+| 14336 | 8192 | 5376 | 76.6 | 16490 | 38.3% |
+| 2048 | 28672 | 5376 | 39.5 | 15987 | 37.2% |
+| 2048 | 5376 | 14336 | 21.1 | 14966 | 34.8% |
 
-The last two rows are the same FLOP count (1.26 TFLOP) at the same M and differ by **9x**: the kernel is fast when N is
-the small dimension (5376) and slow when N is large (14336, 28672). fc1 in H3 is `[FFN, HIDDEN]` = N=14336, K=5376 —
-the slow orientation — while fc2's transpose (N=5376, K=14336) is the fast one. So the block's *down* projection runs at
-3.2% of peak while its up projection runs at 28%.
+So the production kernel does 15-16.5 TFLOP/s at H3's real feed-forward shapes, 35-38% of peak, with v10 auto-selected
+everywhere (forcing `no9/10` is 2x slower, `v9` ~1.25x slower). There is no N-major pathology.
 
-Verified it is not a memory or clock artefact: during the 931 ms case `nvidia-smi` showed **1153 MiB of 8192 MiB used,
-100% GPU utilisation, 2010 MHz SM clock**. Nothing is starved and nothing is throttling; the kernel is simply
-inefficient for N-major shapes.
+## The real bug this uncovered: `wubumm_gpu_gemm` always asked for BAR
 
-Also worth recording: variant forcing (`wubumm_vk_gemm_force(0..3)`) shows v10 is already selected automatically for
-every shape that qualifies, so this is not a dispatch-fallback bug — `no9/10` is 2-4x slower than auto on all of them.
+The same trap was live in the engine. `wubumm_gpu_gemm` allocated A, B and C with `host_visible=1` unconditionally, so
+any F32 GEMM whose operands exceeded the BAR window read and wrote them over PCIe. Fixed by allocating device-local
+above 32 MB (upload/download already stage correctly). Measured with `tools/bench_gpu_gemm_bar.c`, same binary,
+`WUBUMM_GEMM_BAR_FORCE=1` to restore the old behaviour:
 
-### Open question for the next session
+| case | device-local (fix) | always-BAR (old) | speedup | max rel err |
+|---|---|---|---|---|
+| 512x512x512 | 47.2 ms | 49.1 ms | 1.0x | 5.347e-05 both |
+| 4096x4096x512 (C=64 MB) | 114.0 ms | 1998.2 ms | **17.5x** | 2.995e-05 both |
+| 8192x8192x1024 (C=256 MB) | 672.2 ms | 1979.7 ms | **2.9x** | 1.400e-05 both |
 
-Why is v10 ~9x slower when N is large and K is small, with identical FLOPs? The shader source is not in the tree (only
-the embedded `gemm_coopmat_v10_shader.h` SPIR-V), so this needs either disassembly of the blob or a fresh 128x128
-coopmat kernel with the N dimension handled by an inner loop over grid.x. That is the largest precision-free win
-available: the ff down-projection is the block's biggest GEMM and it is running at 1/9 of what the same kernel achieves
-on the transposed problem.
+Results are bit-identical (same max rel err to the digit); only placement changed.
+
+Lesson worth keeping: `wubumm_vk_buf_create(ctx, size, 1)` is only "host visible" until the BAR window fills, after which
+it silently becomes system RAM. Any large buffer that is read per-iteration by the GPU must be created with flag 0.

@@ -62,9 +62,9 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < (size_t)M * K; i++) A[i] = f2h(fr() * 0.05f);
         for (size_t i = 0; i < (size_t)N * K; i++) W[i] = f2h(fr() * 0.05f);
 
-        wubumm_vk_buf_t *bA = wubumm_vk_buf_create(vk, sizeof(uint16_t) * (size_t)M * K, 1);
-        wubumm_vk_buf_t *bW = wubumm_vk_buf_create(vk, sizeof(uint16_t) * (size_t)N * K, 1);
-        wubumm_vk_buf_t *bC = wubumm_vk_buf_create(vk, sizeof(float) * (size_t)M * N, 1);
+        wubumm_vk_buf_t *bA = wubumm_vk_buf_create(vk, sizeof(uint16_t) * (size_t)M * K, 0);
+        wubumm_vk_buf_t *bW = wubumm_vk_buf_create(vk, sizeof(uint16_t) * (size_t)N * K, 0);
+        wubumm_vk_buf_t *bC = wubumm_vk_buf_create(vk, sizeof(float) * (size_t)M * N, 0);
         if (!bA || !bW || !bC) {
             /* A 8192x14336x5376 case is ~1.2 GB of weights: report the ceiling instead of dying. */
             printf("%8u %8u %8u  allocation failed (VRAM)\n", M, N, K);
