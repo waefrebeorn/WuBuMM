@@ -55,6 +55,7 @@ static int convrot_on = 0;
 /* Final layer */
 static float *final_norm_w;
 static float *final_video_w, *final_video_b;
+static float *audio_patch_w, *audio_patch_b, *final_audio_w, *final_audio_b;   /* audio_latents_dim = 32 */
 /* Latent round trip: rows96 -> hidden (video_patch_proj) and the AdaLN timestep curve. */
 static float *video_patch_w, *video_patch_b, *adaln_table;
 /* The final layer has its own AdaLN (expand_ratio=2, modality_count=1): shift, then scale. */
@@ -371,6 +372,13 @@ static int h3_init(const char *dir) {
     video_patch_w = load_file("video_patch_proj_weight.f32", H3_VIDEO_PATCH * H3_HIDDEN * sizeof(float));
     video_patch_b = load_file("video_patch_proj_bias.f32", H3_HIDDEN * sizeof(float));
     adaln_table = load_file("adaln_t_table.f32", (size_t)H3_ADALN_GRID * H3_TE_DIM * sizeof(float));
+    /* Audio half. The reference forward always carries audio rows in the packed sequence (tag 2) and
+     * requires audio_x, so audio_patch_proj/audio_out are not an optional output head -- without them
+     * the video rows are missing attention context. 32 = audio_latents_dim. */
+    audio_patch_w = load_file("audio_patch_proj_weight.f32", 32u * H3_HIDDEN * sizeof(float));
+    audio_patch_b = load_file("audio_patch_proj_bias.f32", H3_HIDDEN * sizeof(float));
+    final_audio_w = load_file("final_layer_audio_out_weight.f32", 32u * H3_HIDDEN * sizeof(float));
+    final_audio_b = load_file("final_layer_audio_out_bias.f32", 32u * sizeof(float));
     if (refiner_init() != 0) return -1;
     final_adaln_w = load_file("final_layer_adaln_w.f32", 2u * H3_HIDDEN * H3_TE_DIM * sizeof(float));
     final_adaln_b = load_file("final_layer_adaln_b.f32", 2u * H3_HIDDEN * sizeof(float));
