@@ -104,3 +104,35 @@ The engine's text input contract must change with it: read `[T, 5120]`, not `[T,
 - Final-layer AdaLN is wired: `norm(h)*(1+scale)+shift` from `final_layer.adaln_proj` [10752,8].
 - New C tools: `h3_latent_stats` (finiteness/rms/histogram gate) and the engine links statically so a
   bare `./engine.exe` runs without MSYS DLLs on PATH (libgomp-1.dll bit the first background run).
+
+## The reference forward is not video-only: audio tokens are always in the sequence
+
+`MiniMaxH3DiTModel.forward` (`runtime/dit/_impl.py:1051,1373`) takes **packed kwargs** and *requires*
+both streams:
+
+    x                    video latent rows  -> returns rows of width latents_dim * prod(patch_size)
+    audio_x              audio latent rows  -> returns rows of width audio_latents_dim
+    img_position_ids, unique_timesteps, inverse_indices, update_mask, ...
+    returns (video_rows, audio_rows)
+
+`FORWARD_SUPPORTED_KWARGS` is validated and any unexpected kwarg is a TypeError, so there is no
+"video only" entry point. The audio rows are part of the single attention sequence, exactly as the
+token tags say (video 0 / text 1 / audio 2).
+
+**Consequence for parity work:** our engine's sequence is text + video only. Every time the reference
+would have audio rows attending to video rows, we are missing units of attention context. Two runs
+(ours and the reference) cannot be compared step by step until the audio branch exists, because the
+difference would be structural, not numerical.
+
+So the order of work is now fixed by the reference contract, not by preference:
+
+1. **audio branch** in the engine -- `audio_patch_proj`, audio rows in the packed sequence with tag 2,
+   per-token AdaLN slot selection for audio, and `final_layer.audio_out` (+ audio unpatchify).
+   Weights for all of these are already in the checkpoint; the exporter just has to emit them.
+2. **reference trajectory**: `MiniMaxH3DiTModel` instantiated directly from
+   `minimax_h3_pi4step_f16.safetensors` (the vendored loader in `runtime/model_loader/` is
+   ComfyUI-coupled, so assign tensors per block in fp32 to dodge a 38 GB peak read), one real
+   geometry, the real 49-step schedule, dumping `(video_rows, audio_rows)` per step.
+3. **step-by-step diff** against the engine, which is also the first honest quality measurement.
+
+Anything that claims take quality before step 1 lands is measuring our own bug, not H3.
