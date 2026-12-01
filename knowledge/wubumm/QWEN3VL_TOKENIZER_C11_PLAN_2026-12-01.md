@@ -26,6 +26,7 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 | 6. production entry point | **done** | `tools/tok_encode.c` -> `build/wubumm_tok_encode.exe`; `knowledge/wubumm/golden/qwen_tok_mv_golden.json`: the 12 real `build/obama/prompts_struct/*.txt` prompts, 3011 ids, 12/12 |
 | 7. replace the Python tokenizer in `qwen3vl_encoder.py` | **done** | `wubu_tokenizer.py` (c11/hf/check), `tools/check_tokenizer_parity.py`: 59/59 prompts, 6884 ids, 0 divergence |
 | 8. one-command rebuild + gate | **done** | `tools/tok_gate.sh`: builds 5 binaries, runs tables+NFC+json+4 corpora |
+| 9. exhaustive pre-tokenizer parity | **in progress** | `tools/unicode_split_parity.py`: every codepoint as `a<cp>b`, C11 vs HF; 0 mismatches over 0-0x1000 after the capacity fix, full 1.1M sweep running |
 
 Two things the fuzz corpus found that the 12 golden cases could not:
 
@@ -76,7 +77,8 @@ Both came from the transport, not the tokenizer, which is why every id-level gat
 wrong. Neither would ever have been caught by another golden corpus.
 
 1. **CRLF on text-mode stdin.** The reference encodes U+000D as token 201. Windows CRT, on text-mode stdio, translates
-   CRLF to LF before the program sees it, so every `` in a prompt read from a CRLF file was deleted in transit and a
+   CRLF to LF before the program sees it, so every `
+` in a prompt read from a CRLF file was deleted in transit and a
    987-byte MV prompt tokenized to a different id list. Fix: `_setmode(_fileno(stdin), _O_BINARY)` (and stdout) before
    any reading. Any C tool fed prompts over a pipe on Windows needs this.
 
@@ -86,6 +88,23 @@ wrong. Neither would ever have been caught by another golden corpus.
    time — 80.8 ms measured per encode, against 0.36 ms of actual work. Fix: length-prefixed frames, `"<n>
 "` then n raw
    bytes. Per-encode latency went 80.8 ms -> 1.08 ms.
+
+3. **A capacity bound written as "one id per byte" is wrong once NFC runs.** `unicode_split_parity.py` probes every
+   codepoint as `a<cp>b`; it failed within the first 4096. Ten Tibetan characters (U+0F4D, 0F76, 0F78, 0F81, 0F93, 0F9D,
+   0FA2, 0FA7, 0FAC, 0FB9) returned an empty id list from C11 while the reference produced 7-8 ids. Those are exactly the
+   Tibetan codepoints with canonical decompositions: `U+0F9D` decomposes to two codepoints, so 3 input bytes become 7
+   byte-level symbols, the `n_bytes + 1` buffer overflowed, and the encoder returned -1, which is indistinguishable from
+   "this character cannot be encoded". Fix: `wubu_bpe_max_ids(n) = n * 4 * WUBU_NFC_MAX_DECOMP + 8`, where
+   `WUBU_NFC_MAX_DECOMP` is **emitted by the table generator** (4, measured across Unicode 16.0 -- U+1F82 is the worst
+   case). Capacity overflow is now `WUBU_BPE_ERR_CAP (-2)`, separate from `WUBU_BPE_ERR_LOOKUP (-1)`, so a caller can
+   tell a bug from an undersized buffer.
+
+4. **The table generator silently downgraded Unicode.** `tools/gen_nfc_tables.py` run under the Wan2GP venv produced
+   *2061* decompositions against the committed *13253*, because that venv's Python carries unicodedata 14.0 while the
+   committed tables came from 16.0. Every normalisation gate would still have passed: the digest (`build/nfc_digest.txt`)
+   is written by the same interpreter, so the wrong table and the wrong oracle agree. The generator now reads the version
+   out of the committed header and refuses to write when its own `unicodedata.unidata_version` differs (override:
+   `--force`). `python3` on this box is 3.14.6 / Unicode 16.0.0 and reproduces the committed file byte-for-byte.
 
 Measured after both fixes, 100 encodes of a real MV prompt: C11 1.08 ms median over a live pipe, HF 0.53 ms in-process.
 The C path is ~2x slower per call once loaded and pays ~80 ms once; the reference pays seconds importing torch and

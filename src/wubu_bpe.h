@@ -216,8 +216,10 @@ static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, 
     long n_raw = wubu_bpe_decode(text, n, raw, raw_off);
     if (n_raw < 0) { free(raw); free(raw_off); return -1; }
 
-    /* NFC first: the reference normalizer is {"type":"NFC"} and combining marks are reordered by it */
-    size_t cap = (size_t)n_raw * 4u + 8u;
+    /* NFC first: the reference normalizer is {"type":"NFC"} and combining marks are reordered by it.
+     * One input code point can decompose into up to WUBU_NFC_MAX_DECOMP, so the buffer is derived from the generated
+     * table rather than from a literal 4 that happens to match it today. */
+    size_t cap = (size_t)n_raw * (size_t)WUBU_NFC_MAX_DECOMP + 8u;
     uint32_t *cps = (uint32_t *)malloc(cap * sizeof *cps);
     uint32_t *tmp = (uint32_t *)malloc(cap * sizeof *tmp);
     size_t *offs = (size_t *)calloc(cap + 1u, sizeof *offs);
