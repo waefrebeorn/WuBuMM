@@ -1,0 +1,313 @@
+/* wubu_tok_json.h — minimal reader for the two structures the Qwen tokenizer needs out of tokenizer.json.
+ *
+ * Scope is deliberately narrow: find `"model"`'s `"vocab"` object (token string -> id) and its `"merges"` array
+ * (rank = index). No general JSON support, no DOM, no allocation per node: strings are decoded once into an arena and
+ * the maps hold pointers into it.
+ *
+ * Bounded by the caller's buffer, so a malformed file yields a NULL return rather than a walk off the end.
+ */
+#ifndef WUBU_TOK_JSON_H
+#define WUBU_TOK_JSON_H
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct wubu_tok_arena_chunk {
+    struct wubu_tok_arena_chunk *next;
+    size_t used, cap;
+    char data[];
+} wubu_tok_arena_chunk;
+
+typedef struct { wubu_tok_arena_chunk *head; } wubu_tok_arena;
+
+typedef struct {
+    const char *key;
+    uint32_t klen;
+    int32_t val;
+} wubu_tok_kv;
+
+typedef struct {
+    wubu_tok_kv *slots;
+    uint32_t mask, n;
+} wubu_tok_map;
+
+typedef struct {
+    wubu_tok_map vocab;    /* token string -> id */
+    wubu_tok_map merges;   /* "left\x01right" -> rank */
+    uint32_t n_vocab, n_merges;
+    wubu_tok_arena arena;
+} wubu_tok_tables;
+
+static void *wubu_tok_alloc(wubu_tok_arena *a, size_t n) {
+    n = (n + 15u) & ~(size_t)15u;
+    wubu_tok_arena_chunk *c = a->head;
+    if (!c || c->cap - c->used < n) {
+        size_t cap = (n > 65536u) ? n : 65536u;
+        c = (wubu_tok_arena_chunk *)malloc(sizeof(*c) + cap);
+        if (!c) return NULL;
+        c->next = a->head;
+        c->used = 0;
+        c->cap = cap;
+        a->head = c;
+    }
+    void *p = c->data + c->used;
+    c->used += n;
+    return p;
+}
+
+static void wubu_tok_arena_free(wubu_tok_arena *a) {
+    wubu_tok_arena_chunk *c = a->head;
+    while (c) { wubu_tok_arena_chunk *n = c->next; free(c); c = n; }
+    a->head = NULL;
+}
+
+static uint32_t wubu_tok_hash(const char *s, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 16777619u; }
+    return h ? h : 1u;
+}
+
+static int wubu_tok_map_init(wubu_tok_map *m, uint32_t cap_pow2) {
+    m->slots = (wubu_tok_kv *)calloc(cap_pow2, sizeof *m->slots);
+    if (!m->slots) return -1;
+    m->mask = cap_pow2 - 1u;
+    m->n = 0;
+    return 0;
+}
+
+static void wubu_tok_map_free(wubu_tok_map *m) { free(m->slots); m->slots = NULL; m->n = 0; m->mask = 0; }
+
+/* Inserts without growing: callers size the table from a first pass, so a full table is a bug and returns -1. */
+static int wubu_tok_map_put(wubu_tok_map *m, const char *k, uint32_t klen, int32_t v) {
+    uint32_t i = wubu_tok_hash(k, klen) & m->mask;
+    for (uint32_t probes = 0; probes <= m->mask; probes++) {
+        wubu_tok_kv *s = &m->slots[i];
+        if (!s->key) { s->key = k; s->klen = klen; s->val = v; m->n++; return 0; }
+        if (s->klen == klen && memcmp(s->key, k, klen) == 0) { s->val = v; return 0; }
+        i = (i + 1u) & m->mask;
+    }
+    return -1;
+}
+
+static int wubu_tok_map_get(const wubu_tok_map *m, const char *k, uint32_t klen, int32_t *out) {
+    if (!m->slots) return -1;
+    uint32_t i = wubu_tok_hash(k, klen) & m->mask;
+    for (uint32_t probes = 0; probes <= m->mask; probes++) {
+        const wubu_tok_kv *s = &m->slots[i];
+        if (!s->key) return -1;
+        if (s->klen == klen && memcmp(s->key, k, klen) == 0) { if (out) *out = s->val; return 0; }
+        i = (i + 1u) & m->mask;
+    }
+    return -1;
+}
+
+/* ---- scanner ------------------------------------------------------------------------------------------------ */
+
+static const char *wubu_tok_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+/* Parses a JSON string starting at *pp (which must point at '"'), decodes escapes into the arena.
+ * Advances *pp past the closing quote. Returns NULL on malformed input. */
+static const char *wubu_tok_read_string(const char **pp, const char *end, wubu_tok_arena *a, uint32_t *out_len) {
+    const char *p = *pp;
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    /* Decode into an upper-bounded scratch: decoded length never exceeds the raw span. */
+    const char *raw_start = p;
+    const char *q = p;
+    int escapes = 0;
+    while (q < end && *q != '"') { if (*q == '\\') { escapes = 1; q++; } q++; }
+    if (q >= end) return NULL;
+    uint32_t raw_len = (uint32_t)(q - p);
+    char *dst = (char *)wubu_tok_alloc(a, (size_t)raw_len + 1u);
+    if (!dst) return NULL;
+    uint32_t o = 0;
+    if (!escapes) {
+        memcpy(dst, raw_start, raw_len);
+        o = raw_len;
+    } else {
+        for (const char *r = raw_start; r < q; r++) {
+            if (*r != '\\') { dst[o++] = *r; continue; }
+            r++;
+            if (r >= q) return NULL;
+            switch (*r) {
+                case '"': dst[o++] = '"'; break;
+                case '\\': dst[o++] = '\\'; break;
+                case '/': dst[o++] = '/'; break;
+                case 'b': dst[o++] = '\b'; break;
+                case 'f': dst[o++] = '\f'; break;
+                case 'n': dst[o++] = '\n'; break;
+                case 'r': dst[o++] = '\r'; break;
+                case 't': dst[o++] = '\t'; break;
+                case 'u': {
+                    if (q - r < 5) return NULL;
+                    unsigned v = 0;
+                    for (int k = 1; k <= 4; k++) {
+                        char c = r[k];
+                        v <<= 4;
+                        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+                        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+                        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+                        else return NULL;
+                    }
+                    r += 4;
+                    if (v < 0x80u) dst[o++] = (char)v;
+                    else if (v < 0x800u) { dst[o++] = (char)(0xC0 | (v >> 6)); dst[o++] = (char)(0x80 | (v & 0x3F)); }
+                    else { dst[o++] = (char)(0xE0 | (v >> 12)); dst[o++] = (char)(0x80 | ((v >> 6) & 0x3F)); dst[o++] = (char)(0x80 | (v & 0x3F)); }
+                    break;
+                }
+                default: return NULL;
+            }
+        }
+    }
+    dst[o] = 0;
+    *out_len = o;
+    *pp = q + 1;
+    return dst;
+}
+
+/* Finds the value of `key` inside the object that starts at `obj_start` (pointing at '{'), at that object's own depth.
+ * Returns pointer to the value, or NULL. */
+static const char *wubu_tok_find_key(const char *obj_start, const char *end, const char *key, wubu_tok_arena *a) {
+    uint32_t want = (uint32_t)strlen(key);
+    const char *p = obj_start;
+    if (p >= end || *p != '{') return NULL;
+    p++;
+    for (;;) {
+        p = wubu_tok_skip_ws(p, end);
+        if (p >= end) return NULL;
+        if (*p == '}') return NULL;
+        uint32_t klen = 0;
+        const char *k = wubu_tok_read_string(&p, end, a, &klen);
+        if (!k) return NULL;
+        p = wubu_tok_skip_ws(p, end);
+        if (p >= end || *p != ':') return NULL;
+        p = wubu_tok_skip_ws(p + 1, end);
+        if (klen == want && memcmp(k, key, want) == 0) return p;
+        /* skip this value */
+        int depth = 0, in_str = 0;
+        while (p < end) {
+            char c = *p;
+            if (in_str) {
+                if (c == '\\') { p++; if (p >= end) return NULL; }
+                else if (c == '"') in_str = 0;
+            } else if (c == '"') in_str = 1;
+            else if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') { if (depth == 0) return NULL; if (--depth == 0) { p++; break; } }
+            else if (c == ',' && depth == 0) break;
+            p++;
+        }
+        p = wubu_tok_skip_ws(p, end);
+        if (p < end && *p == ',') { p++; continue; }
+        return NULL;
+    }
+}
+
+/* Skips one JSON value starting at p. Returns pointer past it, or NULL. */
+static const char *wubu_tok_skip_value(const char *p, const char *end) {
+    p = wubu_tok_skip_ws(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') { int esc = 0; p++; while (p < end && (*p != '"' || esc)) { esc = (!esc && *p == '\\'); if (!esc) {} p++; } return (p < end) ? p + 1 : NULL; }
+    if (*p == '{' || *p == '[') {
+        int depth = 0, in_str = 0;
+        while (p < end) {
+            char c = *p;
+            if (in_str) { if (c == '\\') p++; else if (c == '"') in_str = 0; }
+            else if (c == '"') in_str = 1;
+            else if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') { if (--depth == 0) return p + 1; }
+            p++;
+        }
+        return NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+/* Loads model.vocab and model.merges. Returns 0 on success. */
+static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
+    memset(t, 0, sizeof *t);
+    const char *end = json + len;
+    const char *model = wubu_tok_find_key(json, end, "model", &t->arena);
+    if (!model) return -1;
+    const char *vocab = wubu_tok_find_key(model, end, "vocab", &t->arena);
+    const char *merges = wubu_tok_find_key(model, end, "merges", &t->arena);
+    if (!vocab || *vocab != '{' || !merges || *merges != '[') return -1;
+
+    /* pass 1: count entries */
+    uint32_t nv = 0;
+    for (const char *p = vocab + 1;;) {
+        p = wubu_tok_skip_ws(p, end);
+        if (p >= end) return -1;
+        if (*p == '}') break;
+        uint32_t kl = 0;
+        if (!wubu_tok_read_string(&p, end, &t->arena, &kl)) return -1;
+        p = wubu_tok_skip_ws(p, end);
+        if (p >= end || *p != ':') return -1;
+        p = wubu_tok_skip_ws(p + 1, end);
+        while (p < end && *p != ',' && *p != '}') p++;
+        nv++;
+        p = wubu_tok_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+    uint32_t nm = 0;
+    for (const char *p = merges + 1;;) {
+        p = wubu_tok_skip_ws(p, end);
+        if (p >= end) return -1;
+        if (*p == ']') break;
+        uint32_t sl = 0;
+        if (!wubu_tok_read_string(&p, end, &t->arena, &sl)) return -1;
+        nm++;
+        p = wubu_tok_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+
+    uint32_t cap = 1u;
+    while (cap < nv * 2u) cap <<= 1;
+    if (wubu_tok_map_init(&t->vocab, cap)) return -1;
+    cap = 1u;
+    while (cap < nm * 2u) cap <<= 1;
+    if (wubu_tok_map_init(&t->merges, cap)) return -1;
+
+    /* pass 2: fill vocab */
+    for (const char *p = vocab + 1;;) {
+        p = wubu_tok_skip_ws(p, end);
+        if (*p == '}') break;
+        uint32_t kl = 0;
+        const char *k = wubu_tok_read_string(&p, end, &t->arena, &kl);
+        if (!k) return -1;
+        p = wubu_tok_skip_ws(p, end);
+        p = wubu_tok_skip_ws(p + 1, end);
+        long id = strtol(p, (char **)&p, 10);
+        if (wubu_tok_map_put(&t->vocab, k, kl, (int32_t)id)) return -1;
+        p = wubu_tok_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+    /* pass 2: fill merges, joined with 0x01 so the pair is one key */
+    uint32_t rank = 0;
+    for (const char *p = merges + 1;;) {
+        p = wubu_tok_skip_ws(p, end);
+        if (*p == ']') break;
+        uint32_t sl = 0;
+        const char *s = wubu_tok_read_string(&p, end, &t->arena, &sl);
+        if (!s) return -1;
+        /* HF writes merges as "left right"; keep that form and index by the whole string. */
+        if (wubu_tok_map_put(&t->merges, s, sl, (int32_t)rank++)) return -1;
+        p = wubu_tok_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+    t->n_vocab = nv;
+    t->n_merges = nm;
+    return 0;
+}
+
+static void wubu_tok_tables_free(wubu_tok_tables *t) {
+    wubu_tok_map_free(&t->vocab);
+    wubu_tok_map_free(&t->merges);
+    wubu_tok_arena_free(&t->arena);
+}
+
+#endif /* WUBU_TOK_JSON_H */

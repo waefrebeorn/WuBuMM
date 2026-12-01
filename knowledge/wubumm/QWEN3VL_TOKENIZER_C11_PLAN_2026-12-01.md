@@ -9,6 +9,17 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 - the C11 tool that claims to do this (`src/wubumm_qwen3vl_textenc.c`) tokenises **bytes**, caps at 128, and writes a file
   nothing reads (see `HARDCODE_AUDIT_2026-12-01.md`)
 
+## Status
+
+| step | state | gate |
+|---|---|---|
+| 1. byte-level alphabet | **done** | `tests/test_tok_tables.c`: 256 bytes, both directions, 0 mismatches (ref = independent pure-Python GPT-2 algorithm) |
+| 2. Unicode \p{L}/\p{N} tables | **done** | `tests/test_tok_tables.c`: all 1,114,112 code points vs `unicodedata`, 0 mismatches (677 letter / 144 number ranges) |
+| 5. JSON load of `tokenizer.json` | **done** | `tools/check_tok_json.py`: 151643 vocab keys and 151387 merges, both directions, 0 missing / 0 extra / 0 wrong values |
+| 3. pre-tokenizer regex | not started | golden ids |
+| 4. BPE merge loop | not started | golden ids |
+| 6. wire into the encoder | not started | ids + embeddings |
+
 ## The gate (already built, versioned)
 
 `knowledge/wubumm/golden/qwen_tok_golden.json` — 12 reference cases (12 prompts: ASCII, accents, CJK, emoji, empty,
