@@ -43,3 +43,31 @@ thing that sees association-order bugs.
 `_ref_t_span` uses Python `sum()` (sequential, not pairwise) — `gen_sum_spans()` matches.
 `_audio_grid` is `cursor + arange(t)` (single add) — `gen_audio_grid()` matches.
 `_video_t_spans` is `FRAME_RESCALE * FRAME_PER_TOKEN[k % 5]` with `FRAME_RESCALE = 5.0/3.0`.
+
+---
+
+# 2026-12-01 (later): the fl2va-both "PARTIAL" was a hole in the check, and pos_sum was hiding it
+
+`check_h3_ref_golden.py` reported `PARTIAL dev_fl2va_both` with the excuse "2nd keyframe anchor not
+recorded in fixture". It **is** recorded: `seg_first_pos` has one entry per segment, and
+`seg_first_pos[cond_segment_index][0]` is that keyframe's first row. The check only read index 1,
+hard-zeroed every later anchor, and then skipped `pos_first/pos_last/pos_sum` for the entry.
+
+Worse, `pos_sum` alone cannot tell anchor role apart — it is order-invariant. Feeding the builder
+`(first=55, second=0)` instead of `(0, 55)` sums identically, so the "passing" entries were never
+proving the block order either.
+
+Fixed: anchors are now derived from **every** cond segment's own first row (required to land on an
+integer pixel frame), and every segment's first row is compared in segment order. `PASS` lines now
+report `rows N ulp / f32 identical|DIFFERS; aggregates X rel` so slow drift is visible instead of
+being absorbed by the tolerance.
+
+Current state: 8/8 entries PASS, 0 partial, 7 entries with rows at **0 ulp**, `dev_fl2va_both` at
+**1 ulp** on the cond#2 anchor (`603.6666666666666` vs golden `603.6666666666667`) — f32-identical,
+so the float32 cos/sin path sees the same angles.
+
+**Open (❓ DA flag):** IEEE `512.0 + (5.0/3.0)*55 = 0x1.2dd5555555555p+9`, and so do `275/3 + 512`
+and `5*55/3 + 512`. The golden is one ulp **above** all of them, so the fixture's cond#2 anchor was
+produced by some upstream expression we have not identified (the fixture comes from mlx-serve, whose
+float64 path we cannot re-run here on the spot). Not a defect we can attribute to the C without
+knowing the reference expression; do not "fix" it by biasing — find the producer.

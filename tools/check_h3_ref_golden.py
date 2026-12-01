@@ -4,15 +4,18 @@
 Builds a spec from each fixture entry, runs build/h3_pack_gen_dump.exe, and compares seq_len,
 segments, pos_first/last/sum and the denoise-mask counts.
 
-Keyframe anchors aren't stored in the fixture — only `seg_first_pos` for the first cond row is — so a
-single keyframe's pixel index is recovered from the anchor equation
-`cond_t = text_len + SPAN(refs) + FRAME_RESCALE * frame_index`, verified to land on an integer.
-Entries with two keyframes can't be fully pinned: their structure and target-stream aggregates are
-still checked (neither depends on the anchors), and the second anchor is reported as unverified.
+Keyframe anchors aren't stored as such in the fixture, but every cond segment's first row is
+recorded in `seg_first_pos`, so each keyframe's pixel index is recovered from the anchor equation
+`cond_t = text_len + SPAN(refs) + FRAME_RESCALE * frame_index` and required to land on an integer.
+That pins every anchor, including the second one in fl2va-both: the earlier version of this check
+read only `seg_first_pos[1]`, hard-zeroed the second anchor and reported the entry as PARTIAL,
+which made a fully-recorded case look unverifiable.
 """
 from __future__ import annotations
 
 import json
+import math
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,7 +47,7 @@ def spec_for(e: dict, kf_frames: list[float]) -> str:
              "patch 1 2 2", f"audio {e['audio_t']}"]
     for fi in kf_frames:
         # a keyframe of the fl2va family carries one latent frame and no audio in these fixtures
-        lines.append(f"keyframe {fi:.17g} {e['latent_t'] if False else 1} 0")
+        lines.append(f"keyframe {fi:.17g} 1 0")
     for r in e.get("refs", []):
         if r["kind"] == "image":
             lines.append(f"ref image {r['latent_h']} {r['latent_w']}")
@@ -95,21 +98,25 @@ def main() -> int:
     failed = checked = partial = 0
 
     for e in entries:
-        cond_segs = [s for s in e["segments"] if s[2] == "cond"]
+        cond_idx = [i for i, s in enumerate(e["segments"]) if s[2] == "cond"]
         kf_frames: list[float] = []
-        can_pin = True
-        if cond_segs:
+        if cond_idx:
             origin = float(e["text_len"]) + sum(ref_span(r) for r in e.get("refs", []))
-            first_t = e["seg_first_pos"][1][0]  # seg_first_pos is per segment, cond is #1 in fl2va
-            fi = (first_t - origin) / RESCALE
-            if abs(fi - round(fi)) > 1e-9:
-                print(f"FAIL  {e['name']:20s} cond anchor {first_t} is not on an integer pixel frame "
-                      f"({fi})")
-                failed += 1
+            for ci in cond_idx:
+                # every cond segment's own first row pins its keyframe anchor: the fixture records
+                # seg_first_pos per segment, not just the first one.
+                first_t = e["seg_first_pos"][ci][0]
+                fi = (first_t - origin) / RESCALE
+                if abs(fi - round(fi)) > 1e-9:
+                    print(f"FAIL  {e['name']:20s} cond#{ci} anchor {first_t} is not on an integer "
+                          f"pixel frame ({fi})")
+                    failed += 1
+                    break
+                kf_frames.append(float(round(fi)))
+            else:
+                pass
+            if len(kf_frames) != len(cond_idx):
                 continue
-            kf_frames = [float(round(fi))] + [0.0] * (len(cond_segs) - 1)
-            if len(cond_segs) > 1:
-                can_pin = False  # second anchor isn't recorded anywhere in the fixture
 
         try:
             got = run(spec_for(e, kf_frames))
@@ -125,15 +132,50 @@ def main() -> int:
         if segs != e["segments"]:
             errs.append(f"segments {segs} != {e['segments']}")
 
-        # target-stream aggregates never depend on keyframe anchors
+        # every segment's own first row, in segment order. pos_sum alone is order-invariant: it
+        # accepted swapped keyframe anchors (55,0) as readily as the correct (0,55).
+        pairs: list[tuple[float, float]] = []
+        for ci, seg in enumerate(e["segments"]):
+            start = seg[0]
+            if start >= len(rows) or ci >= len(e["seg_first_pos"]):
+                errs.append(f"segment#{ci} has no first row to compare")
+                break
+            for got_v, want_v in zip(rows[start], e["seg_first_pos"][ci]):
+                pairs.append((got_v, want_v))
+                if not close(got_v, want_v):
+                    errs.append(f"segment#{ci} first row {rows[start]} != {tuple(e['seg_first_pos'][ci])}")
+                    break
+
+        n_row_pairs = len(pairs)
+        # whole-sequence aggregates: first/last row and the column sums
         col_sum = [sum(r[i] for r in rows) for i in range(3)] if rows else [0, 0, 0]
-        if can_pin:
-            if not all(close(g, w) for g, w in zip([rows[0][i] for i in range(3)], e["pos_first"])):
-                errs.append("pos_first differs")
-            if not all(close(g, w) for g, w in zip([rows[-1][i] for i in range(3)], e["pos_last"])):
-                errs.append("pos_last differs")
-            if not all(close(g, w) for g, w in zip(col_sum, e["pos_sum"])):
-                errs.append("pos_sum differs")
+        for got_v, want_v in zip([rows[0][i] for i in range(3)], e["pos_first"]):
+            pairs.append((got_v, want_v))
+        for got_v, want_v in zip([rows[-1][i] for i in range(3)], e["pos_last"]):
+            pairs.append((got_v, want_v))
+        for got_v, want_v in zip(col_sum, e["pos_sum"]):
+            pairs.append((got_v, want_v))
+        if not all(close(g, w) for g, w in zip([rows[0][i] for i in range(3)], e["pos_first"])):
+            errs.append("pos_first differs")
+        if not all(close(g, w) for g, w in zip([rows[-1][i] for i in range(3)], e["pos_last"])):
+            errs.append("pos_last differs")
+        if not all(close(g, w) for g, w in zip(col_sum, e["pos_sum"])):
+            errs.append("pos_sum differs")
+
+        # Report the worst deviation in ulp so slow drift is never invisible, and separately the
+        # float32 collapse: the position grid is fed to a float32 cos/sin path, so "identical after
+        # the cast the model performs" is the parity claim that matters most here.
+        def worst_ulp(vals: list[tuple[float, float]]) -> float:
+            return max((abs(g - w) / math.ulp(w) if w else (0.0 if g == w else float("inf"))
+                        for g, w in vals), default=0.0)
+
+        def worst_rel(vals: list[tuple[float, float]]) -> float:
+            return max((abs(g - w) / max(abs(w), 1.0) for g, w in vals), default=0.0)
+
+        f32 = lambda v: struct.pack("<f", v)
+        agg_pairs = pairs[n_row_pairs:]
+        row_pairs = pairs[:n_row_pairs]
+        f32_same = all(f32(g) == f32(w) for g, w in row_pairs)
 
         if e.get("img_update_true") is not None:
             n = sum(1 for _, u in got["masks"].get("IMG", []) if u)
@@ -148,12 +190,10 @@ def main() -> int:
         if errs:
             failed += 1
             print(f"FAIL  {e['name']:20s} " + "; ".join(errs[:3]))
-        elif can_pin:
-            print(f"PASS  {e['name']:20s} seq={len(rows)} anchors+aggregates match golden")
         else:
-            partial += 1
-            print(f"PARTIAL {e['name']:18s} seq={len(rows)} structure+target streams match; "
-                  f"2nd keyframe anchor not recorded in fixture")
+            print(f"PASS  {e['name']:20s} seq={len(rows)} segments+anchors+aggregates match golden "
+                  f"(rows {worst_ulp(row_pairs):.0f} ulp / f32 "
+                  f"{'identical' if f32_same else 'DIFFERS'}; aggregates {worst_rel(agg_pairs):.1e} rel)")
 
     print(f"\nREF LAYOUT: {'PASS' if failed == 0 else 'FAIL'} ({checked} checked, {partial} partial, "
           f"{failed} failed of {len(entries)})")
