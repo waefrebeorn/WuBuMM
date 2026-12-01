@@ -1,0 +1,271 @@
+/* wubu_bpe.h — the Qwen/CL100K pre-tokenizer split and byte-pair merge, in C11.
+ *
+ * Reproduces, exactly:
+ *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ * then GPT-2 byte-level mapping, then greedy lowest-rank merging. Alternation is leftmost-first and quantifiers are
+ * greedy with backtracking, which matters for two cases in particular:
+ *   - `\s+(?!\S)` gives back one space when the run is followed by a non-space, so "   x" splits as "  " then " " then "x"
+ *   - `\s*[\r\n]+` ends at the last CR/LF of a whitespace run, so "  \n\n  " splits as "  \n\n" then "  "
+ *
+ * Requires src/wubu_unicode_tables.h (generated) and src/wubu_bytelevel.h.
+ */
+#ifndef WUBU_BPE_H
+#define WUBU_BPE_H
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "wubu_unicode_tables.h"
+#include "wubu_bytelevel.h"
+#include "wubu_nfc.h"
+#include "wubu_tok_json.h"
+
+/* Unicode White_Space, which is what the regex crate's \s means. */
+static int wubu_bpe_is_space(uint32_t c) {
+    if (c == 0x09u || c == 0x0Au || c == 0x0Bu || c == 0x0Cu || c == 0x0Du || c == 0x20u) return 1;
+    if (c == 0x85u || c == 0xA0u || c == 0x1680u || c == 0x2028u || c == 0x2029u || c == 0x202Fu ||
+        c == 0x205Fu || c == 0x3000u) return 1;
+    if (c >= 0x2000u && c <= 0x200Au) return 1;
+    return 0;
+}
+
+static int wubu_bpe_is_crlf(uint32_t c) { return c == 0x0Au || c == 0x0Du; }
+
+static uint32_t wubu_bpe_lower(uint32_t c) {
+    if (c >= 'A' && c <= 'Z') return c + 32u;
+    /* ASCII-only case folding: the clitic alternative is `(?i:'s|...)` over English, and no other case participates. */
+    return c;
+}
+
+/* Decodes UTF-8 into code points and byte offsets. Returns count, or -1 on malformed input. */
+static long wubu_bpe_decode(const char *s, size_t n, uint32_t *cps, size_t *offs) {
+    size_t i = 0, k = 0;
+    while (i < n) {
+        unsigned char b = (unsigned char)s[i];
+        uint32_t cp;
+        size_t len;
+        if (b < 0x80u) { cp = b; len = 1; }
+        else if ((b & 0xE0u) == 0xC0u) { cp = b & 0x1Fu; len = 2; }
+        else if ((b & 0xF0u) == 0xE0u) { cp = b & 0x0Fu; len = 3; }
+        else if ((b & 0xF8u) == 0xF0u) { cp = b & 0x07u; len = 4; }
+        else return -1;
+        if (i + len > n) return -1;
+        for (size_t j = 1; j < len; j++) {
+            unsigned char c = (unsigned char)s[i + j];
+            if ((c & 0xC0u) != 0x80u) return -1;
+            cp = (cp << 6) | (c & 0x3Fu);
+        }
+        cps[k] = cp;
+        offs[k] = i;
+        k++;
+        i += len;
+    }
+    offs[k] = n;
+    return (long)k;
+}
+
+/* Length in code points of the pre-tokenizer match at i, or 0 if nothing matches (which the regex guarantees not to
+ * happen: alternative 7 `\s+` plus alternative 2/3/4 cover every code point). */
+static size_t wubu_bpe_match_len(const uint32_t *cp, size_t n, size_t i) {
+    /* 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
+    if (cp[i] == '\'' && i + 1 < n) {
+        uint32_t a = wubu_bpe_lower(cp[i + 1]);
+        if (a == 'r' || a == 'v' || a == 'l') {
+            if (i + 2 < n && wubu_bpe_lower(cp[i + 2]) == 'e') return 3;      /* 're 've */
+            if (a == 'l' && i + 2 < n && wubu_bpe_lower(cp[i + 2]) == 'l') return 3; /* 'll */
+        }
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+    }
+
+    /* 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
+    {
+        int cur_letter = wubu_uni_is_letter(cp[i]);
+        if (cur_letter) {
+            size_t j = i;
+            while (j < n && wubu_uni_is_letter(cp[j])) j++;
+            return j - i;
+        }
+        if (i + 1 < n && wubu_uni_is_letter(cp[i + 1]) &&
+            !wubu_bpe_is_crlf(cp[i]) && !wubu_uni_is_letter(cp[i]) && !wubu_uni_is_number(cp[i])) {
+            size_t j = i + 1;
+            while (j < n && wubu_uni_is_letter(cp[j])) j++;
+            return j - i;
+        }
+    }
+
+    /* 3: \p{N} (one code point at a time) */
+    if (wubu_uni_is_number(cp[i])) return 1;
+
+    /* 4:  ?[^\s\p{L}\p{N}]+[\r\n]* */
+    {
+        size_t j = i;
+        int had_space = 0;
+        if (cp[i] == ' ' && i + 1 < n && !wubu_bpe_is_space(cp[i + 1]) && !wubu_uni_is_letter(cp[i + 1]) &&
+            !wubu_uni_is_number(cp[i + 1])) {
+            had_space = 1;
+            j = i + 1;
+        }
+        if (!wubu_bpe_is_space(cp[j]) && !wubu_uni_is_letter(cp[j]) && !wubu_uni_is_number(cp[j])) {
+            size_t k = j;
+            while (k < n && !wubu_bpe_is_space(cp[k]) && !wubu_uni_is_letter(cp[k]) && !wubu_uni_is_number(cp[k])) k++;
+            if (k > j) {
+                while (k < n && wubu_bpe_is_crlf(cp[k])) k++;
+                (void)had_space;
+                return k - i;
+            }
+        }
+        if (had_space) { /* the optional space alone cannot match: fall through to whitespace alternatives */ }
+    }
+
+    /* 5: \s*[\r\n]+ -> through the last CR/LF of the whitespace run */
+    if (wubu_bpe_is_space(cp[i])) {
+        size_t j = i;
+        while (j < n && wubu_bpe_is_space(cp[j])) j++;
+        size_t last_crlf = (size_t)-1;
+        for (size_t k = i; k < j; k++)
+            if (wubu_bpe_is_crlf(cp[k])) last_crlf = k;
+        if (last_crlf != (size_t)-1) return (last_crlf + 1) - i;
+
+        /* 6: \s+(?!\S) — succeeds outright at end of input; otherwise gives back one space */
+        if (j == n) return j - i;
+        if (j >= i + 2) return (j - 1) - i;
+
+        /* 7: \s+ */
+        return j - i;
+    }
+
+    /* Not reachable for well-formed text: [^\s\p{L}\p{N}]+ covers punctuation, \p{N} digits, letters, \s whitespace. */
+    return 1;
+}
+
+/* Appends one byte-level symbol (UTF-8 encoding of a byte's alphabet code point). Returns bytes written. */
+static size_t wubu_bpe_put_cp(char *dst, uint32_t cp) {
+    if (cp < 0x80u) { dst[0] = (char)cp; return 1; }
+    if (cp < 0x800u) { dst[0] = (char)(0xC0 | (cp >> 6)); dst[1] = (char)(0x80 | (cp & 0x3Fu)); return 2; }
+    if (cp < 0x10000u) { dst[0] = (char)(0xE0 | (cp >> 12)); dst[1] = (char)(0x80 | ((cp >> 6) & 0x3Fu)); dst[2] = (char)(0x80 | (cp & 0x3Fu)); return 3; }
+    dst[0] = (char)(0xF0 | (cp >> 18)); dst[1] = (char)(0x80 | ((cp >> 12) & 0x3Fu));
+    dst[2] = (char)(0x80 | ((cp >> 6) & 0x3Fu)); dst[3] = (char)(0x80 | (cp & 0x3Fu)); return 4;
+}
+
+typedef struct { char *s; uint32_t len; } wubu_bpe_sym;
+
+static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_tok_map *merges) {
+    char keybuf[512];
+    while (*nsym > 1) {
+        int32_t best = INT32_MAX;
+        uint32_t best_i = 0;
+        for (uint32_t i = 0; i + 1 < *nsym; i++) {
+            uint32_t need = sym[i].len + 1u + sym[i + 1].len;
+            if (need >= sizeof keybuf) continue;
+            memcpy(keybuf, sym[i].s, sym[i].len);
+            keybuf[sym[i].len] = ' ';
+            memcpy(keybuf + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
+            int32_t rank = 0;
+            if (wubu_tok_map_get(merges, keybuf, need, &rank) == 0 && rank < best) { best = rank; best_i = i; }
+        }
+        if (best == INT32_MAX) break;
+
+        uint32_t out = 0;
+        for (uint32_t i = 0; i < *nsym;) {
+            if (i + 1 < *nsym) {
+                uint32_t need = sym[i].len + 1u + sym[i + 1].len;
+                if (need < sizeof keybuf) {
+                    memcpy(keybuf, sym[i].s, sym[i].len);
+                    keybuf[sym[i].len] = ' ';
+                    memcpy(keybuf + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
+                    int32_t rank = 0;
+                    if (wubu_tok_map_get(merges, keybuf, need, &rank) == 0 && rank == best) {
+                        uint32_t nl = sym[i].len + sym[i + 1].len;
+                        char *joined = (char *)malloc(nl + 1u);
+                        if (!joined) return;
+                        memcpy(joined, sym[i].s, sym[i].len);
+                        memcpy(joined + sym[i].len, sym[i + 1].s, sym[i + 1].len);
+                        joined[nl] = 0;
+                        free(sym[i].s);
+                        free(sym[i + 1].s);
+                        sym[out].s = joined;
+                        sym[out].len = nl;
+                        out++;
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            sym[out++] = sym[i++];
+        }
+        *nsym = out;
+    }
+}
+
+/* Tokenizes `text` with the loaded tables. Returns the number of ids, or -1 on error.
+ * Applies the tokenizer's normalizer (NFC) before splitting, as the reference does.
+ * ids must have room for at least (n_bytes + 1) entries (worst case: one id per byte). */
+static long wubu_bpe_encode(const wubu_tok_tables *t, const char *text, size_t n, int32_t *ids, size_t max_ids) {
+    uint32_t *raw = (uint32_t *)malloc((n + 1) * sizeof *raw);
+    size_t *raw_off = (size_t *)malloc((n + 2) * sizeof *raw_off);
+    if (!raw || !raw_off) { free(raw); free(raw_off); return -1; }
+    long n_raw = wubu_bpe_decode(text, n, raw, raw_off);
+    if (n_raw < 0) { free(raw); free(raw_off); return -1; }
+
+    /* NFC first: the reference normalizer is {"type":"NFC"} and combining marks are reordered by it */
+    size_t cap = (size_t)n_raw * 4u + 8u;
+    uint32_t *cps = (uint32_t *)malloc(cap * sizeof *cps);
+    uint32_t *tmp = (uint32_t *)malloc(cap * sizeof *tmp);
+    size_t *offs = (size_t *)calloc(cap + 1u, sizeof *offs);
+    char *norm = (char *)malloc(cap * 4u + 8u);
+    if (!cps || !tmp || !offs || !norm) { free(raw); free(raw_off); free(cps); free(tmp); free(offs); free(norm); return -1; }
+
+    size_t nc = wubu_nfc(raw, (size_t)n_raw, tmp, cap);
+    memcpy(cps, tmp, nc * sizeof *cps);
+    free(raw); free(raw_off); free(tmp);
+
+    /* re-encode normalized code points to bytes, recording where each one starts */
+    size_t blen = 0;
+    for (size_t k = 0; k < nc; k++) {
+        offs[k] = blen;
+        blen += wubu_bpe_put_cp(norm + blen, cps[k]);
+    }
+    offs[nc] = blen;
+    norm[blen] = 0;
+
+    size_t n_ids = 0;
+    size_t i = 0;
+    while (i < (size_t)nc) {
+        size_t glen = wubu_bpe_match_len(cps, (size_t)nc, i);
+        if (glen == 0) glen = 1;
+        /* byte-level symbols for this split */
+        size_t b0 = offs[i], b1 = offs[i + glen];
+        uint32_t nsym = (uint32_t)(b1 - b0);
+        wubu_bpe_sym *sym = (wubu_bpe_sym *)calloc(nsym ? nsym : 1u, sizeof *sym);
+        if (!sym) { free(cps); free(offs); free(norm); return -1; }
+        for (uint32_t k = 0; k < nsym; k++) {
+            char buf[8];
+            size_t l = wubu_bpe_put_cp(buf, wubu_bytelevel_byte_to_cp((unsigned char)norm[b0 + k]));
+            sym[k].s = (char *)malloc(l + 1u);
+            if (!sym[k].s) { for (uint32_t q = 0; q < k; q++) free(sym[q].s); free(sym); free(cps); free(offs); free(norm); return -1; }
+            memcpy(sym[k].s, buf, l);
+            sym[k].s[l] = 0;
+            sym[k].len = (uint32_t)l;
+        }
+        if (nsym > 1) wubu_bpe_merge_word(sym, &nsym, &t->merges);
+        for (uint32_t k = 0; k < nsym; k++) {
+            int32_t id = -1;
+            if (wubu_tok_map_get(&t->vocab, sym[k].s, sym[k].len, &id) != 0) {
+                for (uint32_t q = k; q < nsym; q++) free(sym[q].s);
+                free(sym); free(cps); free(offs); free(norm);
+                return -1;
+            }
+            if (n_ids >= max_ids) { for (uint32_t q = k; q < nsym; q++) free(sym[q].s); free(sym); free(cps); free(offs); free(norm); return -1; }
+            ids[n_ids++] = id;
+            free(sym[k].s);
+        }
+        free(sym);
+        i += glen;
+    }
+    free(cps);
+    free(offs);
+    free(norm);
+    return (long)n_ids;
+}
+
+#endif /* WUBU_BPE_H */

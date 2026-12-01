@@ -13,12 +13,22 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 
 | step | state | gate |
 |---|---|---|
-| 1. byte-level alphabet | **done** | `tests/test_tok_tables.c`: 256 bytes, both directions, 0 mismatches (ref = independent pure-Python GPT-2 algorithm) |
-| 2. Unicode \p{L}/\p{N} tables | **done** | `tests/test_tok_tables.c`: all 1,114,112 code points vs `unicodedata`, 0 mismatches (677 letter / 144 number ranges) |
-| 5. JSON load of `tokenizer.json` | **done** | `tools/check_tok_json.py`: 151643 vocab keys and 151387 merges, both directions, 0 missing / 0 extra / 0 wrong values |
-| 3. pre-tokenizer regex | not started | golden ids |
-| 4. BPE merge loop | not started | golden ids |
-| 6. wire into the encoder | not started | ids + embeddings |
+| 0. NFC normalizer | **done** | `tests/test_nfc.c`: digest over all 1,112,064 code points (4,382,374 bytes, fnv `74f768b9`) plus 4000/4000 random base+mark+Hangul cases vs `unicodedata` |
+| 1. byte-level alphabet | **done** | `tests/test_tok_tables.c`: 256 bytes, both directions, 0 mismatches |
+| 2. Unicode `\p{L}`/`\p{N}` tables | **done** | same binary: all code points, 0 mismatches (677 letter / 144 number ranges) |
+| 3. pre-tokenizer split | **done** | `tests/test_tok_golden.c`: 12/12 golden cases, then 3000/3000 randomised strings |
+| 4. BPE merge loop | **done** | same: id-for-id, `TOK GOLDEN: 3000/3000 cases` |
+| 5. JSON load of `tokenizer.json` | **done** | `tools/check_tok_json.py`: 151643 vocab, 151387 merges, 0 missing / 0 extra / 0 wrong |
+| 6. wire into the encoder | not started | ids + embeddings end to end |
+
+Two things the fuzz corpus found that the 12 golden cases could not:
+
+- the tokenizer's `normalizer` is **NFC**. Without it, "e"+U+0301 does not tokenize like "é", and combining marks come
+  out in the wrong order (the reference reorders by combining class: `cca7 cc81 cc88`, not `cc81 cc88 cca7`).
+- `\s+(?!\S)` must succeed outright at end of input. My first cut gave back a space there too, splitting three trailing
+  spaces into "  " + " " instead of one "   " group.
+
+Both were found by measurement, not inspection, and both are now behind a gate.
 
 ## The gate (already built, versioned)
 
