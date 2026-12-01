@@ -31,7 +31,9 @@ class Client:
         # --serve answers with a plain "id id id\n" line; the decode modes answer with "<len>\n" + raw text, because text
         # can be far longer than a readline and can contain newlines itself.
         self.framed = mode != "--serve"
-        self.p = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        # Default buffering, NOT bufsize=0: on a raw pipe Python's readline() issues one read syscall per byte, so a
+        # 607-byte reply was measured at 616 us/frame against 254 us buffered -- 360 us of harness, blamed on the server.
+        self.p = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=-1)
 
     def frame(self, payload: bytes):
         self.p.stdin.write(str(len(payload)).encode() + bytes([10]) + payload)

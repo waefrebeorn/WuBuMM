@@ -161,3 +161,32 @@ are mechanical and verifiable in isolation; step 3 is the only genuinely fiddly 
 | 18. combined serve (`--serve-both`) | **done** | The encoder and decoder were two processes; the engine wants one. Frames are tagged with one byte (`E`/`D`) so a client can mix directions on a single connection; encode replies stay byte-identical to `--serve`, decode replies keep the `<len>
 ` framing, and the two single-direction modes are untouched so no existing client breaks. Reply and decode logic were extracted (`encode_reply`, `wubu_detok_frame`) rather than copied a third time. Streaming state lives in the serve loop, not the frame, and is tested by sending half of `é`, then an unrelated `E` frame, then the other half: the held bytes survive and the character is emitted once, whole. 21 harness checks, efence over+under clean both modes, gate 14 stages |
 | 19. streaming timing vs HF DecodeStream (per step) | **done** | Batch parity cannot see timing, so the oracle is HF's own `DecodeStream.step()`, compared per token. It found a real divergence: I emitted the valid prefix early (a space sharing a token with the start of an emoji went out one step before the emoji), which concatenates to the same text and therefore no final-string test would ever catch it. The reference rule is one line: decode the accumulated ids, and if the text still ends in U+FFFD, emit nothing and hold **every** pending id — ids, not bytes, because a token can carry a complete space plus a truncated character (`ĠðŁ` = 0x20 0xF0 0x9F). Reverse-engineered from probes rather than guessed: `[0x20]` emits, `[0x20,0xF0]` emits then holds, `ĠðŁ` as one token holds both, `0xFF` holds but `0xFF 0x41` emits `'�A'`. 129 steps / 15 texts / 14 held steps now identical, clean under efence over and under. Gate stage 15 |
+
+### Corrected numbers, and three measurement bugs I made myself
+
+The first table blamed the tokenizer for numbers that were mostly my harness. Corrected, with the reason each was wrong:
+
+| what | first reported | corrected | why the first was wrong |
+| --- | --- | --- | --- |
+| encode, piped | 610 us/frame | **261 us/frame (498k ids/s)** | Python pipe with `bufsize=0`: `readline()` is one read
+syscall PER BYTE, so a 607-byte reply cost 607 syscalls (~360 us) and I attributed it to the server |
+| encode, long prompt | 1.6 us/byte | **0.33 us/byte in-process, and it is linear** (0.30 us/byte at 4 KB) | same bug;
+the byte cost is flat, which I could only see once the reply was read in one chunk |
+| decode, one id/frame | 19.5 us/token | **16.0 us/token piped, 0.49 us/token in-process** | reply is 1-3 bytes so the
+raw-read bug barely bit here; most of the 16 us is still write+flush+read, not decoding |
+
+I also "found" that `emit()` cost 378 us for a 130-id reply and rewrote the per-id `printf` into one hand-formatted `fwrite`.
+That was **wrong**: with a buffered client, the full reply (254 us) and a count-only reply (255 us) cost the same, which
+proves formatting was never the bottleneck. The rewrite stays because one `fwrite` is better than 130 printed calls, but it
+is a cleanup, not a win, and no measurement here supports calling it one. The tell I ignored: `--serve --count` was 257 us,
+and I explained the 380 us gap as formatting instead of first asking what my *client* was doing differently for a 4-byte
+reply versus a 607-byte one. Answer: 603 extra syscalls.
+
+Three measurement bugs, all mine, all found by cross-checking one number against another path:
+1. printed seconds where microseconds were labelled (`0.00 us/frame` at 212k ids/s) -- caught because the rate contradicted the time;
+2. a heredoc mangled `
+` into real newlines inside C string literals (caught by the compiler, not by me);
+3. raw pipe reads counted as server time (caught by `--count` vs full, and by in-process vs piped).
+
+Rule that would have caught all three: never publish a cost without a second path to the same work that disagrees by a factor
+you can explain. In-process vs piped, count-only vs full, 81 B vs 4 KB -- each explains or exposes the other.

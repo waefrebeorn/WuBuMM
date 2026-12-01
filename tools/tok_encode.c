@@ -109,10 +109,32 @@ static void emit_bytes(const char *p, size_t n) {
     fflush(stdout);
 }
 
+/* One buffer, one fwrite. A printf per id measured 2.9 us out of a 3.5 us reply (130 ids) -- all of it stream locking and
+ * format parsing, while the payload is three digits. Replies are the hot path for a streaming engine, so the digits are
+ * formatted by hand into a single buffer and written once. Same bytes out, verified by the CLI stress stage. */
 static void emit(const int32_t *ids, long k) {
-    for (long i = 0; i < k; i++) printf("%d%s", ids[i], i + 1 == k ? "" : " ");
-    printf("\n");
+    if (k <= 0) { fputs("\n", stdout); fflush(stdout); return; }
+    size_t cap = (size_t)k * 12u + 2u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        for (long i = 0; i < k; i++) printf("%d%s", ids[i], i + 1 == k ? "" : " ");
+        printf("\n");
+        fflush(stdout);
+        return;
+    }
+    size_t n = 0;
+    for (long i = 0; i < k; i++) {
+        char tmp[12];
+        int d = 0;
+        unsigned v = ids[i] < 0 ? 0u : (unsigned)ids[i];
+        do { tmp[d++] = (char)('0' + (int)(v % 10u)); v /= 10u; } while (v);
+        if (i) buf[n++] = ' ';
+        while (d) buf[n++] = tmp[--d];
+    }
+    buf[n++] = '\n';
+    fwrite(buf, 1, n, stdout);
     fflush(stdout);
+    free(buf);
 }
 
 /* tools/efence_win32.c exports this; weak so a normal build links without the checker. Blocks already live when main
@@ -175,13 +197,14 @@ int main(int argc, char **argv) {
                 argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
-    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, stream = 0, repeat = 1, bench = 0,
+    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, stream = 0, repeat = 1, bench = 0, bench_enc = 0,
         serve = !strcmp(argv[2], "--serve"), serve_decode = !strcmp(argv[2], "--serve-decode"),
         serve_both = !strcmp(argv[2], "--serve-both");
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--decode")) decode = 1;
         else if (!strcmp(argv[i], "--bench")) bench = 1;
+        else if (!strcmp(argv[i], "--bench-encode")) bench_enc = 1;
         else if (!strcmp(argv[i], "--skip-special")) skip_special = 1;
         else if (!strcmp(argv[i], "--stream")) stream = 1;
         else if (!strcmp(argv[i], "--strip-nl")) strip_nl = 1;
@@ -211,6 +234,29 @@ int main(int argc, char **argv) {
     static wubu_tok_tables t;
     if (wubu_tok_load(&t, js, jn) != 0) { fprintf(stderr, "parse failed\n"); return 2; }
     free(js);
+
+    /* Encode with no pipe and no framing: the counterpart measurement, so the 23x gap between encode and decode is
+     * attributed to the merge loop rather than to the transport. */
+    if (bench_enc) {
+        size_t tn = 0;
+        char *ts = slurp(argv[2], &tn);
+        if (!ts) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
+        int reps = repeat > 1 ? repeat : 200;
+        size_t idcap = tn + 16u;
+        int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
+        if (!ids) { free(ts); return 2; }
+        long k = wubu_bpe_encode(&t, ts, tn, ids, idcap);
+        if (k < 0) { fprintf(stderr, "bench-encode: encode failed\n"); free(ids); free(ts); return 1; }
+        double t0 = wubu_now_s();
+        for (int r = 0; r < reps; r++) (void)wubu_bpe_encode(&t, ts, tn, ids, idcap);
+        double dt = wubu_now_s() - t0;
+        printf("encode in-process %7.2f us/frame  %6.3f us/byte  %8.0f ids/s  (%ld ids from %zu bytes x %d reps)\n",
+               dt * 1e6 / (double)reps, dt * 1e6 / ((double)reps * (double)tn), (double)k * (double)reps / dt, k, tn,
+               reps);
+        free(ids);
+        free(ts);
+        return 0;
+    }
 
     /* Cost of the decode path with no pipe in the way. The engine links this header, so this -- not the serve loop's
      * ~19 us/frame -- is what a sampler step actually pays. Reports batch and one-id-at-a-time, and proves they agree:
