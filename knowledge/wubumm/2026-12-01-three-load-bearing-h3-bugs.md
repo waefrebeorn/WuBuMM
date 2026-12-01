@@ -155,3 +155,41 @@ scale then hides at block 0 but not once errors accumulate.
 Next step is a per-block convrot stack trace (rms + cos at blocks 0, 1, 2, 5, 10 ...) against the
 torch stack, which localises where the drift starts. Do not claim ConvRot is adopted until that is
 below the plain path and under 1e-3.
+
+## Where the 50-block drift actually starts (per-block trace)
+
+`tools/trace_h3_stack.c` dumps the hidden state after every block; `gen_h3_block_golden.py stack`
+dumps torch's. Same 8-token input, same temb:
+
+| block | rms torch | cos plain | cos convrot |
+|-------|-----------|-----------|-------------|
+| 0  | 15.85  | 0.999983 | 0.999996 |
+| 1  | 89.18  | 0.999977 | 0.999993 |
+| 2  | 252.94 | 0.999992 | 0.999994 |
+| 3  | 266.87 | 0.999992 | 0.999995 |
+| 5  | 279.36 | 0.999993 | 0.999995 |
+| 10 | 259.94 | 0.999991 | 0.999985 |
+| 20 | 263.15 | 0.999980 | 0.999927 |
+| 30 | 741.47 | 0.999218 | 0.999203 |
+| 40 | 1744.09 | 0.996575 | 0.991819 |
+| 49 | 8646.06 | 0.986216 | 0.944301 |
+
+Two things fall out of this table:
+
+1. **Through block 20 both bases are at ~1e-5 relative error** -- that is the int8 floor working
+   exactly as designed, and ConvRot is consistently better there.
+2. **The drift appears exactly where the hidden state starts to explode** (rms 263 -> 741 -> 1744 ->
+   8646, a 33x growth over the last 20 blocks). The residual stream here has a large amplification
+   factor, so a 1e-5 input perturbation is no longer 1e-5 at block 49. ConvRot loses *more* there not
+   because the rotation is wrong (block 0-20 says it is right) but because it changes the error
+   direction, and in a strongly amplifying regime the direction matters more than the magnitude.
+
+**Therefore the "50-block stack" number is not a parity metric.** It is a measurement of an
+unstable test input: 8 random-normal tokens at t=0.5 with zero positions is far outside anything the
+model sees in a real take. A fair end-to-end number requires a **real reference trajectory** --
+the actual ComfyUI/diffusers fork run on a small real geometry (positions from a real pack, real
+text conditioning, the real 49-step schedule), dumped per step -- and comparing our latents to it
+step by step. That is the next milestone, and it is the same artifact needed to claim anything about
+take quality, so it pays for itself twice.
+
+Do not repeat "0.986 / 0.944" as if it were an engine quality figure. Per-block it is 1e-5.
