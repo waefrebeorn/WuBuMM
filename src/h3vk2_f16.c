@@ -1,5 +1,6 @@
 /* h3vk2_f16.c — see h3vk2_f16.h. Extracted from h3vk2_safetensors_v2.c. */
 #include "h3vk2_f16.h"
+#include "wubu_f16_bits_compat.h"  /* MSVC shim for __builtin_clz; must precede the vendored header */
 #include "wubu_f16_bits.h"   /* one owner for f16<->f32 bit work (waefrebeorn/wubu-f16-bits) */
 
 #include <math.h>

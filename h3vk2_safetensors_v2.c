@@ -19,6 +19,8 @@
 #include "h3vk2_phase.h"   /* h3_now_s + phase_mark — split out of this file 2026-11-29 */
 #include "h3vk2_rng.h"     /* spec_rng_* + gauss_rand */
 #include "h3vk2_f16.h"     /* f2h + sim_i8_roundtrip_f16 */
+#include "wubu_f16_bits_compat.h" /* MSVC shim for __builtin_clz; must precede the vendored header */
+#include "wubu_f16_bits.h" /* one owner for f16<->f32 bit work: F16STAT classifies with the real converter */
 #include "h3vk2_pi3.h"     /* pi3 adapter key mapping + LoRA application */
 #include "h3_geom.h"       /* model geometry read from the checkpoint, not assumed */
 #include "h3vk2_wload.h"    /* weight-store access: dtype checks, typed loads, dequant */
@@ -2636,7 +2638,35 @@ int main(int argc, char **argv) {
             sqrt(_a / ((double)text_len * H)), \
             sqrt(_b / (((double)total_tokens - text_len) * H))); \
     free(_t); } } while (0)
+
+/* F16STAT: how much of the residual stream has left the f16 representable set at this point.
+ *
+ * The GPU activation path casts f32 -> f16 with a raw cast (src/wubumm_vk2.c: wubumm_vk_f32_to_f16) and f16
+ * spans only [2^-24, 65504] with 11 significand bits. Above the ceiling the cast yields inf, and inf in a
+ * residual stream becomes NaN at the next subtraction; below the floor it flushes to zero. Both are silent.
+ *
+ * The classification is done by wubu_f16_bits_from_f32 (src/wubu_f16_bits.h) rather than by comparing against
+ * literals, so this reports what the converter actually does. Called at the ENTRY of every block, which is the
+ * exit of the previous one, so one call site profiles the whole depth. Gated on H3_F16STAT because each call
+ * downloads the entire residual stream ((total_tokens * H) floats). */
+#define F16STAT(tag) do { if (getenv("H3_F16STAT")) { \
+    size_t _n = (size_t)total_tokens * (size_t)H; float *_t = malloc(_n * sizeof(float)); \
+    wubumm_vk_buf_download(vk, gpu_x, _t, _n * sizeof(float)); \
+    long _over = 0, _nf = 0, _sub = 0; double _mx = 0.0, _ss = 0.0; \
+    for (size_t _i = 0; _i < _n; _i++) { \
+        uint32_t _b; memcpy(&_b, &_t[_i], 4); \
+        const uint16_t _h = wubu_f16_bits_from_f32(_b); \
+        const uint32_t _e = (_h >> 10) & 0x1Fu; \
+        const double _a = fabs((double)_t[_i]); \
+        if (_a > _mx) _mx = _a; _ss += (double)_t[_i] * (double)_t[_i]; \
+        if (_e == 0x1Fu) _over++;                 /* saturated to inf or NaN */ \
+        else if (_e == 0u && (_h & 0x3FFu) != 0u) _sub++;   /* subnormal: losing significand */ \
+        if (!isfinite((double)_t[_i])) _nf++; } \
+    fprintf(stderr, "F16STAT bl=%2d %-8s max|x| %12.4f rms %10.4f  >65504 %ld  subnormal %ld  nonfinite %ld\n", \
+            (int)bl_logical, tag, _mx, sqrt(_ss / (double)_n), _over, _sub, _nf); \
+    free(_t); } } while (0)
             XSTAT("entry");
+            F16STAT("entry");
             /* === ATTENTION BRANCH === */
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double p_ada = h3_now_s();
