@@ -92,7 +92,10 @@ static double up_now_ms(void) {
 #include <vulkan/vulkan.h>
 #include <windows.h>
 
-#define MAX_SHADERS 64
+/* Shader table. It was 64 and the registry was already at exactly 64, so the next shader added by anyone was dropped
+ * on the floor: register_shader() returned -1, every caller ignored it, and the only symptom was a dispatch helper
+ * reporting "shader not registered" long after the edit. Keep headroom and make the overflow loud. */
+#define MAX_SHADERS 96
 #define MAX_BUFFERS 8
 #define PUSH_CONST_SIZE 16  /* 16 uint32s = 64 bytes */
 
@@ -2078,6 +2081,16 @@ void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
                 up_cpu_ms, up_gpu_ms);
 }
 
+/* Wait for queued copies to finish. Both wubumm_vk_buf_upload paths already submit on their own fence and block on
+ * it before returning, and the mapped path is a plain memcpy into host-visible memory, so today this drains the queue
+ * rather than tracking fences: it stays correct if a caller switches to wubumm_vk_buf_upload_nowait later, which was
+ * declared and is not yet used anywhere. It existed only as a declaration until a bench that calls it was built, which
+ * is why nobody noticed there was no definition. */
+void wubumm_vk_wait_uploads(wubumm_vk_ctx_t *ctx) {
+    if (!ctx || !ctx->queue) return;
+    vkQueueWaitIdle(ctx->queue);
+}
+
 /* Legacy single-upload function (uses batch path internally) */
 void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
     if (!ctx || !buf || !data) return;
@@ -2608,7 +2621,10 @@ int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
 static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
                            uint32_t num_buffers, uint32_t push_size) {
     int id = ctx->num_shaders;
-    if (id >= MAX_SHADERS) return -1;
+    if (id >= MAX_SHADERS) {
+        fprintf(stderr, "VK: shader table full (%d); this shader will not be dispatchable\n", MAX_SHADERS);
+        return -1;
+    }
     
     fprintf(stderr, "VK: registering shader %d (size %zu, buffers %u)...\n", id, spirv_size, num_buffers);
     VkShaderModule mod = create_shader_mod(ctx->device, spirv, spirv_size);
