@@ -66,26 +66,47 @@ int pi3_has(const char *name) {
     return pi3_key(name, buf, sizeof(buf)) != NULL;
 }
 
-void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
-    if (!pi3_adapter) return;
+int pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
+    if (!pi3_adapter) return 0;
     char name[256], kb[256];
     snprintf(name, sizeof(name), "%s.lora_A.weight", base_name);
     const char *ka = pi3_key(name, kb, sizeof(kb));
-    if (!ka) return;  /* blocks 46-49 ship full INT8 weights instead */
+    if (!ka) return 0;  /* blocks 46-49 ship full INT8 weights instead */
     int64_t ca = 0; float *a = wubumm_st_get_f32(pi3_adapter, ka, &ca);
     snprintf(name, sizeof(name), "%s.lora_B.weight", base_name);
     const char *kbb = pi3_key(name, kb, sizeof(kb));
     int64_t cb = 0; float *b = kbb ? wubumm_st_get_f32(pi3_adapter, kbb, &cb) : NULL;
-    if (!a || !b || ca != (int64_t)rank * in_dim || cb != (int64_t)out_dim * rank) {
-        fprintf(stderr, "WARN: pi3 LoRA shape mismatch %s A=%lld B=%lld\n", base_name, (long long)ca, (long long)cb);
-    } else {
-        for (int o = 0; o < out_dim; o++) {
-            for (int i = 0; i < in_dim; i++) {
-                double d = 0.0;
-                for (int r = 0; r < rank; r++) d += (double)b[(size_t)o*rank+r] * a[(size_t)r*in_dim+i];
-                w[(size_t)o*in_dim+i] += (float)(d * pi3_scale);
-            }
+    if (!a || !b) {
+        fprintf(stderr, "FAIL: pi3 LoRA %s: lora_A weight present but %s\n",
+                base_name, a ? "lora_B missing/unreadable" : "lora_A unreadable");
+        free(a); free(b);
+        return -1;
+    }
+    if (rank <= 0) {
+        /* The adapter declares its own rank through the A tensor's element count. Trusting a caller
+         * constant here silently skips any adapter whose rank is not that constant. */
+        if (in_dim <= 0 || ca % in_dim != 0) {
+            fprintf(stderr, "FAIL: pi3 LoRA %s: A has %lld elements, not a multiple of in_dim=%d\n",
+                    base_name, (long long)ca, in_dim);
+            free(a); free(b);
+            return -1;
+        }
+        rank = (int)(ca / in_dim);
+    }
+    if (ca != (int64_t)rank * in_dim || cb != (int64_t)out_dim * rank) {
+        fprintf(stderr, "FAIL: pi3 LoRA shape mismatch %s: A=%lld (want %lld) B=%lld (want %lld) rank=%d\n",
+                base_name, (long long)ca, (long long)rank * in_dim,
+                (long long)cb, (long long)out_dim * rank, rank);
+        free(a); free(b);
+        return -1;
+    }
+    for (int o = 0; o < out_dim; o++) {
+        for (int i = 0; i < in_dim; i++) {
+            double d = 0.0;
+            for (int r = 0; r < rank; r++) d += (double)b[(size_t)o*rank+r] * a[(size_t)r*in_dim+i];
+            w[(size_t)o*in_dim+i] += (float)(d * pi3_scale);
         }
     }
     free(a); free(b);
+    return 1;
 }

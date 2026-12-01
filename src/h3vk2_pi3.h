@@ -32,7 +32,13 @@ int pi3_has(const char *name);
 /* Resolve a canonical name to the key present in the adapter, or NULL. Writes the alias into buf. */
 const char *pi3_key(const char *name, char *buf, size_t sz);
 
-/* w += scale * B @ A, where A is [rank, in_dim] and B is [out_dim, rank], if the adapter has them. */
-void pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank);
+/* w += scale * B @ A, where A is [rank, in_dim] and B is [out_dim, rank], if the adapter has them.
+ *
+ * rank <= 0 derives the rank from the adapter itself (A.count / in_dim) instead of trusting a caller
+ * constant: adapters are rank-agnostic on disk, and a hardcoded rank silently no-ops any adapter whose
+ * rank differs. Returns 1 when applied, 0 when the adapter simply has no LoRA for this tensor (blocks
+ * 46-49 ship full INT8 weights), and -1 on a shape that does not fit -- the caller must fail on -1
+ * rather than continue with un-adapted weights. */
+int pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank);
 
 #endif /* H3VK2_PI3_H */

@@ -137,3 +137,58 @@ third-party upscaler and is not something we have implemented.
 **What is only a claim.** The post reports qualitative results (rapid costume morphs, train interior cuts,
 rooftop street dance) with no metrics, and the workflow itself is in the comments/cloud workspace, so no
 step of it has been reproduced here.
+
+## 7. pi-H3: 2-4 steps and no VAE decoder (Stanford) — primary source
+
+Verified from `Lakonik/LakonLab` `docs/piH3.md` + the ComfyUI node, 2026-12-01.
+
+- **pi-Flow v2**: data-free few-step distillation for H3 (video+audio). 2-step and 4-step adapters.
+- **DWD = Decoding Without a Decoder** (paper arXiv 2611.22287): the last step reuses the denoiser
+  to predict clean pixels, so the **video VAE decoder is removed from the pipeline**. New parts:
+  `dwd_linear_head`, `self.dwd_pixel_refiner`, and an `RGBColorEncoder(use_affine_norm=True,
+  mean=(-0.03,-0.088,-0.188), std=(0.458,0.448,0.45))`. Pixels come out in [-1,1]:
+  `video.add_(1).mul_(0.5)`.
+- **Schedulers that actually matter**: video `FlowEulerODEScheduler(shift=12.0, max_raw_t=0.96 for
+  4 steps / 0.93 for 2 steps, final_step_size_scale=0.6)`; audio `shift=3.0`, same max_raw_t/scale.
+- FP8 W8A8 quantisation excludes `lora`, `norm_out`, `proj_out`, `dwd_linear_head`.
+- Sol-Attn sparse attention from block 2 onward; prefix rows (text/conditioning/audio) stay dense.
+- Weights: `Lakonik/pi-H3` (subfolders `pi_h3_4step_dwd_adapter`, `pi_h3_2step_dwd_adapter`,
+  non-DWD `pi_h3_4step_adapter`). Base used in the reference script: `multimodalart/MiniMax-H3-Pruned`.
+
+## 8. FastVideo VSA (FastH3) — real numbers, and one limit that decides everything
+
+Verified from `barelymining/ComfyUI-MiniMax-H3-FastVideo` README (RTX 3090 Ti, 24 GB, 5 s @ 0.8 MP,
+sampling only):
+
+| config | steps | topk | s/step | sampling |
+|---|---:|---:|---:|---|
+| base, dense | 20 | - | 24.6 | 8:12 |
+| LoRA + VSA dense | 4 | 1.0 | 39.4 | 2:37 |
+| LoRA + VSA | 4 | 0.50 | 25.5 | 1:41 |
+| LoRA + VSA | 4 | 0.10 | 12.3 | 0:49 |
+
+- Mechanism: a trained `to_gate_compress` linear per block scores tokens; only the top-K **64-token
+  blocks** attend to each query, `min_tokens=4096` falls back to dense.
+- **VSA is a speed optimisation, not a memory one** — it does not reduce activation memory, so it cannot
+  make a clip fit that dense attention does not already fit. Any claim of fitting longer/higher-res video
+  by adding VSA alone is not supported by the source.
+- Weights: `fasth3_vsa_4-steps-v5.safetensors` (2.05 GB LoRA) + `fasth3_vsa_gate.safetensors`
+  (3.6 GB gate, streamed ~73 MB per block by default, `keep_gates_on_gpu` costs +3.6 GB VRAM).
+
+## 9. H3-Image OrbitQuant W4A8 — the keyframe path
+
+Verified from `WaveCut/MiniMax-H3-Image-OrbitQuant-W4A8`: 33.1B T2I + editing model, **6 steps, no CFG**,
+4-20 MP best at 16 MP. Transformer and text encoder run **8-bit activations over 4-bit weights** (GPTQ
+rounding, rotations). 27.5 GB download vs 135.4 GB original. 4096x4096 in 13.5 s, 2048x2048 in 2.4 s on an
+RTX PRO 6000; runs at 4096x4096 in 23.4 GiB free with offload. Quality vs BF16: mean LPIPS 0.182,
+PSNR 20.07 dB; edits LPIPS 0.015. Six-step schedule only, one sample at a time.
+
+## 10. What this changes for WuBuMM
+
+- The 4-step adapter + DWD is the largest structural win available: 5x fewer denoiser passes and the video
+  decoder deleted from the graph. DWD needs new modules (`dwd_linear_head`, `dwd_pixel_refiner`) and the
+  RGB colour transform above — it is a port target of the same kind as the VAE decoder, not a flag.
+- VSA buys attention FLOPs (~10x at topk 0.10, draft quality) but **zero** VRAM. On 8 GB the memory levers
+  remain quantisation + tiling + state/streaming, which is what our measurements already showed.
+- The 8 GB / 7.6 GiB peak / 124-frame claim in the @hiwise_aigc post is not reproducible from the sources
+  above (they document 0.8 MP at 24 GB). Treat as unverified until measured on this card.

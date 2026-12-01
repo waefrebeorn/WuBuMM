@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>      /* fabs: used by the dequant range check; -std=c11 makes the implicit decl an error */
 
 #include "h3vk2_pi3.h"
 #include "h3vk2_f16.h"   /* sim_i8_roundtrip_f16 (H3_SIM_I8 oracle) */
@@ -222,13 +223,14 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     (void)0;
 
     if (pi3_adapter) {
+        /* rank 0 = derive from the adapter; a shape that cannot fit is fatal, never a skipped adapter. */
         char lname[256];
         snprintf(lname, sizeof(lname), "blocks.%d.attn.out_proj", bi);
-        pi3_apply_lora(lname, bw->out, d->H, d->IH, 64);
+        if (pi3_apply_lora(lname, bw->out, d->H, d->IH, 0) < 0) return -1;
         snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc1", bi);
-        pi3_apply_lora(lname, bw->fc1, 2*d->FD, d->H, 64);
+        if (pi3_apply_lora(lname, bw->fc1, 2*d->FD, d->H, 0) < 0) return -1;
         snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc2", bi);
-        pi3_apply_lora(lname, bw->fc2, d->H, d->FD, 64);
+        if (pi3_apply_lora(lname, bw->fc2, d->H, d->FD, 0) < 0) return -1;
     }
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);
