@@ -221,12 +221,29 @@ static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_to
 /* Error codes for wubu_bpe_encode / _segment. */
 #define WUBU_BPE_ERR_LOOKUP (-1)   /* a symbol has no id in the vocab: a real tokenizer bug */
 #define WUBU_BPE_ERR_CAP    (-2)   /* ids buffer too small: the caller under-sized it */
+#define WUBU_BPE_ERR_PATTERN (-3)  /* the file uses a normalizer/pre-tokenizer this encoder does not implement */
 
 /* Worst-case id count for n input bytes. Derived, not guessed: one input code point can decompose into at most
  * WUBU_NFC_MAX_DECOMP code points (4, per the generated table), and each of those is at most 4 byte-level symbols.
  * Callers MUST size their buffer with this. Sizing it as (n_bytes + 1) is what made "a<Tibetan U+0F9D>b" -- 5 bytes,
  * 7 ids -- come back as -1 and look like an unencodable character instead of an undersized buffer. */
 static size_t wubu_bpe_max_ids(size_t n) { return n * 4u * (size_t)WUBU_NFC_MAX_DECOMP + 8u; }
+
+/* Why this file cannot be encoded faithfully, or NULL when it can. Encode is refused rather than approximated: applying
+ * Qwen's rules to another family's vocabulary yields ids that are valid integers and the wrong tokens, which no caller can
+ * detect. Decode stays available because it is family-independent -- proved against a GPT-2 vocabulary, whose text round
+ * trips through this same table. */
+static const char *wubu_bpe_unsupported_reason(const wubu_tok_tables *t) {
+    if (!t->pretok_kind || !t->norm_kind) return NULL; /* never classified: a synthetic table, nothing to check against */
+    if (t->pretok_kind != 1)
+        return t->pretok_kind == 2
+                   ? "pre-tokenizer is ByteLevel's own regex (GPT-2 family); this encoder implements Qwen's Split pattern"
+                   : "unrecognised pre-tokenizer; this encoder implements Qwen's Split pattern";
+    if (t->norm_kind != 1)
+        return t->norm_kind == 2 ? "file declares no normalizer; this encoder always applies NFC"
+                                 : "normalizer is not NFC";
+    return NULL;
+}
 
 /* Tokenizes `text` with the loaded tables. Returns the number of ids, or WUBU_BPE_ERR_*. */
 /* One segment: no added tokens inside it, so it goes through NFC, split and BPE. */
@@ -306,6 +323,7 @@ static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, 
  * "<|im_start|>" yields that one id (above the model vocab) rather than a dozen byte-level pieces. Segments between
  * added tokens are the only part that gets NFC + pre-tokenization + BPE. */
 static long wubu_bpe_encode(const wubu_tok_tables *t, const char *text, size_t n, int32_t *ids, size_t max_ids) {
+    if (wubu_bpe_unsupported_reason(t)) return WUBU_BPE_ERR_PATTERN;
     size_t n_ids = 0, seg = 0, p = 0;
     while (p < n) {
         int32_t hit = -1;

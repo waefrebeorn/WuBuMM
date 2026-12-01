@@ -90,8 +90,16 @@ def main():
 
     # Cases: the prose corpus, plus id lists that contain added/special tokens, because skip_special_tokens changes what a
     # step emits (a dropped token yields "" rather than a held chunk) and those are the ids a chat prompt is full of.
-    specials = [[151644, 872, 198, 14990, 151645], [151644, 151644], [14990, 151645, 1879],
-                [151644, 14990, 151645, 14990]]
+    # Special ids come from the tokenizer under test, not from this file: hardcoding Qwen's 151644 asked a GPT-2 vocab for
+    # ids it does not have and the server correctly answered ERR id-not-in-vocabulary. A harness that only works on one
+    # vocabulary cannot tell "the decoder is right" from "the decoder was fitted to this file".
+    sp = sorted(tok.get_added_tokens_decoder().keys())
+    if sp:
+        a, b = sp[0], sp[-1]
+        plain = [i for i in tok.encode("hello world").ids]
+        specials = [plain[:1] + [a] + plain[1:], [a, b], [a, a], [a] + plain + [b] + plain]
+    else:
+        specials = []
     cases = [(t, tok.encode(t).ids) for t in TEXTS] + [("special ids %r" % s_, s_) for s_ in specials]
 
     steps = 0

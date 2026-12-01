@@ -17,6 +17,13 @@ import json
 import os
 import sys
 
+# The fixture has to declare the same rules the C11 encoder implements, or it tests a different tokenizer and passes for
+# the wrong reason. It used to declare ByteLevel with use_regex=False ("no splitting at all"); the new loader reads the
+# file, correctly refuses rules it cannot reproduce, and that refusal exposed the mismatch -- the probe strings simply
+# happened to split identically under both rules. This is Qwen's pattern, verbatim from the real tokenizer.json.
+QWEN_SPLIT_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+                      r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+
 # GPT-2 byte -> unicode mapping (the alphabet ByteLevel BPE works on). Spelled out instead of importing transformers so
 # the generator also runs where only `tokenizers` is installed.
 def bytes_to_unicode():
@@ -62,8 +69,14 @@ def build(n_max):
         "truncation": None,
         "padding": None,
         "added_tokens": [],
-        "normalizer": None,
-        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT_PATTERN}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True},
+            ],
+        },
         "post_processor": None,
         "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
         "model": {

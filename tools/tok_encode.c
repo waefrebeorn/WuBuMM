@@ -147,7 +147,11 @@ static void encode_reply(const wubu_tok_tables *t, const char *buf, size_t want,
     int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
     if (!ids) { printf("ERR out-of-memory\n"); fflush(stdout); return; }
     long k = wubu_bpe_encode(t, buf, want, ids, idcap);
-    if (k == WUBU_BPE_ERR_CAP) {
+    if (k == WUBU_BPE_ERR_PATTERN) {
+        /* Refuse loudly: this vocabulary does not follow the rules implemented here. */
+        fprintf(stderr, "frame: encode refused -- %s\n", wubu_bpe_unsupported_reason(t));
+        printf("ERR unsupported-pretokenizer\n");
+    } else if (k == WUBU_BPE_ERR_CAP) {
         fprintf(stderr, "frame: ids buffer too small (%zu)\n", idcap);
         printf("ERR ids-buffer-too-small\n");
     } else if (k < 0) {
@@ -494,9 +498,12 @@ int main(int argc, char **argv) {
     for (int r = 0; r < repeat; r++) {
         n_ids = wubu_bpe_encode(&t, text, n, ids, idcap);
         if (n_ids < 0) {
-            if (n_ids == WUBU_BPE_ERR_CAP) fprintf(stderr, "encode failed: ids buffer too small (%zu ids for %zu bytes)\n", idcap, n);
+            if (n_ids == WUBU_BPE_ERR_PATTERN)
+                fprintf(stderr, "encode refused -- %s\n", wubu_bpe_unsupported_reason(&t));
+            else if (n_ids == WUBU_BPE_ERR_CAP)
+                fprintf(stderr, "encode failed: ids buffer too small (%zu ids for %zu bytes)\n", idcap, n);
             else fprintf(stderr, "encode failed: no id for a symbol (%ld)\n", n_ids);
-            free(ids); free(text); return 1;
+            free(ids); free(text); return n_ids == WUBU_BPE_ERR_PATTERN ? 3 : 1;
         }
     }
     double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC / (repeat > 0 ? repeat : 1);

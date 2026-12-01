@@ -150,7 +150,6 @@ if [ -f tools/tok_sanitize_fuzz.py ] && [ -f "$PY" ] && [ -f "$BUILD/detok_sanit
 set +e
     "$PY" tools/tok_sanitize_fuzz.py --bin "$(cygpath -m "$BUILD/detok_sanitize_probe.exe" 2>/dev/null || printf "%s" "$BUILD/detok_sanitize_probe.exe")" >"$BUILD/tok_sanitize_fuzz.log" 2>&1
     SF=$?
-    set -e
     RC=$SF
     if [ "$RC" -eq 0 ]; then
         CR=$(printf '\r')
@@ -179,7 +178,6 @@ set +e
     SD_BIN=$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf "%s" "$BUILD/wubumm_tok_encode.exe")
     "$PY" tools/tok_serve_decode.py --bin "$SD_BIN" >"$BUILD/tok_serve_decode.log" 2>&1
     SD=$?
-    set -e
     RC=$SD
     if [ "$RC" -eq 0 ]; then
         CR=$(printf '\r')
@@ -192,7 +190,6 @@ if [ -f tools/tok_stream_parity.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_
     set +e
     "$PY" tools/tok_stream_parity.py --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf "%s" "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_stream_parity.log" 2>&1
     RC=$?
-    set -e
     if [ "$RC" -eq 0 ]; then
         CR=$(printf '\r')
         tr -d "$CR" <"$BUILD/tok_stream_parity.log" | grep -a -E "stream-per-step|STREAM PARITY"
@@ -204,7 +201,6 @@ if [ -f tools/tok_bench.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.e
     set +e
     "$PY" tools/tok_bench.py --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf "%s" "$BUILD/wubumm_tok_encode.exe")" --encode-n 100 --decode-n 100 --step-n 600 --floor-step-us 100 --floor-encode-us 3000 >"$BUILD/tok_bench.log" 2>&1
     RC=$?
-    set -e
     CR=$(printf '\r')
     if [ "$RC" -eq 0 ]; then
         tr -d "$CR" <"$BUILD/tok_bench.log" | grep -a -E "^spawn|^encode|^decode|^stream==|BENCH"
@@ -221,6 +217,31 @@ if [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
             awk '/^one id/ { if ($3+0 > 5.0) { print "  FAIL in-process " $3 " us/token exceeds 5"; exit 1 } }' "$BUILD/tok_bench_inproc.log" || bad
         else bad; tail -5 "$BUILD/tok_bench_inproc.log"; fi
     else echo "SKIP (could not encode the bench prompt)"; fi
+fi
+
+echo "--- foreign vocabularies (decode is generic; encode refuses what it cannot reproduce)"
+EXT="$BUILD/tok_ext"
+CR=$(printf '\r')
+if [ -f "$EXT/gpt2.json" ] && [ -f "$EXT/Qwen2.5-0.5B-Instruct.json" ]; then
+    printf 'hello world' >"$BUILD/_ext_prompt.txt"
+    printf '31373 995' >"$BUILD/_ext_ids.txt"
+    EXTBIN="$BUILD/wubumm_tok_encode.exe"
+    step "decode across a GPT-2 vocab"
+    if [ "$("$EXTBIN" "$EXT/gpt2.json" "$BUILD/_ext_ids.txt" --decode 2>/dev/null | tr -d "$CR")" = "hello world" ]; then ok; else bad; fi
+    step "encode refused on GPT-2"
+    "$EXTBIN" "$EXT/gpt2.json" "$BUILD/_ext_prompt.txt" >/dev/null 2>"$BUILD/_ext_err.txt"
+    EXT_RC=$?
+    if [ "$EXT_RC" -eq 3 ] && grep -aq "refused" "$BUILD/_ext_err.txt"; then ok; else bad; fi
+    step "same-family encode (Qwen2.5)"
+    if [ "$("$EXTBIN" "$EXT/Qwen2.5-0.5B-Instruct.json" "$BUILD/_ext_prompt.txt" 2>/dev/null | tr -d "$CR" | head -1)" = "14990 1879" ]; then ok; else bad; fi
+    step "stream parity across families"
+    EXT_STREAM_OK=1
+    for EJ in "$EXT/gpt2.json" "$EXT/Qwen2.5-0.5B-Instruct.json"; do
+        "$PY" tools/tok_stream_parity.py --json "$(cygpath -m "$EJ" 2>/dev/null || printf '%s' "$EJ")" >"$BUILD/_ext_stream.log" 2>&1 || EXT_STREAM_OK=0
+    done
+    if [ "$EXT_STREAM_OK" -eq 1 ] && grep -aq "STREAM PARITY: PASS" "$BUILD/_ext_stream.log"; then ok; else bad; fi
+else
+    echo "SKIP: foreign tokenizers not downloaded (build/tok_ext)"
 fi
 
 echo "--- memory safety (guard pages: overrun and underrun modes)"

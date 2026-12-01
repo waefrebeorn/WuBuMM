@@ -52,6 +52,13 @@ typedef struct {
     wubu_tok_added *added; /* sorted longest first, so the first match at a position is the longest */
     uint32_t n_added;
     wubu_tok_arena arena;
+    /* What the file's normalizer and pre-tokenizer actually are, read from the JSON rather than assumed. This encoder
+     * implements exactly one combination -- NFC + Qwen's Split regex -- and refuses the rest instead of silently applying
+     * Qwen's rules to a vocabulary that does not use them. GPT-2 proves the failure is silent and plausible otherwise:
+     * its file loads fine and '1234567890' comes back as ten single-digit ids because Qwen's rule is \p{N}, one digit at
+     * a time, while GPT-2 groups \w+ and merges. Wrong ids that look like real ids are worse than an error. */
+    int norm_kind;   /* 0 = none/absent, 1 = NFC, 2 = some other normalizer */
+    int pretok_kind; /* 0 = unrecognised, 1 = Qwen Split regex, 2 = ByteLevel's own regex */
 } wubu_tok_tables;
 
 static void *wubu_tok_alloc(wubu_tok_arena *a, size_t n) {
@@ -273,6 +280,43 @@ static const char *wubu_tok_read_merge(const char **pp, const char *end, wubu_to
 }
 
 /* Loads model.vocab and model.merges. Returns 0 on success. */
+/* Bounded substring search: the JSON buffer is exactly `len` bytes, so nothing here may rely on a NUL terminator. */
+static const char *wubu_tok_find(const char *hay, size_t n, const char *needle) {
+    size_t k = strlen(needle);
+    if (k == 0 || k > n) return NULL;
+    for (size_t i = 0; i + k <= n; i++)
+        if (!memcmp(hay + i, needle, k)) return hay + i;
+    return NULL;
+}
+
+/* Reads what the file says about normalisation and pre-tokenisation. Feature-based, not an exact pattern match: Qwen's
+ * regex has been spelled slightly differently across releases, but every Qwen-family file splits with a "Split" whose
+ * Regex mentions \p{L} and \p{N}, while GPT-2 hands the same job to ByteLevel's built-in regex. */
+static void wubu_tok_classify(wubu_tok_tables *t, const char *json, size_t len) {
+    /* 0 is reserved for "never classified": tables built in memory by the golden tests never went through a file and must
+     * stay usable, while anything a file declares is classified strictly. Absent means unsupported, not unknown-safe. */
+    t->norm_kind = 2;
+    t->pretok_kind = 3;
+    const char *nm = wubu_tok_find(json, len, "\"normalizer\"");
+    if (nm) {
+        size_t left = len - (size_t)(nm - json);
+        if (wubu_tok_find(nm, left, "\"NFC\"")) t->norm_kind = 1;
+        else if (wubu_tok_find(nm, left, "\"NF")) t->norm_kind = 2;
+    }
+    const char *pt = wubu_tok_find(json, len, "\"pre_tokenizer\"");
+    if (!pt) return;
+    size_t left = len - (size_t)(pt - json);
+    const char *split = wubu_tok_find(pt, left, "\"Split\"");
+    const char *bytelevel = wubu_tok_find(pt, left, "\"ByteLevel\"");
+    /* In the file each regex backslash is JSON-escaped, so the bytes are \p{L}; accept the unescaped form too. */
+    const char *pl = wubu_tok_find(pt, left, "\\\\p{L}") ? wubu_tok_find(pt, left, "\\\\p{L}")
+                                                           : wubu_tok_find(pt, left, "\\p{L}");
+    const char *pn = wubu_tok_find(pt, left, "\\\\p{N}") ? wubu_tok_find(pt, left, "\\\\p{N}")
+                                                           : wubu_tok_find(pt, left, "\\p{N}");
+    if (split && pl && pn) t->pretok_kind = 1;
+    else if (bytelevel) t->pretok_kind = 2;
+}
+
 static WUBU_TOK_UNUSED int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
     memset(t, 0, sizeof *t);
     const char *end = json + len;
@@ -402,6 +446,7 @@ static WUBU_TOK_UNUSED int wubu_tok_load(wubu_tok_tables *t, const char *json, s
             }
         }
     }
+    wubu_tok_classify(t, json, len);
     return 0;
 }
 
