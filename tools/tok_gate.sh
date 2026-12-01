@@ -14,6 +14,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 
 TOK_JSON="${TOK_JSON:-D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json}"
+PY="${PY:-/d/code/Wan2GP/.venv_win/scripts/python.exe}"
 CC="${CC:-gcc}"
 CFLAGS="-O2 -std=c11 -I src"
 BUILD=build
@@ -64,6 +65,10 @@ run_corpus() { # label  tsv  [golden-json]
 run_corpus "curated"         "$BUILD/tok_golden.tsv" knowledge/wubumm/golden/qwen_tok_golden.json
 run_corpus "added tokens"    "$BUILD/tok_added.tsv"  knowledge/wubumm/golden/qwen_tok_added_golden.json
 run_corpus "real MV prompts" "$BUILD/tok_mv.tsv"     knowledge/wubumm/golden/qwen_tok_mv_golden.json
+# the fuzz corpus is generated, not committed: derive it from the committed generator or the gate is not reproducible
+if [ ! -f "$BUILD/tok_fuzz5k.tsv" ] && [ -f tools/gen_tok_fuzz.py ]; then
+    "$PY" tools/gen_tok_fuzz.py 5000 "$BUILD/tok_fuzz5k.tsv" >/dev/null 2>&1 || true
+fi
 run_corpus "fuzz 5000"       "$BUILD/tok_fuzz5k.tsv"
 
 echo "---"
