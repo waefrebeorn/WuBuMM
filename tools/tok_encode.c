@@ -94,7 +94,24 @@ int main(int argc, char **argv) {
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--strip-nl")) strip_nl = 1;
-        else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--repeat")) {
+            if (i + 1 >= argc) { fprintf(stderr, "--repeat needs a count\n"); return 2; }
+            char *endp = NULL;
+            long v = strtol(argv[++i], &endp, 10);
+            /* A rejected benchmark is useful; a silently inactive one is not. `--repeat 0` used to skip the loop entirely
+             * and print "0 ids" with exit status 0, which reads downstream as an empty prompt. */
+            if (!endp || *endp || v < 1 || v > 1000000L || !argv[i][0]) {
+                fprintf(stderr, "--repeat needs an integer in 1..1000000, got %s\n", argv[i]);
+                return 2;
+            }
+            repeat = (int)v;
+        }
+        else {
+            /* Typos must be fatal: an ignored `--stip-nl` used to encode the trailing newline while the caller believed it
+             * had been stripped. */
+            fprintf(stderr, "unknown option %s\n", argv[i]);
+            return 2;
+        }
     }
 
     size_t jn = 0;

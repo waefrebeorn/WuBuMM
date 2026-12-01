@@ -117,6 +117,21 @@ else
     echo "SKIP (no harness, python or server binary)"
 fi
 
+echo "--- one-shot CLI surface and the Python cross-check backend"
+if [ -f tools/tok_cli_stress.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    case "$(uname -s 2>/dev/null)" in
+        MSYS*|CYGWIN*|MINGW*) CS_BIN=$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe") ;;
+        *) CS_BIN="$BUILD/wubumm_tok_encode.exe" ;;
+    esac
+    if "$PY" tools/tok_cli_stress.py --bin "$CS_BIN" >"$BUILD/tok_cli_stress.log" 2>&1; then
+        grep -E "^(  count|  one-mib|  repeat |CLI STRESS)" "$BUILD/tok_cli_stress.log" | tr -d '\r'
+    else
+        bad; tail -8 "$BUILD/tok_cli_stress.log"
+    fi
+else
+    echo "SKIP (no harness, python or server binary)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then
