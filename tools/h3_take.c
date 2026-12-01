@@ -203,14 +203,24 @@ int main(int argc, char **argv) {
      * surfaces three stages later as "table too short" (875 - 74 - 1260 = -459) which blames the wrong component.
      * Refuse here and name the real remedy instead. */
     if (o.t != 7 || o.h != 16 || o.w != 28) {
-        fprintf(stderr,
-                "h3_take: --t %d --h %d --w %d is not the geometry this engine was compiled for.\n"
-                "  The engine bakes LATENT_T/LATENT_H/LATENT_W at compile time (defaults 7/16/28 -> 256x448, 784\n"
-                "  patches), so a different geometry needs a rebuilt engine:\n"
-                "    gcc ... -DLATENT_H=%d -DLATENT_W=%d ... (LATENT_T must be 5k+2, H and W even)\n"
-                "  and the suffix convention already used for variants (h3vk2_pi_tiled_p37.exe). Then pass the same\n"
-                "  geometry here so the stages agree with the binary.\n", o.t, o.h, o.w, o.h, o.w);
-        return 2;
+        /* The defaults above are what the stock binary was compiled for. A geometry variant (build_tiled.bat 7 48 84
+         * _768 -> h3vk2_pi_tiled_768.exe at 1344x768) is legitimate, so accept it when the caller DECLARES the
+         * binary's geometry. That keeps one source of truth and still refuses a silent mismatch. */
+        const char *et = getenv("H3_ENGINE_LATENT_T");
+        const char *eh = getenv("H3_ENGINE_LATENT_H");
+        const char *ew = getenv("H3_ENGINE_LATENT_W");
+        int declared = et && eh && ew && atoi(et) == o.t && atoi(eh) == o.h && atoi(ew) == o.w;
+        if (!declared) {
+            fprintf(stderr,
+                    "h3_take: --t %d --h %d --w %d is not the geometry the stock engine was compiled for (7/16/28).\n"
+                    "  Geometry is build-time in the engine, so a variant needs a rebuilt binary:\n"
+                    "    build_tiled.bat %d %d %d _%dp     (LATENT_T must be 5k+2, H and W even)\n"
+                    "  then declare it so the stages agree with the binary:\n"
+                    "    H3_ENGINE_LATENT_T=%d H3_ENGINE_LATENT_H=%d H3_ENGINE_LATENT_W=%d h3_take ... --t %d --h %d --w %d\n",
+                    o.t, o.h, o.w, o.t, o.h, o.w, o.h, o.t, o.h, o.w, o.t, o.h, o.w);
+            return 2;
+        }
+        fprintf(stderr, "h3_take: geometry %dx%dx%d matches the declared engine geometry\n", o.t, o.h, o.w);
     }
 
     printf("GEOMETRY %dx%dx%d -> %dx%d px, %d frames, %d audio rows, %d video patches\n",
@@ -218,7 +228,11 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     g_log = o.log;
-    env_set("H3_NO_DEBUG", "1");
+    /* Debug is OFF by default because the debug path downloads tens of megabytes per block. H3_FORCE_DEBUG=1 opts
+     * back in for one instrumented run. Without this, every diagnostic that lives in the engine's do_debug branch
+     * (BLOCK0 INPUT, c_block_input_full.bin, c_block0_output.bin) is unreachable from this driver, which is why
+     * those files were never produced by any take -- the oracle had nothing to compare against. */
+    if (!getenv("H3_FORCE_DEBUG")) env_set("H3_NO_DEBUG", "1");
     setenv_int("H3_AUDIO_ROWS", o.audio_rows);
     /* Geometry must be exported BEFORE the stages run: stage 2 (the 1-step probe) is what WRITES build/c_cos_sin.bin,
      * and its token count is text + audio + video patches. Setting H3_VIDEO_PATCHES after the probe made the table
