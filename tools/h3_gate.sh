@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# H3 layout gate — the checks that must stay green when the packed layout changes.
+#
+#   1. build the packer dumper (fails the gate on a compile error)
+#   2. layout fixture: constants parsed out of the C, diffed against the golden dump
+#   3. AB pack: every row of every geometry bit-exact vs the reference build_packed_sequence
+#
+# Usage: bash tools/h3_gate.sh   (exit 0 == all stages green)
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
+
+export PATH="/c/msys64/mingw64/bin:$PATH"
+PY="./.venv_wubumm/Scripts/python.exe"
+[ -x "$PY" ] || PY="python"
+mkdir -p build
+FAILED=0
+
+stage() {
+    local name="$1"; shift
+    echo "----------------------------------------------------------------"
+    echo "== $name"
+    if "$@"; then
+        echo "   $name OK"
+    else
+        echo "   $name FAIL"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+build_packer() {
+    cc -std=c11 -O2 -Wall -Wextra -o build/h3_pack_dump.exe \
+        tools/h3_pack_dump.c src/wubumm_h3_pack.c -lm
+}
+
+stage "build h3_pack_dump" build_packer
+stage "layout fixture"      "$PY" tools/check_h3_layout_fixture.py
+stage "pack AB vs reference" "$PY" tools/ab_h3_pack.py
+
+echo "================================================================"
+if [ "$FAILED" -ne 0 ]; then
+    echo "H3 GATE: FAIL ($FAILED stage(s))"
+    exit 1
+fi
+echo "H3 GATE: PASS"
+exit 0
