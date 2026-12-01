@@ -82,6 +82,8 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_v6_shader.h"
 #include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v10_shader.h"
+#include "vulkan/gemm_i8cm_shader.h"
+#include "vulkan/gemm_i8cm_probe_shader.h"   /* int8 cooperative-matrix GEMM, source: src/vulkan/gemm_coopmat_i8.comp */
 #include "vulkan/gemm_coopmat_v7_shader.h"
 #include "vulkan/gemm_coopmat_v8_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
@@ -1462,7 +1464,9 @@ static int s_gemm_warp4_id = -1;   /* cooperative-matrix GEMM, 4 warps / 64x64 t
 static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectorised staging */
 static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register */
 static int s_gemm_v9_id = -1;      /* 8 warps, 128x64 tile: more work in flight */
-static int s_gemm_v10_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
+static int s_gemm_v10_id = -1;
+static int s_gemm_i8cm_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
+static int s_gemm_i8cm_probe_id = -1;
 /* Bench support: 0 = choose from the environment as usual, 1 = force v6, 2 = force v9.
  * Without this the v9 selection is cached on first call, so a single process can only ever
  * exercise one implementation and a numeric A/B is impossible. */
@@ -1471,6 +1475,32 @@ void wubumm_vk_gemm_force(int v) { g_gemm_force = v; }
 static int s_gemm_cm_nv_id = -1;   /* cooperative-matrix GEMM, NV flavour */
 
 int wubumm_vk_has_coopmat(void) { return s_has_coopmat; }
+
+/* Enumerate the cooperative-matrix tuples this device actually publishes. Needed because a kernel using an
+ * unsupported (M,N,K) does not fail cleanly here: it loses the device. Anything that wants int8 must check first. */
+void wubumm_vk_dump_coopmat_props(wubumm_vk_ctx_t *ctx) {
+    if (!ctx) { printf("coopmat: no context\n"); return; }
+    if (!s_has_coopmat) { printf("coopmat: KHR extension not available\n"); return; }
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR getprops =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+            ctx->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (!getprops) { printf("coopmat: properties query unresolved\n"); return; }
+    uint32_t n = 0;
+    getprops(ctx->physical, &n, NULL);
+    if (n == 0) { printf("coopmat: 0 properties\n"); return; }
+    VkCooperativeMatrixPropertiesKHR *p = calloc(n, sizeof(*p));
+    if (!p) return;
+    for (uint32_t i = 0; i < n; i++) p[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    getprops(ctx->physical, &n, p);
+    printf("coopmat: %u tuples (component: 0=f16 1=f32 2=f64 3=s8 4=s16 5=s32 6=s64 7=u8\n", n);
+    for (uint32_t i = 0; i < n; i++)
+        printf("  M%-3u N%-3u K%-3u  A=%-2d B=%-2d C=%-2d R=%-2d  sat=%u scope=%u\n",
+               p[i].MSize, p[i].NSize, p[i].KSize, (int)p[i].AType, (int)p[i].BType, (int)p[i].CType,
+               (int)p[i].ResultType, p[i].saturatingAccumulation,
+               (unsigned)p[i].scope);
+    free(p);
+}
+
 
 /* TAE-H3 2D conv dispatch. Weights must already be packed [tap][co]; the shader walks NCHW
  * planes with zero padding via bounds tests and one invocation per output element. */
@@ -2010,6 +2040,31 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     uint32_t p[4] = { M, N, K, 0 };
     wubumm_vk_buf_t *bufs[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
     return wubumm_vk_dispatch(ctx, s_gemm_v6_id, bufs, 5, p, 4, N / 64u, M / 64u, 1);
+}
+
+/* int8 GEMM on the KHR cooperative-matrix path: A and W are int8 [M][K] / [N][K] row-major, C is f32 [M][N].
+ * Tile contract: M % 128 == 0, N % 128 == 0, K % 32 == 0. Any other shape returns -1 so the caller keeps the f16
+ * path instead of consuming a half-computed matrix. */
+/* Diagnostic twin of the tiled int8 kernel: one subgroup, one 16x16 tile, int32 output, no staging. Exists so a
+ * wrong answer can be attributed to the muladd itself or to the tiling layer instead of both at once. */
+int wubumm_vk_gemm_coopmat_i8_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_i32,
+                                    wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
+                                    uint32_t M, uint32_t N, uint32_t K) {
+    if (!ctx || !c_i32 || !a_i8 || !w_i8 || s_gemm_i8cm_probe_id < 0) return -1;
+    if ((M % 16u) || (N % 16u) || (K % 32u)) return -1;
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[3] = { a_i8, w_i8, c_i32 };
+    return wubumm_vk_dispatch(ctx, s_gemm_i8cm_probe_id, bufs, 3, p, 4, N / 16u, M / 16u, 1);
+}
+
+int wubumm_vk_gemm_coopmat_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                              wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
+                              uint32_t M, uint32_t N, uint32_t K) {
+    if (!ctx || !c_f32 || !a_i8 || !w_i8 || s_gemm_i8cm_id < 0) return -1;
+    if ((M % 128u) || (N % 128u) || (K % 32u)) return -1;
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[3] = { a_i8, w_i8, c_f32 };
+    return wubumm_vk_dispatch(ctx, s_gemm_i8cm_id, bufs, 3, p, 4, N / 128u, M / 128u, 1);
 }
 
 /* Same GEMM through GL_NV_cooperative_matrix (NVIDIA's native path). The KHR flavour
@@ -3218,6 +3273,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                            gemm_coopmat_v9_shader_size, 5, 4);
             s_gemm_v10_id = register_shader(ctx, gemm_coopmat_v10_shader,
                                             gemm_coopmat_v10_shader_size, 5, 4);
+            /* int8 path: A and W are int8 tiles, C is f32, one 128x128 tile over 16 subgroups. */
+            s_gemm_i8cm_id = register_shader(ctx, gemm_i8cm_shader, gemm_i8cm_shader_size, 3, 4);
+            s_gemm_i8cm_probe_id = register_shader(ctx, gemm_i8cm_probe_shader,
+                                                  gemm_i8cm_probe_shader_size, 3, 4);
         }
         if (s_has_coopmat_nv)
             s_gemm_cm_nv_id = register_shader(ctx, gemm_coopmat_nv_shader,

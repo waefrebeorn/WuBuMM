@@ -101,3 +101,35 @@ became system RAM and every flow-model GEMM read its weights over PCIe. Changed 
 
 Why it matters more here than in `wubumm_gpu_gemm`: those buffers are *persistent* weights read on every denoise step,
 so the penalty is paid per step per layer rather than once per call.
+
+## int8 cooperative matrix: advertised by the driver, unusable on this card
+
+Built the missing source (`src/vulkan/gemm_coopmat_i8.comp`) — the in-tree `gemm_coopmat_i8_shader.h` was an orphan blob
+with no source, which is why nobody could fix or tune it. The device publishes the tuple we need:
+
+    M16 N16 K32  A=3(s8) B=3(s8) C=5(s32) R=5(s32)  sat=0  scope=3(subgroup)
+
+and glslang emits the expected ops (`OpCooperativeMatrixMulAddKHR ... MatrixASignedComponentsKHR|B|C|Result`).
+
+The answers are garbage anyway:
+
+- Deterministic identity test (K=32, `W[n][k] = (k==n)`, `A[m][k] = m*100 + k`, so `C` must equal `A`'s first 16
+  columns): **254 of 256 elements wrong**, and C is constant along each row — one arbitrary element of the row is
+  replicated across all 16 columns.
+- Control test with `W` all ones (so every column of C must be the row's k-sum): rows *are* constant, which says the
+  muladd really is summing over k — but row 0 comes back 0 and row 1 comes back 2672 instead of 3696. The A side is
+  being read from the wrong place, and no layout I tried explains it.
+- Scaling up is worse than wrong: at 256x256x512 (4 workgroups) `wubumm_vk_dispatch` returns -2, which is
+  `VK_ERROR_DEVICE_LOST`. The 2080 SUPER drops the device. A wrong answer is a bug; a device loss from an
+  in-spec, advertised op is a driver fault.
+
+So on Turing under this driver the KHR int8 cooperative-matrix path is not usable. The f16 coopmat path on the same
+device and the same wrapper does 14 966–16 490 GFLOP/s, so the cooperative-matrix plumbing is not at fault.
+
+What is left of int8 as a speed path is DP4A (`dot4add_i8packed`, reported ACCELERATED by
+`VK_KHR_shader_integer_dot_product`): it is a plain integer instruction, well-defined, and it costs activation
+quantisation. The scalar fused kernel measures 480–490 GFLOP/s against 9275 for f16 coopmat, so DP4A would have to beat
+that by ~19x on its own — which is exactly what the "packed" part is for, and the only thing worth measuring next.
+
+The kernel, probe, and bench stay in the tree as a red gate (`bench_i8cm` FAILS today and nothing auto-selects the
+kernel), so if a driver update fixes it the numbers will show up instead of being rediscovered.

@@ -1,0 +1,94 @@
+// gemm_coopmat_i8.comp — int8 x int8 -> f32 GEMM on the KHR cooperative-matrix path.
+//
+// Contract copied from the f16 v10 kernel so it can be swapped in by dispatch:
+//   binding 0: A  int8  [M][K] row-major      (activations, quantised per row)
+//   binding 1: W  int8  [N][K] row-major      (weights, row-major is what the loaders produce)
+//   binding 2: C  float [M][N] row-major
+//   push:      M, N, K, flags
+//   grid:      (N/128, M/128, 1), local size 512 = 16 subgroups of 32
+//
+// One 128x128 output tile per workgroup. Subgroup s owns a 32x32 block at
+// (32*(s/4), 32*(s%4)) inside the tile, held as four 16x16 int32 accumulators.
+// K advances 32 at a time, which is exactly one KHR int8 cooperative matrix step.
+//
+// Why int32 accumulators instead of storing int straight to C: the output the engine consumes is f32, and there is
+// no cooperative-matrix element conversion. Each subgroup stages its 16x16 tile through a private slice of shared
+// memory and converts during the global write.
+//
+// Shapes the wrapper must guarantee: K % 32 == 0, M % 128 == 0, N % 128 == 0. Anything else falls back to f16
+// upstream rather than being half-computed here.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 512) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { int8_t A[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf { int8_t W[]; };
+layout(set = 0, binding = 2) writeonly buffer Cbuf { float C[]; };
+
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint flags; } pc;
+
+// 16 subgroups x 256 ints each
+shared int smem[16 * 256];
+
+#define ACC coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define AI8 coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
+#define BI8 coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>
+
+void main() {
+    const uint wg_m = gl_WorkGroupID.y * 128u;
+    const uint wg_n = gl_WorkGroupID.x * 128u;
+    const uint s    = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint m0   = wg_m + 32u * (s / 4u);
+    const uint n0   = wg_n + 32u * (s % 4u);
+
+    ACC c00 = ACC(0);
+    ACC c01 = ACC(0);
+    ACC c10 = ACC(0);
+    ACC c11 = ACC(0);
+
+    for (uint k = 0u; k < pc.K; k += 32u) {
+        AI8 a0 = coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>(0);
+        AI8 a1 = coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>(0);
+        BI8 b0 = coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>(0);
+        BI8 b1 = coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>(0);
+
+        coopMatLoad(a0, A, pc.K, m0 * pc.K + k, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, A, pc.K, (m0 + 16u) * pc.K + k, gl_CooperativeMatrixLayoutRowMajor);
+        // W is [N][K]; a (K x N) cooperative matrix read column-major over that layout is the same bytes.
+        coopMatLoad(b0, W, pc.K, n0 * pc.K + k, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, W, pc.K, (n0 + 16u) * pc.K + k, gl_CooperativeMatrixLayoutColumnMajor);
+
+        c00 = coopMatMulAdd(a0, b0, c00);
+        c01 = coopMatMulAdd(a0, b1, c01);
+        c10 = coopMatMulAdd(a1, b0, c10);
+        c11 = coopMatMulAdd(a1, b1, c11);
+    }
+
+    const uint base = s * 256u;
+
+    // 4 accumulators, each staged and converted on its own so one 1 KB slice per subgroup suffices.
+    for (int t = 0; t < 4; t++) {
+        if (t == 0)      coopMatStore(c00, smem, 16u, base, gl_CooperativeMatrixLayoutRowMajor);
+        else if (t == 1) coopMatStore(c01, smem, 16u, base, gl_CooperativeMatrixLayoutRowMajor);
+        else if (t == 2) coopMatStore(c10, smem, 16u, base, gl_CooperativeMatrixLayoutRowMajor);
+        else             coopMatStore(c11, smem, 16u, base, gl_CooperativeMatrixLayoutRowMajor);
+
+        barrier();
+
+        const uint r_off = (t >= 2) ? 16u : 0u;
+        const uint c_off = ((t == 1) || (t == 3)) ? 16u : 0u;
+        for (uint i = lane; i < 256u; i += 32u) {
+            const uint rr = m0 + r_off + (i >> 4);
+            const uint cc = n0 + c_off + (i & 15u);
+            C[rr * pc.N + cc] = float(smem[base + i]);
+        }
+
+        barrier();
+    }
+}

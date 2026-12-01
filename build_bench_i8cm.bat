@@ -1,0 +1,10 @@
+@echo off
+REM build_bench_i8cm.bat - fused INT8 dequant+GEMM kernel: numeric gate + timing
+set PATH=C:\Windows\System32;C:\Windows
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+if errorlevel 1 exit /b 1
+set INCLUDE=%INCLUDE%;C:\VulkanSDK\1.4.357.0\Include
+set LIB=%LIB%;C:\VulkanSDK\1.4.357.0\Lib
+cl /nologo /O2 /arch:AVX2 /std:c11 /I src /I src\vulkan /Fe:build\bench_i8cm.exe tools\bench_i8cm.c src\wubumm_vk_arena.c src\wubumm_vk2.c src\wubumm_gpu.c src\wubumm_convrot.c src\wubumm_safetensors.c src\h3vk2_f16.c /link vulkan-1.lib
+if errorlevel 1 exit /b 1
+echo BUILD OK BENCH I8CM

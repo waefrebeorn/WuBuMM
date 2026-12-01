@@ -122,6 +122,17 @@ int  wubumm_vk_gemm_coopmat_v5(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                                uint32_t M, uint32_t N, uint32_t K, int zero_c);
 void wubumm_vk_gemm_force(int v);   /* 0 auto, 1 force v6, 2 force v9 (bench only) */
+/* int8 cooperative-matrix GEMM (source: src/vulkan/gemm_coopmat_i8.comp). A and W are int8 [M][K] / [N][K]
+ * row-major, C is f32 [M][N]. Returns -1 for shapes it cannot tile (M%128, N%128, K%32). */
+/* prints every cooperative-matrix (M,N,K,types) tuple the device publishes */
+void wubumm_vk_dump_coopmat_props(wubumm_vk_ctx_t *ctx);
+/* diagnostic: single-tile int8 GEMM writing int32, for isolating muladd from tiling */
+int  wubumm_vk_gemm_coopmat_i8_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_i32,
+                                     wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
+                                     uint32_t M, uint32_t N, uint32_t K);
+int  wubumm_vk_gemm_coopmat_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                               wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
+                               uint32_t M, uint32_t N, uint32_t K);
 int  wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                                uint32_t M, uint32_t N, uint32_t K);
