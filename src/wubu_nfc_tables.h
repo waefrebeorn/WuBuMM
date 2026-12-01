@@ -17823,5 +17823,6 @@ static const wubu_nfc_pair wubu_nfc_pairs[] = {
 #define WUBU_NFC_N_DECOMPS (sizeof wubu_nfc_decomps / sizeof wubu_nfc_decomps[0])
 #define WUBU_NFC_N_CCCS (sizeof wubu_nfc_cccs / sizeof wubu_nfc_cccs[0])
 #define WUBU_NFC_N_PAIRS (sizeof wubu_nfc_pairs / sizeof wubu_nfc_pairs[0])
+#define WUBU_NFC_MAX_DECOMP 4u
 
 #endif /* WUBU_NFC_TABLES_H */

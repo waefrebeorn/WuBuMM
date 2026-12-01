@@ -120,10 +120,12 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "short frame: wanted %lu bytes, got %zu\n", want, got);
                 free(buf); wubu_tok_tables_free(&t); return 1;
             }
-            int32_t *ids = (int32_t *)malloc((want + 1) * sizeof *ids);
+            size_t idcap = wubu_bpe_max_ids((size_t)want);
+            int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
             if (!ids) { free(buf); wubu_tok_tables_free(&t); return 2; }
-            long k = wubu_bpe_encode(&t, buf, (size_t)want, ids, (size_t)want + 1);
-            if (k < 0) { printf("\n"); fflush(stdout); }
+            long k = wubu_bpe_encode(&t, buf, (size_t)want, ids, idcap);
+            if (k == WUBU_BPE_ERR_CAP) { fprintf(stderr, "frame: ids buffer too small (%zu)\n", idcap); printf("\n"); fflush(stdout); }
+            else if (k < 0) { printf("\n"); fflush(stdout); }
             else if (count_only) { printf("%ld\n", k); fflush(stdout); }
             else emit(ids, k);
             free(ids);
@@ -138,15 +140,19 @@ int main(int argc, char **argv) {
     if (!text) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
     if (strip_nl && n && text[n - 1] == '\n') n--;
 
-    /* worst case is one id per byte, plus added tokens never shrink that bound */
-    int32_t *ids = (int32_t *)malloc((n + 1) * sizeof *ids);
+    size_t idcap = wubu_bpe_max_ids(n);
+    int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
     if (!ids) { free(text); return 2; }
 
     clock_t t0 = clock();
     long n_ids = 0;
     for (int r = 0; r < repeat; r++) {
-        n_ids = wubu_bpe_encode(&t, text, n, ids, n + 1);
-        if (n_ids < 0) { fprintf(stderr, "encode failed (%ld)\n", n_ids); free(ids); free(text); return 1; }
+        n_ids = wubu_bpe_encode(&t, text, n, ids, idcap);
+        if (n_ids < 0) {
+            if (n_ids == WUBU_BPE_ERR_CAP) fprintf(stderr, "encode failed: ids buffer too small (%zu ids for %zu bytes)\n", idcap, n);
+            else fprintf(stderr, "encode failed: no id for a symbol (%ld)\n", n_ids);
+            free(ids); free(text); return 1;
+        }
     }
     double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC / (repeat > 0 ? repeat : 1);
 

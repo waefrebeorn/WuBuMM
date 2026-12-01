@@ -197,9 +197,17 @@ static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_to
     }
 }
 
-/* Tokenizes `text` with the loaded tables. Returns the number of ids, or -1 on error.
- * Applies the tokenizer's normalizer (NFC) before splitting, as the reference does.
- * ids must have room for at least (n_bytes + 1) entries (worst case: one id per byte). */
+/* Error codes for wubu_bpe_encode / _segment. */
+#define WUBU_BPE_ERR_LOOKUP (-1)   /* a symbol has no id in the vocab: a real tokenizer bug */
+#define WUBU_BPE_ERR_CAP    (-2)   /* ids buffer too small: the caller under-sized it */
+
+/* Worst-case id count for n input bytes. Derived, not guessed: one input code point can decompose into at most
+ * WUBU_NFC_MAX_DECOMP code points (4, per the generated table), and each of those is at most 4 byte-level symbols.
+ * Callers MUST size their buffer with this. Sizing it as (n_bytes + 1) is what made "a<Tibetan U+0F9D>b" -- 5 bytes,
+ * 7 ids -- come back as -1 and look like an unencodable character instead of an undersized buffer. */
+static size_t wubu_bpe_max_ids(size_t n) { return n * 4u * (size_t)WUBU_NFC_MAX_DECOMP + 8u; }
+
+/* Tokenizes `text` with the loaded tables. Returns the number of ids, or WUBU_BPE_ERR_*. */
 /* One segment: no added tokens inside it, so it goes through NFC, split and BPE. */
 static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, size_t n, int32_t *ids, size_t max_ids) {
     uint32_t *raw = (uint32_t *)malloc((n + 1) * sizeof *raw);
@@ -256,7 +264,7 @@ static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, 
                 free(sym); free(cps); free(offs); free(norm);
                 return -1;
             }
-            if (n_ids >= max_ids) { for (uint32_t q = k; q < nsym; q++) free(sym[q].s); free(sym); free(cps); free(offs); free(norm); return -1; }
+            if (n_ids >= max_ids) { for (uint32_t q = k; q < nsym; q++) free(sym[q].s); free(sym); free(cps); free(offs); free(norm); return WUBU_BPE_ERR_CAP; }
             ids[n_ids++] = id;
             free(sym[k].s);
         }
@@ -290,17 +298,17 @@ static long wubu_bpe_encode(const wubu_tok_tables *t, const char *text, size_t n
         if (hit < 0) { p++; continue; }
         if (p > seg) {
             long k = wubu_bpe_encode_segment(t, text + seg, p - seg, ids + n_ids, max_ids - n_ids);
-            if (k < 0) return -1;
+            if (k < 0) return k;   /* preserve CAP (-2) instead of flattening to LOOKUP */
             n_ids += (size_t)k;
         }
-        if (n_ids >= max_ids) return -1;
+        if (n_ids >= max_ids) return WUBU_BPE_ERR_CAP;
         ids[n_ids++] = hit;
         p += hit_len;
         seg = p;
     }
     if (n > seg) {
         long k = wubu_bpe_encode_segment(t, text + seg, n - seg, ids + n_ids, max_ids - n_ids);
-        if (k < 0) return -1;
+        if (k < 0) return k;
         n_ids += (size_t)k;
     }
     return (long)n_ids;

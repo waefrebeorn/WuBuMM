@@ -91,10 +91,13 @@ int main(int argc, char **argv) {
             if (n != n_expected) { printf("  %s: golden line truncated (%d of %d)\n", kind, n, n_expected); cases++; continue; }
         }
 
-        static int32_t got[8192];
-        long n_got = wubu_bpe_encode(&t, prompt, strlen(prompt), got, sizeof got / sizeof got[0]);
+        /* sized by the derived worst case, not a fixed 8192: NFC expansion can exceed one id per input byte */
+        size_t idcap = wubu_bpe_max_ids(strlen(prompt));
+        int32_t *got = (int32_t *)malloc(idcap * sizeof *got);
+        if (!got) { printf("TOK GOLDEN: FAIL (alloc)\n"); return 1; }
+        long n_got = wubu_bpe_encode(&t, prompt, strlen(prompt), got, idcap);
         cases++;
-        if (n_got < 0) { printf("  %-8s FAIL  encode error\n", kind); continue; }
+        if (n_got < 0) { printf("  %-8s FAIL  encode error (%ld)\n", kind, n_got); free(got); continue; }
 
         int ok = (n_got == n_expected);
         long first = -1;
@@ -113,6 +116,7 @@ int main(int argc, char **argv) {
                 printf("\n");
             }
         }
+        free(got);
     }
     fclose(f);
     wubu_tok_tables_free(&t);
