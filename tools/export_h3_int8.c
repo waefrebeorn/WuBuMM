@@ -1,43 +1,37 @@
 /*
- * tools/export_h3_int8.c — repack an INT8 H3 checkpoint into the per-layer files that the
- * mmap/INT8 engine path expects.
+ * tools/export_h3_int8.c — export the per-layer weight files that the INT8 engine path expects.
  *
- * WHY THIS EXISTS
- *   h3vk2_safetensors_v2.c dequantises every block's weights on the CPU (convrot unrotation) and
- *   uploads f16 -- measured at ~535 ms per block, 29.8 s of a 31.0 s two-step take. h3vk2_i8.c
- *   instead mmaps per-layer INT8 files and uploads packed INT8 + per-row scales once per block, so
- *   shader 27 (SHADER_GEMM_I8) does the dequantisation on the GPU. That halves PCIe traffic and
- *   removes the CPU dequant entirely -- but nothing ever produced the files it wants
- *   (build/h3_q8_weights was empty).
+ * WHY THIS EXISTS / WHAT CHANGED
+ *   The original version claimed a byte copy was possible because "the checkpoint already stores
+ *   weights as INT8 packed four-per-uint32 with a per-row float scale". Measured on
+ *   minimax_h3_pi4step_f16.safetensors that is FALSE: blocks.N.attn.qkv_proj.weight is F16 with
+ *   2.000 bytes/element, and its weight_scale is vestigial (dividing rows by it gives max|q| up to
+ *   292; values sit on an f16 lattice, not an int8 grid). So feeding the int8 engine from that file
+ *   is a real quantisation, and this tool now does it and MEASURES it:
  *
- * WHY IT IS A BYTE COPY, NOT A REQUANTISATION
- *   The checkpoint already stores weights as INT8 packed four-per-uint32 with a per-row float
- *   scale. The target format wants exactly those bytes, split per matrix. So this tool copies and
- *   slices raw bytes: the exported values are bit-identical to the checkpoint, with no second
- *   quantisation step and therefore no quality question to answer.
+ *     --copy       byte mode, only for a checkpoint that really is int8-packed
+ *     --quantise   fp16/bf16/f32 -> int8, scale = max|row|/127, q = round(w/scale), clamp [-127,127]
+ *     default      auto: byte copy only when the tensor dtype is int8, otherwise quantise
  *
- * TARGET FORMAT (read out of h3vk2_i8.c, not assumed)
- *   block_<n>_q.i8   / .scale   rows IH   (from fused qkv rows 0..IH)
- *   block_<n>_k.i8   / .scale   rows IH   (qkv rows IH..2IH)
- *   block_<n>_v.i8   / .scale   rows IH   (qkv rows 2IH..3IH)
- *   block_<n>_out.i8 / .scale   rows H
- *   block_<n>_ffg.i8 / .scale   rows FD  (fc1 gate rows 0..FD)
- *   block_<n>_ff1.i8 / .scale   rows FD  (fc1 up rows FD..2FD)
- *   block_<n>_ff2.i8 / .scale   rows H   (fc2)
- *   Each row is H (or IH/FD) int8 values = cols/4 uint32 words, so row slicing is 4-byte aligned.
+ * WHAT THE ENGINE NEEDS (read out of src/wubumm_h3_engine.c, not assumed) — 20 files per block:
+ *     block_<n>_{q,k,v,out,ffg,ff1,ff2}.i8/.scale   INT8 rows + per-row fp32 scale
+ *     block_<n>_nq_w.f32 / nk_w.f32                  head-dim q/k norms  [128]
+ *     block_<n>_norm1_w.f32 / norm2_w.f32            block norms         [H]
+ *     block_<n>_adaln_w.f32 / adaln_b.f32            [18*H, 8] / [18*H]
+ *   plus once: rope_inv_freq.f32  [16]
+ *   18*H = 96768 and te_dim = 8 match the engine's constants exactly, so the mapping is confirmed.
  *
  * USAGE
- *   export_h3_int8 <checkpoint.safetensors> <outdir> [--list] [--block N] [--layers 50]
+ *   export_h3_int8 <checkpoint.safetensors> <outdir> [--list] [--block N] [--layers N]
+ *                  [--quantise | --copy]
  *
- *   --list      print every tensor name/dtype/shape and exit (use this to confirm names)
- *   --block N   export one block only (fast format check before a full ~19 GB export)
- *
- * Build: gcc -std=c11 -O2 tools/export_h3_int8.c src/wubumm_st.c -o build/export_h3_int8.exe
+ * Build: cc -std=c11 -O2 tools/export_h3_int8.c src/wubumm_st.c -o build/export_h3_int8.exe
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 #include "wubumm_st.h"
 
 #define H_DEF   5376
@@ -45,8 +39,10 @@
 #define FD_DEF  14336
 
 static int64_t H = H_DEF, IH = IH_DEF, FD = FD_DEF;
+static int g_quantise = -1;              /* -1 auto, 1 force quantise, 0 byte copy */
+static double g_worst_rel = 0.0;
+static char g_worst_name[160] = "-";
 
-/* Write raw bytes to a file. Returns 0 on success. */
 static int write_bytes(const char *path, const void *data, size_t n)
 {
     FILE *f = fopen(path, "wb");
@@ -55,41 +51,6 @@ static int write_bytes(const char *path, const void *data, size_t n)
     fclose(f);
     if (w != n) { fprintf(stderr, "FAIL write %s (%zu of %zu)\n", path, w, n); return -1; }
     return 0;
-}
-
-/* Copy rows [row0, row0+nrows) of an INT8-packed matrix, rows are cols bytes each. */
-static int emit_slice(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, int64_t nrows,
-                      int64_t cols, const char *outdir, int block, const char *label)
-{
-    char path[512];
-    const uint8_t *base = (const uint8_t *)wst_tensor_raw(ctx, w);
-    if (!base) { fprintf(stderr, "FAIL raw %s\n", label); return -1; }
-    size_t row_bytes = (size_t)(cols);
-    const uint8_t *src = base + (size_t)row0 * row_bytes;
-    snprintf(path, sizeof path, "%s/block_%d_%s.i8", outdir, block, label);
-    if (write_bytes(path, src, (size_t)nrows * row_bytes) != 0) return -1;
-    return 0;
-}
-
-/* Copy a float32 scale vector (or a slice of one). */
-static int emit_scale(wst_ctx_t *ctx, const wst_tensor_t *s, int64_t off, int64_t n,
-                      const char *outdir, int block, const char *label)
-{
-    char path[512];
-    /* Allocate for the tensor's FULL element count, not the slice length: wst_read_tensor_f32
-     * writes n_elements floats, and the fused qkv scale tensor holds 3*IH = 21504 values even when
-     * we only want one IH-sized slice of it. Sizing to the slice overflowed the heap (segfault
-     * after q/k/v had already been written). */
-    size_t total = (size_t)(s->n_elements ? s->n_elements : (uint64_t)n);
-    float *tmp = (float *)malloc(total * sizeof(float));
-    if (!tmp) return -1;
-    /* wst_read_tensor_f32 returns 1 on success (odd polarity documented in wst.h), so the failure
-     * test must be a negation. */
-    if (!wst_read_tensor_f32(ctx, s, tmp)) { free(tmp); fprintf(stderr, "FAIL scale read %s\n", label); return -1; }
-    snprintf(path, sizeof path, "%s/block_%d_%s.scale", outdir, block, label);
-    int rc = write_bytes(path, tmp + off, (size_t)n * sizeof(float));
-    free(tmp);
-    return rc;
 }
 
 static const wst_tensor_t *need(wst_ctx_t *ctx, char *buf, size_t bufsz, const char *fmt,
@@ -101,10 +62,156 @@ static const wst_tensor_t *need(wst_ctx_t *ctx, char *buf, size_t bufsz, const c
     return t;
 }
 
+/* Any checkpoint dtype (f16/bf16/f32) -> fp32 file. block < 0 means "global" (no block_ prefix). */
+static int emit_f32(wst_ctx_t *ctx, const wst_tensor_t *t, const char *outdir, int block,
+                    const char *label)
+{
+    char path[512];
+    size_t n = (size_t)t->n_elements;
+    float *buf = (float *)malloc(n * sizeof(float));
+    if (!buf) { fprintf(stderr, "OOM %s\n", label); return -1; }
+    if (!wst_read_tensor_f32(ctx, t, buf)) {
+        free(buf);
+        fprintf(stderr, "FAIL read %s\n", label);
+        return -1;
+    }
+    if (block >= 0) snprintf(path, sizeof path, "%s/block_%d_%s.f32", outdir, block, label);
+    else snprintf(path, sizeof path, "%s/%s.f32", outdir, label);
+    int rc = write_bytes(path, buf, n * sizeof(float));
+    if (rc == 0) printf("  %-44s f32 n=%zu\n", path, n);
+    free(buf);
+    return rc;
+}
+
+/* Byte copy of rows [row0, row0+nrows) of an INT8 matrix (cols bytes per row). */
+static int emit_slice_bytes(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, int64_t nrows,
+                            int64_t cols, const char *outdir, int block, const char *label)
+{
+    char path[512];
+    const uint8_t *base = (const uint8_t *)wst_tensor_raw(ctx, w);
+    if (!base) { fprintf(stderr, "FAIL raw %s\n", label); return -1; }
+    snprintf(path, sizeof path, "%s/block_%d_%s.i8", outdir, block, label);
+    return write_bytes(path, base + (size_t)row0 * (size_t)cols, (size_t)nrows * (size_t)cols);
+}
+
+static int emit_scale_bytes(wst_ctx_t *ctx, const wst_tensor_t *s, int64_t off, int64_t n,
+                            const char *outdir, int block, const char *label)
+{
+    char path[512];
+    size_t total = (size_t)s->n_elements;
+    float *tmp = (float *)malloc(total * sizeof(float));
+    if (!tmp) return -1;
+    if (!wst_read_tensor_f32(ctx, s, tmp)) {   /* returns 1 on success */
+        free(tmp);
+        fprintf(stderr, "FAIL scale read %s\n", label);
+        return -1;
+    }
+    snprintf(path, sizeof path, "%s/block_%d_%s.scale", outdir, block, label);
+    int rc = write_bytes(path, tmp + off, (size_t)n * sizeof(float));
+    free(tmp);
+    return rc;
+}
+
+/* Quantise rows [row0, row0+nrows) x cols to int8 with a per-row scale, and report the error. */
+static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, int64_t nrows,
+                         int64_t cols, const char *outdir, int block, const char *label)
+{
+    char path[512];
+    const int64_t total_rows = (int64_t)w->shape[0];
+    if (row0 + nrows > total_rows) {
+        fprintf(stderr, "FAIL %s: rows %lld+%lld > %lld\n", label, (long long)row0,
+                (long long)nrows, (long long)total_rows);
+        return -1;
+    }
+    size_t total = (size_t)w->n_elements;
+    float *full = (float *)malloc(total * sizeof(float));
+    int8_t *q = (int8_t *)malloc((size_t)nrows * (size_t)cols);
+    float *sc = (float *)malloc((size_t)nrows * sizeof(float));
+    if (!full || !q || !sc) {
+        fprintf(stderr, "OOM %s (%zu floats)\n", label, total);
+        free(full); free(q); free(sc);
+        return -1;
+    }
+    if (!wst_read_tensor_f32(ctx, w, full)) {
+        fprintf(stderr, "FAIL read %s\n", label);
+        free(full); free(q); free(sc);
+        return -1;
+    }
+
+    double worst_abs = 0.0, worst_rel = 0.0, sum_abs = 0.0;
+    int64_t clipped = 0;
+    for (int64_t r = 0; r < nrows; r++) {
+        const float *src = full + (size_t)(row0 + r) * (size_t)cols;
+        float amax = 0.0f;
+        for (int64_t c = 0; c < cols; c++) {
+            float a = fabsf(src[c]);
+            if (a > amax) amax = a;
+        }
+        float s = amax > 0.0f ? amax / 127.0f : 1.0f;
+        sc[r] = s;
+        int8_t *dst = q + (size_t)r * (size_t)cols;
+        for (int64_t c = 0; c < cols; c++) {
+            long v = lrintf(src[c] / s);
+            if (v > 127) { v = 127; clipped++; }
+            if (v < -127) { v = -127; clipped++; }
+            dst[c] = (int8_t)v;
+        }
+        for (int64_t c = 0; c < cols; c++) {
+            double d = fabs((double)dst[c] * (double)s - (double)src[c]);
+            sum_abs += d;
+            if (d > worst_abs) worst_abs = d;
+            if (amax > 0.0f) {
+                double rel = d / (double)amax;
+                if (rel > worst_rel) worst_rel = rel;
+            }
+        }
+    }
+
+    snprintf(path, sizeof path, "%s/block_%d_%s.i8", outdir, block, label);
+    if (write_bytes(path, q, (size_t)nrows * (size_t)cols) != 0) {
+        free(full); free(q); free(sc);
+        return -1;
+    }
+    snprintf(path, sizeof path, "%s/block_%d_%s.scale", outdir, block, label);
+    if (write_bytes(path, sc, (size_t)nrows * sizeof(float)) != 0) {
+        free(full); free(q); free(sc);
+        return -1;
+    }
+
+    double mean_abs = (nrows > 0 && cols > 0) ? sum_abs / (double)(nrows * cols) : 0.0;
+    printf("  block %-2d %-4s int8 %lldx%lld  max_abs=%.3e mean_abs=%.3e rel=%.3e clipped=%lld\n",
+           block, label, (long long)nrows, (long long)cols, worst_abs, mean_abs, worst_rel,
+           (long long)clipped);
+    if (worst_rel > g_worst_rel) {
+        g_worst_rel = worst_rel;
+        snprintf(g_worst_name, sizeof g_worst_name, "block %d %s", block, label);
+    }
+    free(full);
+    free(q);
+    free(sc);
+    return 0;
+}
+
+/* Dispatch: int8 tensor (or --copy) -> byte slice; anything else -> quantise. */
+static int emit_weight(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, int64_t nrows,
+                       int64_t cols, const char *outdir, int block, const char *label)
+{
+    int byte_mode = (g_quantise == 0) || (g_quantise == -1 && w->dtype == WST_I8);
+    if (byte_mode) {
+        if (w->dtype != WST_I8) {
+            fprintf(stderr, "FAIL %s: --copy asked for dtype %d (not int8)\n", label, (int)w->dtype);
+            return -1;
+        }
+        return emit_slice_bytes(ctx, w, row0, nrows, cols, outdir, block, label);
+    }
+    return quantise_rows(ctx, w, row0, nrows, cols, outdir, block, label);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <checkpoint.safetensors> <outdir> [--list] [--block N] [--layers N]\n", argv[0]);
+        fprintf(stderr, "usage: %s <checkpoint.safetensors> <outdir> [--list] [--block N] "
+                        "[--layers N] [--quantise|--copy]\n", argv[0]);
         return 2;
     }
     const char *ckpt = argv[1];
@@ -113,6 +220,8 @@ int main(int argc, char **argv)
 
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--list")) do_list = 1;
+        else if (!strcmp(argv[i], "--quantise")) g_quantise = 1;
+        else if (!strcmp(argv[i], "--copy")) g_quantise = 0;
         else if (!strcmp(argv[i], "--block") && i + 1 < argc) only_block = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--layers") && i + 1 < argc) layers = atoi(argv[++i]);
     }
@@ -126,15 +235,12 @@ int main(int argc, char **argv)
         for (int64_t i = 0; i < n; i++) {
             const wst_tensor_t *t = wst_tensor_by_index(ctx, i);
             if (!t) continue;
-            /* only show block 0 plus globals, to keep the listing readable */
             if (strncmp(t->name, "blocks.", 7) == 0) {
-                const char *p = t->name + 7;
-                int b = atoi(p);
+                int b = atoi(t->name + 7);
                 if (b != 0) continue;
             }
-            printf("  %-52s dtype=%d dims=%d nelem=%llu shape=[%llu,%llu]\n",
-                   t->name, (int)t->dtype, t->n_dims,
-                   (unsigned long long)t->n_elements,
+            printf("  %-52s dtype=%d dims=%d nelem=%llu shape=[%llu,%llu]\n", t->name, (int)t->dtype,
+                   t->n_dims, (unsigned long long)t->n_elements,
                    (unsigned long long)(t->n_dims > 0 ? t->shape[0] : 0),
                    (unsigned long long)(t->n_dims > 1 ? t->shape[1] : 0));
         }
@@ -153,53 +259,69 @@ int main(int argc, char **argv)
         if (qkv->n_dims >= 2) { IH = (int64_t)qkv->shape[0] / 3; H = (int64_t)qkv->shape[1]; }
         const wst_tensor_t *fc1 = need(ctx, nm, sizeof nm, "blocks.%d.mlp.fc1.weight", b0, "fc1");
         if (fc1 && fc1->n_dims >= 2) FD = (int64_t)fc1->shape[0] / 2;
-        printf("inferred: H=%lld IH=%lld FD=%lld (qkv shape %llu x %llu)\n",
-               (long long)H, (long long)IH, (long long)FD,
-               (unsigned long long)(qkv->n_dims > 0 ? qkv->shape[0] : 0),
-               (unsigned long long)(qkv->n_dims > 1 ? qkv->shape[1] : 0));
+        printf("checkpoint: %s\n", ckpt);
+        printf("inferred: H=%lld IH=%lld FD=%lld  mode=%s\n", (long long)H, (long long)IH,
+               (long long)FD, g_quantise == 0 ? "copy" : (g_quantise == 1 ? "quantise" : "auto"));
     }
 
-    int fails = 0;
+    /* Global rope table: the model reads this buffer, it does not recompute it. */
+    {
+        const wst_tensor_t *inv = wst_find_tensor(ctx, "rope.inv_freq");
+        if (inv) {
+            if (emit_f32(ctx, inv, outdir, -1, "rope_inv_freq") != 0) { wst_close(ctx); return 1; }
+        } else {
+            fprintf(stderr, "WARN no rope.inv_freq; the engine falls back to 10000^(-i/16)\n");
+        }
+    }
+
+    int fails = 0, blocks_done = 0;
     for (int bl = b0; bl <= b1; bl++) {
         char nm[256];
-        /* Tensor names carry a .weight suffix (confirmed with --list): blocks.N.attn.qkv_proj.weight */
         const wst_tensor_t *qkv = need(ctx, nm, sizeof nm, "blocks.%d.attn.qkv_proj.weight", bl, "qkv weight");
-        const wst_tensor_t *qkvs = need(ctx, nm, sizeof nm, "blocks.%d.attn.qkv_proj.weight_scale", bl, "qkv scale");
         const wst_tensor_t *out = need(ctx, nm, sizeof nm, "blocks.%d.attn.out_proj.weight", bl, "out weight");
-        const wst_tensor_t *outs = need(ctx, nm, sizeof nm, "blocks.%d.attn.out_proj.weight_scale", bl, "out scale");
         const wst_tensor_t *fc1 = need(ctx, nm, sizeof nm, "blocks.%d.mlp.fc1.weight", bl, "fc1 weight");
-        const wst_tensor_t *fc1s = need(ctx, nm, sizeof nm, "blocks.%d.mlp.fc1.weight_scale", bl, "fc1 scale");
         const wst_tensor_t *fc2 = need(ctx, nm, sizeof nm, "blocks.%d.mlp.fc2.weight", bl, "fc2 weight");
-        const wst_tensor_t *fc2s = need(ctx, nm, sizeof nm, "blocks.%d.mlp.fc2.weight_scale", bl, "fc2 scale");
-        if (!qkv || !qkvs || !out || !outs || !fc1 || !fc1s || !fc2 || !fc2s) { fails++; continue; }
+        const wst_tensor_t *qn = need(ctx, nm, sizeof nm, "blocks.%d.attn.q_norm.weight", bl, "q_norm");
+        const wst_tensor_t *kn = need(ctx, nm, sizeof nm, "blocks.%d.attn.k_norm.weight", bl, "k_norm");
+        const wst_tensor_t *n1 = need(ctx, nm, sizeof nm, "blocks.%d.norm1.weight", bl, "norm1");
+        const wst_tensor_t *n2 = need(ctx, nm, sizeof nm, "blocks.%d.norm2.weight", bl, "norm2");
+        const wst_tensor_t *aw = need(ctx, nm, sizeof nm, "blocks.%d.adaln_proj.linear.weight", bl, "adaln_w");
+        const wst_tensor_t *ab = need(ctx, nm, sizeof nm, "blocks.%d.adaln_proj.linear.bias", bl, "adaln_b");
+        if (!qkv || !out || !fc1 || !fc2 || !qn || !kn || !n1 || !n2 || !aw || !ab) { fails++; continue; }
 
+        int blk_fail = 0;
         /* qkv is [3*IH, H] fused; split into q,k,v each [IH, H] */
-        if (emit_slice(ctx, qkv, 0,    IH, H, outdir, bl, "q")   != 0) fails++;
-        if (emit_slice(ctx, qkv, IH,   IH, H, outdir, bl, "k")   != 0) fails++;
-        if (emit_slice(ctx, qkv, 2*IH, IH, H, outdir, bl, "v")   != 0) fails++;
-        if (emit_scale(ctx, qkvs, 0,    IH, outdir, bl, "q")     != 0) fails++;
-        if (emit_scale(ctx, qkvs, IH,   IH, outdir, bl, "k")     != 0) fails++;
-        if (emit_scale(ctx, qkvs, 2*IH, IH, outdir, bl, "v")     != 0) fails++;
-
+        blk_fail += emit_weight(ctx, qkv, 0,    IH, H, outdir, bl, "q")   != 0;
+        blk_fail += emit_weight(ctx, qkv, IH,   IH, H, outdir, bl, "k")   != 0;
+        blk_fail += emit_weight(ctx, qkv, 2*IH, IH, H, outdir, bl, "v")   != 0;
         /* out is [H, IH] */
-        if (emit_slice(ctx, out, 0, H, IH, outdir, bl, "out")    != 0) fails++;
-        if (emit_scale(ctx, outs, 0, H, outdir, bl, "out")       != 0) fails++;
-
+        blk_fail += emit_weight(ctx, out, 0, H, IH, outdir, bl, "out")    != 0;
         /* fc1 is [2*FD, H] = gate|up */
-        if (emit_slice(ctx, fc1, 0,    FD, H, outdir, bl, "ffg") != 0) fails++;
-        if (emit_slice(ctx, fc1, FD,   FD, H, outdir, bl, "ff1") != 0) fails++;
-        if (emit_scale(ctx, fc1s, 0,   FD, outdir, bl, "ffg")    != 0) fails++;
-        if (emit_scale(ctx, fc1s, FD,  FD, outdir, bl, "ff1")    != 0) fails++;
-
+        blk_fail += emit_weight(ctx, fc1, 0,  FD, H, outdir, bl, "ffg")   != 0;
+        blk_fail += emit_weight(ctx, fc1, FD, FD, H, outdir, bl, "ff1")   != 0;
         /* fc2 is [H, FD] */
-        if (emit_slice(ctx, fc2, 0, H, FD, outdir, bl, "ff2")    != 0) fails++;
-        if (emit_scale(ctx, fc2s, 0, H, outdir, bl, "ff2")       != 0) fails++;
+        blk_fail += emit_weight(ctx, fc2, 0, H, FD, outdir, bl, "ff2")    != 0;
 
-        printf("block %d done\n", bl);
+        /* fp32 side tensors the engine loads per block */
+        blk_fail += emit_f32(ctx, qn, outdir, bl, "nq_w")    != 0;
+        blk_fail += emit_f32(ctx, kn, outdir, bl, "nk_w")    != 0;
+        blk_fail += emit_f32(ctx, n1, outdir, bl, "norm1_w") != 0;
+        blk_fail += emit_f32(ctx, n2, outdir, bl, "norm2_w") != 0;
+        blk_fail += emit_f32(ctx, aw, outdir, bl, "adaln_w") != 0;
+        blk_fail += emit_f32(ctx, ab, outdir, bl, "adaln_b") != 0;
+
+        if (blk_fail) {
+            fprintf(stderr, "FAIL block %d: %d file(s) not written\n", bl, blk_fail);
+            fails++;
+        } else {
+            blocks_done++;
+            printf("block %d done (20 files)\n", bl);
+        }
         fflush(stdout);
     }
 
     wst_close(ctx);
-    printf("\n%s: %d block(s), failures=%d\n", fails ? "FAILED" : "OK", b1 - b0 + 1, fails);
+    printf("\n%s: %d/%d block(s), failures=%d, worst relative quantisation error=%.3e (%s)\n",
+           fails ? "FAILED" : "OK", blocks_done, b1 - b0 + 1, fails, g_worst_rel, g_worst_name);
     return fails ? 1 : 0;
 }
