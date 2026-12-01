@@ -299,6 +299,13 @@ int main(int argc, char **argv)
             {"final_layer.video_out.bias",    "final_layer_video_out_bias"},
             {"video_patch_proj.weight",       "video_patch_proj_weight"},
             {"video_patch_proj.bias",         "video_patch_proj_bias"},
+            /* Audio half of the reference model. The packed sequence always carries audio rows (tag 2)
+             * and `MiniMaxH3DiTModel.forward` requires audio_x, so an engine without these is missing
+             * attention context, not just an output head. */
+            {"audio_patch_proj.weight",       "audio_patch_proj_weight"},
+            {"audio_patch_proj.bias",         "audio_patch_proj_bias"},
+            {"final_layer.audio_out.weight",  "final_layer_audio_out_weight"},
+            {"final_layer.audio_out.bias",    "final_layer_audio_out_bias"},
             {"adaln_t_table",                 "adaln_t_table"},
             {"final_layer.adaln_proj.linear.weight", "final_layer_adaln_w"},
             {"final_layer.adaln_proj.linear.bias",   "final_layer_adaln_b"},
