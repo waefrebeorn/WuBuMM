@@ -130,6 +130,7 @@ def main():
                         failures.append(
                             "skip=%s text %r step %d (id %d): hf %r c11 %r" % (skip, text, k, ids[k], want_b, got)
                         )
+                cli.one("R")  # new generation: drop any held ids before the next case (the server is reused)
                 joined = b"".join(got_chunks)
                 batch = tok.decode(ids, skip_special_tokens=skip).encode("utf-8")
                 if joined != batch:

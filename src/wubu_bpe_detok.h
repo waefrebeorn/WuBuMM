@@ -342,6 +342,21 @@ long wubu_detok_frame(const wubu_detok_entry *tab, uint32_t n_tab, const char *p
     int32_t *ids = NULL;
     size_t n_ids = 0;
     *out = NULL;
+
+    /* "R" on a streaming connection means: a new generation starts, forget any held-back ids. Without it a client that
+     * reuses one process for several generations inherits the previous one's half-character, and the first character of
+     * the new text can be emitted together with the tail of the old one. Found by fuzzing: the harness compared 400
+     * unrelated id lists through one connection against a fresh HF DecodeStream per list, and the leftovers showed up as
+     * a Devanagari matra and a replacement char in front of text that had nothing to do with them. */
+    if (st && pn == 1 && payload[0] == 'R') {
+        st->n = 0;
+        char *empty = (char *)malloc(1);
+        if (!empty) { *err = "out-of-memory"; return -1; }
+        empty[0] = '\0';
+        *out = empty;
+        return 0;
+    }
+
     if (wubu_detok_parse_ids(payload, pn, &ids, &n_ids, err) != 0) return -1;
     if (!ids) { *err = "out-of-memory"; return -1; }
 

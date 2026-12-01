@@ -148,6 +148,19 @@ def main():
     if not ok:
         failures.append("split character: %r then %r" % (out1, out2))
 
+    # A new generation must not inherit the previous one's half-character. 'R' is that signal: hold half of 'é', reset,
+    # then feed 'A' -- a leftover 0xC3 would turn that into '�A', so b"A" proves the held id was dropped while the stream
+    # stays usable. (Feeding the *other* half 0xA9 after a reset correctly yields '�A' later, which is HF's lossy rule, not
+    # a bug -- so the assertion uses a clean character instead of an ambiguous one.)
+    st_a, out_a = s.ask_ids([c3])
+    st_r, out_r = s.ask_ids(["R"])
+    st_c, out_c = s.ask_ids([vocab[b2u[0x41]]])          # 'A'
+    cleared = (st_a == "ok" and out_a == b"" and st_r == "ok" and out_r == b"" and st_c == "ok" and out_c == b"A")
+    print("  %-16s held %r, reset %r, then %r -> %s"
+          % ("reset-clears-held", out_a, out_r, out_c, "cleared" if cleared else "BROKEN"))
+    if not cleared:
+        failures.append("reset did not clear held ids: %r %r %r" % (out_a, out_r, out_c))
+
     # a genuine U+FFFD in the text must not be mistaken for an incomplete sequence
     fffd_text = "a\ufffdb"
     ids = ref.encode(fffd_text, add_special_tokens=False).ids

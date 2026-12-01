@@ -256,6 +256,17 @@ else
     echo "SKIP"
 fi
 
+echo "--- randomised differential fuzz (inputs nobody chose by hand)"
+if [ -f tools/tok_fuzz_diff.py ] && [ -f tools/tok_fuzz_decode.py ] && [ -f "$PY" ]; then
+    CR=$(printf '\r')
+    step "fuzz encode (3000 strings vs HF)"
+    if "$PY" tools/tok_fuzz_diff.py --n 3000 --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_fuzz_encode.log" 2>&1; then ok; else bad; tr -d "$CR" <"$BUILD/tok_fuzz_encode.log" | tail -4; fi
+    step "fuzz decode (300 lists/step)"
+    if "$PY" tools/tok_fuzz_decode.py --n 300 --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_fuzz_decode.log" 2>&1; then ok; else bad; tr -d "$CR" <"$BUILD/tok_fuzz_decode.log" | tail -4; fi
+else
+    echo "SKIP (no fuzz harness)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then
