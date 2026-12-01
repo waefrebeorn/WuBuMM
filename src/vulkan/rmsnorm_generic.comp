@@ -37,7 +37,11 @@ void main() {
         barrier();
     }
     
-    float rms = sqrt(s_sum[0] / float(params.hidden) + 1e-6);
+    /* eps was hardcoded to 1e-6 here while the model's norm_eps/qk_norm_eps are 1e-5
+     * (comfy/ldm/minimax/model.py: norm_eps=1e-5, qk_norm_eps=1e-5). The caller may pass an
+     * override as float bits in the previously-unused `pad` field; zero means "use the model default". */
+    float eps = (params.pad != 0u) ? uintBitsToFloat(params.pad) : 1e-5;
+    float rms = sqrt(s_sum[0] / float(params.hidden) + eps);
     
     // Apply normalization and weight
     for (uint i = lid; i < params.hidden; i += 256) {

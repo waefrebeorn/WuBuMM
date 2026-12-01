@@ -364,7 +364,12 @@ sla_cleanup:
  * shaders read one value per (token,dim). Expanding with a per-element loop over
  * 944*5376 floats six times per block cost ~98 ms of a 342 ms block; three
  * segment copies do the same in ~2 ms. Tag order inside params is
- * [gate_msa, scale_msa, shift_msa, gate_mlp, scale_mlp, shift_mlp] per tag. */
+ * [shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp] per tag --
+ * this is the order ComfyUI's AdalnProj emits (expand*hidden columns chunked in
+ * six, comfy/ldm/minimax/model.py) and the order the code below consumes:
+ * sc_msa<-chunk0, s_msa<-chunk1, g_msa<-chunk2, sc_mlp<-chunk3, s_mlp<-chunk4, g_mlp<-chunk5.
+ * An earlier revision of this comment listed gate first, which is wrong; do not
+ * "fix" the code to match that old comment. */
 /* Cost accumulator: this is called 6x per block and each call memcpys one row of `hdim` floats
  * across all `total_tokens` rows, i.e. 860*5376*4 = 18.5 MB per call, ~111 MB per block. Measure
  * before deciding whether to move the broadcast to the GPU or avoid materialising it at all. */
