@@ -66,6 +66,10 @@ def make_case(rng):
     return s[:220]
 
 
+def count_specials(s):
+    return sum(s.count(t) for t in SPECIALS)
+
+
 def main():
     n_cases = int(sys.argv[1]) if len(sys.argv) > 1 else 3000
     out = sys.argv[2] if len(sys.argv) > 2 else "build/tok_fuzz.tsv"
@@ -76,7 +80,7 @@ def main():
     seen = set()
     while len(rows) < n_cases:
         s = make_case(rng)
-        if s in seen:
+        if not s or s in seen:
             continue
         seen.add(s)
         ids = tok.encode(s, add_special_tokens=False)
@@ -89,9 +93,14 @@ def main():
             line = "fuzz\t%d\t%s\t%s\n" % (len(ids), " ".join(map(str, ids)), p)
             f.write(line)
     total = sum(len(i) for _, i in rows)
-    print("wrote %s: %d strings, %d ids total, max len %d ids"
-          % (out, len(rows), total, max(len(i) for _, i in rows)))
+    with_special = sum(1 for s, _ in rows if count_specials(s))
+    print("wrote %s: %d strings, %d ids total, max len %d ids, %d strings contain added tokens"
+          % (out, len(rows), total, max(len(i) for _, i in rows), with_special))
+    if with_special == 0:
+        print("FATAL: corpus does not exercise added tokens")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
