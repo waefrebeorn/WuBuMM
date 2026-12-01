@@ -1,0 +1,65 @@
+# H3 engine: it runs end to end now — and here is exactly how it still differs from the reference
+
+Runtime artifact (verified): `wubumm_h3_engine.exe` on the plain int8 weights, synthetic text embeds,
+`H3_LATENT_T=13 … 1 step 32 32` → `rc=0`, 50 blocks, latent `24 x 13 x 2 x 2` written, 5008 B.
+`tools/h3_make_dummy_text.c` (C, no python) produces the conditioning file; the take is a pipeline
+check, not a quality claim.
+
+## What was structurally wrong before this change
+
+The old loop had **no latent space at all**: it packed 5376-wide noise straight into token rows,
+Euler-stepped the residual hidden states (`x = x_before + dt*(x - x_before)`, where `dt` was a
+hand-built 14.6 → 0.01 linear walk), applied the 96-wide video head once after the last step, and
+saved rows instead of a latent. That cannot be made correct by tuning — the state space was wrong.
+
+Now, per step: `latent → patchify → video_patch_proj → 50 blocks → final layer → unpatchify → Euler
+in latent space`, with sigma from the reference schedule and AdaLN from the curve table.
+
+## Reference contracts now implemented (and pinned to torch goldens)
+
+| contract | source | state |
+|---|---|---|
+| sigma schedule `shift*base/(1+(shift-1)*base)`, base `linspace(1,0,N)`, endpoint exact | sampler_core.shifted_sigma_schedule | `wubumm_h3_time.c`, 182/214 values bit-identical to torch, rest ≤1e-6 |
+| AdaLN curve table `lerp(table, t)` with `lower` clamped to `grid-2`, **no silu** | adaln_curve.interpolate_curve_table, `apply_silu = not use_adaln_curves` | same module, golden-checked |
+| Euler `x' = ratio*x + (1-ratio)*x0`, `x0 = x - sigma*v` | sampler_core.euler_eta0_step / rf_velocity_to_x0 | same module, golden-checked |
+| patchify order `[B,C,T,H,W] → rows (t,h,w), row = (c,pt,ph,pw)` | sampler_core.patchify_video_latent | inline in `wubumm_h3_engine.c` |
+| token tags video=0, text=1, audio=2, else -1 | runtime/packing/sequences.py:84-87 | done (was text=0, video=1) |
+| AdaLN params `(shift, scale, gate) x (attn, mlp)`, slot = `t_idx*3 + tag` | dit/_impl.py:967-971, adaln_proj `expand_ratio=6, modality_count=3` | engine's offsets match (shift 0, scale H, gate 2H) |
+| eps: norm/qk/final all 1e-5; patch (1,2,2); latents_dim 24; audio 32 | model_loader/_impl.py:70-84 | engine matches |
+
+## Known-wrong, verified against the checkpoint and the reference (NOT hand-waving)
+
+1. **Text input contract is wrong.** The model takes 5120-dim text and projects it:
+   `condition_proj [5376,5120] + bias`. The engine expects `[seq,5376]` and uses it raw.
+   → text embeds must be read as 5120 and projected.
+2. **`token_refiner` is not run at all.** The checkpoint ships 2 refiner blocks
+   (`qkv [21504,5376]`, `out [5376,7168]`, `fc1 [28672,5376]`, `fc2 [5376,14336]`, q/k norms, norm1/2)
+   plus `token_refiner.final_norm [5376]`. The reference runs this over the conditioning tokens before
+   the 50 DiT blocks. This is a whole missing stage, not a detail.
+3. **Final layer ignores its own AdaLN.** `final_layer.adaln_proj.linear.weight [10752,8]`
+   (`final_adaln_out_features = 2*5376`) gives `shift, scale`; the reference computes
+   `normed = norm(h)*(1+scale) + shift` before `video_out`. The engine currently applies only
+   `norm(h)*final_norm_w`.
+4. **Attention is not causal.** The reference calls varlen SDPA with `cu_seqlens` and no causal flag —
+   bidirectional within the sequence. The engine masks `j <= i`. Every generated token should see every
+   other token in the take.
+5. **No audio path.** `audio_patch_proj [5376,32]`, `final_layer.audio_out [32,5376]`, tag 2, and the
+   audio clock (shift 3) are all absent; the engine generates video only.
+
+## Speed: measured, and the reason it is slow
+
+One step, 21 tokens, 50 blocks: **311.8 s**. At 5070 tokens (480x832, 13 latent frames) that
+extrapolates to ~21 h/step. Cause is not I/O: `h3_init` loads all 19.27 GB of weights into RAM once.
+It is the **scalar `gemv_i8`** per token. `gemm_int8_f32_batched` (AVX2 FMA, OpenMP over weight rows,
+`C[s*M + r]`, per-row scales) already exists in `src/gemv_int8_fast.c` and measures 118 GFLOP/s at
+N=256 vs 17 GFLOP/s serial. The engine does not call it. Rewriting `forward_block` to batch over the
+token dimension is the single biggest available win (est. 20–70x on the GEMV portion), and it is also
+where the causal-mask and full-attention fix belongs.
+
+## Order of work (each item is one measurable step)
+
+1. Batched `forward_block` (speed) + full attention (correctness) — same rewrite.
+2. `condition_proj` + `token_refiner` stage (needs exporter support and a 5120-dim text input).
+3. Final-layer AdaLN (`final_layer.adaln_proj`), then the audio heads + audio clock.
+4. Only then: parity numbers against a reference take. Everything above is a precondition for a
+   parity claim, not an optional polish pass.
