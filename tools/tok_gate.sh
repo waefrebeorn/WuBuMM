@@ -132,6 +132,19 @@ else
     echo "SKIP (no harness, python or server binary)"
 fi
 
+echo "--- c11 vs HF transformers (an oracle the other gates do not share)"
+if [ -f tools/tok_check_backend.py ] && [ -f "$PY" ]; then
+    CB=0
+    "$PY" tools/tok_check_backend.py --quiet >"$BUILD/tok_check_backend.log" 2>&1 || CB=$?
+    case "$CB" in
+        0) echo "c11 vs hf                         12 adversarial inputs, no divergence" ;;
+        2) echo "c11 vs hf                         SKIP ($(head -1 "$BUILD/tok_check_backend.log" | tr -d '\r'))" ;;
+        *) bad; tail -6 "$BUILD/tok_check_backend.log" ;;
+    esac
+else
+    echo "SKIP (no check-backend tool or python)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then
