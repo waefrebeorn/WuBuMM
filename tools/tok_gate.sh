@@ -71,6 +71,18 @@ if [ ! -f "$BUILD/tok_fuzz5k.tsv" ] && [ -f tools/gen_tok_fuzz.py ]; then
 fi
 run_corpus "fuzz 5000"       "$BUILD/tok_fuzz5k.tsv"
 
+echo "--- integrated encoder path"
+step "encoder 12 prompts x3"
+if [ -f "$PY" ] && [ -f qwen3vl_encoder.py ]; then
+    out=$("$PY" tools/ab_encoder_ids.py 2>&1 | tail -1 | tr -d '\r')
+    case "$out" in
+        *PASS*) echo "${out#AB ENCODER IDS: }" ;;
+        *) echo "FAIL"; printf '%s\n' "$out"; fail=$((fail + 1)) ;;
+    esac
+else
+    echo "SKIP (no encoder or python)"
+fi
+
 echo "---"
 if [ "$fail" -eq 0 ]; then echo "TOKENIZER GATE: PASS"; exit 0; fi
 echo "TOKENIZER GATE: FAIL ($fail)"; exit 1

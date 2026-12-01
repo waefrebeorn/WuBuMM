@@ -132,6 +132,13 @@ def main():
     seq_len = len(token_ids)
     print(f"Tokens: {seq_len}, ids={token_ids}")
     print(f"Tokenizer backend: {type(tokenizer).__name__}")
+
+    # --ids-only stops here. The forward below runs 50 layers of a 32B model in numpy, which is hours of work; the
+    # tokenizer seam is fully exercised by the ids alone, so this is the cheap runtime artifact instead of an
+    # unaffordable end-to-end run.
+    if "--ids-only" in sys.argv:
+        print("IDS " + " ".join(str(t) for t in token_ids))
+        raise SystemExit(0)
     
     # Open safetensors
     print("Opening safetensors...")
