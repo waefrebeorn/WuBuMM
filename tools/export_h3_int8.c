@@ -23,7 +23,7 @@
  *
  * USAGE
  *   export_h3_int8 <checkpoint.safetensors> <outdir> [--list] [--block N] [--layers N]
- *                  [--quantise | --copy]
+ *                  [--quantise | --copy] [--convrot]
  *
  * Build: cc -std=c11 -O2 tools/export_h3_int8.c src/wubumm_st.c -o build/export_h3_int8.exe
  */
@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "wubumm_st.h"
+#include "wubumm_h3_convrot.h"
 
 #define H_DEF   5376
 #define IH_DEF  7168
@@ -40,6 +41,7 @@
 
 static int64_t H = H_DEF, IH = IH_DEF, FD = FD_DEF;
 static int g_quantise = -1;              /* -1 auto, 1 force quantise, 0 byte copy */
+static int g_convrot = 0;                /* rotate each row by the regular Hadamard before rounding */
 static double g_worst_rel = 0.0;
 static char g_worst_name[160] = "-";
 
@@ -94,24 +96,6 @@ static int emit_slice_bytes(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0,
     return write_bytes(path, base + (size_t)row0 * (size_t)cols, (size_t)nrows * (size_t)cols);
 }
 
-static int emit_scale_bytes(wst_ctx_t *ctx, const wst_tensor_t *s, int64_t off, int64_t n,
-                            const char *outdir, int block, const char *label)
-{
-    char path[512];
-    size_t total = (size_t)s->n_elements;
-    float *tmp = (float *)malloc(total * sizeof(float));
-    if (!tmp) return -1;
-    if (!wst_read_tensor_f32(ctx, s, tmp)) {   /* returns 1 on success */
-        free(tmp);
-        fprintf(stderr, "FAIL scale read %s\n", label);
-        return -1;
-    }
-    snprintf(path, sizeof path, "%s/block_%d_%s.scale", outdir, block, label);
-    int rc = write_bytes(path, tmp + off, (size_t)n * sizeof(float));
-    free(tmp);
-    return rc;
-}
-
 /* Quantise rows [row0, row0+nrows) x cols to int8 with a per-row scale, and report the error. */
 static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, int64_t nrows,
                          int64_t cols, const char *outdir, int block, const char *label)
@@ -140,8 +124,22 @@ static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, in
 
     double worst_abs = 0.0, worst_rel = 0.0, sum_abs = 0.0;
     int64_t clipped = 0;
+    if (g_convrot && (cols % WUBUMM_H3_CONVROT_GROUP) != 0) {
+        fprintf(stderr, "FAIL %s: cols %lld is not a multiple of the ConvRot group %d\n",
+                label, (long long)cols, WUBUMM_H3_CONVROT_GROUP);
+        free(full); free(q); free(sc);
+        return -1;
+    }
     for (int64_t r = 0; r < nrows; r++) {
-        const float *src = full + (size_t)(row0 + r) * (size_t)cols;
+        float *src = full + (size_t)(row0 + r) * (size_t)cols;
+        /* ConvRot: rotate the row into the Hadamard basis *before* measuring its range, so the
+         * per-row scale sees the spreads-outliers distribution. The engine rotates every activation
+         * the same way; H is orthonormal so the dot product is unchanged by the pairing. */
+        if (g_convrot && wubumm_h3_convrot_rotate(src, (size_t)cols) != 0) {
+            fprintf(stderr, "FAIL %s: rotation rejected %lld columns\n", label, (long long)cols);
+            free(full); free(q); free(sc);
+            return -1;
+        }
         float amax = 0.0f;
         for (int64_t c = 0; c < cols; c++) {
             float a = fabsf(src[c]);
@@ -156,14 +154,21 @@ static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, in
             if (v < -127) { v = -127; clipped++; }
             dst[c] = (int8_t)v;
         }
+        double sq_err = 0.0, sq_sig = 0.0;
         for (int64_t c = 0; c < cols; c++) {
             double d = fabs((double)dst[c] * (double)s - (double)src[c]);
+            double e = (double)dst[c] * (double)s - (double)src[c];
             sum_abs += d;
+            sq_err += e * e;
+            sq_sig += (double)src[c] * (double)src[c];
             if (d > worst_abs) worst_abs = d;
-            if (amax > 0.0f) {
-                double rel = d / (double)amax;
-                if (rel > worst_rel) worst_rel = rel;
-            }
+        }
+        /* The interesting figure is the quantiser's S/N over the whole row, not max_error/amax: that
+         * ratio is bounded by 0.5/127 for *any* rounding and therefore cannot show an improvement.
+         * RMS error against RMS signal does, and is the number that decides parity. */
+        if (sq_sig > 0.0) {
+            double rel = sqrt(sq_err / sq_sig);
+            if (rel > worst_rel) worst_rel = rel;
         }
     }
 
@@ -222,6 +227,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--list")) do_list = 1;
         else if (!strcmp(argv[i], "--quantise")) g_quantise = 1;
         else if (!strcmp(argv[i], "--copy")) g_quantise = 0;
+        else if (!strcmp(argv[i], "--convrot")) g_convrot = 1;
         else if (!strcmp(argv[i], "--block") && i + 1 < argc) only_block = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--layers") && i + 1 < argc) layers = atoi(argv[++i]);
     }

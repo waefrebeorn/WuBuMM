@@ -45,6 +45,15 @@ stage "rope vs ComfyUI fixture" "$PY" tools/check_h3_rope_fixture.py
 stage "rope unit" ./build/test_h3_rope.exe
 stage "engine rope wiring" python3 tools/check_h3_engine_rope.py
 
+# ConvRot: the rotation must equal its own matrix (unit) and the exported weights must be closer to
+# the fp16 truth once un-rotated (artifact). Both stages are cheap and neither needs the full export.
+build_convrot() {
+    cc -std=c11 -O2 -Wall -Wextra -Isrc -o build/test_h3_convrot.exe         tools/test_h3_convrot.c src/wubumm_h3_convrot.c -lm
+}
+stage "convrot unit" build_convrot
+stage "convrot unit run" ./build/test_h3_convrot.exe
+stage "convrot exported weights" "$PY" tools/check_h3_convrot_weights.py
+
 echo "================================================================"
 if [ "$FAILED" -ne 0 ]; then
     echo "H3 GATE: FAIL ($FAILED stage(s))"

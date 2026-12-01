@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "wubumm_h3_rope.h"
+#include "wubumm_h3_convrot.h"
 
 #define H3_HIDDEN     5376
 #define H3_HEADS      56
@@ -40,6 +41,10 @@ typedef struct {
 static h3_block_t blocks[H3_LAYERS];
 static int initialized = 0;
 static char weights_dir[1024] = "build/h3_q8_weights";
+/* Set by <weights_dir>/convrot: 1 means the weights were Hadamard-rotated before rounding, so
+ * every GEMM input has to be rotated the same way. H is orthonormal, so the pairing leaves the
+ * dot product unchanged and only the *quantiser* sees a friendlier distribution. */
+static int convrot_on = 0;
 
 /* Final layer */
 static float *final_norm_w;
@@ -150,6 +155,8 @@ static void forward_block(h3_block_t *b, float *x, int seq,
     float *v_buf = (float*)malloc((size_t)seq * IH * sizeof(float));
     float *attn_out = (float*)calloc((size_t)seq * IH, sizeof(float));
     float *ff_tmp = (float*)malloc((size_t)seq * FD * sizeof(float));
+    float *xrot = convrot_on ? (float*)malloc((size_t)FD * sizeof(float)) : NULL;
+    if (convrot_on && !xrot) { fprintf(stderr, "OOM: convrot scratch"); return; }
 
     memcpy(res, x, (size_t)seq * H * sizeof(float));
 
@@ -167,10 +174,12 @@ static void forward_block(h3_block_t *b, float *x, int seq,
         for (int i = 0; i < H; i++)
             xn[i] = xi[i] * inv * (1.0f + smsa[H + i]) + smsa[i];
 
-        /* QKV projections */
-        gemv_i8(b->q_q, b->rs_q, xn, q_buf + (size_t)s * IH, IH, H);
-        gemv_i8(b->q_k, b->rs_k, xn, k_buf + (size_t)s * IH, IH, H);
-        gemv_i8(b->q_v, b->rs_v, xn, v_buf + (size_t)s * IH, IH, H);
+        /* QKV projections (one rotation shared by all three: same contraction length) */
+        const float *xq = xn;
+        if (convrot_on) { wubumm_h3_convrot_rotate_into(xn, xrot, H); xq = xrot; }
+        gemv_i8(b->q_q, b->rs_q, xq, q_buf + (size_t)s * IH, IH, H);
+        gemv_i8(b->q_k, b->rs_k, xq, k_buf + (size_t)s * IH, IH, H);
+        gemv_i8(b->q_v, b->rs_v, xq, v_buf + (size_t)s * IH, IH, H);
     }
 
     /* Per-head: reshape, QK norm, RoPE, attention */
@@ -249,7 +258,9 @@ static void forward_block(h3_block_t *b, float *x, int seq,
 
     /* Output projection: attn_out [seq, IH] -> [seq, H] -> residual */
     for (int s = 0; s < seq; s++) {
-        gemv_i8(b->q_out, b->rs_out, attn_out + (size_t)s * IH, norm_x + (size_t)s * H, H, IH);
+        const float *xo = attn_out + (size_t)s * IH;
+        if (convrot_on) { wubumm_h3_convrot_rotate_into(xo, xrot, IH); xo = xrot; }
+        gemv_i8(b->q_out, b->rs_out, xo, norm_x + (size_t)s * H, H, IH);
         for (int i = 0; i < H; i++) x[s * H + i] += norm_x[s * H + i];
     }
 
@@ -269,12 +280,16 @@ static void forward_block(h3_block_t *b, float *x, int seq,
 
         /* ff1 + ffg */
         float *gate_up = (float*)malloc((size_t)FD * 2 * sizeof(float));
-        gemv_i8(b->q_ff1, b->rs_ff1, xn, gate_up, FD, H);
-        gemv_i8(b->q_ffg, b->rs_ffg, xn, gate_up + FD, FD, H);
+        const float *xf = xn;
+        if (convrot_on) { wubumm_h3_convrot_rotate_into(xn, xrot, H); xf = xrot; }
+        gemv_i8(b->q_ff1, b->rs_ff1, xf, gate_up, FD, H);
+        gemv_i8(b->q_ffg, b->rs_ffg, xf, gate_up + FD, FD, H);
         for (int i = 0; i < FD; i++) gate_up[i] = silu(gate_up[i]) * gate_up[FD + i];
 
         /* ff2 */
-        gemv_i8(b->q_ff2, b->rs_ff2, gate_up, xn, H, FD);
+        const float *xg = gate_up;
+        if (convrot_on) { wubumm_h3_convrot_rotate_into(gate_up, xrot, FD); xg = xrot; }
+        gemv_i8(b->q_ff2, b->rs_ff2, xg, xn, H, FD);
         free(gate_up);
 
         /* Gate + residual */
@@ -282,6 +297,7 @@ static void forward_block(h3_block_t *b, float *x, int seq,
         for (int i = 0; i < H; i++) xi[i] += gate * xn[i];
     }
 
+    free(xrot);
     free(adaln); free(res); free(norm_x);
     free(q_buf); free(k_buf); free(v_buf);
     free(attn_out); free(ff_tmp);
@@ -289,9 +305,23 @@ static void forward_block(h3_block_t *b, float *x, int seq,
 
 static int h3_init(const char *dir) {
     if (initialized) return 0;
-    if (dir) strncpy(weights_dir, dir, 1023);
+    if (!dir || !*dir) dir = getenv("H3_WEIGHTS_DIR");
+    if (dir && *dir) strncpy(weights_dir, dir, 1023);
 
-    printf("[H3] Loading %d blocks from %s...\n", H3_LAYERS, weights_dir);
+    /* ConvRot flag: written by tools/export_h3_int8.c next to the weights it describes, so it cannot
+     * disagree with them. Absent or unreadable means "plain row-wise quantisation". */
+    {
+        char flag[2048];
+        snprintf(flag, sizeof flag, "%s/convrot", weights_dir);
+        FILE *ff = fopen(flag, "rb");
+        if (ff) {
+            int v = 0;
+            if (fscanf(ff, "%d", &v) == 1 && v == 1) convrot_on = 1;
+            fclose(ff);
+        }
+    }
+
+    printf("[H3] Loading %d blocks from %s (convrot=%d)...\n", H3_LAYERS, weights_dir, convrot_on);
     for (int bl = 0; bl < H3_LAYERS; bl++) {
         if (load_block(bl) != 0) {
             fprintf(stderr, "Failed to load block %d\n", bl);
