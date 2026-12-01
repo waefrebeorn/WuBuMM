@@ -14,5 +14,6 @@ cc -std=c11 -O2 -mavx2 -mfma -fopenmp -o build/wubumm_h3_engine.exe \
     src/wubumm_h3_rope.c \
     src/wubumm_h3_rope_tables.c \
     src/wubumm_h3_convrot.c \
+    src/wubumm_h3_time.c \
     -lm
 echo "built build/wubumm_h3_engine.exe"

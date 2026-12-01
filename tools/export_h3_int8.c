@@ -221,7 +221,7 @@ int main(int argc, char **argv)
     }
     const char *ckpt = argv[1];
     const char *outdir = argv[2];
-    int do_list = 0, only_block = -1, layers = 50;
+    int do_list = 0, only_block = -1, layers = 50, model_only = 0;
 
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--list")) do_list = 1;
@@ -230,6 +230,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--convrot")) g_convrot = 1;
         else if (!strcmp(argv[i], "--block") && i + 1 < argc) only_block = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--layers") && i + 1 < argc) layers = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--model-only")) model_only = 1;
     }
 
     wst_ctx_t *ctx = wst_open(ckpt);
@@ -270,6 +271,29 @@ int main(int argc, char **argv)
                (long long)FD, g_quantise == 0 ? "copy" : (g_quantise == 1 ? "quantise" : "auto"));
     }
 
+    /* Model-level files (emitted once, next to the blocks): the final layer, the latent patch
+     * projection and the AdaLN timestep curve. Without these the engine can load all 50 blocks and
+     * still have nothing to turn hidden states into latents. */
+    {
+        struct { const char *tname; const char *label; } model_files[] = {
+            {"final_layer.norm.weight",       "final_layer_norm_weight"},
+            {"final_layer.video_out.weight",  "final_layer_video_out_weight"},
+            {"final_layer.video_out.bias",    "final_layer_video_out_bias"},
+            {"video_patch_proj.weight",       "video_patch_proj_weight"},
+            {"video_patch_proj.bias",         "video_patch_proj_bias"},
+            {"adaln_t_table",                 "adaln_t_table"},
+        };
+        for (size_t i = 0; i < sizeof model_files / sizeof model_files[0]; i++) {
+            const wst_tensor_t *t = wst_find_tensor(ctx, model_files[i].tname);
+            if (!t) {
+                fprintf(stderr, "FAIL missing model tensor %s\n", model_files[i].tname);
+                wst_close(ctx);
+                return 1;
+            }
+            if (emit_f32(ctx, t, outdir, -1, model_files[i].label) != 0) { wst_close(ctx); return 1; }
+        }
+    }
+
     /* Global rope table: the model reads this buffer, it does not recompute it. */
     {
         const wst_tensor_t *inv = wst_find_tensor(ctx, "rope.inv_freq");
@@ -278,6 +302,12 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "WARN no rope.inv_freq; the engine falls back to 10000^(-i/16)\n");
         }
+    }
+
+    if (model_only) {
+        wst_close(ctx);
+        printf("model files written to %s\n", outdir);
+        return 0;
     }
 
     int fails = 0, blocks_done = 0;
