@@ -428,5 +428,26 @@ int main(int argc, char **argv)
     wst_close(ctx);
     printf("\n%s: %d/%d block(s), failures=%d, worst relative quantisation error=%.3e (%s)\n",
            fails ? "FAILED" : "OK", blocks_done, b1 - b0 + 1, fails, g_worst_rel, g_worst_name);
+
+    /* The engine picks the activation basis from <dir>/convrot and requires a 1 there. Writing it here
+     * is what makes a directory self-describing: rotated weights running against unrotated
+     * activations is silent garbage (measured 50-block cos 0.005150244), and a stale flag left on a
+     * plain export is the same trap in reverse. */
+    {
+        char flag[2048];
+        snprintf(flag, sizeof flag, "%s/convrot", outdir);
+        if (g_convrot) {
+            FILE *ff = fopen(flag, "wb");
+            if (ff) {
+                fputs("1", ff);
+                fclose(ff);
+                printf("convrot flag written: %s\n", flag);
+            } else {
+                fprintf(stderr, "FAIL: cannot write the convrot flag %s\n", flag);
+            }
+        } else if (remove(flag) == 0) {
+            printf("convrot flag removed: %s\n", flag);
+        }
+    }
     return fails ? 1 : 0;
 }
