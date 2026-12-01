@@ -136,3 +136,42 @@ So the order of work is now fixed by the reference contract, not by preference:
 3. **step-by-step diff** against the engine, which is also the first honest quality measurement.
 
 Anything that claims take quality before step 1 lands is measuring our own bug, not H3.
+
+## The oracle runs: the reference DiT executes on this machine, fp32, in 3 GB
+
+`tools/ref_h3_oracle.py` drives `MiniMaxH3DiTModel` itself (reference class + reference packer), not a
+snippet of ours. First successful run, latent 13x2x2:
+
+    packed: seq_len 64 (used 47), video 13, audio 26, text 8
+    resident model-level tensors: 32 / 2.98 GB fp32
+    streaming 50 blocks
+    video out (13, 96) rms 1.265597939491272
+    audio out (26, 32) rms 1.5393524169921875
+
+How it fits in 3 GB when the model is 38.6 GB fp32: `blocks.N` parameters are pulled from the
+checkpoint just before their block runs and released after. Everything else (embeddings, refiner,
+final layer, the AdaLN curve table) is 2.98 GB and stays resident.
+
+Three hard-won facts baked into the file:
+
+1. **`safetensors.safe_open(...).get_tensor()` segfaults** on this 19 GB file (mmap path). A plain
+   header+seek numpy reader works, and is what every golden script here already used.
+2. **A `meta` Parameter cannot be assigned** -- `p.data = t` raises "incompatible tensor type". The
+   supported route is `load_state_dict(..., assign=True)`, which is what the resident tensors use.
+3. **`refined_prompt_embeds_length=None` means "the model refines for you"**: the model then runs
+   `condition_proj` + token refiner on 5120-wide text itself. Passing an int instead demands
+   5376-wide (already refined) embeddings and raises "refined prompt embedding width must be 5376".
+
+Structural facts the packer states outright, which our engine does not yet implement:
+
+    layout      [text | audio | video | pad], padded to PACKED_ALIGNMENT (47 used -> 64)
+    audio rows  audio_t * audio_channel  (13 x 2 = 26 for a 13-frame latent, stereo)
+    tags        text 1, audio 2, video 0, pad -1
+    cu_seqlens  [0, used, seq_len]  -> the pad is a *separate document* (document_id 1), i.e. the pad
+                rows do not attend to the real sequence
+    audio t     text_len + arange(audio_t), repeated per channel
+    audio w     _audio_width_positions(steps, channels, left=w_grid[0], right=w_grid[-1])
+    video t     _video_t_grid(latent_t, float(text_len))
+
+The last three lines are RoPE inputs. If our rope t-grid differs from `_video_t_grid`, every video
+token's rotation is wrong -- and the rope gates we have only prove our own consistency.
