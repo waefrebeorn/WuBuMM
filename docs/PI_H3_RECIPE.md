@@ -116,3 +116,31 @@ Gate `build/sol_rows_parity.exe` calls the reference's own `_partition` / `_wind
 `L + 2S` while the query stride is `L` (I first used one stride for both), and masked slots must hold
 **0** — the reference `masked_fill(~valid, 0)`s them, so writing a row index into a masked slot is wrong
 even though it is never read.
+
+## 7. Sol head port, slice 3 — one decoder layer (`src/h3vk2_sol_block.{h,c}`)
+
+Port of `SolH3Block` + `_attention` on the padded branch: one RMSNorm/qkv for the unified row space
+(tokens then globals), `norm_q`/`norm_k` over `dh`, rope on token rows only, global attention (S queries
+per native block over that block's rows + its globals, masked), window attention (every padded slot is a
+query, key mask removes padding and the duplicate global group), gather back through `output_rows`, then
+the two residual add-and-scale steps and the SwiGLU FFN applied to tokens and globals with shared weights.
+
+Dimension-generic (`dim`, `heads`, `dh`, `ffn`) so it is gated at 256 = 4x64 and then run at the
+checkpoint's 2048 = 32x64. `dh` must stay 64 because the rotary table is defined on HEAD_DIM 64 / ROPE_DIM 48.
+
+Gate `build/sol_block_parity.exe` against `code/Sana/gen_sol_block.py`, which instantiates the real
+`SolH3Block`, scales the module constants down (so the gate runs in seconds), forces `_padded` True and
+replaces the attention processor with torch's own masked SDPA — the attention math is torch's, not mine.
+
+| stage | even (s0 st0) | odd (s8 st2) |
+|---|---|---|
+| n1 | 6.777e-08 | 6.630e-08 |
+| qkv | 1.475e-07 | 1.395e-07 |
+| q after norm_q+rope | 1.586e-07 | 1.549e-07 |
+| window output o | 1.124e-07 | 1.092e-07 |
+| global output og | 1.072e-07 | 1.230e-07 |
+| tokens after attn residual | 6.308e-09 | 6.360e-09 |
+| final tokens y | 7.252e-09 | 7.195e-09 |
+| final globals yg | 6.460e-09 | 6.844e-09 |
+
+(rel_L2, cos 1.000000000 on every stage, tolerance 2e-6 per the adjudication above.)
