@@ -2302,10 +2302,26 @@ int main(int argc, char **argv) {
          * SiLU-activated curve in adaln_t_table [1025, k]; the reference passes
          * apply_silu=False in that case (runtime/dit/_impl.py, adaln_curve.py),
          * so do NOT apply SiLU again here. */
+        /* Curve lookup is LINEARLY INTERPOLATED, not rounded to the nearest row. Reference contract:
+         * interpolate_curve_table() in runtime/adaln_curve.py -- pos = t*(grid-1), lower =
+         * floor(pos).clamp(max:grid-2), then lerp(table[lower], table[lower+1], pos-lower).
+         * Rounding to the nearest row quantises every modulation coefficient by up to half a grid
+         * step, which is a systematic bias on all six AdaLN outputs of all 50 blocks. */
         float emb[TE];
-        int t_clamped = t_idx < 0 ? 0 : (t_idx > 1024 ? 1024 : t_idx);
-        for (int i = 0; i < TE; i++)
-            emb[i] = adaln_table[t_clamped * TE + i];
+        {
+            float pos = t_norm * 1024.0f;
+            if (pos < 0.0f) pos = 0.0f;
+            int lo = (int)floorf(pos);
+            if (lo > 1023) lo = 1023;
+            if (lo < 0) lo = 0;
+            float w = pos - (float)lo;
+            if (w < 0.0f) w = 0.0f;
+            if (w > 1.0f) w = 1.0f;
+            const float *r0 = adaln_table + (size_t)lo * TE;
+            const float *r1 = r0 + TE;
+            for (int i = 0; i < TE; i++)
+                emb[i] = r0[i] + (r1[i] - r0[i]) * w;
+        }
 
         /* Audio rows run on their own schedule (comfy/ldm/minimax/model.py:
          * time_shift_sigma(sigma, from_shift=12, to_shift=3)); their AdaLN rows
@@ -2317,11 +2333,21 @@ int main(int argc, char **argv) {
             float ta = 1.0f - sa;
             if (ta < 0.0f) ta = 0.0f;
             if (ta > 1.0f) ta = 1.0f;
-            int ia = (int)lroundf(ta * 1024.0f);
+            /* Same linear interpolation as the video curve above (adaln_curve.py). */
+            float pos_a = ta * 1024.0f;
+            if (pos_a < 0.0f) pos_a = 0.0f;
+            int ia = (int)floorf(pos_a);
+            if (ia > 1023) ia = 1023;
             if (ia < 0) ia = 0;
-            if (ia > 1024) ia = 1024;
-            for (int i = 0; i < TE; i++)
-                emb_a[i] = adaln_table[ia * TE + i];
+            float wa = pos_a - (float)ia;
+            if (wa < 0.0f) wa = 0.0f;
+            if (wa > 1.0f) wa = 1.0f;
+            {
+                const float *r0 = adaln_table + (size_t)ia * TE;
+                const float *r1 = r0 + TE;
+                for (int i = 0; i < TE; i++)
+                    emb_a[i] = r0[i] + (r1[i] - r0[i]) * wa;
+            }
             if (getenv("H3_DEBUG_ADA")) 
                 fprintf(stderr, "    adaL: sigma=%.4f t_video=%.4f t_audio=%.4f (row %d)\n",
                         sigma, (double)t_idx / 1024.0, (double)ta, ia);
