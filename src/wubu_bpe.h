@@ -242,6 +242,8 @@ static const char *wubu_bpe_unsupported_reason(const wubu_tok_tables *t) {
     if (t->norm_kind != 1)
         return t->norm_kind == 2 ? "file declares no normalizer; this encoder always applies NFC"
                                  : "normalizer is not NFC";
+    if (!t->added_simple)
+        return "an added token sets lstrip/rstrip/single_word/normalized; this matcher only implements the unflagged case";
     return NULL;
 }
 

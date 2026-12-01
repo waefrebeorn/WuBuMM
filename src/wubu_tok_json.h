@@ -57,8 +57,12 @@ typedef struct {
      * Qwen's rules to a vocabulary that does not use them. GPT-2 proves the failure is silent and plausible otherwise:
      * its file loads fine and '1234567890' comes back as ten single-digit ids because Qwen's rule is \p{N}, one digit at
      * a time, while GPT-2 groups \w+ and merges. Wrong ids that look like real ids are worse than an error. */
-    int norm_kind;   /* 0 = none/absent, 1 = NFC, 2 = some other normalizer */
-    int pretok_kind; /* 0 = unrecognised, 1 = Qwen Split regex, 2 = ByteLevel's own regex */
+    int norm_kind;   /* 0 = never classified, 1 = NFC, 2 = absent, 3 = some other normalizer */
+    int pretok_kind; /* 0 = never classified, 1 = Qwen Split regex, 2 = ByteLevel's own regex, 3 = unrecognised */
+    /* 1 when no added token asks for lstrip/rstrip/single_word/normalized handling. This vocabulary has 26 added tokens and
+     * not one of them sets a flag, so ignoring the flags is correct here -- but a file that does set one would be matched
+     * differently and must be refused rather than matched our way. */
+    int added_simple;
 } wubu_tok_tables;
 
 static void *wubu_tok_alloc(wubu_tok_arena *a, size_t n) {
@@ -315,6 +319,13 @@ static void wubu_tok_classify(wubu_tok_tables *t, const char *json, size_t len) 
                                                            : wubu_tok_find(pt, left, "\\p{N}");
     if (split && pl && pn) t->pretok_kind = 1;
     else if (bytelevel) t->pretok_kind = 2;
+
+    t->added_simple = 1;
+    static const char *const flagged[] = {"\"lstrip\": true", "\"rstrip\": true", "\"single_word\": true",
+                                         "\"normalized\": true", "\"lstrip\":true", "\"rstrip\":true",
+                                         "\"single_word\":true", "\"normalized\":true"};
+    for (size_t i = 0; i < sizeof flagged / sizeof *flagged; i++)
+        if (wubu_tok_find(json, len, flagged[i])) t->added_simple = 0;
 }
 
 static WUBU_TOK_UNUSED int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {

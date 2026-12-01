@@ -244,6 +244,18 @@ else
     echo "SKIP: foreign tokenizers not downloaded (build/tok_ext)"
 fi
 
+step "added-token flag refused (lstrip)"
+if [ -f "$TOK_JSON" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); d["added_tokens"][0]["lstrip"]=True; json.dump(d,open(sys.argv[2],"w",encoding="utf-8"))' \
+        "$TOK_JSON" "$BUILD/_lstrip.json" 2>"$BUILD/_lstrip_py.err"
+    printf 'hello' >"$BUILD/_lstrip_prompt.txt"
+    "$BUILD/wubumm_tok_encode.exe" "$BUILD/_lstrip.json" "$BUILD/_lstrip_prompt.txt" >/dev/null 2>"$BUILD/_lstrip_err.txt"
+    LSTRIP_RC=$?
+    if [ "$LSTRIP_RC" -eq 3 ] && grep -aq "lstrip" "$BUILD/_lstrip_err.txt"; then ok; else bad; fi
+else
+    echo "SKIP"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then
