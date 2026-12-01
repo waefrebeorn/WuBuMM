@@ -95,8 +95,12 @@ x = torch.from_numpy(x_in.copy())
 tbl_mod = np.fromfile(f"{WD}/adaln_t_table.f32", dtype=np.float32).reshape(1025, 8)
 temb = torch.from_numpy(tbl_mod[512].copy())
 if STACK:
+    states = []
     for b in range(50):
         x = run_block(x, b)
+        states.append(x.clone())
+    import numpy as _np
+    _np.concatenate([st.numpy().ravel() for st in states]).tofile("build/_stack_trace_torch.f32")
     print(f"stack 50 blocks: out rms {x.pow(2).mean().sqrt():.5f} max {x.abs().max():.5f}")
     OUT = "build/_stack_want.f32"
 else:

@@ -133,6 +133,7 @@ static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, in
     }
 
     double worst_abs = 0.0, worst_rel = 0.0, sum_abs = 0.0;
+    double mat_err = 0.0, mat_sig = 0.0;   /* matrix-level S/N: the honest headline number */
     int64_t clipped = 0;
     if (g_convrot && (cols % WUBUMM_H3_CONVROT_GROUP) != 0) {
         fprintf(stderr, "FAIL %s: cols %lld is not a multiple of the ConvRot group %d\n",
@@ -173,6 +174,8 @@ static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, in
             sq_sig += (double)src[c] * (double)src[c];
             if (d > worst_abs) worst_abs = d;
         }
+        mat_err += sq_err;
+        mat_sig += sq_sig;
         /* The interesting figure is the quantiser's S/N over the whole row, not max_error/amax: that
          * ratio is bounded by 0.5/127 for *any* rounding and therefore cannot show an improvement.
          * RMS error against RMS signal does, and is the number that decides parity. */
@@ -194,11 +197,16 @@ static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, in
     }
 
     double mean_abs = (nrows > 0 && cols > 0) ? sum_abs / (double)(nrows * cols) : 0.0;
-    printf("  block %-2d %-4s int8 %lldx%lld  max_abs=%.3e mean_abs=%.3e rel=%.3e clipped=%lld\n",
-           block, label, (long long)nrows, (long long)cols, worst_abs, mean_abs, worst_rel,
+    /* `mrel` is the whole-matrix S/N and is the number that decides parity. `wrow` is the worst single
+     * row: a row whose signal is tiny can round badly while contributing nothing to the output, so
+     * reporting only the row worst once produced a scary "2.182e-01" for a matrix whose true rms-rel
+     * was 1.5e-02 (verified independently against the checkpoint). Print both, rank by mrel. */
+    double mrel = mat_sig > 0.0 ? sqrt(mat_err / mat_sig) : 0.0;
+    printf("  block %-2d %-4s int8 %lldx%lld  max_abs=%.3e mean_abs=%.3e mrel=%.3e wrow=%.3e clipped=%lld\n",
+           block, label, (long long)nrows, (long long)cols, worst_abs, mean_abs, mrel, worst_rel,
            (long long)clipped);
-    if (worst_rel > g_worst_rel) {
-        g_worst_rel = worst_rel;
+    if (mrel > g_worst_rel) {
+        g_worst_rel = mrel;
         snprintf(g_worst_name, sizeof g_worst_name, "block %d %s", block, label);
     }
     free(full);
