@@ -114,3 +114,20 @@ lower that floor and should be measured on these three blocks.
 
 Any one of them is enough to make a take wrong. Two of them (1, 4) would be invisible in any
 statistic that only looks at the output magnitude, which is why the engine "looked" plausible.
+
+## Precision ceiling, measured: 50 blocks in plain int8
+
+With all five bugs fixed, one block matches torch at cos 0.99998. Stacking **50** blocks on the
+same input drifts to **cos 0.986216246** (C rms 8794.10 vs torch 8646.06). That is not a logic bug
+-- it is the plain per-row int8 weight error (~1.2e-2 rms-rel per GEMM) compounding across the
+stack, which is precisely the problem ConvRot was adopted for (48-62x lower error on q/k/v).
+
+So the acceptance ladder for the engine is now explicit and measurable:
+
+    stage                      plain int8    target
+    one block                  0.99998       >= 0.999
+    refiner (2 blocks)         0.99987       >= 0.999
+    50 blocks on one input     0.98622       >= 0.999  <- ConvRot's job
+
+Nothing about take quality can be claimed until the 50-block number clears 0.999, because 1.4e-2 of
+hidden-state drift is far larger than any plausible visual difference we would be arguing about.

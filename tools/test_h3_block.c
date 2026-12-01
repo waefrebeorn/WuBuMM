@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 
 static float *read_f32(const char *path, size_t n, int skip_hdr)
 {
@@ -33,11 +34,13 @@ static float *read_f32(const char *path, size_t n, int skip_hdr)
 
 int main(int argc, char **argv)
 {
-    const int bl = (argc > 1) ? atoi(argv[1]) : 0;
+    const int stack = (argc > 1 && strcmp(argv[1], "stack") == 0);
+    const int bl = (argc > 1 && !stack) ? atoi(argv[1]) : 0;
     char px[256], pt[256], pw[256];
     snprintf(px, sizeof px, "build/_blk%d_x.f32", bl);
     snprintf(pt, sizeof pt, "build/_blk%d_temb.f32", bl);
-    snprintf(pw, sizeof pw, "build/_blk%d_want.f32", bl);
+    snprintf(pw, sizeof pw, "build/%s.f32", stack ? "_stack_want" : "_blk0_want_tag");
+    if (!stack) snprintf(pw, sizeof pw, "build/_blk%d_want.f32", bl);
 
     const int tok = 8;
     float *x = read_f32(px, (size_t)tok * H3_HIDDEN, 1);
@@ -56,7 +59,11 @@ int main(int argc, char **argv)
      * the gated residual and the MLP without rope in the way. */
     for (size_t i = 0; i < (size_t)tok * H3_ROPE_DIM; i++) { rc[i] = 1.0f; rs[i] = 0.0f; }
 
-    forward_block(&blocks[bl], x, tok, temb, adaln_idx, rc, rs);
+    if (stack) {
+        for (int b = 0; b < H3_LAYERS; b++) forward_block(&blocks[b], x, tok, temb, adaln_idx, rc, rs);
+    } else {
+        forward_block(&blocks[bl], x, tok, temb, adaln_idx, rc, rs);
+    }
 
     if (getenv("H3_BLOCK_DEBUG")) {
         /* the same projection forward_block does, printed, so a divergence can be bisected */
@@ -84,7 +91,7 @@ int main(int argc, char **argv)
         if (d > mx) mx = d;
     }
     const double cos = dot / (sqrt(na) * sqrt(nb) + 1e-30);
-    printf("block %d: cos %.9f  max|diff| %.6g  rms %.6f vs %.6f\n", bl, cos, mx, sqrt(na / ((double)tok * H3_HIDDEN)),
+    printf("%s %d: cos %.9f  max|diff| %.6g  rms %.6f vs %.6f\n", stack ? "stack" : "block", bl, cos, mx, sqrt(na / ((double)tok * H3_HIDDEN)),
            sqrt(nb / ((double)tok * H3_HIDDEN)));
     const int pass = cos >= 0.999;
     printf("H3 BLOCK %d: %s\n", bl, pass ? "PASS" : "FAIL");
