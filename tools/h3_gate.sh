@@ -42,6 +42,7 @@ stage "golden ref layout"   "$PY" tools/check_h3_ref_golden.py
 stage "pack AB vs reference" "$PY" tools/ab_h3_pack.py
 stage "simple vs gen packer" "$PY" tools/ab_h3_pack_simple_vs_gen.py
 stage "rope vs ComfyUI fixture" "$PY" tools/check_h3_rope_fixture.py
+stage "rope unit" ./build/test_h3_rope.exe
 
 echo "================================================================"
 if [ "$FAILED" -ne 0 ]; then

@@ -42,6 +42,18 @@ int wubumm_h3_rope_freqs(const double *positions, int seq, const float *inv_freq
  * width is 3 * n_freq (48 for n_freq = 16). Returns 0 on success. */
 int wubumm_h3_rope_duplicate(const float *in, int seq, int width, float *out);
 
+/* Read the packed layout's positions: one "<t> <h> <w>" per line, '#' starts a comment.
+ * Allocates *out (seq*3 doubles, caller frees). Returns 0 on success, -1 on failure. */
+int wubumm_h3_rope_load_positions(const char *path, double **out, int *seq);
+
+/* Read a raw little-endian fp32 checkpoint buffer (rope.inv_freq): n = size / 4, capped at cap.
+ * Returns the count, or -1 on failure. */
+int wubumm_h3_rope_load_inv_freq(const char *path, float *out, int cap);
+
+/* The model's own inv_freq law, used ONLY when the checkpoint buffer is unavailable: the reference
+ * reads the buffer, it does not recompute it. */
+void wubumm_h3_rope_default_inv_freq(float *out, int n_freq);
+
 #ifdef __cplusplus
 }
 #endif
