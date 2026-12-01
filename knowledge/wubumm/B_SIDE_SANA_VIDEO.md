@@ -457,3 +457,60 @@ any per-block gate.
 
 Next units, in order: `BlockAttentionResidual.attend_buffer` → full 32-block stack → `final_layer` +
 unpatchify → VAE decode + ImageNet denormalisation.
+
+---
+
+## BlockAttentionResidual (attend_buffer) — VERIFIED (2026-12-01)
+
+The inference path never calls a whole block. `_forward_attn_res_inference` calls
+`forward_attn_sublayer` / `forward_mlp_sublayer` and hands each one a `hidden` produced by this
+aggregator, over a buffer of completed group outputs plus the group in progress:
+
+```
+values[0] = x, keys[0] = key_norm(x);  active = 1
+for each group of 8 blocks:
+    hidden = attend(attn_proj, values, keys, active, partial)   # partial is None only for the group's first block
+    partial += block.forward_attn_sublayer(hidden, y, t0)       # returns attn_delta + cross_delta
+    hidden = attend(mlp_proj, values, keys, active, partial)
+    partial += block.forward_mlp_sublayer(hidden, t0)           # returns gate_mlp * mlp(...)
+    values[active] = partial; keys[active] = key_norm(partial); active += 1
+return attend(final_proj, values, keys, active, None)
+```
+
+`attend` is depth-wise attention **per token**: `logits[j] = <query, keys[j]>`, softmax over the source
+axis `j` (not over tokens), then the same weights applied across channels. `query` is
+`projection.weight.squeeze(0)`, shape `(C,)`.
+
+`DepthRMSNorm` is parameter-free and normalises over the **hidden** dim with eps `1e-6`. That matters:
+applying it to a single in-progress partial is well-defined, and the key does not collapse to a sign.
+Had it normalised over the depth axis, the `n = 1` case would have been degenerate.
+
+### Verified
+
+Capture wrapped the bound method, so `values` / `keys` / `active_count` / `partial` are the exact tensors
+the model used. Five call shapes occur at depth 32: `ceil(32/8) = 4` groups, so `active` reaches 5 and the
+maximum source count is **5** (the buffer is sized `block_count + 2 = 6` but never needs the sixth slot —
+`final_proj` is called with no partial).
+
+| capture | sources | projection | partial | `rel_L2` vs reference |
+| --- | --- | --- | --- | --- |
+| `src2_attn_proj` | 2 | attn | yes | 1.150e-07 |
+| `src2_mlp_proj` | 2 | mlp | yes | 4.146e-07 |
+| `src5_attn_proj` | 5 | attn | yes | 2.433e-07 |
+| `src5_mlp_proj` | 5 | mlp | yes | 4.663e-07 |
+| `src5_final_proj` | 5 | final | no | 1.667e-07 |
+
+All `cos = 1.000000000`; weights sum to 1 within `3.7e-08`; weight range per capture shows the softmax is
+genuinely spread (`0.021 .. 0.747`), i.e. it is not silently collapsing onto one source.
+Capture is self-verifying: the exported buffers recompute to the module's own output with
+`max_abs 0.000e+00` for all five, so the artifacts are not a reconstruction.
+
+Files: `src/sana/attn_res.h` (`ar_attend`), `src/sana/ar_parity.c`, `tools/sana_audit_attnres.py`,
+captures under `ref_activations/attnres/`.
+
+### Why the per-block gate did not cover this
+
+`SanaVideo2Block.forward` computes the same deltas but applies them to a single residual stream. The
+AttnRes path instead mixes *several* streams per token before each sublayer and adds the deltas into a
+group-local accumulator. A block gate can be green with the aggregation wrong, and the model output would
+still be wrong — which is exactly why this unit was gated separately.
