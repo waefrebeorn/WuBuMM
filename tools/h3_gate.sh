@@ -34,6 +34,7 @@ build_packer() {
 
 stage "build h3_pack_dump" build_packer
 stage "layout fixture"      "$PY" tools/check_h3_layout_fixture.py
+stage "golden packed layout" "$PY" tools/check_h3_packed_golden.py
 stage "pack AB vs reference" "$PY" tools/ab_h3_pack.py
 
 echo "================================================================"
