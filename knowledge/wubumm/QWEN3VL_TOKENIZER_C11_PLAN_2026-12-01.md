@@ -4,7 +4,10 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 
 - `Tokenizer.len()` = **151676**, `model.merges` = **151387**, `model.type` = BPE, byte-level (no `byte_fallback`)
 - pre-tokenizer = `Sequence[ Split(regex), ByteLevel ]`, regex exactly:
-  `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+  `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^
+\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[
+]*|\s*[
+]+|\s+(?!\S)|\s+`
 - the live reference is `qwen3vl_encoder.py:130` — `AutoTokenizer.from_pretrained(MODEL_DIR)`, `add_special_tokens=False`
 - the C11 tool that claims to do this (`src/wubumm_qwen3vl_textenc.c`) tokenises **bytes**, caps at 128, and writes a file
   nothing reads (see `HARDCODE_AUDIT_2026-12-01.md`)
@@ -30,6 +33,24 @@ Two things the fuzz corpus found that the 12 golden cases could not:
 
 Both were found by measurement, not inspection, and both are now behind a gate.
 
+## Reproducing the gates
+
+```
+python tools/gen_unicode_tables.py                     # src/wubu_unicode_tables.h + build/uni_ref.bin
+python tools/gen_nfc_tables.py                         # src/wubu_nfc_tables.h + build/nfc_digest.txt + build/nfc_cases.txt
+python tools/dump_tok_golden_tsv.py                    # build/tok_golden.tsv from the versioned golden
+/d/code/Wan2GP/.venv_win/scripts/python.exe tools/gen_tok_fuzz.py 3000 build/tok_fuzz.tsv   # needs transformers
+
+gcc -O2 -std=c11 -I src tests/test_tok_tables.c -o build/test_tok_tables.exe && ./build/test_tok_tables.exe
+gcc -O2 -std=c11 -I src tests/test_nfc.c        -o build/test_nfc.exe        && ./build/test_nfc.exe
+gcc -O2 -std=c11 -I src tests/test_tok_golden.c -o build/test_tok_golden.exe
+./build/test_tok_golden.exe "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json" build/tok_golden.tsv
+./build/test_tok_golden.exe "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json" build/tok_fuzz.tsv
+```
+
+`build/` is gitignored, so every gate regenerates its inputs from the versioned golden plus the installed tokenizer;
+nothing is compared against a stale copy.
+
 ## The gate (already built, versioned)
 
 `knowledge/wubumm/golden/qwen_tok_golden.json` — 12 reference cases (12 prompts: ASCII, accents, CJK, emoji, empty,
@@ -47,8 +68,10 @@ generate ~2000 prompts from the tokenizer's own vocab strings and diff ids too.
 2. **UTF-8 decoder** producing code points, plus **Unicode general categories** for `\p{L}` and `\p{N}`. Generate compact
    range tables from Python `unicodedata` (category startswith L / Nd|Nl|No) into a C11 header — do not hand-write them.
 3. **Pre-tokenizer regex.** Seven alternatives, tried in order at each position; the hard one is `\s+(?!\S)` (whitespace
-   run not followed by non-space) and ` ?[^\s\p{L}\p{N}]+[\r\n]*`. Implement as a hand-written matcher over code points,
-   with `(?i:...)` only for the seven English clitics and `[^\r\n\p{L}\p{N}]?` being at most one non-letter/non-digit.
+   run not followed by non-space) and ` ?[^\s\p{L}\p{N}]+[
+]*`. Implement as a hand-written matcher over code points,
+   with `(?i:...)` only for the seven English clitics and `[^
+\p{L}\p{N}]?` being at most one non-letter/non-digit.
 4. **BPE merge loop.** Per split: map chars to keys, then repeatedly merge the adjacent pair with the lowest rank from
    `merges`, left to right, until no pair has a rank. Ranks are the merge list's index. `vocab[key]` gives the id; a key
    absent after merging is a bug, not a fallback.
