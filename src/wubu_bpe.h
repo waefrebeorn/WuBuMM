@@ -64,6 +64,61 @@ static long wubu_bpe_decode(const char *s, size_t n, uint32_t *cps, size_t *offs
     return (long)k;
 }
 
+/* GPT-2's pre-tokenizer rule, for byte-level vocabularies that hand splitting to ByteLevel instead of declaring a Split:
+ *
+ *   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+ *
+ * What differs from Qwen's rule, and would silently produce wrong ids if reused: no (?i) (so "I'M" is not a contraction),
+ * digits group as a run rather than one at a time, there is no CR/LF-specific alternative, and the optional single space
+ * applies to letter/number/punctuation runs alike. */
+static size_t wubu_bpe_match_len_gpt2(const uint32_t *cp, size_t n, size_t i) {
+    /* 1: contractions, case-sensitive as written */
+    if (cp[i] == '\'' && i + 1 < n) {
+        uint32_t a = cp[i + 1];
+        if (a == 'r' || a == 'v') {
+            if (i + 2 < n && cp[i + 2] == 'e') return 3;
+        } else if (a == 'l') {
+            if (i + 2 < n && cp[i + 2] == 'l') return 3;
+        } else if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+            return 2;
+        }
+    }
+
+    /* The optional space belongs to alternatives 2-4 only when something they can match follows it. */
+    size_t j = i;
+    if (cp[i] == ' ' && i + 1 < n) {
+        uint32_t b = cp[i + 1];
+        if (wubu_uni_is_letter(b) || wubu_uni_is_number(b) ||
+            (!wubu_bpe_is_space(b) && !wubu_uni_is_letter(b) && !wubu_uni_is_number(b)))
+            j = i + 1;
+    }
+    if (wubu_uni_is_letter(cp[j])) {
+        size_t k = j;
+        while (k < n && wubu_uni_is_letter(cp[k])) k++;
+        return k - i;
+    }
+    if (wubu_uni_is_number(cp[j])) {
+        size_t k = j;
+        while (k < n && wubu_uni_is_number(cp[k])) k++;
+        return k - i;
+    }
+    if (!wubu_bpe_is_space(cp[j]) && !wubu_uni_is_letter(cp[j]) && !wubu_uni_is_number(cp[j])) {
+        size_t k = j;
+        while (k < n && !wubu_bpe_is_space(cp[k]) && !wubu_uni_is_letter(cp[k]) && !wubu_uni_is_number(cp[k])) k++;
+        return k - i;
+    }
+
+    /* 5 and 6: a whitespace run, giving back its last character when a non-space follows (\s+(?!\S) then \s+). A single
+     * space before a non-space matches one character through the second alternative. */
+    if (wubu_bpe_is_space(cp[i])) {
+        size_t k = i;
+        while (k < n && wubu_bpe_is_space(cp[k])) k++;
+        if (k < n) return (k - i > 1) ? (k - 1 - i) : 1;
+        return k - i;
+    }
+    return 0;
+}
+
 /* Length in code points of the pre-tokenizer match at i, or 0 if nothing matches (which the regex guarantees not to
  * happen: alternative 7 `\s+` plus alternative 2/3/4 cover every code point). */
 static size_t wubu_bpe_match_len(const uint32_t *cp, size_t n, size_t i) {
@@ -284,15 +339,21 @@ static size_t wubu_bpe_max_ids(size_t n) { return n * 4u * (size_t)WUBU_NFC_MAX_
  * trips through this same table. */
 static const char *wubu_bpe_unsupported_reason(const wubu_tok_tables *t) {
     if (!t->pretok_kind || !t->norm_kind) return NULL; /* never classified: a synthetic table, nothing to check against */
-    if (t->pretok_kind != 1)
-        return t->pretok_kind == 2
-                   ? "pre-tokenizer is ByteLevel's own regex (GPT-2 family); this encoder implements Qwen's Split pattern"
-                   : "unrecognised pre-tokenizer; this encoder implements Qwen's Split pattern";
-    if (t->norm_kind != 1)
-        return t->norm_kind == 2 ? "file declares no normalizer; this encoder always applies NFC"
+    const int qwen = (t->pretok_kind == 1);
+    const int gpt2 = (t->pretok_kind == 2);
+    if (!qwen && !gpt2) return "unrecognised pre-tokenizer; this encoder implements Qwen's Split pattern and GPT-2's ByteLevel regex";
+    /* Each family pairs with one normalizer rule: Qwen declares NFC, GPT-2 declares none. A file that mixes them is a third
+     * thing this encoder has not been verified against. */
+    if (qwen && t->norm_kind != 1)
+        return t->norm_kind == 2 ? "Qwen-style Split with no normalizer; this encoder applies NFC there"
                                  : "normalizer is not NFC";
+    if (gpt2 && t->norm_kind != 2)
+        return t->norm_kind == 1 ? "ByteLevel regex with an NFC normalizer; not a combination this encoder implements"
+                                 : "ByteLevel regex with a normalizer that is neither absent nor NFC";
     if (!t->added_simple)
-        return "an added token sets lstrip/rstrip/single_word/normalized; this matcher only implements the unflagged case";
+        return "an added token sets lstrip/rstrip/single_word; this matcher only implements the unflagged case";
+    if (t->added_normalized && t->norm_kind == 1)
+        return "an added token is matched against normalized text and this file also normalizes (NFC); raw-text matching would differ";
     return NULL;
 }
 
@@ -315,8 +376,17 @@ static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, 
     char *norm = (char *)malloc(cap * 4u + 8u);
     if (!cps || !tmp || !offs || !norm) { free(raw); free(raw_off); free(cps); free(tmp); free(offs); free(norm); return -1; }
 
-    size_t nc = wubu_nfc(raw, (size_t)n_raw, tmp, cap);
-    memcpy(cps, tmp, nc * sizeof *cps);
+    size_t nc;
+    if (t->norm_kind == 1) {
+        nc = wubu_nfc(raw, (size_t)n_raw, tmp, cap);
+        memcpy(cps, tmp, nc * sizeof *cps);
+    } else {
+        /* The file declares no normalizer (the GPT-2 family), so the code points are used exactly as they arrive.
+         * Applying NFC here would recompose e+U+0301 into a character that vocabulary was never trained to see as one
+         * piece -- the ids stay valid and stop matching the reference, which is the failure mode this guard exists for. */
+        nc = (size_t)n_raw;
+        memcpy(cps, raw, nc * sizeof *cps);
+    }
     free(raw); free(raw_off); free(tmp);
 
     /* re-encode normalized code points to bytes, recording where each one starts */
@@ -331,7 +401,8 @@ static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, 
     size_t n_ids = 0;
     size_t i = 0;
     while (i < (size_t)nc) {
-        size_t glen = wubu_bpe_match_len(cps, (size_t)nc, i);
+        size_t glen = (t->pretok_kind == 2) ? wubu_bpe_match_len_gpt2(cps, (size_t)nc, i)
+                                            : wubu_bpe_match_len(cps, (size_t)nc, i);
         if (glen == 0) glen = 1;
         /* byte-level symbols for this split */
         size_t b0 = offs[i], b1 = offs[i + glen];

@@ -63,6 +63,9 @@ typedef struct {
      * not one of them sets a flag, so ignoring the flags is correct here -- but a file that does set one would be matched
      * differently and must be refused rather than matched our way. */
     int added_simple;
+    /* `normalized: true` on an added token means "match it against normalized text". With no normalizer that is inert; with
+     * NFC it changes what matches, and this matcher compares raw text. GPT-2's <|endoftext|> declares it, Qwen's 26 do not. */
+    int added_normalized;
 } wubu_tok_tables;
 
 static void *wubu_tok_alloc(wubu_tok_arena *a, size_t n) {
@@ -293,9 +296,15 @@ static const char *wubu_tok_find(const char *hay, size_t n, const char *needle) 
     return NULL;
 }
 
-/* Reads what the file says about normalisation and pre-tokenisation. Feature-based, not an exact pattern match: Qwen's
- * regex has been spelled slightly differently across releases, but every Qwen-family file splits with a "Split" whose
- * Regex mentions \p{L} and \p{N}, while GPT-2 hands the same job to ByteLevel's built-in regex. */
+/* Classifies what the file declares. Every scan is bounded to its own field: an unbounded search found the letters "NF"
+ * inside GPT-2's 50k-entry vocabulary and concluded the file had a normalizer it does not, which refused a vocabulary that
+ * works. Windows end at the next top-level key, so vocabulary content can never influence the verdict. */
+static size_t wubu_tok_span(const char *at, size_t left, const char *stop_key) {
+    const char *stop = wubu_tok_find(at, left, stop_key);
+    if (stop) return (size_t)(stop - at);
+    return left < 4096u ? left : 4096u;
+}
+
 static void wubu_tok_classify(wubu_tok_tables *t, const char *json, size_t len) {
     /* 0 is reserved for "never classified": tables built in memory by the golden tests never went through a file and must
      * stay usable, while anything a file declares is classified strictly. Absent means unsupported, not unknown-safe. */
@@ -304,28 +313,43 @@ static void wubu_tok_classify(wubu_tok_tables *t, const char *json, size_t len) 
     const char *nm = wubu_tok_find(json, len, "\"normalizer\"");
     if (nm) {
         size_t left = len - (size_t)(nm - json);
-        if (wubu_tok_find(nm, left, "\"NFC\"")) t->norm_kind = 1;
-        else if (wubu_tok_find(nm, left, "\"NF")) t->norm_kind = 2;
+        left = wubu_tok_span(nm, left, "\"pre_tokenizer\"");
+        if (wubu_tok_find(nm, left, "\"NFC\"")) t->norm_kind = 1;        /* implemented */
+        else if (wubu_tok_find(nm, left, "\"NF")) t->norm_kind = 3;      /* NFD/NFKC/NFKD: a different rule */
+        else t->norm_kind = 2;                                           /* null or absent */
     }
     const char *pt = wubu_tok_find(json, len, "\"pre_tokenizer\"");
-    if (!pt) return;
-    size_t left = len - (size_t)(pt - json);
-    const char *split = wubu_tok_find(pt, left, "\"Split\"");
-    const char *bytelevel = wubu_tok_find(pt, left, "\"ByteLevel\"");
-    /* In the file each regex backslash is JSON-escaped, so the bytes are \p{L}; accept the unescaped form too. */
-    const char *pl = wubu_tok_find(pt, left, "\\\\p{L}") ? wubu_tok_find(pt, left, "\\\\p{L}")
-                                                           : wubu_tok_find(pt, left, "\\p{L}");
-    const char *pn = wubu_tok_find(pt, left, "\\\\p{N}") ? wubu_tok_find(pt, left, "\\\\p{N}")
-                                                           : wubu_tok_find(pt, left, "\\p{N}");
-    if (split && pl && pn) t->pretok_kind = 1;
-    else if (bytelevel) t->pretok_kind = 2;
+    if (pt) {
+        size_t pleft = wubu_tok_span(pt, len - (size_t)(pt - json), "\"post_processor\"");
+        const char *split = wubu_tok_find(pt, pleft, "\"Split\"");
+        const char *bytelevel = wubu_tok_find(pt, pleft, "\"ByteLevel\"");
+        /* In the file each regex backslash is JSON-escaped, so the bytes are \\p{L}; accept the unescaped form too. */
+        const char *pl = wubu_tok_find(pt, pleft, "\\\\p{L}") ? wubu_tok_find(pt, pleft, "\\\\p{L}")
+                                                             : wubu_tok_find(pt, pleft, "\\p{L}");
+        const char *pn = wubu_tok_find(pt, pleft, "\\\\p{N}") ? wubu_tok_find(pt, pleft, "\\\\p{N}")
+                                                             : wubu_tok_find(pt, pleft, "\\p{N}");
+        if (split && pl && pn) t->pretok_kind = 1;
+        else if (bytelevel) t->pretok_kind = 2;
+    }
 
+    /* The added-token flags, scanned only inside their own array. */
+    const char *at = wubu_tok_find(json, len, "\"added_tokens\"");
+    size_t alen = 0;
+    if (at) {
+        alen = len - (size_t)(at - json);
+        alen = wubu_tok_span(at, alen, "\"normalizer\"");
+        if (!wubu_tok_find(at, alen, "\"normalizer\"")) alen = wubu_tok_span(at, alen, "\"model\"");
+    }
     t->added_simple = 1;
     static const char *const flagged[] = {"\"lstrip\": true", "\"rstrip\": true", "\"single_word\": true",
-                                         "\"normalized\": true", "\"lstrip\":true", "\"rstrip\":true",
-                                         "\"single_word\":true", "\"normalized\":true"};
-    for (size_t i = 0; i < sizeof flagged / sizeof *flagged; i++)
-        if (wubu_tok_find(json, len, flagged[i])) t->added_simple = 0;
+                                         "\"lstrip\":true", "\"rstrip\":true", "\"single_word\":true"};
+    if (at)
+        for (size_t i = 0; i < sizeof flagged / sizeof *flagged; i++)
+            if (wubu_tok_find(at, alen, flagged[i])) t->added_simple = 0;
+    t->added_normalized = (at && (wubu_tok_find(at, alen, "\"normalized\": true") ||
+                                  wubu_tok_find(at, alen, "\"normalized\":true")))
+                              ? 1
+                              : 0;
 }
 
 static WUBU_TOK_UNUSED int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {

@@ -228,12 +228,12 @@ if [ -f "$EXT/gpt2.json" ] && [ -f "$EXT/Qwen2.5-0.5B-Instruct.json" ]; then
     EXTBIN="$BUILD/wubumm_tok_encode.exe"
     step "decode across a GPT-2 vocab"
     if [ "$("$EXTBIN" "$EXT/gpt2.json" "$BUILD/_ext_ids.txt" --decode 2>/dev/null | tr -d "$CR")" = "hello world" ]; then ok; else bad; fi
-    step "encode refused on GPT-2"
-    "$EXTBIN" "$EXT/gpt2.json" "$BUILD/_ext_prompt.txt" >/dev/null 2>"$BUILD/_ext_err.txt"
-    EXT_RC=$?
-    if [ "$EXT_RC" -eq 3 ] && grep -aq "refused" "$BUILD/_ext_err.txt"; then ok; else bad; fi
+    step "encode on GPT-2 (ByteLevel regex)"
+    if [ "$("$EXTBIN" "$EXT/gpt2.json" "$BUILD/_ext_prompt.txt" 2>/dev/null | tr -d "$CR" | head -1)" = "31373 995" ]; then ok; else bad; fi
     step "same-family encode (Qwen2.5)"
     if [ "$("$EXTBIN" "$EXT/Qwen2.5-0.5B-Instruct.json" "$BUILD/_ext_prompt.txt" 2>/dev/null | tr -d "$CR" | head -1)" = "14990 1879" ]; then ok; else bad; fi
+    step "fuzz encode on GPT-2 (500 strings)"
+    if "$PY" tools/tok_fuzz_diff.py --n 500 --seed 99 --json "$(cygpath -m "$EXT/gpt2.json" 2>/dev/null || printf '%s' "$EXT/gpt2.json")" --bin "$(cygpath -m "$EXTBIN" 2>/dev/null || printf '%s' "$EXTBIN")" >"$BUILD/_ext_fuzz.log" 2>&1; then ok; else bad; tr -d "$CR" <"$BUILD/_ext_fuzz.log" | tail -4; fi
     step "stream parity across families"
     EXT_STREAM_OK=1
     for EJ in "$EXT/gpt2.json" "$EXT/Qwen2.5-0.5B-Instruct.json"; do
@@ -272,9 +272,20 @@ fi
 echo "--- engine wrapper API (encode, decode, per-token stream, reset)"
 if [ -f tools/check_wrapper_api.py ] && [ -f "$PY" ]; then
     step "wrapper encode/decode/stream"
-    if "$PY" tools/check_wrapper_api.py >"$BUILD/wrapper_api.log" 2>&1; then ok; else bad; tr -d "$(printf '')" <"$BUILD/wrapper_api.log" | tail -5; fi
+    if "$PY" tools/check_wrapper_api.py >"$BUILD/wrapper_api.log" 2>&1; then ok; else bad; tr -d "$(printf '
+')" <"$BUILD/wrapper_api.log" | tail -5; fi
 else
     echo "SKIP (no wrapper check)"
+fi
+
+step "unsupported normalizer refused (NFKC)"
+if [ -f "$TOK_JSON" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); d["normalizer"]={"type":"NFKC"}; json.dump(d,open(sys.argv[2],"w",encoding="utf-8"))'         "$TOK_JSON" "$BUILD/_nfkc.json" 2>/dev/null
+    "$BUILD/wubumm_tok_encode.exe" "$BUILD/_nfkc.json" "$BUILD/_ext_prompt.txt" >/dev/null 2>"$BUILD/_nfkc_err.txt"
+    NFKC_RC=$?
+    if [ "$NFKC_RC" -eq 3 ] && grep -aq "normalizer" "$BUILD/_nfkc_err.txt"; then ok; else bad; fi
+else
+    echo "SKIP"
 fi
 
 echo "--- memory safety (guard pages: overrun and underrun modes)"
