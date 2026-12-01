@@ -42,7 +42,19 @@ if [ "${1:-}" != "--no-build" ]; then
         fi
     done
     if ! $CC $CFLAGS tools/tok_encode.c -o "$BUILD/wubumm_tok_encode.exe" 2>"$BUILD/tok_encode.err"; then
-        echo "build failed: tok_encode"; sed -n '1,6p' "$BUILD/tok_encode.err"; exit 1
+        # Windows refuses to relink a running .exe. A sweep or parity harness holding the binary is not a code
+        # failure, and reporting it as one burns an hour of debugging the wrong thing. Say what it is, and run the
+        # gates against the binary already on disk.
+        if grep -aq "Permission denied" "$BUILD/tok_encode.err"; then
+            if [ -x "$BUILD/wubumm_tok_encode.exe" ]; then
+                echo "  wubumm_tok_encode.exe is locked by a running process; reusing the binary on disk"
+                echo "  (stop the serve/sweep process to rebuild)"
+            else
+                echo "build failed: tok_encode is locked and no binary exists to reuse"; exit 1
+            fi
+        else
+            echo "build failed: tok_encode"; sed -n '1,6p' "$BUILD/tok_encode.err"; exit 1
+        fi
     fi
     echo "  4 test binaries + wubumm_tok_encode.exe"
 fi
