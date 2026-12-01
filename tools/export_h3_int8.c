@@ -85,6 +85,16 @@ static int emit_f32(wst_ctx_t *ctx, const wst_tensor_t *t, const char *outdir, i
     return rc;
 }
 
+/* One naming rule for weight files: blocks are block_<n>_<label>, model-level tensors are plain
+ * <label>. The engine loads them by these exact names, so a mismatch here is a silently absent
+ * weight, not a compile error. */
+static void wpath(char *path, size_t cap, const char *outdir, int block, const char *label,
+                  const char *ext)
+{
+    if (block >= 0) snprintf(path, cap, "%s/block_%d_%s.%s", outdir, block, label, ext);
+    else            snprintf(path, cap, "%s/%s.%s", outdir, label, ext);
+}
+
 /* Byte copy of rows [row0, row0+nrows) of an INT8 matrix (cols bytes per row). */
 static int emit_slice_bytes(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, int64_t nrows,
                             int64_t cols, const char *outdir, int block, const char *label)
@@ -92,7 +102,7 @@ static int emit_slice_bytes(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0,
     char path[512];
     const uint8_t *base = (const uint8_t *)wst_tensor_raw(ctx, w);
     if (!base) { fprintf(stderr, "FAIL raw %s\n", label); return -1; }
-    snprintf(path, sizeof path, "%s/block_%d_%s.i8", outdir, block, label);
+    wpath(path, sizeof path, outdir, block, label, "i8");
     return write_bytes(path, base + (size_t)row0 * (size_t)cols, (size_t)nrows * (size_t)cols);
 }
 
@@ -172,12 +182,12 @@ static int quantise_rows(wst_ctx_t *ctx, const wst_tensor_t *w, int64_t row0, in
         }
     }
 
-    snprintf(path, sizeof path, "%s/block_%d_%s.i8", outdir, block, label);
+    wpath(path, sizeof path, outdir, block, label, "i8");
     if (write_bytes(path, q, (size_t)nrows * (size_t)cols) != 0) {
         free(full); free(q); free(sc);
         return -1;
     }
-    snprintf(path, sizeof path, "%s/block_%d_%s.scale", outdir, block, label);
+    wpath(path, sizeof path, outdir, block, label, "scale");
     if (write_bytes(path, sc, (size_t)nrows * sizeof(float)) != 0) {
         free(full); free(q); free(sc);
         return -1;
@@ -320,8 +330,11 @@ int main(int argc, char **argv)
             f += emit_weight(ctx, qkv, IH, IH, H, outdir, -1, REF("k")) != 0;
             f += emit_weight(ctx, qkv, 2 * IH, IH, H, outdir, -1, REF("v")) != 0;
             f += emit_weight(ctx, out, 0, H, IH, outdir, -1, REF("out")) != 0;
-            f += emit_weight(ctx, fc1, 0, FD, H, outdir, -1, REF("ffg")) != 0;
-            f += emit_weight(ctx, fc1, FD, FD, H, outdir, -1, REF("ff1")) != 0;
+            /* fc1 is chunked as (gate, up) in that order (attention.py _silu_mul:
+             * `gate, up = hidden.chunk(2, dim=-1)`), so gate = rows [0, FD) and up = [FD, 2FD).
+             * The labels used to be the other way round, which swapped gate and up in every MLP. */
+            f += emit_weight(ctx, fc1, 0, FD, H, outdir, -1, REF("ff1")) != 0;
+            f += emit_weight(ctx, fc1, FD, FD, H, outdir, -1, REF("ffg")) != 0;
             f += emit_weight(ctx, fc2, 0, H, FD, outdir, -1, REF("ff2")) != 0;
 #undef REF
             const wst_tensor_t *qn = wst_find_tensor(ctx, (snprintf(nm, sizeof nm, "token_refiner.blocks.%d.attn.q_norm.weight", r), nm));
@@ -388,8 +401,9 @@ int main(int argc, char **argv)
         /* out is [H, IH] */
         blk_fail += emit_weight(ctx, out, 0, H, IH, outdir, bl, "out")    != 0;
         /* fc1 is [2*FD, H] = gate|up */
-        blk_fail += emit_weight(ctx, fc1, 0,  FD, H, outdir, bl, "ffg")   != 0;
-        blk_fail += emit_weight(ctx, fc1, FD, FD, H, outdir, bl, "ff1")   != 0;
+        /* gate = rows [0, FD), up = [FD, 2FD); see attention.py _silu_mul. */
+        blk_fail += emit_weight(ctx, fc1, 0,  FD, H, outdir, bl, "ff1")   != 0;
+        blk_fail += emit_weight(ctx, fc1, FD, FD, H, outdir, bl, "ffg")   != 0;
         /* fc2 is [H, FD] */
         blk_fail += emit_weight(ctx, fc2, 0, H, FD, outdir, bl, "ff2")    != 0;
 

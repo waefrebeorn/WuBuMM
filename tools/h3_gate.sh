@@ -54,6 +54,27 @@ stage "convrot unit" build_convrot
 stage "convrot unit run" ./build/test_h3_convrot.exe
 stage "convrot exported weights" "$PY" tools/check_h3_convrot_weights.py
 
+# Conditioning stage: the exported condition_proj/token_refiner must be the checkpoint's weights, and
+# the engine's forward must agree with a torch run of those same weights. The second stage is the one
+# that caught a swapped gate/up and a GQA that the model does not have (cos 0.4467 -> 0.99987).
+refiner_build() {
+    cc -std=c11 -O2 -mavx2 -mfma -fopenmp -static -o build/test_h3_engine_gate.exe \
+        src/wubumm_h3_engine.c src/wubumm_h3block_q8.c src/wubumm_graph.c src/wubumm_revolver.c \
+        src/gemv_int8_fast.c src/wubumm_h3_rope.c src/wubumm_h3_rope_tables.c \
+        src/wubumm_h3_convrot.c src/wubumm_h3_time.c -lm
+}
+refiner_forward() {
+    refiner_build || return 1
+    cc -std=c11 -O2 -Wall -Wextra -o build/h3_make_dummy_text.exe tools/h3_make_dummy_text.c -lm || return 1
+    ./build/h3_make_dummy_text.exe build/_gate_text5120.f32 8 5120 11 || return 1
+    H3_LATENT_T=13 H3_DUMP_TEXT_ROWS=build/_gate_rows.f32 ./build/test_h3_engine_gate.exe \
+        build/_gate_text5120.f32 build/_gate_latent.f32 1 32 32 > build/_gate_rows.log 2>&1 || {
+        cat build/_gate_rows.log; return 1; }
+    "$PY" tools/check_h3_refiner.py build/_gate_text5120.f32 build/_gate_rows.f32 | tail -3
+}
+stage "refiner exported weights" "$PY" tools/check_h3_refiner_weights.py
+stage "refiner forward vs torch" refiner_forward
+
 echo "================================================================"
 if [ "$FAILED" -ne 0 ]; then
     echo "H3 GATE: FAIL ($FAILED stage(s))"

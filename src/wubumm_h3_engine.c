@@ -267,7 +267,11 @@ static void forward_block(h3_block_t *b, float *x, int seq,
 
     /* 4. Full attention, bounded query blocks (shared with the refiner: one implementation,
      *    so the two paths cannot drift apart). */
-    attention_full(q, k, v, attn, seq, IH, HD, heads, heads / 8);
+    /* No GQA: qkv_proj is exactly 3 * inner (21504 = 3 * 7168) and the reference views key and
+     * value with the same num_heads as query, so every q head owns its own k/v head. Passing
+     * heads/8 here (the old value) made every query head read one of only 8 key heads: the model's
+     * attention was wrong for every token of every take. */
+    attention_full(q, k, v, attn, seq, IH, HD, heads, 1);
 
     /* 5. Output projection + gated residual: x += gate_msa * out_proj(attn) */
     if (convrot_on) rotate_rows(attn, seq, IH);
@@ -474,12 +478,14 @@ static void attention_full(const float *q, const float *k, const float *v, float
 static int conditioning_encode(const float *text5120, int T, float *rows)
 {
     const int H = H3_HIDDEN, IH = H3_INNER, HD = H3_HEAD_DIM, FD = H3_FFN;
-    const int heads = H3_HEADS, qpkv = heads / 8;
+    const int heads = H3_HEADS, qpkv = 1;  /* no GQA; see forward_block */
     if (!have_refiner) {
-        /* No refiner on disk: pass the input through only when it is already hidden-width. */
-        if (T <= 0) return -1;
-        memcpy(rows, text5120, (size_t)T * H * sizeof(float));
-        return 0;
+        /* Fatal, not a fallback. The text encoder is 5120 wide; copying 5120 floats per row into a
+         * 5376-wide row is an out-of-bounds read that produced rms 1e14 garbage and looked like a
+         * numerical mystery. A parity engine does not run without its weights. */
+        fprintf(stderr, "[H3] FATAL: 5120-dim text needs condition_proj + token_refiner; they are "
+                        "not in %s\n", weights_dir);
+        return -1;
     }
     if (ensure_scratch(T) != 0) return -1;
     float *h = malloc((size_t)T * H * sizeof(float));
@@ -651,6 +657,22 @@ int main(int argc, char **argv) {
         memcpy(text_embeds, text_raw, (size_t)seq * H3_HIDDEN * sizeof(float));
     }
     free(text_raw);
+
+    /* H3_DUMP_TEXT_ROWS=<path>: dump the conditioning rows so the refiner can be diffed between
+     * runs without the DiT in the way. */
+    {
+        const char *dump = getenv("H3_DUMP_TEXT_ROWS");
+        if (dump && *dump) {
+            FILE *df = fopen(dump, "wb");
+            if (df) {
+                fwrite(&seq, 4, 1, df);
+                fwrite(&text_dim, 4, 1, df);
+                fwrite(text_embeds, sizeof(float), (size_t)seq * H3_HIDDEN, df);
+                fclose(df);
+                printf("[H3] conditioning rows -> %s\n", dump);
+            }
+        }
+    }
 
     /* ---- geometry: the LATENT is the state ---------------------------------------------------
      * Token grid = (W/16/2, H/16/2) latent cells: the 2x2 latent patch becomes one 96-wide row.
