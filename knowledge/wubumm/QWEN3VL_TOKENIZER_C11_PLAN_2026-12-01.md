@@ -23,7 +23,8 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 | 4. BPE merge loop | **done** | same: id-for-id, `TOK GOLDEN: 5000/5000 cases` |
 | 4b. added tokens | **done** | `knowledge/wubumm/golden/qwen_tok_added_golden.json` (reference-generated): 16/16; the same 5000-string corpus holds 4066 strings containing them |
 | 5. JSON load of `tokenizer.json` | **done** | `tools/check_tok_json.py`: 151643 vocab, 151387 merges, 0 missing / 0 extra / 0 wrong |
-| 6. wire into the encoder | not started | ids + embeddings end to end |
+| 6. production entry point | **done** | `tools/tok_encode.c` -> `build/wubumm_tok_encode.exe`; `knowledge/wubumm/golden/qwen_tok_mv_golden.json`: the 12 real `build/obama/prompts_struct/*.txt` prompts, 3011 ids, 12/12 |
+| 7. replace the Python tokenizer in `qwen3vl_encoder.py` | not started | A/B on the 12 prompts, ids identical |
 
 Two things the fuzz corpus found that the 12 golden cases could not:
 
@@ -56,6 +57,17 @@ gcc -O2 -std=c11 -I src tests/test_tok_golden.c -o build/test_tok_golden.exe
 
 `build/` is gitignored, so every gate regenerates its inputs from the versioned golden plus the installed tokenizer;
 nothing is compared against a stale copy.
+
+## Measured cost (12 real MV prompts, 200 encodes each)
+
+| path | ms/encode | note |
+|---|---|---|
+| C11 (`wubumm_tok_encode.exe`) | 0.363 | includes 5 allocations per segment; not yet optimised |
+| reference (`AutoTokenizer.encode`) | 0.501 | Python + Rust binding overhead per call |
+
+The C11 path is 1.38x faster, which at 1 KB per prompt is not the point: the point is that the runtime no longer needs
+Python or `transformers` to turn a prompt into ids. If speed ever matters, the per-segment allocations (`wubu_bpe_encode`
+mallocs five arrays per call) are the obvious first fix — the tokenizer is not on the hot path, so that has not been done.
 
 ## The gate (already built, versioned)
 
