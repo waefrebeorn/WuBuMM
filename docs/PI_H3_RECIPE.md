@@ -144,3 +144,31 @@ replaces the attention processor with torch's own masked SDPA — the attention 
 | final globals yg | 6.460e-09 | 6.844e-09 |
 
 (rel_L2, cos 1.000000000 on every stage, tolerance 2e-6 per the adjudication above.)
+
+## 8. Sol head port, slice 4 — the whole head (`src/h3vk2_sol_head.{h,c}`)
+
+`SolH3DWDHead.forward` + `decode` + `_project_pixels`: `feature_expand` with the
+`(t,h,w,eh,ew,dim) -> (t,h*eh,w*ew,dim)` reorder, the register set (4 registers + a zero class token
+broadcast to `ceil(t/5)` native blocks), the decoder layers with alternating shift parity
+(`shifted = (block_index_base + i) & 1`, base = 24 - nblocks), the final affine LayerNorm, and the two
+projections — `first_frame_proj_out` (1 frame) and `proj_out` (4 frames) per latent, with Sol's
+`FRAMES_TO_TRIM = 3` rule per 5-latent chunk.
+
+That rule is why a decode of `t` latents yields `1 + 4(t-1)` frames inside each 5-chunk: 17 frames for 5
+latents, 56 for 17 (3 chunks of 17 plus a 2-latent tail of 5).
+
+Gate `build/sol_head_parity.exe` against `code/Sana/gen_sol_head.py`, which instantiates the real
+`SolH3DWDHead` (in_channels 64, num_layers 2, 32x32 source patches -> 2x2 expansion) with module constants
+scaled to 256 = 4x64, `_padded` forced True and torch's masked SDPA:
+
+| quantity | result |
+|---|---|
+| frames produced | 17 / 17 |
+| pixels rel_L2 | **1.699e-07** |
+| pixels cos | **1.000000000** |
+| max_abs | 1.192e-07 |
+| values compared | 3,342,336 |
+
+The frame counter was written wrong first (it accumulated inside the chunk loop *and* restarted from the
+chunk start, double-counting); the gate's frame-count assertion is what makes that class of bug visible,
+so it is part of the pass condition rather than a print.
