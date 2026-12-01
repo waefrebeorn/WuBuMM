@@ -375,6 +375,41 @@ sla_cleanup:
 /* Cost accumulator: this is called 6x per block and each call memcpys one row of `hdim` floats
  * across all `total_tokens` rows, i.e. 860*5376*4 = 18.5 MB per call, ~111 MB per block. Measure
  * before deciding whether to move the broadcast to the GPU or avoid materialising it at all. */
+/* Provenance for diagnostic dumps.
+ *
+ * WHY. The take driver runs the engine more than once (a 1-step probe, then the real sampling), and every
+ * invocation used to write the SAME fixed filenames. A comparison that read a dump between invocations was
+ * therefore silently comparing tensors from different runs -- which produced three different "localisations" of
+ * the same defect in one night, and one retraction (two files that were "byte-identical" only because they were
+ * written by the same early invocation before being overwritten).
+ *
+ * Every dump now carries the wall time, the step, the block and a sequence number in its own filename, and
+ * appends a line to build/dump_manifest.jsonl with the same fields plus the tensor's rms. A reader can then
+ * assert it is comparing dumps that share a run, instead of hoping so. */
+static int g_dump_seq = 0;
+static void dump_prov(const char *tag, const void *data, size_t bytes, int step, int blk)
+{
+    char path[256];
+    time_t now = time(NULL);
+    snprintf(path, sizeof path, "build/%s.t%ld.s%d.b%d.n%d.bin", tag, (long)now, step, blk, g_dump_seq++);
+    FILE *f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "DUMP %s fopen FAILED (%s)\n", tag, path); return; }
+    size_t wrote = fwrite(data, 1, bytes, f);
+    fclose(f);
+    const float *p = (const float *)data;
+    size_t n = bytes / sizeof(float);
+    double ss = 0.0;
+    for (size_t i = 0; i < n; i++) ss += (double)p[i] * (double)p[i];
+    double rms = n ? sqrt(ss / (double)n) : 0.0;
+    fprintf(stderr, "DUMP %s -> %s (%zu/%zu bytes, rms %.4f)\n", tag, path, wrote, bytes, rms);
+    FILE *m = fopen("build/dump_manifest.jsonl", "a");
+    if (m) {
+        fprintf(m, "{\"tag\":\"%s\",\"path\":\"%s\",\"bytes\":%zu,\"step\":%d,\"block\":%d,\"rms\":%.6f,\"t\":%ld}\n",
+                tag, path, wrote, step, blk, rms, (long)now);
+        fclose(m);
+    }
+}
+
 static double g_bcast_ms = 0.0;
 static void h3_fill_bcast(float *dst, const float *params, int off, float add,
                           int total_tokens, int text_len, int video_start,
@@ -705,6 +740,42 @@ if (getenv("H3_DUMP_COPY") && fg16 && bw->fc1_f16) {
         fprintf(stderr, "COPYCHK bl=%d slot=%d off=%llu dev=%04x %04x %04x %04x host=%04x %04x %04x %04x %s\n",
                 bl, g_par_slot, (unsigned long long)fv.offset,
                 hv[0],hv[1],hv[2],hv[3], hh[0],hh[1],hh[2],hh[3], same ? "MATCH" : "DIFFER"); }
+}
+if (getenv("H3_DUMP_WEIGHTS") && bl == 0) {
+    /* Dump the engine's OWN post-dequantization f16 weights. The checkpoint's comfy_quant metadata says
+     * these tensors are 'convrot' (rotated then quantized), so a Python oracle that guesses a per-row
+     * weight_scale dequantizes them ~45x too small and then reports a near-identity block that is really
+     * an oracle artifact. Handing the oracle the engine's own buffers removes quantization from the
+     * comparison entirely: same weights both sides, only the arithmetic can differ. */
+    const size_t n_fc1 = (size_t)2 * FD * H;   /* fc1 [2*ffn, hidden] */
+    const size_t n_fc2 = (size_t)FD * H;       /* fc2 [hidden, ffn]  */
+    if (bw->fc1_f16) {
+        FILE *w = fopen("build/w_fc1.f16", "wb");
+        if (w) { size_t wrote = fwrite(bw->fc1_f16, 2, n_fc1, w); fclose(w);
+                 fprintf(stderr, "WDUMP fc1 %zu/%zu halves -> build/w_fc1.f16\n", wrote, n_fc1); }
+        else fprintf(stderr, "WDUMP fc1 fopen FAILED\n");
+    }
+    if (bw->fc2_f16) {
+        FILE *w = fopen("build/w_fc2.f16", "wb");
+        if (w) { size_t wrote = fwrite(bw->fc2_f16, 2, n_fc2, w); fclose(w);
+                 fprintf(stderr, "WDUMP fc2 %zu/%zu halves -> build/w_fc2.f16\n", wrote, n_fc2); }
+        else fprintf(stderr, "WDUMP fc2 fopen FAILED\n");
+    }
+    /* qkv and out_proj complete the block: 3*IH*H and H*IH halves. */
+    const size_t n_qkv = (size_t)3 * IH * H;
+    const size_t n_out = (size_t)H * IH;
+    if (bw->qkv_f16) {
+        FILE *w = fopen("build/w_qkv.f16", "wb");
+        if (w) { size_t wrote = fwrite(bw->qkv_f16, 2, n_qkv, w); fclose(w);
+                 fprintf(stderr, "WDUMP qkv %zu/%zu halves -> build/w_qkv.f16\n", wrote, n_qkv); }
+        else fprintf(stderr, "WDUMP qkv fopen FAILED\n");
+    }
+    if (bw->out_f16) {
+        FILE *w = fopen("build/w_out.f16", "wb");
+        if (w) { size_t wrote = fwrite(bw->out_f16, 2, n_out, w); fclose(w);
+                 fprintf(stderr, "WDUMP out %zu/%zu halves -> build/w_out.f16\n", wrote, n_out); }
+        else fprintf(stderr, "WDUMP out fopen FAILED\n");
+    }
 }
 if (getenv("H3_DUMP_ADDR") && bl <= 1) {
     fprintf(stderr,
@@ -2436,8 +2507,7 @@ int main(int argc, char **argv) {
                       fprintf(stderr, "BLOCK0 INPUT: text rows rms=%.4f absmax=%.2f (text_len=%d video_start=%d total=%d)\n",
                               sqrt(acc/((double)text_len*H)), amx, text_len, video_start, total_tokens); }
                     if (step == 0 && bl_logical == 0) {
-                        FILE *fx = fopen("build/c_block_input_full.bin", "wb");
-                        if (fx) { fwrite(xin, 1, x_bytes, fx); fclose(fx); }
+                        dump_prov("block_input", xin, x_bytes, step, bl_logical);
                     }
                     free(xin);
                 }
@@ -3177,6 +3247,12 @@ int main(int argc, char **argv) {
             if (do_debug) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
+                /* H3_DUMP_STAGE: write the residual after the attention branch (x1 = x + gate_msa*attn). This is
+                 * the boundary that splits any block-level error into "attention side" vs "MLP side": the oracle
+                 * recomputes x1 from the same weights and inputs, and whichever side diverges first is the defect. */
+                if (getenv("H3_DUMP_STAGE")) {
+                    dump_prov("x1_attn", dbg, x_bytes, step, bl_logical);
+                }
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * H; i++) {
                     if (dbg[i] < dmin) dmin = dbg[i];
