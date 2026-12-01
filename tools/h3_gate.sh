@@ -75,6 +75,20 @@ refiner_forward() {
 stage "refiner exported weights" "$PY" tools/check_h3_refiner_weights.py
 stage "refiner forward vs torch" refiner_forward
 
+# One DiT block, end to end, against a torch run of the same weights. This is the check that found
+# the per-channel gate being read as a scalar and the missing learned RMSNorm weights (cos 0.088 ->
+# 0.99998). Positions are zero, so RoPE is the identity here and its own stages cover it.
+block_forward() {
+    cc -std=c11 -O2 -mavx2 -mfma -fopenmp -static -o build/test_h3_block.exe tools/test_h3_block.c \
+        src/wubumm_h3block_q8.c src/wubumm_graph.c src/wubumm_revolver.c src/gemv_int8_fast.c \
+        src/wubumm_h3_rope.c src/wubumm_h3_rope_tables.c src/wubumm_h3_convrot.c \
+        src/wubumm_h3_time.c -lm || return 1
+    "$PY" tools/gen_h3_block_golden.py 0 > build/_gate_block_golden.log 2>&1 || {
+        tail -5 build/_gate_block_golden.log; return 1; }
+    ./build/test_h3_block.exe 0
+}
+stage "block 0 forward vs torch" block_forward
+
 echo "================================================================"
 if [ "$FAILED" -ne 0 ]; then
     echo "H3 GATE: FAIL ($FAILED stage(s))"

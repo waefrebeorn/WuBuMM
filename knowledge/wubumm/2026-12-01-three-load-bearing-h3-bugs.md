@@ -63,3 +63,54 @@ The 480x832 take and the smoke latents were produced with GQA'd attention and sw
 They are structurally wrong, not merely low quality. Both weight directories are being re-exported
 with the corrected labels; nothing should be claimed about take quality until the DiT block path is
 re-verified against a reference forward pass the same way the refiner just was.
+
+## 4 and 5: found by running one block against a torch golden
+
+`tools/gen_h3_block_golden.py` runs block N in fp32 torch straight from the checkpoint (positions
+zero, so RoPE is the identity and the test isolates modulation/qk-norm/attention/gate/MLP).
+`tools/test_h3_block.c` includes the engine translation unit (main renamed) and calls the engine's
+own `forward_block`, so it tests the shipped code path, not a copy.
+
+First run: **cos 0.088005175**. Bisecting stage rms values side by side gave both remaining bugs
+in two builds:
+
+| stage  | C (before) | torch |
+|--------|-----------|-------|
+| x1     | 0.260619  | 0.233118 |
+| q      | 4.346603  | 4.253155 |
+| attn   | 1.053537  | 0.994047 |
+| x_attn | 1.140198  | 6.374944 |
+| x_mlp  | 1.150557  | 15.853688 |
+
+**4. The gated residual used a scalar, not the per-channel gate.** The engine read
+`adaln[idx*6H + 2H]` -- one float -- and multiplied the whole residual block by it.
+`_modulate_gate` does `other.mul_(gate[row]).add_(x)` where `gate[row]` is `[hidden]`, so every one
+of the 5376 channels has its own gate. Same bug on the MLP gate (`5H`).
+
+**5. The learned RMSNorm weights were not applied.** `norm1`/`norm2` are RMSNorm *with a weight*;
+the reference modulates the output of `self.norm1(h)`, i.e. `(h/rms(h)) * w`. The engine computed
+`h/rms(h)` and then the AdaLN affine, dropping `w` -- a 12% rms error before any matmul. The weights
+were already loaded (`norm1_w`/`norm2_w`) and simply never used.
+
+After both fixes:
+
+    block 0: cos 0.999983614  max|diff| 2.52  rms 15.849781 vs 15.853688   PASS
+    block 1: cos 0.999946866                                    PASS
+    block 2: cos 0.999800978  (activations rms 963)             PASS
+
+The residual growth across the first blocks (rms 15.8 -> 262 -> 963 on a standard-normal input) is
+the model's own behaviour on an out-of-distribution input, not the port: torch does the same.
+
+Block 2's 0.99980 is the int8 floor on a tensor whose rms is ~960; ConvRot exists precisely to
+lower that floor and should be measured on these three blocks.
+
+## The five-bug tally, all found by verification rather than reading
+
+1. attention had GQA where the model has none (56 q heads reading 8 k heads)
+2. gate/up halves swapped in every MLP
+3. model-level int8 weights written as `block_-1_*`, silently unloaded, plus an OOB read
+4. gated residual gated by a scalar instead of a per-channel vector
+5. learned RMSNorm weights dropped in the DiT block
+
+Any one of them is enough to make a take wrong. Two of them (1, 4) would be invisible in any
+statistic that only looks at the output magnitude, which is why the engine "looked" plausible.

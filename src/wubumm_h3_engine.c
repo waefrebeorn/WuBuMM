@@ -196,6 +196,14 @@ static void rotate_rows(float *buf, int n, int k)
 extern void gemm_int8_f32_batched(const int8_t *B, const float *scale_b, const float *A, float *C,
                                   int M, int K, int N);
 
+static void dbg_rms(const char *tag, const float *buf, size_t n)
+{
+    double ss = 0.0;
+    for (size_t i = 0; i < n; i++) ss += (double)buf[i] * buf[i];
+    printf("  [fwd] %-6s rms %.6f\n", tag, sqrt(ss / (double)n));
+    fflush(stdout);
+}
+
 static void forward_block(h3_block_t *b, float *x, int seq,
                           const float *temb, const int *adaln_idx,
                           const float *rot_cos, const float *rot_sin)
@@ -222,6 +230,9 @@ static void forward_block(h3_block_t *b, float *x, int seq,
     float *y = attn + (size_t)seq * IH;
     float *gu = y + (size_t)seq * H;
 
+    const int fdbg = getenv("H3_FWD_DEBUG") != NULL;
+#define FDBG(tag, buf, n) do { if (fdbg) dbg_rms(tag, buf, (size_t)(n)); } while (0)
+
     /* 1. AdaLN on the attention branch: xn = RMSNorm(x) * (1 + scale) + shift */
     for (int s = 0; s < seq; s++) {
         const float *smsa = adaln + (size_t)adaln_idx[s] * 6 * H;
@@ -230,14 +241,19 @@ static void forward_block(h3_block_t *b, float *x, int seq,
         double ss = 0.0;
         for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
         const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
-        for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * (1.0f + smsa[H + i]) + smsa[i];
+        /* norm1 is a learned RMSNorm: the reference modulates `self.norm1(h)`, so the weight is part
+         * of the value being scaled. Dropping it (the old code) changed x1's rms by 12%. */
+        for (int i = 0; i < H; i++)
+            xo[i] = xi[i] * inv * b->norm1_w[i] * (1.0f + smsa[H + i]) + smsa[i];
     }
     if (convrot_on) rotate_rows(xn, seq, H);
+    FDBG("x1", xn, (size_t)seq * H);
 
     /* 2. QKV: one batched GEMM per projection. */
     gemm_int8_f32_batched(b->q_q, b->rs_q, xn, q, IH, H, seq);
     gemm_int8_f32_batched(b->q_k, b->rs_k, xn, k, IH, H, seq);
     gemm_int8_f32_batched(b->q_v, b->rs_v, xn, v, IH, H, seq);
+    FDBG("q", q, (size_t)seq * IH);
 
     /* 3. Per-head QK RMSNorm + split-half RoPE. */
     for (int s = 0; s < seq; s++) {
@@ -272,16 +288,22 @@ static void forward_block(h3_block_t *b, float *x, int seq,
      * heads/8 here (the old value) made every query head read one of only 8 key heads: the model's
      * attention was wrong for every token of every take. */
     attention_full(q, k, v, attn, seq, IH, HD, heads, 1);
+    FDBG("attn", attn, (size_t)seq * IH);
 
     /* 5. Output projection + gated residual: x += gate_msa * out_proj(attn) */
     if (convrot_on) rotate_rows(attn, seq, IH);
     gemm_int8_f32_batched(b->q_out, b->rs_out, attn, y, H, IH, seq);
     for (int s = 0; s < seq; s++) {
-        const float gate = adaln[(size_t)adaln_idx[s] * 6 * H + 2 * H];
+        /* per-channel gate, not a scalar: _modulate_gate does `other.mul_(gate[row]).add_(x)`, and
+         * gate[row] is a [hidden] vector. Reading adaln[2H] alone (a scalar) threw away all but one
+         * channel of the gate -- measured as x_attn rms 1.14 vs the reference's 6.37. */
+        const float *gate = adaln + (size_t)adaln_idx[s] * 6 * H + 2 * H;
         float *xi = x + (size_t)s * H;
         const float *yi = y + (size_t)s * H;
-        for (int i = 0; i < H; i++) xi[i] += gate * yi[i];
+        for (int i = 0; i < H; i++) xi[i] += gate[i] * yi[i];
     }
+    FDBG("x_attn", x, (size_t)seq * H);
+    FDBG("y_out", y, (size_t)seq * H);
 
     /* 6. MLP branch: AdaLN(norm2) -> fc1 (gate, up) -> silu(gate)*up -> fc2 -> gated residual */
     for (int s = 0; s < seq; s++) {
@@ -291,7 +313,8 @@ static void forward_block(h3_block_t *b, float *x, int seq,
         double ss = 0.0;
         for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
         const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
-        for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * (1.0f + smlp[H + i]) + smlp[i];
+        for (int i = 0; i < H; i++)
+            xo[i] = xi[i] * inv * b->norm2_w[i] * (1.0f + smlp[H + i]) + smlp[i];
     }
     if (convrot_on) rotate_rows(xn, seq, H);
     gemm_int8_f32_batched(b->q_ff1, b->rs_ff1, xn, gu, FD, H, seq);
@@ -304,11 +327,12 @@ static void forward_block(h3_block_t *b, float *x, int seq,
     if (convrot_on) rotate_rows(gu, seq, FD);
     gemm_int8_f32_batched(b->q_ff2, b->rs_ff2, gu, y, H, FD, seq);
     for (int s = 0; s < seq; s++) {
-        const float gate = adaln[(size_t)adaln_idx[s] * 6 * H + 5 * H];
+        const float *gate = adaln + (size_t)adaln_idx[s] * 6 * H + 5 * H;  /* per-channel, see above */
         float *xi = x + (size_t)s * H;
         const float *yi = y + (size_t)s * H;
-        for (int i = 0; i < H; i++) xi[i] += gate * yi[i];
+        for (int i = 0; i < H; i++) xi[i] += gate[i] * yi[i];
     }
+    FDBG("x_mlp", x, (size_t)seq * H);
 }
 
 static int h3_init(const char *dir) {
