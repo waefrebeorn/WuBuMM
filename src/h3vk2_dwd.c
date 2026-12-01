@@ -296,12 +296,11 @@ int dwd_num_frames(const h3vk2_dwd *d, int t) {
 static int expand_features(const h3vk2_dwd *d, const float *feat, int tframes, int h, int w,
                            const int shape[3], const float *w_exp, int first_only, float *out_map) {
     (void)first_only;
-    const int per = shape[1] * shape[2];
-    const int cout = d->ch * per;
+    const int cout = d->ch * prod3(shape);   /* Linear(proj -> channels * prod(expansion_shape)) */
     const int OH = h * shape[1], OW = w * shape[2];
     const int frames = tframes * shape[0];
 
-    float *proj = xcalloc((size_t)tframes * h * w * d->ch * per);
+    float *proj = xcalloc((size_t)tframes * h * w * cout);
     float *packed = xcalloc((size_t)tframes * h * w * cout);
     if (!proj || !packed) { free(proj); free(packed); return -1; }
 
@@ -309,9 +308,30 @@ static int expand_features(const h3vk2_dwd *d, const float *feat, int tframes, i
     dwd_unpack_repatch(proj, tframes, h, w, cout, shape, 1, packed);
 
     /* packed is (frames, cout, OH, OW) already */
-    memcpy(out_map, packed, (size_t)frames * cout * OH * OW * sizeof(float));
+    /* packed is (frames, ch, OH, OW): the repack already redistributed the prod(shape) factor into frames */
+    memcpy(out_map, packed, (size_t)frames * d->ch * OH * OW * sizeof(float));
     free(proj); free(packed);
     return 0;
+}
+
+static int build_frame_order(const int *first_idx, int nfirst, const int *rest_idx, int nrest,
+                             int ft, int st, int t, int *order) {
+    (void)rest_idx; (void)nrest;   /* the split is by first/rest membership; rest order follows token order */
+    /* _first_frame_layout's `order`: source frame index for each output frame, where the source layout
+     * is [all first-frame tokens' frames][all remaining tokens' frames], each block in token order. */
+    int fi = 0, ri = 0, k = 0;
+    for (int i = 0; i < t; i++) {
+        int is_first = 0;
+        for (int q = 0; q < nfirst; q++) if (first_idx[q] == i) is_first = 1;
+        if (is_first) {
+            for (int s = 0; s < ft; s++) order[k++] = fi * ft + s;
+            fi++;
+        } else {
+            for (int s = 0; s < st; s++) order[k++] = nfirst * ft + ri * st + s;
+            ri++;
+        }
+    }
+    return k;
 }
 
 int dwd_forward(const h3vk2_dwd *d, const float *features, int t, int h, int w, float *pixels) {
@@ -319,173 +339,172 @@ int dwd_forward(const h3vk2_dwd *d, const float *features, int t, int h, int w, 
     const int pc = c->pixel_channels;
     const int has_first = c->first_patch[0] > 0;
     const int frames = dwd_num_frames(d, t);
+    const int ft = has_first ? c->first_patch[0] : c->patch[0];
+    const int st = c->patch[0];
     const int packed_head = pc * prod3(c->patch);
     const int dst_patch = c->has_refiner ? d->rpatch : 1;
     const int packed_ref = pc * dst_patch * dst_patch;
+    const int tok = t * h * w;
+    const int inner = c->inner_dim;
+    int rc = -1;
 
-    /* ---- 1. linear heads -> packed pixels per token geometry ---- */
-    float *head_pix = NULL;   /* (frames, packed_ref, Hh, Wh) */
-    int Hh = 0, Wh = 0;
+    int *first_idx = (int *)malloc(sizeof(int) * (size_t)t);
+    int *rest_idx = (int *)malloc(sizeof(int) * (size_t)t);
+    int *order = (int *)malloc(sizeof(int) * (size_t)frames);
+    float *head_pix = NULL, *fmap = NULL, *src = NULL, *outc = NULL, *shuf = NULL;
+    if (!first_idx || !rest_idx || !order) goto done;
 
+    int nfirst = 0, nrest = 0;
+    if (has_first) {
+        for (int i = 0; i < t; i++) if (is_first_frame(i, c->first_period)) first_idx[nfirst++] = i;
+        for (int i = 0; i < t; i++) {
+            int f = 0;
+            for (int q = 0; q < nfirst; q++) if (first_idx[q] == i) f = 1;
+            if (!f) rest_idx[nrest++] = i;
+        }
+    } else {
+        /* no first-frame patch configured: every token uses the main patch, frame 0 included */
+        for (int i = 0; i < t; i++) rest_idx[nrest++] = i;
+    }
+    if (build_frame_order(first_idx, nfirst, rest_idx, nrest, ft, st, t, order) != frames) goto done;
+
+    const int Hh = h * (c->patch[1] / dst_patch), Wh = w * (c->patch[2] / dst_patch);
+
+    /* ---- 1. linear heads ------------------------------------------------------------ */
     if (c->linear_head) {
-        const int rh = c->patch[1] / dst_patch, rw = c->patch[2] / dst_patch;
-        const int rh_f = has_first ? c->first_patch[1] / dst_patch : rh;
-        const int rw_f = has_first ? c->first_patch[2] / dst_patch : rw;
-        Hh = h * (has_first ? rh_f : rh);
-        Wh = w * (has_first ? rw_f : rw);
-        if (has_first) { Hh = h * rh_f; Wh = w * rw_f; }
+        src = xcalloc((size_t)frames * packed_ref * Hh * Wh);
         head_pix = xcalloc((size_t)frames * packed_ref * Hh * Wh);
-        if (!head_pix) return -1;
+        if (!src || !head_pix) goto done;
 
-        float *raw = xcalloc((size_t)t * h * w * packed_head);
-        float *raw_f = has_first ? xcalloc((size_t)t * h * w * d->lin_first_out) : NULL;
-        if (!raw || (has_first && !raw_f)) { free(raw); free(raw_f); free(head_pix); return -1; }
-
-        /* first / rest split, exactly as _first_frame_layout */
-        int nfirst = 0;
-        int *idx_first = (int *)malloc(sizeof(int) * (size_t)t);
-        int *idx_rest = (int *)malloc(sizeof(int) * (size_t)t);
-        int *order = (int *)malloc(sizeof(int) * (size_t)(t * (has_first ? c->first_patch[0] : c->patch[0])));
-        if (!idx_first || !idx_rest || !order) { free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-        for (int i = 0; i < t; i++) if (is_first_frame(i, c->first_period)) idx_first[nfirst++] = i;
-        int nrest = 0;
-        for (int i = 0; i < t; i++) { int f = 0; for (int k = 0; k < nfirst; k++) if (idx_first[k] == i) f = 1; if (!f) idx_rest[nrest++] = i; }
-
-        if (has_first && nfirst) {
-            float *ff = xcalloc((size_t)nfirst * h * w * c->inner_dim);
-            if (!ff) { free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-            for (int k = 0; k < nfirst; k++)
-                memcpy(ff + (size_t)k * h * w * c->inner_dim,
-                       features + (size_t)idx_first[k] * h * w * c->inner_dim,
-                       sizeof(float) * h * w * c->inner_dim);
-            linear(ff, nfirst * h * w, c->inner_dim, d->w_lin_first, d->b_lin_first, d->lin_first_out, raw_f);
-            free(ff);
+        if (nfirst) {
+            float *ff = xcalloc((size_t)nfirst * h * w * inner);
+            float *rawf = xcalloc((size_t)nfirst * ft * packed_ref * Hh * Wh);
+            if (!ff || !rawf) { free(ff); free(rawf); goto done; }
+            for (int q = 0; q < nfirst; q++)
+                memcpy(ff + (size_t)q * h * w * inner, features + (size_t)first_idx[q] * h * w * inner,
+                       sizeof(float) * h * w * inner);
+            float *linf = xcalloc((size_t)nfirst * h * w * d->lin_first_out);
+            if (!linf) { free(ff); free(rawf); goto done; }
+            linear(ff, nfirst * h * w, inner, d->w_lin_first, d->b_lin_first, d->lin_first_out, linf);
+            dwd_unpack_repatch(linf, nfirst, h, w, d->lin_first_out, c->first_patch, dst_patch, rawf);
+            memcpy(src, rawf, (size_t)nfirst * ft * packed_ref * Hh * Wh * sizeof(float));
+            free(linf); free(ff); free(rawf);
         }
-        /* rest (and everything when there is no first-frame head) through the main head */
-        if (nrest || !has_first) {
-            const int ntot = has_first ? nrest : t;
-            float *rf = xcalloc((size_t)ntot * h * w * c->inner_dim);
-            if (!rf) { free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-            for (int k = 0; k < ntot; k++) {
-                const int ti = has_first ? idx_rest[k] : k;
-                memcpy(rf + (size_t)k * h * w * c->inner_dim,
-                       features + (size_t)ti * h * w * c->inner_dim,
-                       sizeof(float) * h * w * c->inner_dim);
-            }
-            float *dst = raw;
-            float *tmp = xcalloc((size_t)ntot * h * w * packed_head);
-            if (!tmp) { free(rf); free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-            linear(rf, ntot * h * w, c->inner_dim, d->w_lin, d->b_lin, packed_head, tmp);
-            /* repack to dst_patch and append after the first-frame block */
-            float *rp = xcalloc((size_t)ntot * c->patch[0] * packed_ref * (h * c->patch[1] / dst_patch) * (w * c->patch[2] / dst_patch));
-            if (!rp) { free(tmp); free(rf); free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-            dwd_unpack_repatch(tmp, ntot, h, w, packed_head, c->patch, dst_patch, rp);
-            const int Hr = h * (c->patch[1] / dst_patch), Wr = w * (c->patch[2] / dst_patch);
-            const int fr = ntot * c->patch[0];
-            memcpy(dst, rp, (size_t)fr * packed_ref * Hr * Wr * sizeof(float));
-            dwd_dump("c_lin_rep", dst, (size_t)fr * packed_ref * Hr * Wr);
-            free(rp); free(tmp); free(rf);
+        if (nrest) {
+            float *rf = xcalloc((size_t)nrest * h * w * inner);
+            float *lin = xcalloc((size_t)nrest * h * w * packed_head);
+            if (!rf || !lin) { free(rf); free(lin); goto done; }
+            for (int q = 0; q < nrest; q++)
+                memcpy(rf + (size_t)q * h * w * inner, features + (size_t)rest_idx[q] * h * w * inner,
+                       sizeof(float) * h * w * inner);
+            linear(rf, nrest * h * w, inner, d->w_lin, d->b_lin, packed_head, lin);
+            dwd_unpack_repatch(lin, nrest, h, w, packed_head, c->patch, dst_patch,
+                               src + (size_t)nfirst * ft * packed_ref * Hh * Wh);
+            free(rf); free(lin);
         }
-        /* no first-frame head: raw already holds the whole clip in frame order */
-        if (!has_first)
-            memcpy(head_pix, raw, (size_t)frames * packed_ref * Hh * Wh * sizeof(float));
-
-        /* interleave first/rest into one frame sequence (order from _first_frame_layout) */
-        if (has_first && nfirst) {
-            const int ft = c->first_patch[0], st = c->patch[0];
-            for (int i = 0, oi = 0; i < t; i++) {
-                if (is_first_frame(i, c->first_period)) {
-                    int fi = -1; for (int k = 0; k < nfirst; k++) if (idx_first[k] == i) fi = k;
-                    if (fi < 0) { free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-                    for (int s = 0; s < ft; s++, oi++)
-                        memcpy(head_pix + (size_t)oi * packed_ref * Hh * Wh,
-                               raw_f + (size_t)(fi * ft + s) * packed_ref * Hh * Wh,
-                               sizeof(float) * packed_ref * Hh * Wh);
-                } else {
-                    int ri = -1; for (int k = 0; k < nrest; k++) if (idx_rest[k] == i) ri = k;
-                    if (ri < 0) { free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f); free(head_pix); return -1; }
-                    for (int s = 0; s < st; s++, oi++)
-                        memcpy(head_pix + (size_t)oi * packed_ref * Hh * Wh,
-                               raw + (size_t)(nfirst * ft + ri * st + s) * packed_ref * Hh * Wh,
-                               sizeof(float) * packed_ref * Hh * Wh);
-                }
-            }
-        }
-        free(idx_first); free(idx_rest); free(order); free(raw); free(raw_f);
+        for (int f = 0; f < frames; f++)
+            memcpy(head_pix + (size_t)f * packed_ref * Hh * Wh, src + (size_t)order[f] * packed_ref * Hh * Wh,
+                   sizeof(float) * packed_ref * Hh * Wh);
+        free(src); src = NULL;
     }
 
-    /* ---- 2. refiner (ConvRefiner.refine with the full clip window) ---- */
-    float *final_pix = head_pix;
-    int Fh = Hh, Fw = Wh;
-
+    /* ---- 2. refiner ----------------------------------------------------------------- */
     if (c->has_refiner) {
-        const int conv_in = c->linear_head ? packed_ref : d->ch * prod3(d->exp_shape);
         const int Hm = h * d->exp_shape[1], Wm = w * d->exp_shape[2];
-        const int OHm = Hm, OWm = Wm;
+        /* after the repack, every feature-map frame carries exactly `channels`, whatever the patch was */
+        const int fch = d->ch;
+        const int conv_in = c->linear_head ? packed_ref : fch;
         const int n = frames;
 
-        /* feature_down * feature_scale -> (n, proj) tokens */
-        float *proj = xcalloc((size_t)t * h * w * d->proj);
-        float *fmap = xcalloc((size_t)n * d->ch * prod3(d->exp_shape) * OHm * OWm);
+        float *proj = xcalloc((size_t)tok * d->proj);
+        float *fsrc = xcalloc((size_t)n * fch * Hm * Wm);
+        fmap = xcalloc((size_t)n * fch * Hm * Wm);
         float *xbuf = xcalloc((size_t)n * conv_in * Hm * Wm);
         float *tmp = xcalloc((size_t)n * d->ch * Hm * Wm);
-        if (!proj || !fmap || !xbuf || !tmp) {
-            free(proj); free(fmap); free(xbuf); free(tmp); free(head_pix); return -1;
-        }
-        linear(features, t * h * w, c->inner_dim, d->w_fdown, NULL, d->proj, proj);
-        for (size_t i = 0; i < (size_t)t * h * w * d->proj; i++) proj[i] *= d->feature_scale;
+        if (!proj || !fsrc || !fmap || !xbuf || !tmp) goto done;
 
-        if (expand_features(d, proj, t, h, w, d->exp_shape, d->w_fexp, 0, fmap) != 0) {
-            free(proj); free(fmap); free(xbuf); free(tmp); free(head_pix); return -1;
+        linear(features, tok, inner, d->w_fdown, NULL, d->proj, proj);
+        for (int i = 0; i < tok * d->proj; i++) proj[i] *= d->feature_scale;
+
+        if (has_first && nfirst) {
+            float *pf = xcalloc((size_t)nfirst * h * w * d->proj);
+            if (!pf) goto done;
+            for (int q = 0; q < nfirst; q++)
+                memcpy(pf + (size_t)q * h * w * d->proj, proj + (size_t)first_idx[q] * h * w * d->proj,
+                       sizeof(float) * h * w * d->proj);
+            /* first block's own expansion shape, exactly as the reference does */
+            if (expand_features(d, pf, nfirst, h, w, d->exp_first, d->w_fexp_first, 0, fsrc) != 0) {
+                free(pf);
+                goto done;
+            }
+            free(pf);
         }
-        /* frames beyond the token grid (t*shape[0]) repeat nothing: the token grid already covers them */
-        dwd_dump("c_fmap", fmap, (size_t)n * d->ch * prod3(d->exp_shape) * OHm * OWm);
+        if (nrest) {
+            float *pr = xcalloc((size_t)nrest * h * w * d->proj);
+            if (!pr) goto done;
+            for (int q = 0; q < nrest; q++)
+                memcpy(pr + (size_t)q * h * w * d->proj, proj + (size_t)rest_idx[q] * h * w * d->proj,
+                       sizeof(float) * h * w * d->proj);
+            if (expand_features(d, pr, nrest, h, w, d->exp_shape, d->w_fexp, 0,
+                                fsrc + (size_t)nfirst * ft * fch * Hm * Wm) != 0) {
+                free(pr);
+                goto done;
+            }
+            free(pr);
+        }
+        for (int f = 0; f < frames; f++)
+            memcpy(fmap + (size_t)f * fch * Hm * Wm, fsrc + (size_t)order[f] * fch * Hm * Wm,
+                   sizeof(float) * fch * Hm * Wm);
+        free(fsrc); fsrc = NULL;
+
         if (c->linear_head) {
-            memcpy(xbuf, head_pix, (size_t)n * packed_ref * Hm * Wm * sizeof(float));
-            conv2d(xbuf, n, packed_ref, Hm, Wm, d->w_pemb, d->b_pemb, d->ch, 1, tmp);
-            for (size_t i = 0; i < (size_t)n * d->ch * Hm * Wm; i++) xbuf[i] = tmp[i] + fmap[i];
+            conv2d(head_pix, n, packed_ref, Hm, Wm, d->w_pemb, d->b_pemb, d->ch, 1, tmp);
+            for (int i = 0; i < n * d->ch * Hm * Wm; i++) xbuf[i] = tmp[i] + fmap[i];
         } else {
             memcpy(xbuf, fmap, (size_t)n * conv_in * Hm * Wm * sizeof(float));
         }
         silu_inplace(xbuf, (size_t)n * d->ch * Hm * Wm);
 
         float *a = xcalloc((size_t)n * d->ch * Hm * Wm);
-        if (!a) { free(proj); free(fmap); free(xbuf); free(tmp); free(head_pix); return -1; }
+        if (!a) goto done;
         for (int r = 0; r < d->nres; r++) {
             conv2d(xbuf, n, d->ch, Hm, Wm, d->res[r].w1, d->res[r].b1, d->ch, 3, a);
             silu_inplace(a, (size_t)n * d->ch * Hm * Wm);
             conv2d(a, n, d->ch, Hm, Wm, d->res[r].w2, d->res[r].b2, d->ch, 3, tmp);
-            for (size_t i = 0; i < (size_t)n * d->ch * Hm * Wm; i++) xbuf[i] = tmp[i] + xbuf[i];
+            for (int i = 0; i < n * d->ch * Hm * Wm; i++) xbuf[i] = tmp[i] + xbuf[i];
         }
-        float *outc = xcalloc((size_t)n * packed_ref * Hm * Wm);
-        if (!outc) { free(a); free(proj); free(fmap); free(xbuf); free(tmp); free(head_pix); return -1; }
+        free(a);
+        outc = xcalloc((size_t)n * packed_ref * Hm * Wm);
+        if (!outc) goto done;
         conv2d(xbuf, n, d->ch, Hm, Wm, d->w_out, d->b_out, packed_ref, 3, outc);
         if (c->linear_head)
-            for (size_t i = 0; i < (size_t)n * packed_ref * Hm * Wm; i++) outc[i] += head_pix[i];
+            for (int i = 0; i < n * packed_ref * Hm * Wm; i++) outc[i] += head_pix[i];
 
-        dwd_dump("c_outc", outc, (size_t)n * packed_ref * Hm * Wm);
-        /* pixel shuffle into (frames, pc, H, W) */
-        const int r = d->rpatch;
-        const int CH = Hm * r, CW = Wm * r;
-        final_pix = xcalloc((size_t)n * pc * CH * CW);
-        if (!final_pix) { free(outc); free(a); free(proj); free(fmap); free(xbuf); free(tmp); free(head_pix); return -1; }
-        dwd_pixel_shuffle(outc, n, pc, Hm, Wm, r, final_pix);
-        Fh = CH; Fw = CW;
+        const int r = d->rpatch, CH = Hm * r, CW = Wm * r;
+        shuf = xcalloc((size_t)n * pc * CH * CW);
+        if (!shuf) goto done;
+        dwd_pixel_shuffle(outc, n, pc, Hm, Wm, r, shuf);
 
-        free(outc); free(a); free(proj); free(fmap); free(xbuf); free(tmp);
+        for (int f = 0; f < frames; f++)
+            for (int ch = 0; ch < pc; ch++)
+                for (int y = 0; y < CH; y++)
+                    memcpy(pixels + (((size_t)ch * frames + f) * CH + y) * CW,
+                           shuf + (((size_t)f * pc + ch) * CH + y) * CW, sizeof(float) * CW);
+        rc = 0;
+    } else if (c->linear_head) {
+        /* no refiner: packed pixels are already at the output geometry */
+        for (int f = 0; f < frames; f++)
+            for (int ch = 0; ch < pc; ch++)
+                for (int y = 0; y < Hh; y++)
+                    memcpy(pixels + (((size_t)ch * frames + f) * Hh + y) * Wh,
+                           head_pix + (((size_t)f * packed_ref + ch) * Hh + y) * Wh, sizeof(float) * Wh);
+        rc = 0;
     }
 
-    /* ---- 3. (frames, pc, H, W) -> (pc, frames, H, W) ---- */
-    for (int f = 0; f < frames; f++)
-        for (int ch = 0; ch < pc; ch++)
-            for (int y = 0; y < Fh; y++)
-                memcpy(pixels + (((size_t)ch * frames + f) * Fh + y) * Fw,
-                       final_pix + (((size_t)f * pc + ch) * Fh + y) * Fw,
-                       sizeof(float) * Fw);
-
-    if (final_pix != head_pix) free(final_pix);
-    free(head_pix);
-    return 0;
+done:
+    free(first_idx); free(rest_idx); free(order);
+    free(head_pix); free(fmap); free(src); free(outc); free(shuf);
+    return rc;
 }
 
 void dwd_color_decode(const h3vk2_dwd *d, const float *x, float *out, size_t n) {

@@ -58,6 +58,8 @@ static float *read_f32(const char *path, int64_t *n) {
     return b;
 }
 
+static int meta_int_opt(const char *json, const char *key, int dflt);
+
 /* read "key": <int> from the manifest without a JSON dependency */
 static int meta_int(const char *json, const char *key) {
     char pat[64];
@@ -65,6 +67,13 @@ static int meta_int(const char *json, const char *key) {
     const char *p = strstr(json, pat);
     if (!p) { fprintf(stderr, "manifest missing %s\n", key); exit(2); }
     return (int)strtol(p + strlen(pat), NULL, 10);
+}
+
+static int meta_int_opt(const char *json, const char *key, int dflt) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(json, pat);
+    return p ? (int)strtol(p + strlen(pat), NULL, 10) : dflt;
 }
 
 int main(int argc, char **argv) {
@@ -92,6 +101,10 @@ int main(int argc, char **argv) {
     cfg.patch[0] = meta_int(json, "t_patch");
     cfg.patch[1] = meta_int(json, "h_patch");
     cfg.patch[2] = meta_int(json, "w_patch");
+    cfg.first_patch[0] = meta_int_opt(json, "first_t", 0);
+    cfg.first_patch[1] = meta_int_opt(json, "first_h", 0);
+    cfg.first_patch[2] = meta_int_opt(json, "first_w", 0);
+    cfg.first_period = meta_int_opt(json, "first_period", 0);
     const int T = meta_int(json, "t"), H = meta_int(json, "h"), W = meta_int(json, "w");
     const int frames = meta_int(json, "frames");
     const int OH = meta_int(json, "height"), OW = meta_int(json, "width");

@@ -28,23 +28,27 @@ memory and time win that makes the pi-H3 recipe worth porting; it is a graph cha
   extent matches, and `dwd_init` refuses a config that violates it.
 
 ## Verification
-Gate: `build/dwd_parity.exe` vs `C:/Users/eman5/code/Sana/gen_dwd_ref.py` (torch, synthetic weights,
-t=2, h=w=2, patch (1,2,2), refiner patch 2, 1 residual block, 8-d features).
+Two independent torch references, both run through `build/dwd_parity.exe`:
 
-| stage | metric | value |
-|---|---|---|
-| packed pixels | rel_L2 | **7.583e-08** |
-| packed pixels | cos | **1.000000000** |
-| packed pixels | max_abs | 8.941e-08 (|ref| 3.762) |
-| colour decode | rel_L2 | 3.122e-08 |
-| colour decode | cos | 1.000000000 |
+| gate | reference | rel_L2 | cos | max_abs |
+|---|---|---|---|---|
+| default path | `gen_dwd_ref.py` (t=2, patch (1,2,2), refiner patch 2, 1 res block, 8-d features) | **7.583e-08** | **1.000000000** | 8.941e-08 |
+| first-frame path | `gen_dwd_ref_first.py` (t=4, first patch (2,2,2), period 2) | **7.866e-08** | **1.000000000** | 8.941e-08 |
+| colour decode | both | 3.122e-08 / 2.444e-08 | 1.000000000 | 5.960e-08 |
 
-Status: ✅ Verified on the default (no first-frame patch) path. 🟡 The `first_patch` interleave path
-compiles and follows `_first_frame_layout`, but has no gate yet — it needs a reference dump with a
-temporal first-frame patch before it can be called verified.
+The first-frame reference deliberately uses `first_period=2` with `t=4`, so
+`_first_frame_layout`'s order is **not** the identity (`[0,1,4,2,3,5]`) — the interleave is exercised,
+not assumed.
 
-## Two bugs this gate caught
+Status: ✅ Verified on both paths.
+
+## Bugs these gates caught (each would have shipped as plausible-looking noise)
 1. `dwd_unpack_repatch` dropped the innermost `oc` factor of the source index — every pixel read from
    the wrong channel. Caught by index-level comparison, not by eyeballing the permute.
 2. With no first-frame head the packed pixels were written to `raw` but never copied into the frame
-   buffer the refiner reads, so the refiner ran on zeros (cos 0.42).
+   buffer the refiner reads, so the refiner ran on **zeros** (cos 0.42).
+3. `first_patch` unset still matched `is_first_frame(0, 0)`, routing frame 0 through the empty
+   first-frame geometry — integer division by zero (SIGFPE) at `oc = channels / prod(src_patch)`.
+4. `feature_expand`'s width is `channels * prod(expansion_shape)` (temporal factor included) and the
+   repacked feature map carries exactly `channels` per frame. Getting either wrong overflowed the
+   buffer and corrupted the heap (rel_L2 7.5e+34 before the fix).
