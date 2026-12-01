@@ -125,11 +125,16 @@ static size_t wubu_bpe_match_len(const uint32_t *cp, size_t n, size_t i) {
     /* 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
     if (cp[i] == '\'' && i + 1 < n) {
         uint32_t a = wubu_bpe_lower(cp[i + 1]);
-        if (a == 'r' || a == 'v' || a == 'l') {
+        /* 'r/'v and 'l are different contractions with different third characters. Folding 'l into the 'r/'v test made
+         * "'le..." match as the three-code-point contraction "'re", which cut the segment short: "'lef" became "'le"+"f"
+         * and the le|f merge (rank 58982) never ran, giving [6,273,69] where the reference gives [6,59238]. */
+        if (a == 'r' || a == 'v') {
             if (i + 2 < n && wubu_bpe_lower(cp[i + 2]) == 'e') return 3;      /* 're 've */
-            if (a == 'l' && i + 2 < n && wubu_bpe_lower(cp[i + 2]) == 'l') return 3; /* 'll */
+        } else if (a == 'l') {
+            if (i + 2 < n && wubu_bpe_lower(cp[i + 2]) == 'l') return 3;      /* 'll */
+        } else if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+            return 2;
         }
-        if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
     }
 
     /* 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
@@ -275,7 +280,7 @@ static void wubu_bpe_slab_free(wubu_bpe_slab *sl) {
 static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_tok_map *merges, wubu_bpe_slab *sl) {
     wubu_bpe_keybuf kb;
     wubu_bpe_keybuf_init(&kb);
-    while (*nsym > 1) {
+        while (*nsym > 1) {
         int32_t best = INT32_MAX;
         for (uint32_t i = 0; i + 1 < *nsym; i++) {
             uint32_t need = sym[i].len + 1u + sym[i + 1].len;
@@ -285,7 +290,8 @@ static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_to
             key[sym[i].len] = ' ';
             memcpy(key + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
             int32_t rank = 0;
-            if (wubu_tok_map_get(merges, key, need, &rank) == 0 && rank < best) best = rank;
+            int hit = wubu_tok_map_get(merges, key, need, &rank) == 0;
+            if (hit && rank < best) best = rank;
         }
         if (best == INT32_MAX) break;
 

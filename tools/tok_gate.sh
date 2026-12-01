@@ -6,10 +6,17 @@
 # tokenizer.json and every golden corpus present.
 #
 #   tools/tok_gate.sh            # build + run
+
 #   tools/tok_gate.sh --no-build # run only
 #   TOK_JSON=/path/tokenizer.json tools/tok_gate.sh
 #
 # Exit 0 only if every gate passes.
+# Do not inherit a caller's broken PATH. This gate was run from a background shell that had no mingw64 on PATH and
+# reported "build failed: test_tok_tables / gcc: command not found" -- a red gate that said nothing about the code.
+if ! command -v gcc >/dev/null 2>&1 && [ -d /c/msys64/mingw64/bin ]; then
+    PATH=/c/msys64/mingw64/bin:$PATH
+    export PATH
+fi
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
@@ -261,6 +268,11 @@ if [ -f tools/tok_fuzz_diff.py ] && [ -f tools/tok_fuzz_decode.py ] && [ -f "$PY
     CR=$(printf '\r')
     step "fuzz encode (3000 strings vs HF)"
     if "$PY" tools/tok_fuzz_diff.py --n 3000 --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_fuzz_encode.log" 2>&1; then ok; else bad; tr -d "$CR" <"$BUILD/tok_fuzz_encode.log" | tail -4; fi
+    step "apostrophe matrix (4123 rule-space cases vs HF)"
+    # The contraction branch is small enough to test exhaustively: every ' + two letters, lower and upper, plus each
+    # contraction with tails. A wrong match length only changes ids when the tail can merge backwards, so random fuzz
+    # found the 'le bug at seed 21 of 40000 after ~300k strings had missed it.
+    if "$PY" tools/tok_apostrophe_matrix.py --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_apos.log" 2>&1; then ok; else bad; tr -d "$CR" <"$BUILD/tok_apos.log" | tail -6; fi
     step "fuzz both directions (300 trials)"
     if "$PY" tools/tok_fuzz_both.py --n 300 --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_fuzz_both.log" 2>&1; then ok; else bad; tr -d "$CR" <"$BUILD/tok_fuzz_both.log" | tail -4; fi
     step "fuzz decode (300 lists/step)"

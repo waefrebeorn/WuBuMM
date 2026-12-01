@@ -250,9 +250,12 @@ python tools/check_tokenizer_parity.py         # the engine wrapper, 59 prompts
 1. **Merge loop is O(n^2) in segment length** -- every pass re-hashes all pairs. A heap-based merge is the standard fix.
    At 0.24 us/byte (4 KB prompt ~1 ms) it is not worth the algorithmic risk today; the numbers to judge it by are in the
    cost section above.
-2. **Only the Qwen pretokenizer family is implemented.** GPT-2 and anything else are now refused (rc 3 /
+2. **Two pretokenizer families are implemented.** Qwen's (`Split` over `\p{L}/\p{N}`, NFC) and GPT-2's ByteLevel
+   (its own regex, no normalizer) are recognised and matched; anything else is refused (rc 3 /
    `ERR unsupported-pretokenizer`) instead of silently mis-tokenised. Adding a family means teaching
-   `wubu_tok_classify` the new pattern and writing its matcher -- the loader and the refusals are already in place.
+   `wubu_tok_classify` its pattern and writing its matcher -- the loader and the refusals are already in place. Note that
+   the two families differ structurally, so one parameterised matcher was rejected in favour of a second function:
+   GPT-2 has no `(?i)` contraction alternative, uses `\p{N}+` runs and allows a leading space before punctuation.
 3. **`added_tokens` flags** (`lstrip`/`rstrip`/`single_word`/`normalized`) are refused when set, not implemented. This
    vocabulary sets none of them.
 4. **Encode is refused, decode is not**, for an unsupported file: decode is family-independent and stays usable, which is
@@ -266,3 +269,44 @@ python tools/check_tokenizer_parity.py         # the engine wrapper, 59 prompts
 - `bufsize=0` in Python makes `readline()` one syscall per byte: 1,675 us vs 616 us on the same call.
 - A loader that assumes a family instead of reading the file returns plausible wrong ids.
 - Gate scripts: never leave `set -e` enabled inside a stage, and grep failure output for lowercase `failed` too.
+
+## 2026-12-01 (later): the contraction bug, found by trace and closed by rule-space testing
+
+**Symptom.** `'lef` gave `[6, 273, 69]`; the reference gives `[6, 59238]`. Reproduced on committed HEAD, so not a
+regression from the day's work: `lef` alone was fine, every apostrophe-free variant was fine, and 300,000 earlier fuzz
+strings across three seeds had not produced it. Seed 21 of 40,000 finally did.
+
+**Method that worked.** Static reading said both the merge table and the sweep were correct, and both were: the table has
+`le f` at rank 58982, and the sweep considered it whenever it was handed `' l e f`. Instrumenting instead of arguing
+(`WUBU_BPE_TRACE`) printed `in nsym=3: ['] [l] [e]` -- the `f` was gone before the loop. The defect was upstream, in
+`wubu_bpe_match_len`.
+
+**Root cause.** The `(?i:'s|'t|'re|'ve|'m|'ll|'d)` alternative tested `'r`, `'v` **and `'l`** for a following `e`, and
+`'l` for `'ll` separately. So `'le` satisfied the `'re` test and the matcher returned 3 for a four-code-point segment.
+`'lef` therefore became `'le` + `f` and `le|f` (58982) could never fire. `'ll` still worked, `'re`/`'ve` still worked,
+which is why the class looked right.
+
+**Why fuzz almost never sees it.** A wrong match length only changes ids when the truncated remainder can merge with what
+precedes it. `'le` alone tokenises to `[6, 273]` on both sides -- the bug is invisible unless a later letter continues a
+merge across the cut (`'lef`, `'lefg`). Random strings hit that shape rarely; the rule's own input space hits it always.
+
+**Fix.** Split the branch: `'r`/`'v` require `e`, `'l` requires `l`, `'s/'t/'m/'d` return 2. One condition.
+
+**Evidence.**
+- `'lef` -> `6 59238` (was `6 273 69`), matching HF.
+- `tools/tok_apostrophe_matrix.py`: **4123 cases, 0 mismatches** -- every `'`+two letters in both cases, each with
+  trailing text and with a preceding letter, all seven contractions bare and with tails (`'llama`, `'rest`, `'veST`), plus
+  the failing family. Now a gate stage.
+- Fuzz seeds 21, 22, 23 x 40,000: PASS.
+- `tools/tok_codepoint_sweep.py`: exhaustive code point walk in three contexts, because `\p{L}`/`\p{N}`/`\s` come from
+  tables whose Unicode version must equal the reference's.
+
+**Reference-source note (pulled, not inferred).** Our oracle is `tokenizers 0.21.4` (the venv the models run from).
+Upstream `main` has since moved these pre-tokenizers into `tokenizers/tk-encode/`, with a native FSM (`bitcannon`) for
+recognised GPT patterns that is documented as byte-exact with `regex`, keeping `fancy-regex` for `(?!\S)`. Two
+consequences: (a) parity claims are anchored to 0.21.4 and must be re-run on any upgrade, (b) the semantics to match are
+the `regex` crate's Unicode tables, not a hand-written idea of them -- hence the exhaustive sweep rather than more fuzz.
+
+**Gate hazard found the same hour.** A gate run from a background shell printed `build failed: test_tok_tables` /
+`gcc: command not found`: the shell had no mingw64 on PATH. A red gate that says nothing about the code is worse than no
+gate. `tools/tok_gate.sh` now prepends `/c/msys64/mingw64/bin` when `gcc` is unresolvable.
