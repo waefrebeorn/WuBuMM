@@ -84,6 +84,23 @@ else
     echo "SKIP (no encoder or python)"
 fi
 
+echo "--- synthetic vocabulary: merge keys longer than any real tokenizer has"
+step "long merge keys (1025 B)"
+if [ -f tools/gen_synth_long_merge.py ] && [ -f "$PY" ]; then
+    if "$PY" tools/gen_synth_long_merge.py --out "$BUILD/synth_long_merge" >"$BUILD/synth_long_merge.log" 2>&1; then
+        lm_fail=0
+        for shape in tokenizer.json tokenizer_legacy.json; do
+            out=$("$BUILD/test_tok_golden.exe" "$BUILD/synth_long_merge/$shape" "$BUILD/synth_long_merge/probe.tsv" 2>&1 | tr -d '\r')
+            case "$out" in *"TOK GOLDEN: OK"*) ;; *) lm_fail=1; printf '%s %s: ' "$shape" "$(printf '%s' "$out" | grep -c FAIL)"; printf '%s\n' "$out" | tail -2 ;; esac
+        done
+        [ "$lm_fail" -eq 0 ] && echo "both merge encodings identical" || { fail=$((fail + 1)); echo "FAIL"; }
+    else
+        echo "SKIP (generator could not run: needs tokenizers)"
+    fi
+else
+    echo "SKIP (no generator or python)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then

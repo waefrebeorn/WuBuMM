@@ -233,6 +233,36 @@ static const char *wubu_tok_skip_value(const char *p, const char *end) {
     return p;
 }
 
+/* HF "merges" entries come in two shapes and both have to load: the legacy one-string form "left right", and -- since
+ * tokenizers 0.20 -- a two-element array ["left","right"], which is what every tokenizer.json produced today contains.
+ * Rejecting the array form means the C port cannot read a freshly converted vocabulary at all. Both are normalised to the
+ * same key the BPE loop looks up: left, one space, right. */
+static const char *wubu_tok_read_merge(const char **pp, const char *end, wubu_tok_arena *a, uint32_t *out_len) {
+    const char *p = wubu_tok_skip_ws(*pp, end);
+    if (p < end && *p == '"') return wubu_tok_read_string(pp, end, a, out_len);
+    if (p >= end || *p != '[') return NULL;
+    p++; /* the string reader wants the cursor on the quote */
+    p = wubu_tok_skip_ws(p, end);
+    uint32_t ll = 0, rl = 0;
+    const char *l = wubu_tok_read_string(&p, end, a, &ll);
+    if (!l) return NULL;
+    p = wubu_tok_skip_ws(p, end);
+    if (p < end && *p == ',') p++;
+    p = wubu_tok_skip_ws(p, end); /* tokenizers pretty output puts a space after the comma */
+    const char *r = wubu_tok_read_string(&p, end, a, &rl);
+    if (!r) return NULL;
+    p = wubu_tok_skip_ws(p, end);
+    if (p < end && *p == ']') p++;
+    char *k = (char *)wubu_tok_alloc(a, (size_t)ll + 1u + rl);
+    if (!k) return NULL;
+    memcpy(k, l, ll);
+    k[ll] = ' ';
+    memcpy(k + ll + 1u, r, rl);
+    *pp = p;
+    *out_len = ll + 1u + rl;
+    return k;
+}
+
 /* Loads model.vocab and model.merges. Returns 0 on success. */
 static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
     memset(t, 0, sizeof *t);
@@ -265,7 +295,7 @@ static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
         if (p >= end) return -1;
         if (*p == ']') break;
         uint32_t sl = 0;
-        if (!wubu_tok_read_string(&p, end, &t->arena, &sl)) return -1;
+        if (!wubu_tok_read_merge(&p, end, &t->arena, &sl)) return -1;
         nm++;
         p = wubu_tok_skip_ws(p, end);
         if (p < end && *p == ',') p++;
@@ -298,9 +328,9 @@ static int wubu_tok_load(wubu_tok_tables *t, const char *json, size_t len) {
         p = wubu_tok_skip_ws(p, end);
         if (*p == ']') break;
         uint32_t sl = 0;
-        const char *s = wubu_tok_read_string(&p, end, &t->arena, &sl);
+        const char *s = wubu_tok_read_merge(&p, end, &t->arena, &sl);
         if (!s) return -1;
-        /* HF writes merges as "left right"; keep that form and index by the whole string. */
+        /* Both input shapes are normalised to "left right" by wubu_tok_read_merge, which is the key the BPE loop builds. */
         if (wubu_tok_map_put(&t->merges, s, sl, (int32_t)rank++)) return -1;
         p = wubu_tok_skip_ws(p, end);
         if (p < end && *p == ',') p++;
