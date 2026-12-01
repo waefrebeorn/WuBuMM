@@ -52,3 +52,15 @@ Status: ✅ Verified on both paths.
 4. `feature_expand`'s width is `channels * prod(expansion_shape)` (temporal factor included) and the
    repacked feature map carries exactly `channels` per frame. Getting either wrong overflowed the
    buffer and corrupted the heap (rel_L2 7.5e+34 before the fix).
+
+## Integration contract (from `pipeline_minimax_h3.py`, not inferred)
+- The denoiser returns features **only on the last row-timestep-plan step**, and only when the
+  transformer has `dwd_linear_head` (`return_features = i == len(row_timestep_plan) - 1 and hasattr(...)`).
+- The DWD step then does:
+  `features = block_state.features[:, num_condition_video_rows:]` — condition rows are sliced off
+  before the head ever sees them.
+- The token grid is derived from the latent shape and the transformer's `patch_size`:
+  `(num_latent_frames // patch_t, latent_height // patch_h, latent_width // patch_w)`.
+- So the engine call is: capture post-norm features at the final step, slice the condition rows,
+  flatten to `(t*h*w, inner_dim)`, run `dwd_forward`, then `dwd_color_decode` into the video buffer.
+  Nothing else in the sampler changes — the VAE decoder simply does not run.
