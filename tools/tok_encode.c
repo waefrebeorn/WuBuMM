@@ -119,15 +119,47 @@ static void emit(const int32_t *ids, long k) {
  * starts are the statically linked CRT's own allocations, not ours. */
 extern void efence_ignore_startup(void) __attribute__((weak));
 
+/* One encode frame's reply, exactly as --serve has always written it: ids, EMPTY, or ERR. Shared with --serve-both. */
+static void encode_reply(const wubu_tok_tables *t, const char *buf, size_t want, int count_only) {
+    size_t idcap = wubu_bpe_max_ids(want);
+    int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
+    if (!ids) { printf("ERR out-of-memory\n"); fflush(stdout); return; }
+    long k = wubu_bpe_encode(t, buf, want, ids, idcap);
+    if (k == WUBU_BPE_ERR_CAP) {
+        fprintf(stderr, "frame: ids buffer too small (%zu)\n", idcap);
+        printf("ERR ids-buffer-too-small\n");
+    } else if (k < 0) {
+        fprintf(stderr, "frame: no id for a symbol (%ld)\n", k);
+        printf("ERR no-id-for-symbol\n");
+    } else if (count_only) {
+        printf("%ld\n", k);
+    } else if (k == 0) {
+        /* An empty prompt is legitimate and yields zero ids. That must look like neither a failure (blank line) nor a
+         * single id, so it gets its own token and the client maps it back to []. */
+        printf("EMPTY\n");
+    } else {
+        emit(ids, k);
+    }
+    fflush(stdout);
+    free(ids);
+}
+
 int main(int argc, char **argv) {
     if (efence_ignore_startup) efence_ignore_startup();
     wubu_binary_stdio();
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <tokenizer.json> <prompt-file|->|--serve [--count] [--strip-nl] [--repeat N]\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s <tokenizer.json> <prompt-file|-> [--count] [--strip-nl] [--repeat N]\n"
+                "       %s <tokenizer.json> <ids-file|-> --decode [--stream]\n"
+                "       %s <tokenizer.json> --serve [--count] [--strip-nl] [--repeat N]\n"
+                "       %s <tokenizer.json> --serve-decode [--stream]\n"
+                "       %s <tokenizer.json> --serve-both [--stream]   (payload starts with tag byte 'E' or 'D')\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, stream = 0, repeat = 1,
-        serve = !strcmp(argv[2], "--serve"), serve_decode = !strcmp(argv[2], "--serve-decode");
+        serve = !strcmp(argv[2], "--serve"), serve_decode = !strcmp(argv[2], "--serve-decode"),
+        serve_both = !strcmp(argv[2], "--serve-both");
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--decode")) decode = 1;
@@ -189,28 +221,35 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* Serve decode: the engine generates ids and needs text back without shelling out with a temp file per step.
-     * Requests use the same length-prefixed framing as --serve (so one client loop reads both), carrying ASCII ids.
-     * Replies are length-prefixed raw UTF-8, because decoded text routinely contains newlines.
+    /* Decode server, plus the combined server that answers both directions in one process -- the engine generates ids and
+     * needs text back without a second connection or a temp file per step.
      *
-     * With --stream the decoder holds back a trailing incomplete UTF-8 sequence between frames: a character split across
-     * two tokens is emitted once, whole. Without it, every split character would surface as U+FFFD. */
-    if (serve_decode) {
+     * --serve-decode: payload is ASCII ids, reply is <len>\n then raw UTF-8 (decoded text contains newlines and NULs, so a
+     * line-framed reply would corrupt on the first newline). --serve-both adds a one-byte tag to the payload: 'E' for
+     * encode, 'D' for decode; encode replies are byte-identical to --serve, so one client loop can read both. The
+     * single-direction modes keep their old framing exactly, so no existing client breaks.
+     *
+     * With --stream the decoder carries a trailing incomplete UTF-8 sequence between frames: a character split across two
+     * tokens is emitted once, whole. The held-back bytes live in this loop, not in the frame, so an 'E' frame arriving
+     * between two halves of a character does not discard it. */
+    if (serve_decode || serve_both) {
         wubu_detok_entry *tab = NULL;
         uint32_t n_tab = 0;
         if (wubu_detok_index(&t, &tab, &n_tab) != 0) { wubu_tok_tables_free(&t); return 2; }
         size_t cap = 1 << 16;
         char *buf = (char *)malloc(cap);
-        size_t pend_cap = 1 << 16, pend_n = 0;
-        unsigned char *pend = (unsigned char *)malloc(pend_cap);
-        if (!buf || !pend) { free(buf); free(pend); free(tab); wubu_tok_tables_free(&t); return 2; }
+        wubu_detok_stream dstream;
+        dstream.pend = NULL;
+        dstream.n = 0;
+        dstream.cap = 0;
+        if (!buf) { free(tab); wubu_tok_tables_free(&t); return 2; }
         for (;;) {
             unsigned long want = 0;
             int st = read_frame_len(&want);
             if (st == 0) break;
             if (st < 0) {
                 fprintf(stderr, "malformed frame length\n");
-                emit_bytes("", 0); /* keep the stream aligned: the client still gets one reply per attempt */
+                printf("ERR malformed-frame\n"); fflush(stdout);
                 continue;
             }
             if (want > (unsigned long)WUBU_MAX_FRAME) {
@@ -221,55 +260,40 @@ int main(int argc, char **argv) {
             if ((size_t)want + 2u > cap) {
                 char *nb = (char *)realloc(buf, (size_t)want + 2u);
                 if (!nb) break;
-                buf = nb; cap = (size_t)want + 2u;
+                buf = nb;
+                cap = (size_t)want + 2u;
             }
             if (fread(buf, 1, (size_t)want, stdin) != (size_t)want) {
                 fprintf(stderr, "short frame\n");
                 break;
             }
-            int32_t *ids = NULL;
-            size_t n_ids = 0;
-            const char *err = NULL;
-            if (parse_ids(buf, (size_t)want, &ids, &n_ids, &err) != 0) {
-                printf("ERR %s\n", err); fflush(stdout);
-                continue;
+            const char *payload = buf;
+            size_t pn = (size_t)want;
+            char tag = 'D';
+            if (serve_both) {
+                if (want == 0) { printf("ERR empty-frame\n"); fflush(stdout); continue; }
+                tag = buf[0];
+                payload = buf + 1;
+                pn = (size_t)want - 1u;
             }
-            size_t per = 8;
-            for (size_t i = 0; i < n_ids; i++) per += wubu_detok_id_max_bytes(tab, n_tab, ids[i]);
-            unsigned char *fb = (unsigned char *)malloc(per);
-            if (!fb) { free(ids); break; }
-            size_t nb = wubu_bpe_detok_bytes(tab, n_tab, ids, n_ids, skip_special, fb, per);
-            free(ids);
-            if (nb == (size_t)-1) { free(fb); printf("ERR id-not-in-vocabulary\n"); fflush(stdout); continue; }
-            if (!stream) {
-                char *text = (char *)malloc(nb * 3u + 8u);
-                if (!text) { free(fb); break; }
-                size_t tn = wubu_detok_sanitize(fb, nb, text);
-                emit_bytes(text, tn);
-                free(text);
-                free(fb);
-                continue;
+            if (tag == 'E') {
+                encode_reply(&t, payload, pn, count_only);
+            } else if (tag == 'D') {
+                char *text = NULL;
+                const char *err = NULL;
+                long tn = wubu_detok_frame(tab, n_tab, payload, pn, skip_special, stream ? &dstream : NULL, &text, &err);
+                if (tn < 0) {
+                    printf("ERR %s\n", err); fflush(stdout);
+                } else {
+                    emit_bytes(text, (size_t)tn);
+                    free(text);
+                }
+            } else {
+                printf("ERR unknown-tag\n"); fflush(stdout);
             }
-            if (pend_n + nb > pend_cap) {
-                size_t want_cap = pend_n + nb;
-                unsigned char *np = (unsigned char *)realloc(pend, want_cap);
-                if (!np) { free(fb); break; }
-                pend = np; pend_cap = want_cap;
-            }
-            memcpy(pend + pend_n, fb, nb);
-            pend_n += nb;
-            free(fb);
-            size_t stable = wubu_utf8_stable_len(pend, pend_n);
-            char *text = (char *)malloc(stable * 3u + 8u);
-            if (!text) break;
-            size_t tn = wubu_detok_sanitize(pend, stable, text);
-            emit_bytes(text, tn);
-            free(text);
-            memmove(pend, pend + stable, pend_n - stable);
-            pend_n -= stable;
         }
         free(buf);
-        free(pend);
+        free(dstream.pend);
         free(tab);
         wubu_tok_tables_free(&t);
         return 0;
@@ -309,22 +333,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "short frame: wanted %lu bytes, got %zu\n", want, got);
                 free(buf); wubu_tok_tables_free(&t); return 1;
             }
-            size_t idcap = wubu_bpe_max_ids((size_t)want);
-            int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
-            if (!ids) { free(buf); wubu_tok_tables_free(&t); return 2; }
-            long k = wubu_bpe_encode(&t, buf, (size_t)want, ids, idcap);
-            if (k == WUBU_BPE_ERR_CAP) {
-                fprintf(stderr, "frame: ids buffer too small (%zu)\n", idcap);
-                printf("ERR ids-buffer-too-small\n"); fflush(stdout);
-            } else if (k < 0) {
-                fprintf(stderr, "frame: no id for a symbol (%ld)\n", k);
-                printf("ERR no-id-for-symbol\n"); fflush(stdout);
-            } else if (count_only) { printf("%ld\n", k); fflush(stdout); }
-            /* An empty prompt is legitimate and yields zero ids. That must look like neither a failure (blank line) nor
-             * a single id, so it gets its own token and the client maps it back to []. */
-            else if (k == 0) { printf("EMPTY\n"); fflush(stdout); }
-            else emit(ids, k);
-            free(ids);
+            encode_reply(&t, buf, (size_t)want, count_only);
         }
         free(buf);
         wubu_tok_tables_free(&t);

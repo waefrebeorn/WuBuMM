@@ -151,8 +151,10 @@ set +e
     "$PY" tools/tok_sanitize_fuzz.py --bin "$(cygpath -m "$BUILD/detok_sanitize_probe.exe" 2>/dev/null || printf "%s" "$BUILD/detok_sanitize_probe.exe")" >"$BUILD/tok_sanitize_fuzz.log" 2>&1
     SF=$?
     set -e
-    if [ "$SF" -eq 0 ]; then grep -a -E "^SANITIZER" "$BUILD/tok_sanitize_fuzz.log" | tr -d "
-"
+    RC=$SF
+    if [ "$RC" -eq 0 ]; then
+        CR=$(printf '\r')
+        tr -d "$CR" <"$BUILD/tok_sanitize_fuzz.log" | grep -a -E "^SANITIZER"
     else bad; tail -6 "$BUILD/tok_sanitize_fuzz.log"; fi
 else echo "SKIP (sanitizer probe not built)"; fi
 
@@ -178,8 +180,10 @@ set +e
     "$PY" tools/tok_serve_decode.py --bin "$SD_BIN" >"$BUILD/tok_serve_decode.log" 2>&1
     SD=$?
     set -e
-    if [ "$SD" -eq 0 ]; then grep -a -E "split-e-acute|after-errors|stream:emoji|SERVE DECODE" "$BUILD/tok_serve_decode.log" | tr -d "
-"
+    RC=$SD
+    if [ "$RC" -eq 0 ]; then
+        CR=$(printf '\r')
+        tr -d "$CR" <"$BUILD/tok_serve_decode.log" | grep -a -E "split-e-acute|both-held-across-E|SERVE DECODE"
     else bad; tail -8 "$BUILD/tok_serve_decode.log"; fi
 else echo "SKIP (no serve harness, python or binary)"; fi
 

@@ -20,8 +20,8 @@ DEFAULT_JSON = "D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/tokenizer.json"
 
 
 class Client:
-    def __init__(self, binary, json_path, stream=False):
-        argv = [binary, json_path, "--serve-decode"]
+    def __init__(self, binary, json_path, mode="--serve-decode", stream=False):
+        argv = [binary, json_path, mode]
         if stream:
             argv.append("--stream")
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -40,6 +40,17 @@ class Client:
         data = self.p.stdout.read(n) if n else b""
         return ("ok", data)
 
+    def ask_line(self, payload: bytes):
+        """For encode frames: the reply is one line of ids (or EMPTY / ERR), not length-prefixed."""
+        self.p.stdin.write(str(len(payload)).encode() + bytes([10]) + payload)
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line:
+            return ("err", "EOF (process died)")
+        line = line.strip()
+        if line.startswith(b"ERR"):
+            return ("err", line.decode("utf-8", "replace"))
+        return ("ok", line)
     def ask_ids(self, ids):
         return self.ask(" ".join(str(i) for i in ids).encode())
 
@@ -173,6 +184,45 @@ def main():
                                             "matches batch decode" if ok else "MISMATCH"))
         if not ok:
             failures.append("stream concat %r: %r != %r" % (t, got, want))
+
+    # --- combined server: both directions, one process -----------------------------------------------------------
+    b = Client(args.bin, args.json, mode="--serve-both", stream=True)
+    st, ids_reply = b.ask_line(b"E" + b"caballero")
+    enc_ids = [int(x) for x in ids_reply.split()] if st == "ok" and ids_reply != b"EMPTY" else []
+    st2, text = b.ask(b"D" + " ".join(str(i) for i in enc_ids).encode())
+    ok = st == "ok" and st2 == "ok" and text == b"caballero"
+    print("  %-16s %s" % ("both-E-then-D", "encode then decode agree" if ok else "BROKEN %r %r" % (ids_reply, text)))
+    if not ok:
+        failures.append("serve-both E then D: %r %r" % (ids_reply, text))
+
+    # a half character, then an unrelated encode, then the other half: the held bytes belong to the loop, not the frame
+    st, out1 = b.ask(b"D" + str(c3).encode())
+    st_e, ids_mid = b.ask_line(b"E" + b"hi")
+    st, out2 = b.ask(b"D" + str(a9).encode())
+    ok = st == "ok" and out1 == b"" and out2 == "\u00e9".encode("utf-8") and ids_mid.split() != []
+    print("  %-16s first %r, encode between, then %r -> %s" % ("both-held-across-E", out1, out2,
+                                                               "survived" if ok else "LOST"))
+    if not ok:
+        failures.append("serve-both dropped held bytes across an encode frame: %r %r" % (out1, out2))
+
+    st, err = b.ask(b"X123")
+    ok = st == "err" and "tag" in err
+    print("  %-16s %s" % ("both-bad-tag", "ERR unknown-tag" if ok else "wrong reply %r" % (err,)))
+    if not ok:
+        failures.append("serve-both unknown tag: %r" % (err,))
+    st, err = b.ask(b"")
+    ok = st == "err" and "empty" in err
+    print("  %-16s %s" % ("both-empty", "ERR empty-frame" if ok else "wrong reply %r" % (err,)))
+    if not ok:
+        failures.append("serve-both empty frame: %r" % (err,))
+    st, got = b.ask_line(b"E" + b"still alive")
+    ok = st == "ok" and got != b""
+    print("  %-16s %s" % ("both-after-errors", "still encodes" if ok else "DEAD"))
+    if not ok:
+        failures.append("serve-both died after bad frames")
+    rc = b.close()
+    if rc != 0:
+        failures.append("both server exit code %r" % rc)
 
     label = (" [%s]" % args.label) if args.label else ""
     if failures:

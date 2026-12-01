@@ -296,4 +296,81 @@ size_t wubu_utf8_stable_len(const unsigned char *s, size_t n) {
     return n; /* four trailing bytes with no sequence start: nothing could complete it */
 }
 
+/* Whitespace-separated ids, accumulated digit by digit. Never strtol: a frame buffer is exactly as long as its length
+ * line said with no NUL after it, so strtol on the last id walks into whatever the previous, longer frame left behind and
+ * returns a different number -- which then decodes as an id that is not in the vocabulary. */
+static WUBU_DETOK_UNUSED
+int wubu_detok_parse_ids(const char *ts, size_t tn, int32_t **out, size_t *n_out, const char **err) {
+    int32_t *ids = (int32_t *)malloc((tn + 1u) * sizeof *ids);
+    if (!ids) { *err = "out-of-memory"; return -1; }
+    size_t n = 0;
+    for (const char *q = ts; q < ts + tn;) {
+        while (q < ts + tn && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= ts + tn) break;
+        if (*q < '0' || *q > '9') { free(ids); *err = "not-an-id"; return -1; }
+        long long v = 0;
+        while (q < ts + tn && *q >= '0' && *q <= '9') {
+            v = v * 10 + (long long)(*q - '0');
+            if (v > INT32_MAX) { free(ids); *err = "id-out-of-range"; return -1; }
+            q++;
+        }
+        ids[n++] = (int32_t)v;
+    }
+    *out = ids;
+    *n_out = n;
+    *err = NULL;
+    return 0;
+}
+
+/* Held-back bytes for streaming decode. Kept in the caller so an unrelated request between two id frames (an encode, say)
+ * cannot throw away a half-finished character. */
+typedef struct {
+    unsigned char *pend;
+    size_t n, cap;
+} wubu_detok_stream;
+
+/* Decodes one frame of ids to text. Returns the byte count and stores a malloc'd string in *out (caller frees), or -1 with
+ * *err naming the reason. With a stream state the trailing incomplete UTF-8 sequence is carried over to the next frame. */
+static WUBU_DETOK_UNUSED
+long wubu_detok_frame(const wubu_detok_entry *tab, uint32_t n_tab, const char *payload, size_t pn, int skip_special,
+                      wubu_detok_stream *st, char **out, const char **err) {
+    int32_t *ids = NULL;
+    size_t n_ids = 0;
+    *out = NULL;
+    if (wubu_detok_parse_ids(payload, pn, &ids, &n_ids, err) != 0) return -1;
+    size_t per = 8;
+    for (size_t i = 0; i < n_ids; i++) per += wubu_detok_id_max_bytes(tab, n_tab, ids[i]);
+    unsigned char *fb = (unsigned char *)malloc(per);
+    if (!fb) { free(ids); *err = "out-of-memory"; return -1; }
+    size_t nb = wubu_bpe_detok_bytes(tab, n_tab, ids, n_ids, skip_special, fb, per);
+    free(ids);
+    if (nb == (size_t)-1) { free(fb); *err = "id-not-in-vocabulary"; return -1; }
+    if (!st) {
+        char *text = (char *)malloc(nb * 3u + 8u);
+        if (!text) { free(fb); *err = "out-of-memory"; return -1; }
+        size_t tn = wubu_detok_sanitize(fb, nb, text);
+        free(fb);
+        *out = text;
+        return (long)tn;
+    }
+    if (st->n + nb > st->cap) {
+        size_t want = st->n + nb + 64u;
+        unsigned char *np = (unsigned char *)realloc(st->pend, want);
+        if (!np) { free(fb); *err = "out-of-memory"; return -1; }
+        st->pend = np;
+        st->cap = want;
+    }
+    memcpy(st->pend + st->n, fb, nb);
+    st->n += nb;
+    free(fb);
+    size_t stable = wubu_utf8_stable_len(st->pend, st->n);
+    char *text = (char *)malloc(stable * 3u + 8u);
+    if (!text) { *err = "out-of-memory"; return -1; }
+    size_t tn = wubu_detok_sanitize(st->pend, stable, text);
+    memmove(st->pend, st->pend + stable, st->n - stable);
+    st->n -= stable;
+    *out = text;
+    return (long)tn;
+}
+
 #endif /* WUBU_BPE_DETOK_H */
