@@ -94,3 +94,25 @@ Exact `_rope` / `_rotate_` port at the real geometry (32 heads x 64, ROPE_DIM 48
 
 Both cos `1.000000000`. Next slices: window/global row machinery (`_partition`, `_window_rows`,
 `_global_rows`), then `SolH3Block`, then `decode` + `_project_pixels`.
+
+## 6. Sol head port, slice 2 — window/global rows (`src/h3vk2_sol_rows.{h,c}`)
+
+`_padded()` returns True on any device without FlashAttention, and sm_75 has none, so the masked-SDPA
+row layout is the path this card actually executes. The C module builds those indices arithmetically
+(padded grid, window order (batch, time window, row, col), slot order (t, y, x)) instead of reshaping
+tensors — the mapping is the reference's, the allocation is not.
+
+Gate `build/sol_rows_parity.exe` calls the reference's own `_partition` / `_window_rows` /
+`_global_rows` and demands **exact integer equality**:
+
+| case | grid | shift | q_rows | key_rows | key_valid | output_rows | glob_rows | glob_valid |
+|---|---|---|---|---|---|---|---|---|
+| small_even | T7 H32 W32 | 0,0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| small_odd | T7 H32 W32 | 8,2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| prod_even | T17 H48 W48 | 0,0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| prod_odd | T17 H48 W48 | 8,2 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+(mismatch counts; 0 = exact). Two real bugs were caught by the gate and fixed: the key-row stride is
+`L + 2S` while the query stride is `L` (I first used one stride for both), and masked slots must hold
+**0** — the reference `masked_fill(~valid, 0)`s them, so writing a row index into a masked slot is wrong
+even though it is never read.
