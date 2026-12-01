@@ -198,45 +198,102 @@ size_t wubu_detok_bytes_needed(const wubu_detok_entry *tab, uint32_t n_tab, cons
 /* Decodes ids to UTF-8 text. `skip_special` drops ids that came from added_tokens, matching HF's default. Returns the
  * number of bytes written, or (size_t)-1 for an id with no entry. `out` must hold wubu_detok_bytes_needed() bytes. */
 static WUBU_DETOK_UNUSED
-size_t wubu_bpe_detok(const wubu_detok_entry *tab, uint32_t n_tab, const int32_t *ids, size_t n_ids,
-                      int skip_special, char *out) {
-    unsigned char *bytes = (unsigned char *)malloc(n_ids * 8u + 64u);
-    if (!bytes) return (size_t)-1;
+size_t wubu_bpe_detok_bytes(const wubu_detok_entry *tab, uint32_t n_tab, const int32_t *ids, size_t n_ids,
+                            int skip_special, unsigned char *out, size_t cap) {
     size_t b = 0;
     uint32_t *cps = (uint32_t *)malloc(4096u * sizeof *cps);
-    if (!cps) { free(bytes); return (size_t)-1; }
+    if (!cps) return (size_t)-1;
     for (size_t i = 0; i < n_ids; i++) {
         int32_t id = ids[i];
-        if (id < 0 || (uint32_t)id >= n_tab || !tab[id].present) { free(cps); free(bytes); return (size_t)-1; }
+        if (id < 0 || (uint32_t)id >= n_tab || !tab[id].present) { free(cps); return (size_t)-1; }
         const wubu_detok_entry *e = &tab[id];
         if (e->raw) {
             if (skip_special && e->special) continue;
-            memcpy(bytes + b, e->s, e->len);
+            if (b + e->len > cap) { free(cps); return (size_t)-1; }
+            memcpy(out + b, e->s, e->len);
             b += e->len;
             continue;
         }
         size_t ncp = wubu_detok_cps(e->s, e->len, cps, 4096u);
-        if (ncp == (size_t)-1) { free(cps); free(bytes); return (size_t)-1; }
+        if (ncp == (size_t)-1) { free(cps); return (size_t)-1; }
         for (size_t k = 0; k < ncp; k++) {
             uint32_t cp = cps[k];
             int byte = wubu_bytelevel_cp_to_byte(cp);
             if (byte >= 0) {
-                bytes[b++] = (unsigned char)byte;
+                if (b + 1u > cap) { free(cps); return (size_t)-1; }
+                out[b++] = (unsigned char)byte;
             } else {
                 /* Not a bytelevel code point. Real bytelevel vocabularies never contain one; encode it literally rather
                  * than inventing bytes, so an unusual model decodes to what it says instead of to garbage. */
                 char tmp[4];
                 size_t w = wubu_detok_put_utf8(tmp, cp);
-                if (w == 0) { free(cps); free(bytes); return (size_t)-1; }
-                memcpy(bytes + b, tmp, w);
+                if (w == 0 || b + w > cap) { free(cps); return (size_t)-1; }
+                memcpy(out + b, tmp, w);
                 b += w;
             }
         }
     }
     free(cps);
+    return b;
+}
+
+/* Bytes first, sanitiser second, so a streaming caller can hold back a half-finished character before it is committed. */
+static WUBU_DETOK_UNUSED
+size_t wubu_bpe_detok(const wubu_detok_entry *tab, uint32_t n_tab, const int32_t *ids, size_t n_ids,
+                      int skip_special, char *out) {
+    size_t need = wubu_detok_bytes_needed(tab, n_tab, ids, n_ids);
+    unsigned char *bytes = (unsigned char *)malloc(need);
+    if (!bytes) return (size_t)-1;
+    size_t b = wubu_bpe_detok_bytes(tab, n_tab, ids, n_ids, skip_special, bytes, need);
+    if (b == (size_t)-1) { free(bytes); return (size_t)-1; }
     size_t n = wubu_detok_sanitize(bytes, b, out);
     free(bytes);
     return n;
+}
+
+/* Bytes a single id can expand to, worst case: a raw token plus a literal multi-byte code point. */
+static WUBU_DETOK_UNUSED
+size_t wubu_detok_id_max_bytes(const wubu_detok_entry *tab, uint32_t n_tab, int32_t id) {
+    if (id < 0 || (uint32_t)id >= n_tab || !tab[id].present) return 0;
+    return (size_t)tab[id].len * 4u + 8u;
+}
+
+/* How many bytes can be decoded right now, when more ids may still arrive.
+ *
+ * A trailing *incomplete* sequence is held back: a character split across two tokens must be emitted once, whole, not as
+ * U+FFFD followed by a second U+FFFD. Bytes that are invalid rather than incomplete are never held -- they can never
+ * become valid, so they are emitted (as U+FFFD) immediately. This is the property HF's DecodeStream and vLLM's detokeniser
+ * aim at; holding on the exact byte prefix rather than sniffing for a trailing replacement character keeps it unambiguous
+ * for a stream that genuinely contains U+FFFD. */
+static WUBU_DETOK_UNUSED
+size_t wubu_utf8_stable_len(const unsigned char *s, size_t n) {
+    size_t back_max = n < 4u ? n : 4u;
+    for (size_t back = 1; back <= back_max; back++) {
+        size_t pos = n - back;
+        unsigned char c = s[pos];
+        size_t L;
+        if (c < 0x80) L = 1;
+        else if ((c & 0xE0) == 0xC0) L = 2;
+        else if ((c & 0xF0) == 0xE0) L = 3;
+        else if ((c & 0xF8) == 0xF0) L = 4;
+        else continue; /* continuation or impossible lead: not a sequence start, keep walking back */
+        if (L == 1 || n - pos >= L) return n; /* a complete unit, so everything is stable */
+        /* Incomplete: hold it back only if the bytes present could still become valid. */
+        int viable = 1;
+        for (size_t k = 1; pos + k < n && viable; k++) {
+            unsigned char cc = s[pos + k];
+            if ((cc & 0xC0) != 0x80) { viable = 0; break; }
+            if (k == 1) {
+                if (c < 0xC2 || c > 0xF4) viable = 0;                 /* overlong or above U+10FFFF */
+                else if (c == 0xE0 && cc < 0xA0) viable = 0;
+                else if (c == 0xED && cc > 0x9F) viable = 0;           /* surrogates */
+                else if (c == 0xF0 && cc < 0x90) viable = 0;
+                else if (c == 0xF4 && cc > 0x8F) viable = 0;
+            }
+        }
+        if (viable) return pos;
+    }
+    return n; /* four trailing bytes with no sequence start: nothing could complete it */
 }
 
 #endif /* WUBU_BPE_DETOK_H */

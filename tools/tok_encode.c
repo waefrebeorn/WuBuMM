@@ -74,6 +74,41 @@ static int read_frame_len(unsigned long *out) {
     return 1;
 }
 
+/* Whitespace-separated ids. On failure *err names the reason so a server can answer ERR without dying: a bad frame must not
+ * take the process down while a generation is in flight. */
+static int parse_ids(const char *ts, size_t tn, int32_t **out, size_t *n_out, const char **err) {
+    int32_t *ids = (int32_t *)malloc((tn + 1u) * sizeof *ids);
+    if (!ids) { *err = "out-of-memory"; return -1; }
+    size_t n = 0;
+    for (const char *q = ts; q < ts + tn;) {
+        while (q < ts + tn && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= ts + tn) break;
+        /* Digits accumulated by hand, never strtol: a frame buffer is exactly as long as the length line said, with no NUL
+         * after it, so strtol on the last id walks into the previous frame's leftovers and returns a different number. That
+         * is not theoretical -- it decoded a valid id as a missing one and looked like a broken vocabulary. */
+        if (*q < '0' || *q > '9') { free(ids); *err = "not-an-id"; return -1; }
+        long long v = 0;
+        while (q < ts + tn && *q >= '0' && *q <= '9') {
+            v = v * 10 + (long long)(*q - '0');
+            if (v > INT32_MAX) { free(ids); *err = "id-out-of-range"; return -1; }
+            q++;
+        }
+        ids[n++] = (int32_t)v;
+    }
+    *out = ids;
+    *n_out = n;
+    *err = NULL;
+    return 0;
+}
+
+/* Emits one reply: a length line, then exactly that many raw bytes. Decoded text can contain newlines and NULs, so the
+ * reply cannot be line-framed the way ids are; a length line stays parseable even for text that is itself "123\n". */
+static void emit_bytes(const char *p, size_t n) {
+    printf("%zu\n", n);
+    if (n) fwrite(p, 1, n, stdout);
+    fflush(stdout);
+}
+
 static void emit(const int32_t *ids, long k) {
     for (long i = 0; i < k; i++) printf("%d%s", ids[i], i + 1 == k ? "" : " ");
     printf("\n");
@@ -91,11 +126,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <tokenizer.json> <prompt-file|->|--serve [--count] [--strip-nl] [--repeat N]\n", argv[0]);
         return 2;
     }
-    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, repeat = 1, serve = !strcmp(argv[2], "--serve");
+    int count_only = 0, strip_nl = 0, decode = 0, skip_special = 0, stream = 0, repeat = 1,
+        serve = !strcmp(argv[2], "--serve"), serve_decode = !strcmp(argv[2], "--serve-decode");
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--count")) count_only = 1;
         else if (!strcmp(argv[i], "--decode")) decode = 1;
         else if (!strcmp(argv[i], "--skip-special")) skip_special = 1;
+        else if (!strcmp(argv[i], "--stream")) stream = 1;
         else if (!strcmp(argv[i], "--strip-nl")) strip_nl = 1;
         else if (!strcmp(argv[i], "--repeat")) {
             if (i + 1 >= argc) { fprintf(stderr, "--repeat needs a count\n"); return 2; }
@@ -130,18 +167,11 @@ int main(int argc, char **argv) {
         size_t tn = 0;
         char *ts = slurp(argv[2], &tn);
         if (!ts) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
-        int32_t *ids = (int32_t *)malloc((tn + 1u) * sizeof *ids);
-        if (!ids) { free(ts); return 2; }
+        int32_t *ids = NULL;
         size_t n_ids = 0;
-        for (const char *q = ts; q < ts + tn;) {
-            while (q < ts + tn && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
-            if (q >= ts + tn) break;
-            char *endp = NULL;
-            long v = strtol(q, &endp, 10);
-            if (endp == q) { fprintf(stderr, "decode: not an id at byte %ld\n", (long)(q - ts)); free(ts); free(ids); return 2; }
-            if (v < 0 || v > INT32_MAX) { fprintf(stderr, "decode: id out of range: %ld\n", v); free(ts); free(ids); return 2; }
-            ids[n_ids++] = (int32_t)v;
-            q = endp;
+        const char *perr = NULL;
+        if (parse_ids(ts, tn, &ids, &n_ids, &perr) != 0) {
+            fprintf(stderr, "decode: %s\n", perr); free(ts); return 2;
         }
         free(ts);
         wubu_detok_entry *tab = NULL;
@@ -156,6 +186,92 @@ int main(int argc, char **argv) {
         if (got == (size_t)-1) { fprintf(stderr, "decode: an id has no entry in the vocabulary\n"); free(text); return 1; }
         fwrite(text, 1, got, stdout);
         free(text);
+        return 0;
+    }
+
+    /* Serve decode: the engine generates ids and needs text back without shelling out with a temp file per step.
+     * Requests use the same length-prefixed framing as --serve (so one client loop reads both), carrying ASCII ids.
+     * Replies are length-prefixed raw UTF-8, because decoded text routinely contains newlines.
+     *
+     * With --stream the decoder holds back a trailing incomplete UTF-8 sequence between frames: a character split across
+     * two tokens is emitted once, whole. Without it, every split character would surface as U+FFFD. */
+    if (serve_decode) {
+        wubu_detok_entry *tab = NULL;
+        uint32_t n_tab = 0;
+        if (wubu_detok_index(&t, &tab, &n_tab) != 0) { wubu_tok_tables_free(&t); return 2; }
+        size_t cap = 1 << 16;
+        char *buf = (char *)malloc(cap);
+        size_t pend_cap = 1 << 16, pend_n = 0;
+        unsigned char *pend = (unsigned char *)malloc(pend_cap);
+        if (!buf || !pend) { free(buf); free(pend); free(tab); wubu_tok_tables_free(&t); return 2; }
+        for (;;) {
+            unsigned long want = 0;
+            int st = read_frame_len(&want);
+            if (st == 0) break;
+            if (st < 0) {
+                fprintf(stderr, "malformed frame length\n");
+                emit_bytes("", 0); /* keep the stream aligned: the client still gets one reply per attempt */
+                continue;
+            }
+            if (want > (unsigned long)WUBU_MAX_FRAME) {
+                fprintf(stderr, "frame too large: %lu bytes (max %u)\n", want, WUBU_MAX_FRAME);
+                printf("ERR frame-too-large\n"); fflush(stdout);
+                continue;
+            }
+            if ((size_t)want + 2u > cap) {
+                char *nb = (char *)realloc(buf, (size_t)want + 2u);
+                if (!nb) break;
+                buf = nb; cap = (size_t)want + 2u;
+            }
+            if (fread(buf, 1, (size_t)want, stdin) != (size_t)want) {
+                fprintf(stderr, "short frame\n");
+                break;
+            }
+            int32_t *ids = NULL;
+            size_t n_ids = 0;
+            const char *err = NULL;
+            if (parse_ids(buf, (size_t)want, &ids, &n_ids, &err) != 0) {
+                printf("ERR %s\n", err); fflush(stdout);
+                continue;
+            }
+            size_t per = 8;
+            for (size_t i = 0; i < n_ids; i++) per += wubu_detok_id_max_bytes(tab, n_tab, ids[i]);
+            unsigned char *fb = (unsigned char *)malloc(per);
+            if (!fb) { free(ids); break; }
+            size_t nb = wubu_bpe_detok_bytes(tab, n_tab, ids, n_ids, skip_special, fb, per);
+            free(ids);
+            if (nb == (size_t)-1) { free(fb); printf("ERR id-not-in-vocabulary\n"); fflush(stdout); continue; }
+            if (!stream) {
+                char *text = (char *)malloc(nb * 3u + 8u);
+                if (!text) { free(fb); break; }
+                size_t tn = wubu_detok_sanitize(fb, nb, text);
+                emit_bytes(text, tn);
+                free(text);
+                free(fb);
+                continue;
+            }
+            if (pend_n + nb > pend_cap) {
+                size_t want_cap = pend_n + nb;
+                unsigned char *np = (unsigned char *)realloc(pend, want_cap);
+                if (!np) { free(fb); break; }
+                pend = np; pend_cap = want_cap;
+            }
+            memcpy(pend + pend_n, fb, nb);
+            pend_n += nb;
+            free(fb);
+            size_t stable = wubu_utf8_stable_len(pend, pend_n);
+            char *text = (char *)malloc(stable * 3u + 8u);
+            if (!text) break;
+            size_t tn = wubu_detok_sanitize(pend, stable, text);
+            emit_bytes(text, tn);
+            free(text);
+            memmove(pend, pend + stable, pend_n - stable);
+            pend_n -= stable;
+        }
+        free(buf);
+        free(pend);
+        free(tab);
+        wubu_tok_tables_free(&t);
         return 0;
     }
 

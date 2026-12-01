@@ -151,7 +151,8 @@ set +e
     "$PY" tools/tok_sanitize_fuzz.py --bin "$(cygpath -m "$BUILD/detok_sanitize_probe.exe" 2>/dev/null || printf "%s" "$BUILD/detok_sanitize_probe.exe")" >"$BUILD/tok_sanitize_fuzz.log" 2>&1
     SF=$?
     set -e
-    if [ "$SF" -eq 0 ]; then grep -E "^SANITIZER" "$BUILD/tok_sanitize_fuzz.log" | tr -d ""
+    if [ "$SF" -eq 0 ]; then grep -a -E "^SANITIZER" "$BUILD/tok_sanitize_fuzz.log" | tr -d "
+"
     else bad; tail -6 "$BUILD/tok_sanitize_fuzz.log"; fi
 else echo "SKIP (sanitizer probe not built)"; fi
 
@@ -169,6 +170,18 @@ if [ -f tools/tok_decode_parity.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_
 else
     echo "SKIP (no decode harness, python or binary)"
 fi
+
+echo "--- serve decode: frames, bad frames, streaming split characters"
+if [ -f tools/tok_serve_decode.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+set +e
+    SD_BIN=$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf "%s" "$BUILD/wubumm_tok_encode.exe")
+    "$PY" tools/tok_serve_decode.py --bin "$SD_BIN" >"$BUILD/tok_serve_decode.log" 2>&1
+    SD=$?
+    set -e
+    if [ "$SD" -eq 0 ]; then grep -a -E "split-e-acute|after-errors|stream:emoji|SERVE DECODE" "$BUILD/tok_serve_decode.log" | tr -d "
+"
+    else bad; tail -8 "$BUILD/tok_serve_decode.log"; fi
+else echo "SKIP (no serve harness, python or binary)"; fi
 
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
