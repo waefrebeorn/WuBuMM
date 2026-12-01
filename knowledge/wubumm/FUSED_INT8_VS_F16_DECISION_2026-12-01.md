@@ -54,3 +54,35 @@ rotated product compared against an unrotated one looks catastrophically wrong p
 
 Rule: when two independent implementations disagree with a reference but agree with each other, suspect the reference
 first — and always report a cross-arm cos, because it is invariant to a wrong reference.
+
+## Follow-up: the live f16 kernel is shape-sensitive by up to 9x, and the slow side is fc1
+
+`tools/bench_cmat_shapes.c` times `wubumm_vk_gemm_coopmat_v6` at H3's own feed-forward shapes on synthetic f16 data
+(no reference: accuracy is gated elsewhere). After fixing a per-case buffer leak in the bench itself:
+
+| M | N | K | ms | GFLOP/s | % of 43 TFLOP/s peak |
+|---|---|---|---|---|---|
+| 2048 | 14336 | 5376 | 34.1 | 9247 | 21.5% |
+| 2048 | 5376 | 14336 | 115.8 | 2727 | 6.3% |
+| 8192 | 5376 | 14336 | 104.0 | 12144 | 28.2% |
+| 8192 | 14336 | 5376 | 931.2 | 1356 | 3.2% |
+
+The last two rows are the same FLOP count (1.26 TFLOP) at the same M and differ by **9x**: the kernel is fast when N is
+the small dimension (5376) and slow when N is large (14336, 28672). fc1 in H3 is `[FFN, HIDDEN]` = N=14336, K=5376 —
+the slow orientation — while fc2's transpose (N=5376, K=14336) is the fast one. So the block's *down* projection runs at
+3.2% of peak while its up projection runs at 28%.
+
+Verified it is not a memory or clock artefact: during the 931 ms case `nvidia-smi` showed **1153 MiB of 8192 MiB used,
+100% GPU utilisation, 2010 MHz SM clock**. Nothing is starved and nothing is throttling; the kernel is simply
+inefficient for N-major shapes.
+
+Also worth recording: variant forcing (`wubumm_vk_gemm_force(0..3)`) shows v10 is already selected automatically for
+every shape that qualifies, so this is not a dispatch-fallback bug — `no9/10` is 2-4x slower than auto on all of them.
+
+### Open question for the next session
+
+Why is v10 ~9x slower when N is large and K is small, with identical FLOPs? The shader source is not in the tree (only
+the embedded `gemm_coopmat_v10_shader.h` SPIR-V), so this needs either disassembly of the blob or a fresh 128x128
+coopmat kernel with the N dimension handled by an inner loop over grid.x. That is the largest precision-free win
+available: the ff down-projection is the block's biggest GEMM and it is running at 1/9 of what the same kernel achieves
+on the transposed problem.
