@@ -101,6 +101,22 @@ else
     echo "SKIP (no generator or python)"
 fi
 
+echo "--- production seam: the --serve frame loop the engine actually calls"
+if [ -f tools/tok_serve_stress.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    # Windows CreateProcess cannot resolve an MSYS path, so hand the harness a native one.
+    case "$(uname -s 2>/dev/null)" in
+        MSYS*|CYGWIN*|MINGW*) SS_BIN=$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf '%s' "$BUILD/wubumm_tok_encode.exe") ;;
+        *) SS_BIN="$BUILD/wubumm_tok_encode.exe" ;;
+    esac
+    if "$PY" tools/tok_serve_stress.py --bin "$SS_BIN" >"$BUILD/tok_serve_stress.log" 2>&1; then
+        grep -E "^(  one-mib|  hostile-len|  session|SERVE STRESS)" "$BUILD/tok_serve_stress.log" | tr -d '\r'
+    else
+        bad; tail -6 "$BUILD/tok_serve_stress.log"
+    fi
+else
+    echo "SKIP (no harness, python or server binary)"
+fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then

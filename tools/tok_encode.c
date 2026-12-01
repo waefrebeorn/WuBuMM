@@ -52,6 +52,11 @@ static void wubu_binary_stdio(void) {
 }
 
 /* One length line: digits then '\n'. Returns 1 on success, 0 at clean EOF, -1 if malformed. */
+/* No real prompt is anywhere near this. A frame claiming more is not a prompt, it is a hostile length line: believing
+ * it is what turns "want + 2 > cap" into a wrap that keeps the 64 KB buffer while fread() is told to write `want`
+ * bytes into it. */
+#define WUBU_MAX_FRAME (1u << 28) /* 256 MiB */
+
 static int read_frame_len(unsigned long *out) {
     int ch = getchar();
     if (ch == EOF) return 0;
@@ -74,7 +79,12 @@ static void emit(const int32_t *ids, long k) {
     fflush(stdout);
 }
 
+/* tools/efence_win32.c exports this; weak so a normal build links without the checker. Blocks already live when main
+ * starts are the statically linked CRT's own allocations, not ours. */
+extern void efence_ignore_startup(void) __attribute__((weak));
+
 int main(int argc, char **argv) {
+    if (efence_ignore_startup) efence_ignore_startup();
     wubu_binary_stdio();
     if (argc < 3) {
         fprintf(stderr, "usage: %s <tokenizer.json> <prompt-file|->|--serve [--count] [--strip-nl] [--repeat N]\n", argv[0]);
@@ -109,11 +119,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "malformed frame length\n");
                 free(buf); wubu_tok_tables_free(&t); return 1;
             }
-            if (want + 2 > cap) {
-                cap = want + 2;
-                char *nb = (char *)realloc(buf, cap);
-                if (!nb) { free(buf); wubu_tok_tables_free(&t); return 2; }
-                buf = nb;
+            if (want > (unsigned long)WUBU_MAX_FRAME) {
+                fprintf(stderr, "frame too large: %lu bytes (max %u) -- refusing, the length line is not trustworthy\n", want, WUBU_MAX_FRAME);
+                printf("ERR frame-too-large\n");
+                fflush(stdout);
+                free(buf); wubu_tok_tables_free(&t); return 1;
+            }
+            {
+                size_t need = (size_t)want + 2u; /* bounded above, so this cannot wrap */
+                if (need > cap) {
+                    char *nb = (char *)realloc(buf, need);
+                    if (!nb) { free(buf); wubu_tok_tables_free(&t); return 2; }
+                    buf = nb; cap = need;
+                }
             }
             size_t got = fread(buf, 1, (size_t)want, stdin);
             if (got != (size_t)want) {
@@ -124,9 +142,16 @@ int main(int argc, char **argv) {
             int32_t *ids = (int32_t *)malloc(idcap * sizeof *ids);
             if (!ids) { free(buf); wubu_tok_tables_free(&t); return 2; }
             long k = wubu_bpe_encode(&t, buf, (size_t)want, ids, idcap);
-            if (k == WUBU_BPE_ERR_CAP) { fprintf(stderr, "frame: ids buffer too small (%zu)\n", idcap); printf("\n"); fflush(stdout); }
-            else if (k < 0) { printf("\n"); fflush(stdout); }
-            else if (count_only) { printf("%ld\n", k); fflush(stdout); }
+            if (k == WUBU_BPE_ERR_CAP) {
+                fprintf(stderr, "frame: ids buffer too small (%zu)\n", idcap);
+                printf("ERR ids-buffer-too-small\n"); fflush(stdout);
+            } else if (k < 0) {
+                fprintf(stderr, "frame: no id for a symbol (%ld)\n", k);
+                printf("ERR no-id-for-symbol\n"); fflush(stdout);
+            } else if (count_only) { printf("%ld\n", k); fflush(stdout); }
+            /* An empty prompt is legitimate and yields zero ids. That must look like neither a failure (blank line) nor
+             * a single id, so it gets its own token and the client maps it back to []. */
+            else if (k == 0) { printf("EMPTY\n"); fflush(stdout); }
             else emit(ids, k);
             free(ids);
         }

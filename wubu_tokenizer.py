@@ -66,7 +66,15 @@ class C11Tokenizer:
             err = p.stderr.read() if p.stderr else b""
             raise RuntimeError("tokenizer process died: %r" % (err[:400],))
         line = line.decode("utf-8").rstrip("\r\n")
-        return [int(x) for x in line.split()] if line else []
+        # The server answers "ERR <reason>" when it cannot tokenise. Treating that (or an empty reply) as "zero ids"
+        # would hand the model an empty prompt and call it a successful encode.
+        if not line:
+            raise RuntimeError("tokenizer replied with an empty line (expected ids, EMPTY or ERR)")
+        if line == "EMPTY":  # zero ids for an empty prompt is a real answer, not a failure
+            return []
+        if line.startswith("ERR"):
+            raise RuntimeError("tokenizer refused the frame: %s" % line[3:].strip())
+        return [int(x) for x in line.split()]
 
     def _encode_oneshot(self, text):
         r = subprocess.run([self.binary, self.tokenizer_json, "-"],
