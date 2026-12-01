@@ -1,0 +1,47 @@
+# Qwen3-VL tokenizer in C11 — plan and gate, 2026-12-01
+
+Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instruct`), not assumed:
+
+- `Tokenizer.len()` = **151676**, `model.merges` = **151387**, `model.type` = BPE, byte-level (no `byte_fallback`)
+- pre-tokenizer = `Sequence[ Split(regex), ByteLevel ]`, regex exactly:
+  `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+- the live reference is `qwen3vl_encoder.py:130` — `AutoTokenizer.from_pretrained(MODEL_DIR)`, `add_special_tokens=False`
+- the C11 tool that claims to do this (`src/wubumm_qwen3vl_textenc.c`) tokenises **bytes**, caps at 128, and writes a file
+  nothing reads (see `HARDCODE_AUDIT_2026-12-01.md`)
+
+## The gate (already built, versioned)
+
+`knowledge/wubumm/golden/qwen_tok_golden.json` — 12 reference cases (12 prompts: ASCII, accents, CJK, emoji, empty,
+leading/trailing space, newline+tab, punctuation soup) with the exact ids the shipped tokenizer produces.
+Regenerate any time with `tools/make_tok_golden.py` under the Wan2GP venv.
+
+**The C11 tokenizer is correct when every case's ids match element-for-element.** Not "cos 1.0" — ids are integers, so
+this is the one gate in the project where "close" is meaningless: byte-identical or wrong. Randomised extension:
+generate ~2000 prompts from the tokenizer's own vocab strings and diff ids too.
+
+## Implementation order (each step independently checkable)
+
+1. **Byte-level map.** GPT-2's `bytes_to_unicode()`: bytes 33..126, 161..172, 174..255 map to themselves; the remaining
+   68 bytes map to U+0100.. in order. This is what turns raw UTF-8 bytes into vocabulary keys.
+2. **UTF-8 decoder** producing code points, plus **Unicode general categories** for `\p{L}` and `\p{N}`. Generate compact
+   range tables from Python `unicodedata` (category startswith L / Nd|Nl|No) into a C11 header — do not hand-write them.
+3. **Pre-tokenizer regex.** Seven alternatives, tried in order at each position; the hard one is `\s+(?!\S)` (whitespace
+   run not followed by non-space) and ` ?[^\s\p{L}\p{N}]+[\r\n]*`. Implement as a hand-written matcher over code points,
+   with `(?i:...)` only for the seven English clitics and `[^\r\n\p{L}\p{N}]?` being at most one non-letter/non-digit.
+4. **BPE merge loop.** Per split: map chars to keys, then repeatedly merge the adjacent pair with the lowest rank from
+   `merges`, left to right, until no pair has a rank. Ranks are the merge list's index. `vocab[key]` gives the id; a key
+   absent after merging is a bug, not a fallback.
+5. **JSON loading.** `tokenizer.json` is 7 MB; a minimal streaming reader for exactly the `model.vocab` object and
+   `model.merges` array is enough (no general JSON library). Store vocab as an open-addressing hash of string → int.
+6. **Wire-in.** `src/wubumm_qwen3vl_textenc.c` takes the tokenizer instead of `tok[seq++] = (int)(*p++)`, drops the
+   128-slot ceiling in favour of the model's max length, and the output filename must match what the pipeline reads
+   (`qwen3vl_text_embeds_v5.f32`), not a new name.
+
+## Why this is the honest next move
+
+It is the last stage of the H3 conditioning path that needs Python (`run_full_pipeline.sh` line 10 calls the venv
+python). Everything downstream — `apply_conditioning.py` → `text_conditioned_ready.f32` → DiT — is already native.
+Closing it is the difference between "C11 engine with a Python dependency" and the C11-only engine the project claims.
+
+Cost estimate: ~900 lines across 3 modules (json reader, unicode tables, tokenizer) with the gate above. Steps 1, 2 and 4
+are mechanical and verifiable in isolation; step 3 is the only genuinely fiddly part.

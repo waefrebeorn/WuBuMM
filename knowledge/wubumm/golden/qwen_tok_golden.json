@@ -1,0 +1,274 @@
+{
+ "spec": {
+  "vocab_size": 151676,
+  "add_special_tokens": false,
+  "model_max_length": 262144,
+  "tokenizer_json": {
+   "model.type": "BPE",
+   "model.vocab_size": 151643,
+   "model.merges": 151387,
+   "model.byte_fallback": false,
+   "model.unk_token": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": false,
+      "use_regex": false
+     }
+    ]
+   },
+   "normalizer": {
+    "type": "NFC"
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   },
+   "post_processor.type": "ByteLevel",
+   "added_tokens": 26
+  }
+ },
+ "cases": [
+  {
+   "prompt": "a cyberpunk city at night, neon signs reflecting in wet asphalt",
+   "kind": "ascii",
+   "ids": [
+    64,
+    20847,
+    75509,
+    3283,
+    518,
+    3729,
+    11,
+    46652,
+    11929,
+    41752,
+    304,
+    14401,
+    45262
+   ],
+   "n": 13
+  },
+  {
+   "prompt": "close-up of a hummingbird hovering, 4k, shallow depth of field",
+   "kind": "ascii",
+   "ids": [
+    5552,
+    5239,
+    315,
+    264,
+    86327,
+    22592,
+    68607,
+    11,
+    220,
+    19,
+    74,
+    11,
+    25600,
+    7990,
+    315,
+    2070
+   ],
+   "n": 16
+  },
+  {
+   "prompt": "The quick brown fox jumps over the lazy dog.",
+   "kind": "ascii",
+   "ids": [
+    785,
+    3974,
+    13876,
+    38835,
+    34208,
+    916,
+    279,
+    15678,
+    5562,
+    13
+   ],
+   "n": 10
+  },
+  {
+   "prompt": "it's 3.5 seconds of silence, then a door slams!",
+   "kind": "ascii",
+   "ids": [
+    275,
+    594,
+    220,
+    18,
+    13,
+    20,
+    6486,
+    315,
+    21162,
+    11,
+    1221,
+    264,
+    6006,
+    1739,
+    4122,
+    0
+   ],
+   "n": 16
+  },
+  {
+   "prompt": "café au lait on a rainy paris balcony",
+   "kind": "unicode",
+   "ids": [
+    924,
+    58858,
+    7906,
+    1187,
+    275,
+    389,
+    264,
+    62757,
+    40858,
+    43852
+   ],
+   "n": 10
+  },
+  {
+   "prompt": "東京の夜景、ネオンが雨に濡れた路面に映る",
+   "kind": "unicode",
+   "ids": [
+    102356,
+    46553,
+    15767,
+    99530,
+    85254,
+    5373,
+    124810,
+    127496,
+    28195,
+    100029,
+    19655,
+    121938,
+    129310,
+    107824,
+    19655,
+    100261,
+    29269
+   ],
+   "n": 17
+  },
+  {
+   "prompt": "música suave con guitarra acústica",
+   "kind": "unicode",
+   "ids": [
+    76,
+    33762,
+    3001,
+    913,
+    523,
+    390,
+    16986,
+    956,
+    1613,
+    6654,
+    267,
+    3001
+   ],
+   "n": 12
+  },
+  {
+   "prompt": "a dragon 火 breathing 火 gold, emoji 🔥🐉 and numbers 12345",
+   "kind": "mixed",
+   "ids": [
+    64,
+    25105,
+    10236,
+    223,
+    104,
+    25938,
+    10236,
+    223,
+    104,
+    6623,
+    11,
+    42365,
+    95069,
+    98,
+    148713,
+    323,
+    5109,
+    220,
+    16,
+    17,
+    18,
+    19,
+    20
+   ],
+   "n": 23
+  },
+  {
+   "prompt": "",
+   "kind": "empty",
+   "ids": [],
+   "n": 0
+  },
+  {
+   "prompt": "   leading and trailing   spaces   ",
+   "kind": "ascii",
+   "ids": [
+    256,
+    6388,
+    323,
+    27748,
+    256,
+    12621,
+    262
+   ],
+   "n": 7
+  },
+  {
+   "prompt": "line one\nline two\ttabbed",
+   "kind": "ascii",
+   "ids": [
+    1056,
+    825,
+    198,
+    1056,
+    1378,
+    58149,
+    2721
+   ],
+   "n": 7
+  },
+  {
+   "prompt": "UPPERCASE MiXeD 999 %% -- __",
+   "kind": "ascii",
+   "ids": [
+    3124,
+    9654,
+    40371,
+    20740,
+    55,
+    68,
+    35,
+    220,
+    24,
+    24,
+    24,
+    23277,
+    1177,
+    1304
+   ],
+   "n": 14
+  }
+ ]
+}
