@@ -322,10 +322,15 @@ int wubu_detok_parse_ids(const char *ts, size_t tn, int32_t **out, size_t *n_out
     return 0;
 }
 
-/* Held-back bytes for streaming decode. Kept in the caller so an unrelated request between two id frames (an encode, say)
- * cannot throw away a half-finished character. */
+/* Held-back ids for streaming decode. Kept in the caller so an unrelated request between two id frames (an encode, say)
+ * cannot throw away a half-finished character.
+ *
+ * Ids, not bytes, because that is what the reference does and it is observable: a token can carry a space *and* the start
+ * of a character (Qwen's "ĠðŁ" is 0x20 0xF0 0x9F). Holding only the truncated bytes would emit that space one step early;
+ * holding the whole token until its text is complete emits it together with the character, which is what HF DecodeStream
+ * does. Re-decoding a handful of pending ids costs nothing and keeps the rule one line long. */
 typedef struct {
-    unsigned char *pend;
+    int32_t *pend;
     size_t n, cap;
 } wubu_detok_stream;
 
@@ -338,37 +343,54 @@ long wubu_detok_frame(const wubu_detok_entry *tab, uint32_t n_tab, const char *p
     size_t n_ids = 0;
     *out = NULL;
     if (wubu_detok_parse_ids(payload, pn, &ids, &n_ids, err) != 0) return -1;
+
+    /* Streaming: the pending ids are the state, and the text is re-derived from all of them on every step. */
+    if (st) {
+        if (st->n + n_ids > st->cap) {
+            size_t want = st->n + n_ids + 16u;
+            int32_t *np = (int32_t *)realloc(st->pend, want * sizeof *np);
+            if (!np) { free(ids); *err = "out-of-memory"; return -1; }
+            st->pend = np;
+            st->cap = want;
+        }
+        memcpy(st->pend + st->n, ids, n_ids * sizeof *ids);
+        st->n += n_ids;
+        free(ids);
+        ids = st->pend;
+        n_ids = st->n;
+    }
+
     size_t per = 8;
     for (size_t i = 0; i < n_ids; i++) per += wubu_detok_id_max_bytes(tab, n_tab, ids[i]);
     unsigned char *fb = (unsigned char *)malloc(per);
-    if (!fb) { free(ids); *err = "out-of-memory"; return -1; }
+    if (!fb) { if (!st) free(ids); *err = "out-of-memory"; return -1; }
     size_t nb = wubu_bpe_detok_bytes(tab, n_tab, ids, n_ids, skip_special, fb, per);
-    free(ids);
+    if (!st) free(ids);
     if (nb == (size_t)-1) { free(fb); *err = "id-not-in-vocabulary"; return -1; }
+    char *text = (char *)malloc(nb * 4u + 8u);
+    if (!text) { free(fb); *err = "out-of-memory"; return -1; }
+    size_t tn = wubu_detok_sanitize(fb, nb, text);
+    free(fb);
     if (!st) {
-        char *text = (char *)malloc(nb * 3u + 8u);
-        if (!text) { free(fb); *err = "out-of-memory"; return -1; }
-        size_t tn = wubu_detok_sanitize(fb, nb, text);
-        free(fb);
         *out = text;
         return (long)tn;
     }
-    if (st->n + nb > st->cap) {
-        size_t want = st->n + nb + 64u;
-        unsigned char *np = (unsigned char *)realloc(st->pend, want);
-        if (!np) { free(fb); *err = "out-of-memory"; return -1; }
-        st->pend = np;
-        st->cap = want;
+
+    /* Reference rule, and it is exactly this simple: a chunk is ready only when its text does not end in U+FFFD. If it
+     * does, nothing is emitted and every pending id is kept -- including ids whose own text was already complete -- which
+     * is why a space sharing a token with the start of a character arrives together with the character instead of before
+     * it. Verified per step against HF DecodeStream (tools/tok_stream_parity.py), not against the final string, because
+     * both timings concatenate to the same text. */
+    if (tn >= 3u && (unsigned char)text[tn - 3u] == 0xEF && (unsigned char)text[tn - 2u] == 0xBF &&
+        (unsigned char)text[tn - 1u] == 0xBD) {
+        free(text);
+        char *empty = (char *)malloc(1);
+        if (!empty) { *err = "out-of-memory"; return -1; }
+        empty[0] = '\0';
+        *out = empty;
+        return 0;
     }
-    memcpy(st->pend + st->n, fb, nb);
-    st->n += nb;
-    free(fb);
-    size_t stable = wubu_utf8_stable_len(st->pend, st->n);
-    char *text = (char *)malloc(stable * 3u + 8u);
-    if (!text) { *err = "out-of-memory"; return -1; }
-    size_t tn = wubu_detok_sanitize(st->pend, stable, text);
-    memmove(st->pend, st->pend + stable, st->n - stable);
-    st->n -= stable;
+    st->n = 0;
     *out = text;
     return (long)tn;
 }

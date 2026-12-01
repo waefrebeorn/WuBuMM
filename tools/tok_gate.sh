@@ -187,6 +187,18 @@ set +e
     else bad; tail -8 "$BUILD/tok_serve_decode.log"; fi
 else echo "SKIP (no serve harness, python or binary)"; fi
 
+echo "--- streaming decode, step by step, against HF's own DecodeStream"
+if [ -f tools/tok_stream_parity.py ] && [ -f "$PY" ] && [ -f "$BUILD/wubumm_tok_encode.exe" ]; then
+    set +e
+    "$PY" tools/tok_stream_parity.py --json "$TOK_JSON" --bin "$(cygpath -m "$BUILD/wubumm_tok_encode.exe" 2>/dev/null || printf "%s" "$BUILD/wubumm_tok_encode.exe")" >"$BUILD/tok_stream_parity.log" 2>&1
+    RC=$?
+    set -e
+    if [ "$RC" -eq 0 ]; then
+        CR=$(printf '\r')
+        tr -d "$CR" <"$BUILD/tok_stream_parity.log" | grep -a -E "stream-per-step|STREAM PARITY"
+    else bad; tail -12 "$BUILD/tok_stream_parity.log"; fi
+else echo "SKIP (no stream parity harness)"; fi
+
 echo "--- memory safety (guard pages: overrun and underrun modes)"
 step "efence over+under"
 if [ -f tools/efence_win32.c ]; then
