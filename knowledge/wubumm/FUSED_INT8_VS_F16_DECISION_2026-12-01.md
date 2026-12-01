@@ -157,3 +157,29 @@ glslang), and until then the source-built f16 kernel is a bench-only artifact: `
 production path calls it.
 
 GPU is healthy after the faulted dispatches (721 MiB / 8192 MiB, 51 C, driver 617.42); the device is recreated per run.
+
+### Isolating the f16 fault: it is the store instruction, and only that
+
+Six variants of the same 16x16x16 f16 kernel, each changing one thing, all on 128x128x128 unless noted:
+
+| variant | result |
+|---|---|
+| loads + muladd, `coopMatStore` deleted (writes a constant instead) | **rc 0** — runs |
+| store to global, runtime stride `pc.N` | rc -2 (device lost) |
+| store to global, compile-time stride | rc -2 |
+| store to shared, compile-time stride 16, then plain global writes | rc -2 |
+| store to shared with v10's operand convention (`Stride=0`, offset in the `Column` operand) | rc -2 |
+| single subgroup (local size 32), one tile, one store, nothing else | rc -2 |
+| `coherent` loads (which reproduces v10's exact `MakePointerVisible\|NonPrivatePointer`) | rc -2 |
+
+So it is not the thread count (512 is fine when there is no store, and 32 also faults), not the stride being runtime,
+not the destination (shared or global both fault), and not memory coherency. The *only* instruction that changes rc from
+0 to -2 is `OpCooperativeMatrixStoreKHR` as glslang 1.4.357 emits it.
+
+The working v10 blob differs only in operand shape: its pointer comes from an `OpAccessChain` (%391-style) with
+`Stride=%int_0` and `Column = pc.N`, whereas the same GLSL call compiled here emits a different pointer form. Next
+candidates, in order of cost: a newer glslang, slangc's cooperative-matrix path, or hand-emitting the store through
+`GL_EXT_spirv_intrinsics` to reproduce v10's operand shape exactly.
+
+Nothing here changes the shipping path: `wubumm_vk_gemm_f16cm` is bench-only, the blob kernels are untouched, and the
+tree is green (24 modules) with the working tree clean at 53aaff9.
