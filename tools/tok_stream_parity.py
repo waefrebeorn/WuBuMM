@@ -39,11 +39,11 @@ TEXTS = [
 
 
 class Client:
-    def __init__(self, binary, json_path):
-        self.p = subprocess.Popen(
-            [binary, json_path, "--serve-decode", "--stream"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-        )
+    def __init__(self, binary, json_path, skip_special=False):
+        argv = [binary, json_path, "--serve-decode", "--stream"]
+        if skip_special:
+            argv.append("--skip-special")
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
 
     def one(self, token_id):
         payload = str(token_id).encode()
@@ -87,41 +87,50 @@ def main():
     from tokenizers.decoders import DecodeStream
 
     tok = Tokenizer.from_file(args.json)
-    cli = Client(args.bin, args.json)
+
+    # Cases: the prose corpus, plus id lists that contain added/special tokens, because skip_special_tokens changes what a
+    # step emits (a dropped token yields "" rather than a held chunk) and those are the ids a chat prompt is full of.
+    specials = [[151644, 872, 198, 14990, 151645], [151644, 151644], [14990, 151645, 1879],
+                [151644, 14990, 151645, 14990]]
+    cases = [(t, tok.encode(t).ids) for t in TEXTS] + [("special ids %r" % s_, s_) for s_ in specials]
 
     steps = 0
     held = 0
     failures = []
-    try:
-        for text in TEXTS:
-            ids = tok.encode(text).ids
-            ds = DecodeStream(False)
-            want_chunks = [ds.step(tok, i) for i in ids]
-            got_chunks = [cli.one(i) for i in ids]
+    per_mode = []
+    for skip in (False, True):
+        cli = Client(args.bin, args.json, skip)
+        mode_steps = 0
+        try:
+            for text, ids in cases:
+                ds = DecodeStream(skip)
+                want_chunks = [ds.step(tok, i) for i in ids]
+                got_chunks = [cli.one(i) for i in ids]
 
-            if args.verbose:
-                print("%r" % text)
-                print("   hf ", want_chunks)
-                print("   c11", [c.decode("utf-8", "replace") for c in got_chunks])
+                if args.verbose:
+                    print("%r (skip_special=%s)" % (text, skip))
+                    print("   hf ", want_chunks)
+                    print("   c11", [c.decode("utf-8", "replace") for c in got_chunks])
 
-            for k, (want, got) in enumerate(zip(want_chunks, got_chunks)):
-                steps += 1
-                want_b = b"" if want is None else want.encode("utf-8")
-                if want is None:
-                    held += 1
-                if want_b != got:
-                    failures.append(
-                        "text %r step %d (id %d): hf %r c11 %r" % (text, k, ids[k], want_b, got)
-                    )
-            joined = b"".join(got_chunks)
-            batch = tok.decode(ids, skip_special_tokens=False).encode("utf-8")
-            if joined != batch:
-                failures.append("text %r: streamed %r != batch %r" % (text, joined, batch))
-    finally:
-        rc = cli.close()
-
-    if rc != 0:
-        failures.append("server exit code %r" % rc)
+                for k, (want, got) in enumerate(zip(want_chunks, got_chunks)):
+                    steps += 1
+                    mode_steps += 1
+                    want_b = b"" if want is None else want.encode("utf-8")
+                    if want is None:
+                        held += 1
+                    if want_b != got:
+                        failures.append(
+                            "skip=%s text %r step %d (id %d): hf %r c11 %r" % (skip, text, k, ids[k], want_b, got)
+                        )
+                joined = b"".join(got_chunks)
+                batch = tok.decode(ids, skip_special_tokens=skip).encode("utf-8")
+                if joined != batch:
+                    failures.append("skip=%s text %r: streamed %r != batch %r" % (skip, text, joined, batch))
+        finally:
+            rc = cli.close()
+            if rc != 0:
+                failures.append("server exit code %r (skip=%s)" % (rc, skip))
+        per_mode.append((skip, mode_steps))
 
     for f in failures[:6]:
         print("  FAIL", f)
@@ -129,8 +138,10 @@ def main():
         print("  ... %d more" % (len(failures) - 6))
 
     ge = all(any(ord(ch) > 127 for ch in t) for t in TEXTS[1:8])
-    print("  %-18s %d steps, %d texts, %d held-back steps, non-ascii coverage %s"
-          % ("stream-per-step", steps, len(TEXTS), held, "yes" if ge else "NO"))
+    for skip, n in per_mode:
+        print("  %-18s skip_special=%-5s %d steps" % ("stream-per-step", skip, n))
+    print("  %-18s %d steps, %d cases x 2 modes, %d held-back steps, non-ascii coverage %s"
+          % ("", steps, len(cases), held, "yes" if ge else "NO"))
     if steps < 100:
         print("  FAIL only %d steps compared" % steps)
         failures.append("step count too small")
