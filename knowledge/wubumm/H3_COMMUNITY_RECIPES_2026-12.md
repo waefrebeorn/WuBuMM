@@ -110,3 +110,30 @@ but knowing the two-tier split (face-only vs full-character) is the useful part 
 - SLA sparse attention and DyRoPE are ComfyUI node features; nothing about them is published here beyond
   names, so nothing is claimed about them.
 - The de-rope two-pass needs a jerk oracle implementation that is not published in these cards.
+
+## 6. Multi-shot face restoration pipeline (reference design)
+
+Source: @sunbaolong_2001, 2026-12-01 (ComfyUI workflow, RunningHub cloud-ready).
+
+Problem it states: traditional video face fixes assume a continuous single take. On a cut from a wide
+shot to a close-up, fixed crops fail — distant faces stay blurry while close-ups overflow the box.
+
+Stages, in their order:
+
+1. **PySceneDetect** splits the video at cuts and loops the rest per shot.
+2. **Dynamic adaptive canvas** — each face gets its own ~1 MP canvas sized to that face, so a tiny distant
+   face and a tight close-up both land at high pixel density instead of sharing one crop geometry.
+3. **SAM 3.1 tracking** for identity across occlusion and rapid head turns.
+4. **Unified character sheet** — every cut references the same 4-angle facial sheet, which is their answer
+   to identity drift across cuts.
+5. **Two-stage polish**: H3 latent inpainting first, then VOSR2 for micro-detail.
+
+**What transfers to WuBuMM.** Stages 1, 2 and 4 are plain geometry and bookkeeping, so they belong in our
+pipeline rather than in a dependency: per-shot cut detection, a per-face canvas whose resolution is derived
+from measured face area, and one shared identity reference reused by every shot. Stage 5's first half is
+our own H3 engine — latent inpainting is exactly what a mask-conditioned H3 pass gives us. VOSR2 is a
+third-party upscaler and is not something we have implemented.
+
+**What is only a claim.** The post reports qualitative results (rapid costume morphs, train interior cuts,
+rooftop street dance) with no metrics, and the workflow itself is in the comments/cloud workspace, so no
+step of it has been reproduced here.

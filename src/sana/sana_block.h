@@ -54,6 +54,16 @@ F32_IO_UNUSED static int sb_read_key(const char *dir, const char *key, f32_buf *
     return f32_read(dir, name, out);
 }
 
+F32_IO_UNUSED static int sb_exists(const char *dir, const char *name)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
 F32_IO_UNUSED static void sb_free(sb_block *b)
 {
     f32_free(&b->ss); f32_free(&b->w_qkv); f32_free(&b->w_qn); f32_free(&b->w_kn);
@@ -74,8 +84,13 @@ F32_IO_UNUSED static int sb_load(sb_block *b, const char *dir, size_t T, size_t 
     b->t0 = t0;
     b->T = T; b->C = C; b->S = S; b->cond_dim = cond_dim;
 
-    /* mangling doubles dots only: "attn.beta_proj.weight" -> "attn__beta_proj__weight.f32" */
-    b->is_gla = (f32_read(dir, "attn__beta_proj__weight.f32", &b->w_beta) == 0);
+    /* mangling doubles dots only: "attn.beta_proj.weight" -> "attn__beta_proj__weight.f32".
+     * Probe existence first so a softmax block (which legitimately has no beta_proj) does not print a
+     * spurious "cannot open" line from the shared f32_read. */
+    b->is_gla = sb_exists(dir, "attn__beta_proj__weight.f32");
+    if (b->is_gla) {
+        if (f32_read(dir, "attn__beta_proj__weight.f32", &b->w_beta) != 0) return -1;
+    }
     if (!b->is_gla) memset(&b->w_beta, 0, sizeof b->w_beta);
 
     int bad = 0;

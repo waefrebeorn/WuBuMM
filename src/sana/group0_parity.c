@@ -137,15 +137,17 @@ int main(int argc, char **argv)
         ok &= f32_gate(label, hidden, r_hidden_attn.data, T * C);
 
         if (sb_attn_delta(&b, hidden, cond.data, delta, attn_only, cross_only) != 0) { fprintf(stderr, "attn_delta failed\n"); return 1; }
-        if (argc >= 4 && i == 0) {
+        /* argv[1]=group0 dir, argv[2]=optional dump dir, argv[3]=optional block index to dump */
+        size_t dump_blk = (argc >= 4) ? (size_t)strtoul(argv[3], NULL, 10) : 0u;
+        if (argc >= 3 && i == dump_blk) {
             char dp[512];
-            snprintf(dp, sizeof dp, "%s/c11_attn_input.f32", argv[3]);
+            snprintf(dp, sizeof dp, "%s/c11_attn_input.f32", argv[2]);
             FILE *f1 = fopen(dp, "wb"); if (f1) { fwrite(hidden, sizeof(float), T * C, f1); fclose(f1); }
-            snprintf(dp, sizeof dp, "%s/c11_A.f32", argv[3]);
+            snprintf(dp, sizeof dp, "%s/c11_A.f32", argv[2]);
             FILE *f2 = fopen(dp, "wb"); if (f2) { fwrite(attn_only, sizeof(float), T * C, f2); fclose(f2); }
-            snprintf(dp, sizeof dp, "%s/c11_X.f32", argv[3]);
+            snprintf(dp, sizeof dp, "%s/c11_X.f32", argv[2]);
             FILE *f3 = fopen(dp, "wb"); if (f3) { fwrite(cross_only, sizeof(float), T * C, f3); fclose(f3); }
-            snprintf(dp, sizeof dp, "%s/c11_total.f32", argv[3]);
+            snprintf(dp, sizeof dp, "%s/c11_total.f32", argv[2]);
             FILE *f4 = fopen(dp, "wb"); if (f4) { fwrite(delta, sizeof(float), T * C, f4); fclose(f4); }
         }
         snprintf(label, sizeof label, "b%zu.attn_delta", i);
