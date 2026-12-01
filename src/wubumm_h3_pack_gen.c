@@ -80,13 +80,21 @@ static void gen_audio_grid(double *pos, int row0, double cursor, int t, double w
     }
 }
 
-/* _video_grid(vt, frame, cursor): non-uniform temporal grid x frame grid. */
+/* _video_grid(vt, frame, cursor): non-uniform temporal grid x frame grid.
+ *
+ * Reference (comfy/ldm/minimax/model.py `_video_t_grid`):
+ *     float(origin) + cat([0], spans[:-1].cumsum(0))
+ * i.e. the spans are cumsummed FIRST, then the origin is added to every element once.
+ * Folding the origin into the running sum (`t = cursor; t += span`) is mathematically the
+ * same but a different association order: it drifts by up to a few ulp from the reference and
+ * from wubumm_h3_pack_build (which does origin + acc), so the two packers disagreed on
+ * 64-1024 rows. Accumulate the spans, then add the cursor. */
 static void gen_video_grid(double *pos, int row0, int vt, const double *frame, int rows_per_frame,
                            double cursor, int tag, int *tags_out)
 {
+    double acc = 0.0;
     for (int f = 0; f < vt; f++) {
-        double t = cursor; /* origin + exclusive cumsum */
-        for (int k = 0; k < f; k++) t += GEN_RESCALE * (double)k_tok_frames[k % 5];
+        const double t = cursor + acc; /* exclusive cumsum of the span of every earlier frame */
         for (int r = 0; r < rows_per_frame; r++) {
             int row = row0 + f * rows_per_frame + r;
             pos[row * 3 + 0] = t;
@@ -94,6 +102,7 @@ static void gen_video_grid(double *pos, int row0, int vt, const double *frame, i
             pos[row * 3 + 2] = frame[r * 2 + 1];
             if (tags_out) tags_out[row] = tag;
         }
+        acc += GEN_RESCALE * (double)k_tok_frames[f % 5];
     }
 }
 

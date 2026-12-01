@@ -4,6 +4,7 @@
 #   1. build the packer dumper (fails the gate on a compile error)
 #   2. layout fixture: constants parsed out of the C, diffed against the golden dump
 #   3. AB pack: every row of every geometry bit-exact vs the reference build_packed_sequence
+#   4. simple-vs-general packer: the two C packers agree byte-for-byte where both apply (no refs)
 #
 # Usage: bash tools/h3_gate.sh   (exit 0 == all stages green)
 set -uo pipefail
@@ -39,6 +40,7 @@ stage "layout fixture"      "$PY" tools/check_h3_layout_fixture.py
 stage "golden packed layout" "$PY" tools/check_h3_packed_golden.py
 stage "golden ref layout"   "$PY" tools/check_h3_ref_golden.py
 stage "pack AB vs reference" "$PY" tools/ab_h3_pack.py
+stage "simple vs gen packer" "$PY" tools/ab_h3_pack_simple_vs_gen.py
 
 echo "================================================================"
 if [ "$FAILED" -ne 0 ]; then
