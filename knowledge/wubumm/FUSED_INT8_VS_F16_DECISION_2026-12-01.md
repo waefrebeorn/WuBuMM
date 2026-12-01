@@ -133,3 +133,27 @@ that by ~19x on its own — which is exactly what the "packed" part is for, and 
 
 The kernel, probe, and bench stay in the tree as a red gate (`bench_i8cm` FAILS today and nothing auto-selects the
 kernel), so if a driver update fixes it the numbers will show up instead of being rediscovered.
+
+## Writing our own f16 cooperative-matrix kernel: source compiles, driver faults on it
+
+Both shipping coopmat kernels (f16 v5..v10, int8 blob) are embedded SPIR-V with no source, so the 16 TFLOP/s path
+cannot be tuned. Authoring the source is possible — `src/vulkan/gemm_f16cm.comp` (128x128 tile, 16 subgroups, 16x16x16
+f16 with f32 accumulators) compiles with this SDK's glslang in one pass once the float16/subgroup-basic extensions are
+declared.
+
+It does not survive execution, at any size: `wubumm_vk_gemm_f16cm` returns -2 (VK_ERROR_DEVICE_LOST) for
+128x128x16 (one workgroup, one muladd) as well as for 128x128x128. 512 threads per workgroup is not the cause — the
+working v10 blob declares `LocalSize 512 1 1` too.
+
+The one structural difference that SPIR-V disassembly shows:
+
+    v10 blob :  OpCooperativeMatrixLoadKHR ... MakePointerVisible|NonPrivatePointer
+    ours     :  OpCooperativeMatrixLoadKHR ... None
+
+Same for stores in our kernel (v10 also stores with None). glslang 1.4.357 emits the bare memory operand for
+`coopMatLoad(coopmat, buffer, stride, offset, layout)` even with GL_KHR_memory_scope_semantics enabled, and GLSL has no
+direct way to ask for the availability/visibility pair. That is the next thing to try (inline SPIR-V, or a newer
+glslang), and until then the source-built f16 kernel is a bench-only artifact: `bench_f16cm` FAILS with rc -2 and no
+production path calls it.
+
+GPU is healthy after the faulted dispatches (721 MiB / 8192 MiB, 51 C, driver 617.42); the device is recreated per run.

@@ -83,7 +83,8 @@ static double up_now_ms(void) {
 #include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v10_shader.h"
 #include "vulkan/gemm_i8cm_shader.h"
-#include "vulkan/gemm_i8cm_probe_shader.h"   /* int8 cooperative-matrix GEMM, source: src/vulkan/gemm_coopmat_i8.comp */
+#include "vulkan/gemm_i8cm_probe_shader.h"
+#include "vulkan/gemm_f16cm_shader.h"   /* int8 cooperative-matrix GEMM, source: src/vulkan/gemm_coopmat_i8.comp */
 #include "vulkan/gemm_coopmat_v7_shader.h"
 #include "vulkan/gemm_coopmat_v8_shader.h"
 #include "vulkan/gemm_coopmat_nv_shader.h"
@@ -1467,6 +1468,7 @@ static int s_gemm_v9_id = -1;      /* 8 warps, 128x64 tile: more work in flight 
 static int s_gemm_v10_id = -1;
 static int s_gemm_i8cm_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
 static int s_gemm_i8cm_probe_id = -1;
+static int s_gemm_f16cm_id = -1;   /* source-built f16 coopmat kernel */
 /* Bench support: 0 = choose from the environment as usual, 1 = force v6, 2 = force v9.
  * Without this the v9 selection is cached on first call, so a single process can only ever
  * exercise one implementation and a numeric A/B is impossible. */
@@ -2045,6 +2047,18 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
 /* int8 GEMM on the KHR cooperative-matrix path: A and W are int8 [M][K] / [N][K] row-major, C is f32 [M][N].
  * Tile contract: M % 128 == 0, N % 128 == 0, K % 32 == 0. Any other shape returns -1 so the caller keeps the f16
  * path instead of consuming a half-computed matrix. */
+/* f16 GEMM from the source-built kernel (src/vulkan/gemm_f16cm.comp): 128x128 tile, 16 subgroups, f32 output.
+ * M % 128 == 0 and N % 128 == 0 required; K % 16 == 0. Returns -1 otherwise so the caller keeps the blob path. */
+int wubumm_vk_gemm_f16cm(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                         wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
+                         uint32_t M, uint32_t N, uint32_t K) {
+    if (!ctx || !c_f32 || !a_f16 || !w_f16 || s_gemm_f16cm_id < 0) return -1;
+    if ((M % 128u) || (N % 128u) || (K % 16u)) return -1;
+    uint32_t p[4] = { M, N, K, 0 };
+    wubumm_vk_buf_t *bufs[3] = { a_f16, w_f16, c_f32 };
+    return wubumm_vk_dispatch(ctx, s_gemm_f16cm_id, bufs, 3, p, 4, N / 128u, M / 128u, 1);
+}
+
 /* Diagnostic twin of the tiled int8 kernel: one subgroup, one 16x16 tile, int32 output, no staging. Exists so a
  * wrong answer can be attributed to the muladd itself or to the tiling layer instead of both at once. */
 int wubumm_vk_gemm_coopmat_i8_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_i32,
@@ -3277,6 +3291,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
             s_gemm_i8cm_id = register_shader(ctx, gemm_i8cm_shader, gemm_i8cm_shader_size, 3, 4);
             s_gemm_i8cm_probe_id = register_shader(ctx, gemm_i8cm_probe_shader,
                                                   gemm_i8cm_probe_shader_size, 3, 4);
+            s_gemm_f16cm_id = register_shader(ctx, gemm_f16cm_shader, gemm_f16cm_shader_size, 3, 4);
         }
         if (s_has_coopmat_nv)
             s_gemm_cm_nv_id = register_shader(ctx, gemm_coopmat_nv_shader,

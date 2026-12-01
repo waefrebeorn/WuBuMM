@@ -1,0 +1,63 @@
+// gemm_f16cm.comp — f16 x f16 -> f32 GEMM on the KHR cooperative-matrix path, written from source.
+//
+// Why this exists: every f16 cooperative-matrix kernel in this tree (v5 .. v10) is an embedded SPIR-V blob with no
+// source, so the one path that actually delivers ~16 TFLOP/s is the one path nobody can edit. Int8 was tried first and
+// is broken at the driver (see knowledge/wubumm/FUSED_INT8_VS_F16_DECISION_2026-12-01.md); f16 cooperatve matrix is
+// the path with real headroom, and this is its source.
+//
+// Same tile contract as the int8 kernel so the two can be swapped by dispatch:
+//   binding 0: A f16 [M][K] row-major, binding 1: W f16 [N][K] row-major, binding 2: C f32 [M][N] row-major
+//   push: M, N, K, flags       grid: (N/128, M/128)       local size 512 = 16 subgroups
+// 128x128 output tile per workgroup; subgroup s owns the 32x32 block at (32*(s/4), 32*(s%4)) as four 16x16 f32
+// accumulators; K advances 16 at a time.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 512) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { float16_t A[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf { float16_t W[]; };
+layout(set = 0, binding = 2) writeonly buffer Cbuf { float C[]; };
+
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint flags; } pc;
+
+void main() {
+    const uint m0 = gl_WorkGroupID.y * 128u + 32u * (gl_SubgroupID / 4u);
+    const uint n0 = gl_WorkGroupID.x * 128u + 32u * (gl_SubgroupID % 4u);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k = 0u; k < pc.K; k += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+
+        coopMatLoad(a0, A, pc.K, m0 * pc.K + k, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, A, pc.K, (m0 + 16u) * pc.K + k, gl_CooperativeMatrixLayoutRowMajor);
+        // W is [N][K]; a (K x N) cooperative matrix over that layout is the same bytes read column-major.
+        coopMatLoad(b0, W, pc.K, n0 * pc.K + k, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, W, pc.K, (n0 + 16u) * pc.K + k, gl_CooperativeMatrixLayoutColumnMajor);
+
+        c00 = coopMatMulAdd(a0, b0, c00);
+        c01 = coopMatMulAdd(a0, b1, c01);
+        c10 = coopMatMulAdd(a1, b0, c10);
+        c11 = coopMatMulAdd(a1, b1, c11);
+    }
+
+    /* f32 accumulator to f32 memory: store straight out, no staging, no conversion. */
+    coopMatStore(c00, C, pc.N, m0 * pc.N + n0, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c01, C, pc.N, m0 * pc.N + (n0 + 16u), gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c10, C, pc.N, (m0 + 16u) * pc.N + n0, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c11, C, pc.N, (m0 + 16u) * pc.N + (n0 + 16u), gl_CooperativeMatrixLayoutRowMajor);
+}
