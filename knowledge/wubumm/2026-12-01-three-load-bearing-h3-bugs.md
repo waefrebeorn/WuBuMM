@@ -131,3 +131,27 @@ So the acceptance ladder for the engine is now explicit and measurable:
 
 Nothing about take quality can be claimed until the 50-block number clears 0.999, because 1.4e-2 of
 hidden-state drift is far larger than any plausible visual difference we would be arguing about.
+
+## 6. The exporter never wrote the flag the engine reads, so ConvRot could not have run
+
+`wubumm_h3_engine.c` decides the activation basis by reading `<weights_dir>/convrot` and requiring a
+`1`; the exporter's `--convrot` only rotated the weights. A convrot directory therefore ran
+**rotated weights against unrotated activations**: measured 50-block cos **0.005150244** (garbage).
+Writing the flag by hand fixed that to 0.944, i.e. the path now runs but is *worse* than plain.
+
+Current numbers, same golden, same 8-token input, 50 blocks:
+
+    plain int8     cos 0.986216246   rms 8794.10 vs 8646.06
+    convrot        cos 0.944300707   rms 8956.20 vs 8646.06
+    block 0 only:  plain 0.999983614 / convrot 0.999995824
+
+So per block ConvRot is better, exactly as the weight-level checks said, but over 50 blocks it drifts
+further. That is an open question, not a result: candidates are (a) the activation rotation not being
+applied on one of the four paths inside the stack (each block rotates xn, attn, xn, gu), (b) int8
+scale clipping on rotated activations whose products have a wider spread than the raw ones, or
+(c) the rotation normalisation differing between exporter and engine by a constant that the per-row
+scale then hides at block 0 but not once errors accumulate.
+
+Next step is a per-block convrot stack trace (rms + cos at blocks 0, 1, 2, 5, 10 ...) against the
+torch stack, which localises where the drift starts. Do not claim ConvRot is adopted until that is
+below the plain path and under 1e-3.
