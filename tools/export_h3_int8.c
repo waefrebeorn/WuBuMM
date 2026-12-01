@@ -296,6 +296,59 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Conditioning stage: condition_proj + the two token-refiner blocks (see
+     * reference MiniMaxH3DiTModel._encode_condition: text[5120] -> condition_proj -> token_refiner
+     * -> the text rows of the packed sequence). Quantised like the DiT blocks; the norms stay f32.
+     * Without this stage the engine feeds raw text embeddings into a model that expects refined,
+     * projected conditioning. */
+    {
+        char nm[256];
+        const wst_tensor_t *cpw = need(ctx, nm, sizeof nm, "condition_proj.weight", -1, "condition_proj");
+        const wst_tensor_t *cpb = wst_find_tensor(ctx, "condition_proj.bias");
+        if (emit_weight(ctx, cpw, 0, H, 5120, outdir, -1, "condition_proj") != 0) { wst_close(ctx); return 1; }
+        if (cpb && emit_f32(ctx, cpb, outdir, -1, "condition_proj_bias") != 0) { wst_close(ctx); return 1; }
+
+        for (int r = 0; r < 2; r++) {
+            const wst_tensor_t *qkv = need(ctx, nm, sizeof nm, "token_refiner.blocks.%d.attn.qkv_proj.weight", r, "refiner qkv");
+            const wst_tensor_t *out = need(ctx, nm, sizeof nm, "token_refiner.blocks.%d.attn.out_proj.weight", r, "refiner out");
+            const wst_tensor_t *fc1 = need(ctx, nm, sizeof nm, "token_refiner.blocks.%d.mlp.fc1.weight", r, "refiner fc1");
+            const wst_tensor_t *fc2 = need(ctx, nm, sizeof nm, "token_refiner.blocks.%d.mlp.fc2.weight", r, "refiner fc2");
+            char lab[64];
+#define REF(suffix) (snprintf(lab, sizeof lab, "refiner_b%d_%s", r, suffix), lab)
+            int f = 0;
+            f += emit_weight(ctx, qkv, 0, IH, H, outdir, -1, REF("q")) != 0;
+            f += emit_weight(ctx, qkv, IH, IH, H, outdir, -1, REF("k")) != 0;
+            f += emit_weight(ctx, qkv, 2 * IH, IH, H, outdir, -1, REF("v")) != 0;
+            f += emit_weight(ctx, out, 0, H, IH, outdir, -1, REF("out")) != 0;
+            f += emit_weight(ctx, fc1, 0, FD, H, outdir, -1, REF("ffg")) != 0;
+            f += emit_weight(ctx, fc1, FD, FD, H, outdir, -1, REF("ff1")) != 0;
+            f += emit_weight(ctx, fc2, 0, H, FD, outdir, -1, REF("ff2")) != 0;
+#undef REF
+            const wst_tensor_t *qn = wst_find_tensor(ctx, (snprintf(nm, sizeof nm, "token_refiner.blocks.%d.attn.q_norm.weight", r), nm));
+            const wst_tensor_t *kn = wst_find_tensor(ctx, (snprintf(nm, sizeof nm, "token_refiner.blocks.%d.attn.k_norm.weight", r), nm));
+            const wst_tensor_t *n1 = wst_find_tensor(ctx, (snprintf(nm, sizeof nm, "token_refiner.blocks.%d.norm1.weight", r), nm));
+            const wst_tensor_t *n2 = wst_find_tensor(ctx, (snprintf(nm, sizeof nm, "token_refiner.blocks.%d.norm2.weight", r), nm));
+            if (!qn || !kn || !n1 || !n2) { fprintf(stderr, "FAIL refiner %d norms missing\n", r); wst_close(ctx); return 1; }
+            if (!f) {
+                char l2[64];
+                snprintf(l2, sizeof l2, "refiner_b%d_qn", r); if (emit_f32(ctx, qn, outdir, -1, l2) != 0) return 1;
+                snprintf(l2, sizeof l2, "refiner_b%d_kn", r); if (emit_f32(ctx, kn, outdir, -1, l2) != 0) return 1;
+                snprintf(l2, sizeof l2, "refiner_b%d_norm1", r); if (emit_f32(ctx, n1, outdir, -1, l2) != 0) return 1;
+                snprintf(l2, sizeof l2, "refiner_b%d_norm2", r); if (emit_f32(ctx, n2, outdir, -1, l2) != 0) return 1;
+            } else {
+                fprintf(stderr, "FAIL refiner block %d weights\n", r);
+                wst_close(ctx);
+                return 1;
+            }
+        }
+        const wst_tensor_t *tn = wst_find_tensor(ctx, "token_refiner.final_norm.weight");
+        if (!tn || emit_f32(ctx, tn, outdir, -1, "token_refiner_final_norm") != 0) {
+            fprintf(stderr, "FAIL token_refiner.final_norm\n");
+            wst_close(ctx);
+            return 1;
+        }
+    }
+
     /* Global rope table: the model reads this buffer, it does not recompute it. */
     {
         const wst_tensor_t *inv = wst_find_tensor(ctx, "rope.inv_freq");

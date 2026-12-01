@@ -30,6 +30,7 @@
 #define H3_VIDEO_PATCH_H 2
 #define H3_VIDEO_PATCH_W 2
 #define H3_LATENT_CH  24
+#define H3_TEXT_DIM   5120  /* text encoder width; condition_proj maps it to hidden */
 #define H3_TEXT_DIM   5120
 
 /* H3 block weights (INT8 + scales) */
@@ -155,6 +156,11 @@ static inline float silu(float x) { return x / (1.0f + expf(-x)); }
  */
 #define H3_QBLK 1024
 
+/* Defined further down (the conditioning stage section); forward_block and h3_init use them. */
+static void attention_full(const float *q, const float *k, const float *v, float *out, int n,
+                           int IH, int HD, int heads, int qpkv);
+static int refiner_init(void);
+
 static float *sbuf;            /* [n][H + 3IH + IH + H + 2FD] */
 static size_t sbuf_cap;
 static float *scores;          /* [H3_QBLK][n] */
@@ -259,40 +265,9 @@ static void forward_block(h3_block_t *b, float *x, int seq,
         }
     }
 
-    /* 4. Full attention, bounded query blocks. Bit-identical arithmetic to before (double-dot,
-     *    f32 scores, max-subtracted softmax); only the masking and the buffer are different. */
-    const int qpkv = heads / 8;
-    const float ascale = 1.0f / sqrtf((float)HD);
-    for (int h = 0; h < heads; h++) {
-        const int kvh = h / qpkv;
-        for (int q0 = 0; q0 < seq; q0 += H3_QBLK) {
-            const int qn = (seq - q0 < H3_QBLK) ? seq - q0 : H3_QBLK;
-            for (int i = 0; i < qn; i++) {
-                const float *qi = q + (size_t)(q0 + i) * IH + (size_t)h * HD;
-                float *sc_row = scores + (size_t)i * seq;
-                float mx = -INFINITY;
-                for (int j = 0; j < seq; j++) {
-                    const float *kj = k + (size_t)j * IH + (size_t)kvh * HD;
-                    double dot = 0.0;
-                    for (int d = 0; d < HD; d++) dot += (double)qi[d] * kj[d];
-                    const float sv = (float)dot * ascale;
-                    sc_row[j] = sv;
-                    if (sv > mx) mx = sv;
-                }
-                double sum = 0.0;
-                for (int j = 0; j < seq; j++) { const float e = expf(sc_row[j] - mx); sc_row[j] = e; sum += e; }
-                const float inv_sum = (float)(1.0 / sum);
-                float *oi = attn + (size_t)(q0 + i) * IH + (size_t)h * HD;
-                for (int d = 0; d < HD; d++) oi[d] = 0.0f;
-                for (int j = 0; j < seq; j++) {
-                    const float w = sc_row[j] * inv_sum;
-                    if (w == 0.0f) continue;
-                    const float *vj = v + (size_t)j * IH + (size_t)kvh * HD;
-                    for (int d = 0; d < HD; d++) oi[d] += w * vj[d];
-                }
-            }
-        }
-    }
+    /* 4. Full attention, bounded query blocks (shared with the refiner: one implementation,
+     *    so the two paths cannot drift apart). */
+    attention_full(q, k, v, attn, seq, IH, HD, heads, heads / 8);
 
     /* 5. Output projection + gated residual: x += gate_msa * out_proj(attn) */
     if (convrot_on) rotate_rows(attn, seq, IH);
@@ -368,11 +343,229 @@ static int h3_init(const char *dir) {
     video_patch_w = load_file("video_patch_proj_weight.f32", H3_VIDEO_PATCH * H3_HIDDEN * sizeof(float));
     video_patch_b = load_file("video_patch_proj_bias.f32", H3_HIDDEN * sizeof(float));
     adaln_table = load_file("adaln_t_table.f32", (size_t)H3_ADALN_GRID * H3_TE_DIM * sizeof(float));
+    if (refiner_init() != 0) return -1;
     final_adaln_w = load_file("final_layer_adaln_w.f32", 2u * H3_HIDDEN * H3_TE_DIM * sizeof(float));
     final_adaln_b = load_file("final_layer_adaln_b.f32", 2u * H3_HIDDEN * sizeof(float));
 
     initialized = 1;
     printf("[H3] Engine ready\n");
+    return 0;
+}
+
+/* ---- conditioning stage: condition_proj + token_refiner ----------------------------------------
+ *
+ * Reference MiniMaxH3DiTModel._encode_condition (dit/_impl.py:1206-1240):
+ *
+ *     text_rows = prompt_embeds[:text_length]      # [T, 5120]
+ *     projected = condition_proj(text_rows)        # [T, 5376]
+ *     refined   = token_refiner(projected)         # 2 pre-LN blocks, then RMSNorm
+ *
+ * MiniMaxH3TokenRefinerBlock.forward is a plain transformer block -- no AdaLN, no RoPE:
+ *
+ *     h = h + attn(norm1(h));  h = h + mlp(norm2(h))
+ *
+ * The engine used to skip all of this and feed raw embeddings in at hidden width, so the DiT never
+ * saw the conditioning distribution it was trained on. This stage is request-static: it runs once per
+ * take, not once per step.
+ */
+typedef struct {
+    int8_t *q, *k, *v, *out, *ff1, *ffg, *ff2;
+    float *rs_q, *rs_k, *rs_v, *rs_out, *rs_ff1, *rs_ffg, *rs_ff2;
+    float *qn, *kn, *norm1, *norm2;
+} refiner_block_t;
+
+static refiner_block_t refb[2];
+static int8_t *cp_w;
+static float *cp_sc, *cp_b, *ref_final_norm;
+static int have_refiner;
+
+static void *load_bytes(const char *label, size_t bytes)
+{
+    char path[2048];
+    snprintf(path, sizeof path, "%s/%s", weights_dir, label);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    void *buf = malloc(bytes);
+    if (!buf || fread(buf, 1, bytes, f) != bytes) { free(buf); fclose(f); return NULL; }
+    fclose(f);
+    return buf;
+}
+
+static int refiner_init(void)
+{
+    const int H = H3_HIDDEN, IH = H3_INNER, FD = H3_FFN;
+    cp_w = (int8_t *)load_bytes("condition_proj.i8", (size_t)H * 5120u);
+    cp_sc = (float *)load_bytes("condition_proj.scale", (size_t)H * sizeof(float));
+    cp_b = (float *)load_bytes("condition_proj_bias.f32", (size_t)H * sizeof(float));
+    ref_final_norm = (float *)load_bytes("token_refiner_final_norm.f32", (size_t)H * sizeof(float));
+    if (!cp_w || !cp_sc || !cp_b || !ref_final_norm) {
+        fprintf(stderr, "[H3] no conditioning stage in %s (condition_proj/token_refiner missing) - "
+                        "text rows stay raw\n", weights_dir);
+        return 0;
+    }
+    for (int r = 0; r < 2; r++) {
+        refiner_block_t *b = &refb[r];
+        char l[128];
+#define RL(dst, suffix, bytes) do { snprintf(l, sizeof l, "refiner_b%d_%s", r, suffix); \
+        dst = load_bytes(l, bytes); if (!dst) { fprintf(stderr, "[H3] missing %s\n", l); return -1; } } while (0)
+        RL(b->q, "q.i8", (size_t)IH * H);
+        RL(b->k, "k.i8", (size_t)IH * H);
+        RL(b->v, "v.i8", (size_t)IH * H);
+        RL(b->out, "out.i8", (size_t)H * IH);
+        RL(b->ff1, "ff1.i8", (size_t)FD * H);
+        RL(b->ffg, "ffg.i8", (size_t)FD * H);
+        RL(b->ff2, "ff2.i8", (size_t)H * FD);
+        RL(b->rs_q, "q.scale", (size_t)IH * sizeof(float));
+        RL(b->rs_k, "k.scale", (size_t)IH * sizeof(float));
+        RL(b->rs_v, "v.scale", (size_t)IH * sizeof(float));
+        RL(b->rs_out, "out.scale", (size_t)H * sizeof(float));
+        RL(b->rs_ff1, "ff1.scale", (size_t)FD * sizeof(float));
+        RL(b->rs_ffg, "ffg.scale", (size_t)FD * sizeof(float));
+        RL(b->rs_ff2, "ff2.scale", (size_t)H * sizeof(float));
+        RL(b->qn, "qn.f32", (size_t)H3_HEAD_DIM * sizeof(float));
+        RL(b->kn, "kn.f32", (size_t)H3_HEAD_DIM * sizeof(float));
+        RL(b->norm1, "norm1.f32", (size_t)H * sizeof(float));
+        RL(b->norm2, "norm2.f32", (size_t)H * sizeof(float));
+#undef RL
+    }
+    have_refiner = 1;
+    printf("[H3] Conditioning stage: condition_proj + 2 token-refiner blocks\n");
+    return 0;
+}
+
+/* Full (non-causal) attention over n tokens, per head. Shared by the refiner and the DiT block. */
+static void attention_full(const float *q, const float *k, const float *v, float *out, int n,
+                           int IH, int HD, int heads, int qpkv)
+{
+    const float ascale = 1.0f / sqrtf((float)HD);
+    for (int h = 0; h < heads; h++) {
+        const int kvh = h / qpkv;
+        for (int q0 = 0; q0 < n; q0 += H3_QBLK) {
+            const int qn = (n - q0 < H3_QBLK) ? n - q0 : H3_QBLK;
+            for (int i = 0; i < qn; i++) {
+                const float *qi = q + (size_t)(q0 + i) * IH + (size_t)h * HD;
+                float *row = scores + (size_t)i * n;
+                float mx = -INFINITY;
+                for (int j = 0; j < n; j++) {
+                    const float *kj = k + (size_t)j * IH + (size_t)kvh * HD;
+                    double dot = 0.0;
+                    for (int d = 0; d < HD; d++) dot += (double)qi[d] * kj[d];
+                    const float sv = (float)dot * ascale;
+                    row[j] = sv;
+                    if (sv > mx) mx = sv;
+                }
+                double sum = 0.0;
+                for (int j = 0; j < n; j++) { const float e = expf(row[j] - mx); row[j] = e; sum += e; }
+                const float inv_sum = (float)(1.0 / sum);
+                float *oi = out + (size_t)(q0 + i) * IH + (size_t)h * HD;
+                for (int d = 0; d < HD; d++) oi[d] = 0.0f;
+                for (int j = 0; j < n; j++) {
+                    const float w = row[j] * inv_sum;
+                    if (w == 0.0f) continue;
+                    const float *vj = v + (size_t)j * IH + (size_t)kvh * HD;
+                    for (int d = 0; d < HD; d++) oi[d] += w * vj[d];
+                }
+            }
+        }
+    }
+}
+
+/* text5120 [T][5120] -> rows [T][H] (projected + refined + final-normed). */
+static int conditioning_encode(const float *text5120, int T, float *rows)
+{
+    const int H = H3_HIDDEN, IH = H3_INNER, HD = H3_HEAD_DIM, FD = H3_FFN;
+    const int heads = H3_HEADS, qpkv = heads / 8;
+    if (!have_refiner) {
+        /* No refiner on disk: pass the input through only when it is already hidden-width. */
+        if (T <= 0) return -1;
+        memcpy(rows, text5120, (size_t)T * H * sizeof(float));
+        return 0;
+    }
+    if (ensure_scratch(T) != 0) return -1;
+    float *h = malloc((size_t)T * H * sizeof(float));
+    float *xn = malloc((size_t)T * H * sizeof(float));
+    float *q = malloc((size_t)T * IH * sizeof(float));
+    float *k = malloc((size_t)T * IH * sizeof(float));
+    float *v = malloc((size_t)T * IH * sizeof(float));
+    float *att = malloc((size_t)T * IH * sizeof(float));
+    float *y = malloc((size_t)T * H * sizeof(float));
+    float *gu = malloc((size_t)T * 2u * FD * sizeof(float));
+    if (!h || !xn || !q || !k || !v || !att || !y || !gu) {
+        fprintf(stderr, "OOM: conditioning stage for %d tokens\n", T);
+        free(h); free(xn); free(q); free(k); free(v); free(att); free(y); free(gu);
+        return -1;
+    }
+
+    /* condition_proj: [T,5120] x [H,5120]^T + bias */
+    gemm_int8_f32_batched(cp_w, cp_sc, text5120, h, H, 5120, T);
+    for (int s = 0; s < T; s++) {
+        float *row = h + (size_t)s * H;
+        for (int i = 0; i < H; i++) row[i] += cp_b[i];
+    }
+
+    for (int r = 0; r < 2; r++) {
+        refiner_block_t *b = &refb[r];
+        /* norm1 -> qkv -> per-head qk-norm (no RoPE) -> full attention -> out -> residual */
+        for (int s = 0; s < T; s++) {
+            const float *xi = h + (size_t)s * H;
+            float *xo = xn + (size_t)s * H;
+            double ss = 0.0;
+            for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
+            const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
+            for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * b->norm1[i];
+        }
+        gemm_int8_f32_batched(b->q, b->rs_q, xn, q, IH, H, T);
+        gemm_int8_f32_batched(b->k, b->rs_k, xn, k, IH, H, T);
+        gemm_int8_f32_batched(b->v, b->rs_v, xn, v, IH, H, T);
+        for (int s = 0; s < T; s++) {
+            for (int hh = 0; hh < heads; hh++) {
+                float *qr = q + (size_t)s * IH + (size_t)hh * HD;
+                float *kr = k + (size_t)s * IH + (size_t)hh * HD;
+                double qss = 0.0, kss = 0.0;
+                for (int d = 0; d < HD; d++) { qss += (double)qr[d] * qr[d]; kss += (double)kr[d] * kr[d]; }
+                const float qinv = (float)(1.0 / sqrt(qss / HD + 1e-5));
+                const float kinv = (float)(1.0 / sqrt(kss / HD + 1e-5));
+                for (int d = 0; d < HD; d++) {
+                    qr[d] = qr[d] * qinv * b->qn[d];
+                    kr[d] = kr[d] * kinv * b->kn[d];
+                }
+            }
+        }
+        attention_full(q, k, v, att, T, IH, HD, heads, qpkv);
+        gemm_int8_f32_batched(b->out, b->rs_out, att, y, H, IH, T);
+        for (size_t i = 0; i < (size_t)T * H; i++) h[i] += y[i];
+
+        /* norm2 -> fc1 (gate, up) -> silu*up -> fc2 -> residual */
+        for (int s = 0; s < T; s++) {
+            const float *xi = h + (size_t)s * H;
+            float *xo = xn + (size_t)s * H;
+            double ss = 0.0;
+            for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
+            const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
+            for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * b->norm2[i];
+        }
+        gemm_int8_f32_batched(b->ff1, b->rs_ff1, xn, gu, FD, H, T);
+        gemm_int8_f32_batched(b->ffg, b->rs_ffg, xn, gu + (size_t)T * FD, FD, H, T);
+        for (int s = 0; s < T; s++) {
+            float *g = gu + (size_t)s * FD;
+            const float *u = gu + (size_t)T * FD + (size_t)s * FD;
+            for (int i = 0; i < FD; i++) g[i] = silu(g[i]) * u[i];
+        }
+        gemm_int8_f32_batched(b->ff2, b->rs_ff2, gu, y, H, FD, T);
+        for (size_t i = 0; i < (size_t)T * H; i++) h[i] += y[i];
+    }
+
+    /* final_norm (RMSNorm, eps 1e-5) -> the text rows of the packed sequence */
+    for (int s = 0; s < T; s++) {
+        const float *xi = h + (size_t)s * H;
+        float *xo = rows + (size_t)s * H;
+        double ss = 0.0;
+        for (int i = 0; i < H; i++) ss += (double)xi[i] * xi[i];
+        const float inv = (float)(1.0 / sqrt(ss / H + 1e-5));
+        for (int i = 0; i < H; i++) xo[i] = xi[i] * inv * ref_final_norm[i];
+    }
+
+    free(h); free(xn); free(q); free(k); free(v); free(att); free(y); free(gu);
     return 0;
 }
 
@@ -424,21 +617,40 @@ int main(int argc, char **argv) {
     if (!f) { perror("text_embeds"); return 1; }
     int seq = 0, text_dim = 0;
     if (fread(&seq, 4, 1, f) != 1 || fread(&text_dim, 4, 1, f) != 1 || seq <= 0 ||
-        text_dim != H3_HIDDEN) {
-        fprintf(stderr, "text_embeds: expected [int32 seq][int32 %d][f32 seq*%d], got %d x %d\n",
-                H3_HIDDEN, H3_HIDDEN, seq, text_dim);
+        (text_dim != H3_TEXT_DIM && text_dim != H3_HIDDEN)) {
+        fprintf(stderr, "text_embeds: expected [int32 seq][int32 %d][f32 seq*%d] (or the legacy "
+                        "hidden-width %d), got %d x %d\n", H3_TEXT_DIM, H3_TEXT_DIM, H3_HIDDEN,
+                seq, text_dim);
         fclose(f);
         return 1;
     }
-    float *text_embeds = malloc((size_t)seq * H3_HIDDEN * sizeof(float));
-    if (!text_embeds ||
-        fread(text_embeds, sizeof(float), (size_t)seq * H3_HIDDEN, f) != (size_t)seq * H3_HIDDEN) {
+    float *text_raw = malloc((size_t)seq * (size_t)text_dim * sizeof(float));
+    if (!text_raw ||
+        fread(text_raw, sizeof(float), (size_t)seq * (size_t)text_dim, f) != (size_t)seq * (size_t)text_dim) {
         fprintf(stderr, "text_embeds: short read\n");
         fclose(f);
         return 1;
     }
     fclose(f);
     printf("[H3] Text: %d tokens x %d\n", seq, text_dim);
+
+    /* condition_proj + token_refiner (reference _encode_condition). Text at hidden width skips it,
+     * with a loud warning: that is the legacy contract, not the model's. */
+    float *text_embeds = malloc((size_t)seq * H3_HIDDEN * sizeof(float));
+    if (!text_embeds) { fprintf(stderr, "OOM: text rows\n"); return 1; }
+    if (text_dim == H3_TEXT_DIM) {
+        if (conditioning_encode(text_raw, seq, text_embeds) != 0) {
+            fprintf(stderr, "[H3] conditioning stage failed\n");
+            return 1;
+        }
+        printf("[H3] Conditioning: projected %d -> %d, refined through 2 blocks\n", H3_TEXT_DIM,
+               H3_HIDDEN);
+    } else {
+        fprintf(stderr, "[H3] WARNING text embeds are already hidden-width: skipping condition_proj "
+                        "and token_refiner (legacy path, not parity)\n");
+        memcpy(text_embeds, text_raw, (size_t)seq * H3_HIDDEN * sizeof(float));
+    }
+    free(text_raw);
 
     /* ---- geometry: the LATENT is the state ---------------------------------------------------
      * Token grid = (W/16/2, H/16/2) latent cells: the 2x2 latent patch becomes one 96-wide row.
