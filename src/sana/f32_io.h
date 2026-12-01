@@ -12,12 +12,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Header-only helpers land in every TU that includes this file, so gate variants that a given gate
+ * does not use would trip -Wunused-function. */
+#if defined(__GNUC__)
+#define F32_IO_UNUSED __attribute__((unused))
+#else
+#define F32_IO_UNUSED
+#endif
+
+
 typedef struct {
     float  *data;
     size_t  count;
 } f32_buf;
 
-static int f32_read(const char *dir, const char *name, f32_buf *out)
+F32_IO_UNUSED static int f32_read(const char *dir, const char *name, f32_buf *out)
 {
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
@@ -51,7 +60,7 @@ static int f32_read(const char *dir, const char *name, f32_buf *out)
     return 0;
 }
 
-static void f32_free(f32_buf *b)
+F32_IO_UNUSED static void f32_free(f32_buf *b)
 {
     free(b->data);
     b->data = NULL;
@@ -63,7 +72,7 @@ typedef struct {
     size_t  count;
 } f64_buf;
 
-static int f64_read(const char *dir, const char *name, f64_buf *out)
+F32_IO_UNUSED static int f64_read(const char *dir, const char *name, f64_buf *out)
 {
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
@@ -97,7 +106,7 @@ static int f64_read(const char *dir, const char *name, f64_buf *out)
     return 0;
 }
 
-static void f64_free(f64_buf *b)
+F32_IO_UNUSED static void f64_free(f64_buf *b)
 {
     free(b->data);
     b->data = NULL;
@@ -105,7 +114,7 @@ static void f64_free(f64_buf *b)
 }
 
 /* Cosine similarity + max abs error against a reference buffer. */
-static void f32_compare(const float *a, const float *e, size_t n,
+F32_IO_UNUSED static void f32_compare(const float *a, const float *e, size_t n,
                         double *cos_out, double *max_abs_out, double *mean_abs_out)
 {
     double dot = 0.0, na = 0.0, ne = 0.0, max_abs = 0.0, sum_abs = 0.0;
@@ -127,7 +136,7 @@ static void f32_compare(const float *a, const float *e, size_t n,
 /* Scale-aware parity gate: absolute thresholds are meaningless across tensors whose magnitudes differ
  * by orders, so judge on cosine plus dimensionless relative L2. Prints one line and returns 1 on pass.
  * When this trips, adjudicate against a float64 recomputation -- never loosen the tolerance. */
-static int f32_gate(const char *label, const float *got, const float *ref, size_t n)
+F32_IO_UNUSED static int f32_gate(const char *label, const float *got, const float *ref, size_t n)
 {
     double cos, max_abs, mean_abs;
     f32_compare(got, ref, n, &cos, &max_abs, &mean_abs);
@@ -148,7 +157,7 @@ static int f32_gate(const char *label, const float *got, const float *ref, size_
 
 /* Informational comparison: same metrics, no verdict. Used to show the fp32 reference's own distance
  * from float64 truth without letting that distance decide whether the port passes. */
-static void f32_info(const char *label, const float *got, const float *ref, size_t n)
+F32_IO_UNUSED static void f32_info(const char *label, const float *got, const float *ref, size_t n)
 {
     double cos, max_abs, mean_abs;
     f32_compare(got, ref, n, &cos, &max_abs, &mean_abs);
@@ -169,7 +178,7 @@ static void f32_info(const char *label, const float *got, const float *ref, size
  * the C11 port sits 2.00e-07 -- the 1e-6 line was unpassable by construction, and loosening it would
  * have hidden that fact instead of proving the port correct. Gate against an oracle at least as
  * accurate as the port. */
-static int f64_gate(const char *label, const float *got, const double *truth, size_t n)
+F32_IO_UNUSED static int f64_gate(const char *label, const float *got, const double *truth, size_t n)
 {
     double dot = 0.0, ng = 0.0, nt = 0.0, max_abs = 0.0, num = 0.0;
     for (size_t i = 0; i < n; ++i) {
