@@ -64,7 +64,7 @@ def main() -> int:
         label = e.get("name", "?")
         if needs_refs:
             unsupported += 1
-            print(f"NOT-SUPPORTED  {label:20s} needs refs/cond rows (general builder unported)")
+            print(f"DELEGATED  {label:20s} refs/cond rows -> tools/check_h3_ref_golden.py")
             continue
 
         c = run_c(e["text_len"], e["latent_t"], e["latent_h"], e["latent_w"], e["audio_t"])

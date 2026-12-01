@@ -29,12 +29,15 @@ stage() {
 
 build_packer() {
     cc -std=c11 -O2 -Wall -Wextra -o build/h3_pack_dump.exe \
-        tools/h3_pack_dump.c src/wubumm_h3_pack.c -lm
+        tools/h3_pack_dump.c src/wubumm_h3_pack.c -lm &&
+    cc -std=c11 -O2 -Wall -Wextra -o build/h3_pack_gen_dump.exe \
+        tools/h3_pack_gen_dump.c src/wubumm_h3_pack_gen.c src/wubumm_h3_pack.c -lm
 }
 
-stage "build h3_pack_dump" build_packer
+stage "build packers" build_packer
 stage "layout fixture"      "$PY" tools/check_h3_layout_fixture.py
 stage "golden packed layout" "$PY" tools/check_h3_packed_golden.py
+stage "golden ref layout"   "$PY" tools/check_h3_ref_golden.py
 stage "pack AB vs reference" "$PY" tools/ab_h3_pack.py
 
 echo "================================================================"
