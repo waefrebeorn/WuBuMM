@@ -26,7 +26,7 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 | 6. production entry point | **done** | `tools/tok_encode.c` -> `build/wubumm_tok_encode.exe`; `knowledge/wubumm/golden/qwen_tok_mv_golden.json`: the 12 real `build/obama/prompts_struct/*.txt` prompts, 3011 ids, 12/12 |
 | 7. replace the Python tokenizer in `qwen3vl_encoder.py` | **done** | `wubu_tokenizer.py` (c11/hf/check), `tools/check_tokenizer_parity.py`: 59/59 prompts, 6884 ids, 0 divergence |
 | 8. one-command rebuild + gate | **done** | `tools/tok_gate.sh`: builds 5 binaries, runs tables+NFC+json+4 corpora |
-| 9. exhaustive pre-tokenizer parity | **done** | `tools/unicode_split_parity.py`: **1,112,064 codepoints, 0 mismatches, 103 s** (`a<cp>b`); bare-codepoint variant running |
+| 9. exhaustive pre-tokenizer parity | **done** | both split contexts, every codepoint: `a<cp>b` **1,112,064 / 0 mismatches / 103 s**, bare `<cp>` **1,112,064 / 0 / 92 s**. The "sampled strings" caveat is closed |
 
 Two things the fuzz corpus found that the 12 golden cases could not:
 
@@ -147,3 +147,4 @@ Closing it is the difference between "C11 engine with a Python dependency" and t
 
 Cost estimate: ~900 lines across 3 modules (json reader, unicode tables, tokenizer) with the gate above. Steps 1, 2 and 4
 are mechanical and verifiable in isolation; step 3 is the only genuinely fiddly part.
+| 10. memory safety under guard pages | **done** | `tools/efence_win32.c` (no ASan on MSYS2: no libasan, no clang, no WSL) places each block flush against a `PAGE_NOACCESS` page, `EF_GUARD=over|under` for overrun/underrun, side table for metadata. 5 corpora x 2 modes: no fault, no leak, ids unchanged. Now a gate stage |

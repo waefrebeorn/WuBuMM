@@ -46,7 +46,12 @@ static void unescape(char *s) {
     *w = 0;
 }
 
+/* tools/efence_win32.c (guard-page allocator) exports this: blocks already live when main starts are CRT startup
+ * noise on a statically linked mingw CRT, not our leaks. Weak so normal builds link without the checker. */
+extern void efence_ignore_startup(void) __attribute__((weak));
+
 int main(int argc, char **argv) {
+    if (efence_ignore_startup) efence_ignore_startup();
     if (argc < 2) { fprintf(stderr, "usage: %s <tokenizer.json> [golden.tsv]\n", argv[0]); return 2; }
     const char *tsv_path = (argc > 2) ? argv[2] : "build/tok_golden.tsv";
 

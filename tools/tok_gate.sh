@@ -84,6 +84,29 @@ else
     echo "SKIP (no encoder or python)"
 fi
 
+echo "--- memory safety (guard pages: overrun and underrun modes)"
+step "efence over+under"
+if [ -f tools/efence_win32.c ]; then
+    if $CC -O1 -std=c11 -I src tests/test_tok_golden.c tools/efence_win32.c -o "$BUILD/tok_efence.exe" \
+        -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free >"$BUILD/tok_efence.log" 2>&1; then
+        ef_fail=0
+        for mode in over under; do
+            if [ -f "$BUILD/tok_decomp.tsv" ]; then
+                EF_GUARD=$mode "$BUILD/tok_efence.exe" "$TOK_JSON" "$BUILD/tok_decomp.tsv" >>"$BUILD/tok_efence.log" 2>&1 || ef_fail=1
+            fi
+            if [ -f "$BUILD/tok_fuzz5k.tsv" ]; then
+                EF_GUARD=$mode "$BUILD/tok_efence.exe" "$TOK_JSON" "$BUILD/tok_fuzz5k.tsv" >>"$BUILD/tok_efence.log" 2>&1 || ef_fail=1
+            fi
+        done
+        if grep -q "efence:" "$BUILD/tok_efence.log"; then ef_fail=1; fi
+        [ "$ef_fail" -eq 0 ] && ok || { bad; grep -E "efence:|FAIL|mismatch" "$BUILD/tok_efence.log" | head -3; }
+    else
+        bad; sed -n '1,4p' "$BUILD/tok_efence.log"
+    fi
+else
+    echo "SKIP (no tools/efence_win32.c)"
+fi
+
 echo "---"
 if [ "$fail" -eq 0 ]; then echo "TOKENIZER GATE: PASS"; exit 0; fi
 echo "TOKENIZER GATE: FAIL ($fail)"; exit 1
