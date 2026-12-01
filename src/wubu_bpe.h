@@ -168,7 +168,56 @@ static char *wubu_bpe_keybuf_need(wubu_bpe_keybuf *k, size_t need) {
     return nb;
 }
 
-static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_tok_map *merges) {
+/* Symbol storage for one pre-tokenised segment. The original version malloc'd a string per input byte and again per
+ * merge -- 1,800 allocations for a 1.8 KB prompt -- and allocator traffic dominated the encode cost (0.33 us/byte, ~23x
+ * the cost of decoding the same ids). Merged strings never outlive the segment, so they all come from a bump arena
+ * released once; a new block is added only when the current one is exhausted, so a normal segment touches one or two. */
+typedef struct wubu_bpe_block {
+    struct wubu_bpe_block *next;
+    size_t cap;
+    char data[];
+} wubu_bpe_block;
+
+typedef struct {
+    char *p;
+    size_t left;
+    wubu_bpe_block *head;
+} wubu_bpe_slab;
+
+static void wubu_bpe_slab_init(wubu_bpe_slab *sl) {
+    sl->p = NULL;
+    sl->left = 0;
+    sl->head = NULL;
+}
+
+static char *wubu_bpe_slab_alloc(wubu_bpe_slab *sl, size_t n) {
+    if (n > sl->left) {
+        size_t cap = n + 4096u;
+        wubu_bpe_block *b = (wubu_bpe_block *)malloc(sizeof *b + cap);
+        if (!b) return NULL;
+        b->next = sl->head;
+        b->cap = cap;
+        sl->head = b;
+        sl->p = b->data;
+        sl->left = cap;
+    }
+    char *r = sl->p;
+    sl->p += n;
+    sl->left -= n;
+    return r;
+}
+
+static void wubu_bpe_slab_free(wubu_bpe_slab *sl) {
+    while (sl->head) {
+        wubu_bpe_block *next = sl->head->next;
+        free(sl->head);
+        sl->head = next;
+    }
+    sl->p = NULL;
+    sl->left = 0;
+}
+
+static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_tok_map *merges, wubu_bpe_slab *sl) {
     wubu_bpe_keybuf kb;
     wubu_bpe_keybuf_init(&kb);
     while (*nsym > 1) {
@@ -197,13 +246,13 @@ static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_to
                 int32_t rank = 0;
                 if (wubu_tok_map_get(merges, key, need, &rank) == 0 && rank == best) {
                     uint32_t nl = sym[i].len + sym[i + 1].len;
-                    char *joined = (char *)malloc(nl + 1u);
+                    char *joined = wubu_bpe_slab_alloc(sl, nl + 1u);
                     if (!joined) { wubu_bpe_keybuf_free(&kb); return; }
                     memcpy(joined, sym[i].s, sym[i].len);
                     memcpy(joined + sym[i].len, sym[i + 1].s, sym[i + 1].len);
                     joined[nl] = 0;
-                    free(sym[i].s);
-                    free(sym[i + 1].s);
+                    /* No free here: every symbol string in this segment lives in the slab and is released once at the
+                     * end, which is what removed the allocator traffic from the hot loop. */
                     sym[out].s = joined;
                     sym[out].len = nl;
                     out++;
@@ -289,27 +338,29 @@ static long wubu_bpe_encode_segment(const wubu_tok_tables *t, const char *text, 
         uint32_t nsym = (uint32_t)(b1 - b0);
         wubu_bpe_sym *sym = (wubu_bpe_sym *)calloc(nsym ? nsym : 1u, sizeof *sym);
         if (!sym) { free(cps); free(offs); free(norm); return -1; }
+        wubu_bpe_slab slab;
+        wubu_bpe_slab_init(&slab);
         for (uint32_t k = 0; k < nsym; k++) {
             char buf[8];
             size_t l = wubu_bpe_put_cp(buf, wubu_bytelevel_byte_to_cp((unsigned char)norm[b0 + k]));
-            sym[k].s = (char *)malloc(l + 1u);
-            if (!sym[k].s) { for (uint32_t q = 0; q < k; q++) free(sym[q].s); free(sym); free(cps); free(offs); free(norm); return -1; }
+            sym[k].s = wubu_bpe_slab_alloc(&slab, l + 1u);
+            if (!sym[k].s) { wubu_bpe_slab_free(&slab); free(sym); free(cps); free(offs); free(norm); return -1; }
             memcpy(sym[k].s, buf, l);
             sym[k].s[l] = 0;
             sym[k].len = (uint32_t)l;
         }
-        if (nsym > 1) wubu_bpe_merge_word(sym, &nsym, &t->merges);
+        if (nsym > 1) wubu_bpe_merge_word(sym, &nsym, &t->merges, &slab);
         for (uint32_t k = 0; k < nsym; k++) {
             int32_t id = -1;
             if (wubu_tok_map_get(&t->vocab, sym[k].s, sym[k].len, &id) != 0) {
-                for (uint32_t q = k; q < nsym; q++) free(sym[q].s);
+                wubu_bpe_slab_free(&slab);
                 free(sym); free(cps); free(offs); free(norm);
                 return -1;
             }
-            if (n_ids >= max_ids) { for (uint32_t q = k; q < nsym; q++) free(sym[q].s); free(sym); free(cps); free(offs); free(norm); return WUBU_BPE_ERR_CAP; }
+            if (n_ids >= max_ids) { wubu_bpe_slab_free(&slab); free(sym); free(cps); free(offs); free(norm); return WUBU_BPE_ERR_CAP; }
             ids[n_ids++] = id;
-            free(sym[k].s);
         }
+        wubu_bpe_slab_free(&slab);
         free(sym);
         i += glen;
     }

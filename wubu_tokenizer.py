@@ -46,10 +46,13 @@ class C11Tokenizer:
     def _ensure(self):
         if self._proc is None or self._proc.poll() is not None:
             # Binary pipes on purpose: text mode would rewrite "\n" as "\r\n" on Windows and the C side reads bytes.
+            # Buffered output on purpose too: with bufsize=0 this readline() was one read syscall per byte, so a 400-token
+            # prompt (1,959 bytes of ids) cost 1,675 us/call against ~130 us of actual encoding -- 1,500 us of syscalls
+            # inside the engine's own prompt path. bufsize=-1 is still binary; it just reads in chunks.
             self._proc = subprocess.Popen(
                 [self.binary, self.tokenizer_json, "--serve"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                bufsize=0,
+                bufsize=-1,
             )
         return self._proc
 

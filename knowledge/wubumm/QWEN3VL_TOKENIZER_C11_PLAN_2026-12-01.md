@@ -164,6 +164,7 @@ are mechanical and verifiable in isolation; step 3 is the only genuinely fiddly 
 | 20. foreign vocabularies: where the family boundary is | **done** | Downloaded two real files and found the encoder had been silently lying outside one family. `gpt2.json` loads and encodes *plausibly* but wrongly: "1234567890" came back as ten single-digit ids because this encoder implements Qwen's `\p{N}` rule while GPT-2 groups `\w+` and merges. Worse, it also applied NFC where GPT-2 declares no normalizer. So the loader now READS the file's `normalizer` and `pre_tokenizer` instead of assuming Qwen, classifies them, and the encoder refuses with rc 3 / `ERR unsupported-pretokenizer` when it cannot reproduce them -- wrong-but-valid ids are undetectable by any caller, an error is not. Decode stays available and is proven family-independent: GPT-2 ids `31373 995` decode to "hello world" through the same table, and per-step stream parity passes on GPT-2 (414 steps) and Qwen2.5 (284). Qwen2.5 encode is byte-identical to Qwen3-VL on the probe corpus (14/14), which shows nothing is fitted to one vocabulary file. Two bugs this stage exposed in my own work: the new guard also refused the in-memory synthetic tables the golden tests build (fixed with 0 = never-classified, permissive; 2/3 = classified-and-unsupported, strict), and the gate had four stray `set -e` lines that made errexit global after stage 8 -- a red stage afterwards would have aborted the run instead of reporting FAIL. |
 | 21. randomised differential fuzz, and the reset a generation needs | **done** | Every corpus here was written by the person who wrote the encoder, so both directions were fuzzed against HF with inputs nobody chose: 200,000 strings across 5 seeds (letters/digits/punctuation/combining marks/ZWJ/fullwidth/RTL/control bytes/contractions, mixed randomly) and 4,900 random id lists decoded both batch and one-id-per-frame, in both skip_special modes. Encode: 0 mismatches. Decode found a real defect -- not in the decoder, in the protocol: one connection is reused across generations, so ids held from the previous text completed the next one (a Devanagari matra and a U+FFFD appeared in front of text that had nothing to do with them), while HF got a fresh DecodeStream per list. Fixed by adding the signal the engine needs anyway: a frame "R" clears held ids and starts a new generation, asserted directly in the serve harness (hold half of é, reset, feed A -> must be "A", since a leaked 0xC3 would produce "�A"). Both streaming harnesses had the same bleed and now reset between cases. Gate stage 18 runs 3,000 strings and 300 id-list trials every run. |
 | 22. interleaved encode/decode on one connection | **done** | `--serve-both` is the mode the engine actually wants, and the property worth testing is not that each direction works but that neither disturbs the other. Fuzzed 4,400 trials across 3 seeds on one connection: random encode frames (including ones deliberately dropped *between* the halves of a streamed character), random id lists decoded one id per frame and compared per step against HF DecodeStream, plus batch decode of the same ids. ~24,000 streamed steps and ~1,500 mid-stream encode frames: zero mismatches, so holding state is per-direction and the tag byte dispatches unambiguously even when the same bytes are valid either way. Gate stage 18b runs 300 trials per gate run. |
+| 23. encode allocation + wrapper pipes | **done** | Two engine-facing costs, both measured: the Python wrapper read every reply one byte per syscall (`bufsize=0`), 1,675 us/call for a 1,800-byte prompt -> 616 us buffered (the encode-bound floor); and the encoder malloc'd per input byte and per merge, replaced with a per-segment bump arena -> 0.33 -> 0.24 us/byte. Only 1.2x, which rules the allocator out as the bottleneck and points at the O(n^2) merge scan. Gate + 80,000 further fuzz strings after the change: identical ids. |
 
 ### Corrected numbers, and three measurement bugs I made myself
 
@@ -193,3 +194,20 @@ Three measurement bugs, all mine, all found by cross-checking one number against
 
 Rule that would have caught all three: never publish a cost without a second path to the same work that disagrees by a factor
 you can explain. In-process vs piped, count-only vs full, 81 B vs 4 KB -- each explains or exposes the other.
+
+### Encode cost: what the allocator was worth, and what it was not
+
+The wrapper (`wubu_tokenizer.py`) opened its pipes with `bufsize=0`, so every reply was read one byte per syscall: a
+1,800-byte prompt cost **1,675 us/call** against ~600 us of actual encoding. Buffered pipes (`bufsize=-1`, still binary)
+dropped it to **616 us**, which is the encode-bound floor for that input. This was inside the engine's own prompt path, not
+just a harness.
+
+Inside the encoder, each input byte allocated a symbol string and each merge allocated another. Replacing that with a
+per-segment bump arena (`wubu_bpe_slab`) moved **0.33 -> 0.244-0.286 us/byte** (4 KB prompt: 1,000 us, 800k ids/s). Real,
+but only 1.2x -- so the allocator was not the bottleneck, which the next measurement pins down.
+
+What remains is the merge loop: every pass scans all pairs and re-hashes each concatenated key, so it is O(n^2) hash work
+in the segment length. That is the open item, deliberately not attempted here: a heap-based merge (one pop per merge,
+min rank, leftmost tie-break) is the standard fix and would rest on the same gates, but at 0.24 us/byte a 4 KB prompt
+already costs ~1 ms against a prefill measured in tens of milliseconds, so the risk/benefit does not justify it today.
+Recorded with the numbers so the next session does not have to re-measure to decide.
