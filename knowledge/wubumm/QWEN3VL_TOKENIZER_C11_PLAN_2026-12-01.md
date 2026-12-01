@@ -211,3 +211,57 @@ in the segment length. That is the open item, deliberately not attempted here: a
 min rank, leftmost tie-break) is the standard fix and would rest on the same gates, but at 0.24 us/byte a 4 KB prompt
 already costs ~1 ms against a prefill measured in tens of milliseconds, so the risk/benefit does not justify it today.
 Recorded with the numbers so the next session does not have to re-measure to decide.
+
+---
+
+## State at the end of this stretch (2026-12-01, commit 72e214b)
+
+### What is proven, and by what
+
+| claim | evidence |
+| --- | --- |
+| byte-level alphabet, Unicode `\p{L}`/`\p{N}` tables, NFC | exhaustive over all 1,112,064 code points vs generated references |
+| pre-tokenizer split (Qwen pattern) | every code point in both contexts, 1,112,064 / 0 mismatches |
+| BPE merge loop | 12 golden + 5,000 randomised + 300,000 fuzz strings, id-for-id vs the Rust oracle |
+| added tokens | 16/16 golden, plus a fixture that sets `lstrip` and must be refused |
+| `tokenizer.json` load | 151,643 vocab / 151,387 merges, 0 missing / 0 extra / 0 wrong |
+| batch decode | ids -> text vs HF `decode`, both `skip_special_tokens` modes |
+| streaming decode timing | per step vs HF `DecodeStream`, 286 steps x 2 modes, incl. specials |
+| streaming on a foreign vocabulary | GPT-2 414 steps, Qwen2.5 284 steps, per step |
+| interleaved E/D on one connection | 4,400 trials, ~24k steps, ~1.5k encodes dropped mid-character |
+| memory safety | electric fence, over- and under-run guard modes, clean on every mode |
+| integration | `qwen3vl_encoder.py --ids-only` prints ids from `C11Tokenizer`; `CheckingTokenizer` (C11 vs HF, fatal on divergence) passes |
+| cost | encode 0.24 us/byte in-process; decode 0.061 us/id; 0.49 us/token streamed in-process; 16 us/token through a pipe |
+
+### How to reproduce everything
+
+```
+bash tools/tok_gate.sh            # 16 sections, ~2 min, exit 0 = all gates pass
+python tools/tok_fuzz_diff.py --n 200000        # encode fuzz vs HF (2.3 s per 20k)
+python tools/tok_fuzz_decode.py --n 3000        # batch + per-step decode fuzz
+python tools/tok_fuzz_both.py --n 2000          # interleaved E/D on one connection
+python tools/tok_stream_parity.py              # per-step vs HF DecodeStream, both skip modes
+python tools/check_tokenizer_parity.py         # the engine wrapper, 59 prompts
+```
+
+### Open items, deliberately not done
+
+1. **Merge loop is O(n^2) in segment length** -- every pass re-hashes all pairs. A heap-based merge is the standard fix.
+   At 0.24 us/byte (4 KB prompt ~1 ms) it is not worth the algorithmic risk today; the numbers to judge it by are in the
+   cost section above.
+2. **Only the Qwen pretokenizer family is implemented.** GPT-2 and anything else are now refused (rc 3 /
+   `ERR unsupported-pretokenizer`) instead of silently mis-tokenised. Adding a family means teaching
+   `wubu_tok_classify` the new pattern and writing its matcher -- the loader and the refusals are already in place.
+3. **`added_tokens` flags** (`lstrip`/`rstrip`/`single_word`/`normalized`) are refused when set, not implemented. This
+   vocabulary sets none of them.
+4. **Encode is refused, decode is not**, for an unsupported file: decode is family-independent and stays usable, which is
+   the honest split rather than an all-or-nothing refusal.
+
+### Hazards this file has bitten me with (all fixed, all gated)
+
+- A frame buffer is exactly `len` bytes with no NUL: never `strtol` it (a later frame's digits get parsed).
+- Held-back streaming state belongs to the connection, and a new generation must send `R` or it inherits the previous
+  half-character.
+- `bufsize=0` in Python makes `readline()` one syscall per byte: 1,675 us vs 616 us on the same call.
+- A loader that assumes a family instead of reading the file returns plausible wrong ids.
+- Gate scripts: never leave `set -e` enabled inside a stage, and grep failure output for lowercase `failed` too.
