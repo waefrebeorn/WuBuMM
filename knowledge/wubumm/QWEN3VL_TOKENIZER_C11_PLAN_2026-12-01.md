@@ -26,7 +26,7 @@ Measured from the live model directory (`D:\code\Wan2GP\ckpts\Qwen3-VL-32B-Instr
 | 6. production entry point | **done** | `tools/tok_encode.c` -> `build/wubumm_tok_encode.exe`; `knowledge/wubumm/golden/qwen_tok_mv_golden.json`: the 12 real `build/obama/prompts_struct/*.txt` prompts, 3011 ids, 12/12 |
 | 7. replace the Python tokenizer in `qwen3vl_encoder.py` | **done** | `wubu_tokenizer.py` (c11/hf/check), `tools/check_tokenizer_parity.py`: 59/59 prompts, 6884 ids, 0 divergence |
 | 8. one-command rebuild + gate | **done** | `tools/tok_gate.sh`: builds 5 binaries, runs tables+NFC+json+4 corpora |
-| 9. exhaustive pre-tokenizer parity | **in progress** | `tools/unicode_split_parity.py`: every codepoint as `a<cp>b`, C11 vs HF; 0 mismatches over 0-0x1000 after the capacity fix, full 1.1M sweep running |
+| 9. exhaustive pre-tokenizer parity | **done** | `tools/unicode_split_parity.py`: **1,112,064 codepoints, 0 mismatches, 103 s** (`a<cp>b`); bare-codepoint variant running |
 
 Two things the fuzz corpus found that the 12 golden cases could not:
 

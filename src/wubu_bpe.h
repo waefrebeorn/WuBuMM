@@ -149,19 +149,39 @@ static size_t wubu_bpe_put_cp(char *dst, uint32_t cp) {
 
 typedef struct { char *s; uint32_t len; } wubu_bpe_sym;
 
+/* Merge keys are "left right" over two byte-level symbols, so their length is whatever the model's vocabulary says: 257
+ * bytes on Qwen3-VL, but nothing in the format promises that. A fixed buffer silently DROPS every merge whose key does not
+ * fit, and a dropped merge is a wrong id list with no error anywhere. Start on the stack and grow on demand instead. */
+typedef struct { char stack[256]; char *p; size_t cap; } wubu_bpe_keybuf;
+
+static void wubu_bpe_keybuf_init(wubu_bpe_keybuf *k) { k->p = k->stack; k->cap = sizeof k->stack; }
+static void wubu_bpe_keybuf_free(wubu_bpe_keybuf *k) { if (k->p != k->stack) free(k->p); }
+
+/* Returns a buffer holding "a b", or NULL when even that cannot be allocated. */
+static char *wubu_bpe_keybuf_need(wubu_bpe_keybuf *k, size_t need) {
+    if (need + 1u <= k->cap) return k->p;
+    size_t ncap = need + 1u;
+    char *nb = (char *)realloc(k->p == k->stack ? NULL : k->p, ncap);
+    if (!nb) return NULL;
+    k->p = nb;
+    k->cap = ncap;
+    return nb;
+}
+
 static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_tok_map *merges) {
-    char keybuf[512];
+    wubu_bpe_keybuf kb;
+    wubu_bpe_keybuf_init(&kb);
     while (*nsym > 1) {
         int32_t best = INT32_MAX;
-        uint32_t best_i = 0;
         for (uint32_t i = 0; i + 1 < *nsym; i++) {
             uint32_t need = sym[i].len + 1u + sym[i + 1].len;
-            if (need >= sizeof keybuf) continue;
-            memcpy(keybuf, sym[i].s, sym[i].len);
-            keybuf[sym[i].len] = ' ';
-            memcpy(keybuf + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
+            char *key = wubu_bpe_keybuf_need(&kb, need);
+            if (!key) break;
+            memcpy(key, sym[i].s, sym[i].len);
+            key[sym[i].len] = ' ';
+            memcpy(key + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
             int32_t rank = 0;
-            if (wubu_tok_map_get(merges, keybuf, need, &rank) == 0 && rank < best) { best = rank; best_i = i; }
+            if (wubu_tok_map_get(merges, key, need, &rank) == 0 && rank < best) best = rank;
         }
         if (best == INT32_MAX) break;
 
@@ -169,32 +189,33 @@ static void wubu_bpe_merge_word(wubu_bpe_sym *sym, uint32_t *nsym, const wubu_to
         for (uint32_t i = 0; i < *nsym;) {
             if (i + 1 < *nsym) {
                 uint32_t need = sym[i].len + 1u + sym[i + 1].len;
-                if (need < sizeof keybuf) {
-                    memcpy(keybuf, sym[i].s, sym[i].len);
-                    keybuf[sym[i].len] = ' ';
-                    memcpy(keybuf + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
-                    int32_t rank = 0;
-                    if (wubu_tok_map_get(merges, keybuf, need, &rank) == 0 && rank == best) {
-                        uint32_t nl = sym[i].len + sym[i + 1].len;
-                        char *joined = (char *)malloc(nl + 1u);
-                        if (!joined) return;
-                        memcpy(joined, sym[i].s, sym[i].len);
-                        memcpy(joined + sym[i].len, sym[i + 1].s, sym[i + 1].len);
-                        joined[nl] = 0;
-                        free(sym[i].s);
-                        free(sym[i + 1].s);
-                        sym[out].s = joined;
-                        sym[out].len = nl;
-                        out++;
-                        i += 2;
-                        continue;
-                    }
+                char *key = wubu_bpe_keybuf_need(&kb, need);
+                if (!key) { wubu_bpe_keybuf_free(&kb); return; }
+                memcpy(key, sym[i].s, sym[i].len);
+                key[sym[i].len] = ' ';
+                memcpy(key + sym[i].len + 1u, sym[i + 1].s, sym[i + 1].len);
+                int32_t rank = 0;
+                if (wubu_tok_map_get(merges, key, need, &rank) == 0 && rank == best) {
+                    uint32_t nl = sym[i].len + sym[i + 1].len;
+                    char *joined = (char *)malloc(nl + 1u);
+                    if (!joined) { wubu_bpe_keybuf_free(&kb); return; }
+                    memcpy(joined, sym[i].s, sym[i].len);
+                    memcpy(joined + sym[i].len, sym[i + 1].s, sym[i + 1].len);
+                    joined[nl] = 0;
+                    free(sym[i].s);
+                    free(sym[i + 1].s);
+                    sym[out].s = joined;
+                    sym[out].len = nl;
+                    out++;
+                    i += 2;
+                    continue;
                 }
             }
             sym[out++] = sym[i++];
         }
         *nsym = out;
     }
+    wubu_bpe_keybuf_free(&kb);
 }
 
 /* Error codes for wubu_bpe_encode / _segment. */
