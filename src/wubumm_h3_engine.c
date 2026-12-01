@@ -724,7 +724,14 @@ int main(int argc, char **argv) {
     const int LH_TOK = latent_h / H3_VIDEO_PATCH_H;
     const int LW_TOK = latent_w / H3_VIDEO_PATCH_W;
     const int num_video = LT_TOK * LH_TOK * LW_TOK;
-    const int total_tokens = seq + num_video;
+    /* Reference packing: [text | audio | video | pad]; audio rows are audio_t * audio_channel, and
+     * for a take the audio frame count follows the latent's temporal length, stereo (2 channels).
+     * The pad rows are dropped deliberately: cu_seqlens = [0, used, seq_len] makes the pad a separate
+     * document, so real rows never attend to it and omitting it is exact. */
+    const int num_audio = LT_TOK * 2;
+    const int off_audio = seq;
+    const int off_video = seq + num_audio;
+    const int total_tokens = seq + num_audio + num_video;
     const size_t latent_n =
         (size_t)H3_LATENT_CH * (size_t)latent_t * (size_t)latent_h * (size_t)latent_w;
     printf("[H3] Latent %d x %d x %d -> %d video rows, %d tokens total\n", latent_t, latent_h,
@@ -740,6 +747,8 @@ int main(int argc, char **argv) {
     float *rot_cos = malloc((size_t)total_tokens * H3_ROPE_DIM * sizeof(float));
     float *rot_sin = malloc((size_t)total_tokens * H3_ROPE_DIM * sizeof(float));
     float *text_backup = malloc((size_t)seq * H3_HIDDEN * sizeof(float));
+    const int AUD = 32;                     /* audio_latents_dim */
+    float *audio_lat = calloc((size_t)num_audio * AUD, sizeof(float));
     if (!packed || !latent || !rows96 || !x0_rows || !x0_latent || !token_tags || !adaln_idx ||
         !rot_cos || !rot_sin || !text_backup) {
         fprintf(stderr, "OOM allocating the run buffers\n");
@@ -749,7 +758,8 @@ int main(int argc, char **argv) {
     /* Tags: video = 0, text = 1, audio = 2 (reference runtime/packing/sequences.py:84-87). The tag
      * selects the per-modality AdaLN slot (slot = t_idx*3 + tag) and the RoPE video mask, so the
      * order is load bearing. */
-    for (int i = 0; i < total_tokens; i++) token_tags[i] = (i < seq) ? 1 : 0;
+    for (int i = 0; i < total_tokens; i++)
+        token_tags[i] = (i < off_audio) ? 1 : (i < off_video ? 2 : 0);
     for (int i = 0; i < total_tokens; i++) adaln_idx[i] = token_tags[i] < 0 ? 0 : token_tags[i];
 
     /* Conditioning rows are frozen: the reference re-assigns text rows from `text_states` on every
@@ -758,6 +768,37 @@ int main(int argc, char **argv) {
         memcpy(packed + (size_t)i * H3_HIDDEN, text_embeds + (size_t)i * H3_HIDDEN,
                H3_HIDDEN * sizeof(float));
     memcpy(text_backup, packed, (size_t)seq * H3_HIDDEN * sizeof(float));
+
+    /* Audio rows: audio_patch_proj(32) + bias per row, like video_patch_proj. Without these rows the
+     * video tokens are missing attention context -- the reference forward always has them. */
+    if (!audio_lat) { fprintf(stderr, "OOM allocating the audio latent\n"); return 1; }
+    {
+        const char *ap = getenv("H3_AUDIO_LATENT");   /* optional raw f32 [num_audio * 32] */
+        if (ap) {
+            FILE *fa = fopen(ap, "rb");
+            if (fa) {
+                size_t got = fread(audio_lat, sizeof(float), (size_t)num_audio * AUD, fa);
+                fclose(fa);
+                if (got != (size_t)num_audio * AUD)
+                    fprintf(stderr, "[H3] warning: %s has %zu of %d audio values\n", ap, got,
+                            num_audio * AUD);
+            } else {
+                fprintf(stderr, "[H3] warning: cannot open %s, audio rows from zeros\n", ap);
+            }
+        }
+        for (int r = 0; r < num_audio; r++) {
+            float *row = packed + (size_t)(off_audio + r) * H3_HIDDEN;
+            const float *a = audio_lat + (size_t)r * AUD;
+            for (int o = 0; o < H3_HIDDEN; o++) {
+                double acc = audio_patch_b[o];
+                const float *w = audio_patch_w + (size_t)o * AUD;
+                for (int j = 0; j < AUD; j++) acc += (double)w[j] * (double)a[j];
+                row[o] = (float)acc;
+            }
+        }
+        printf("[H3] Audio rows: %d x %d -> %d hidden rows (tag 2, slot 2)\n", num_audio, AUD,
+               num_audio);
+    }
 
     /* RoPE: the packed 3-axis layout when the take provides one, else the legacy token-index basis
      * (refused under H3_ROPE_PACKED=1). See wubumm_h3_rope.h. */
@@ -832,7 +873,7 @@ int main(int argc, char **argv) {
 
         /* rows96 -> hidden for the video rows; the text rows come from the frozen snapshot. */
         for (int r = 0; r < num_video; r++) {
-            float *y = packed + (size_t)(seq + r) * H3_HIDDEN;
+            float *y = packed + (size_t)(off_video + r) * H3_HIDDEN;
             const float *x = rows96 + (size_t)r * H3_VIDEO_PATCH;
             for (int o = 0; o < H3_HIDDEN; o++) {
                 const float *w = video_patch_w + (size_t)o * H3_VIDEO_PATCH;
@@ -867,7 +908,7 @@ int main(int argc, char **argv) {
             }
             static float fnorm[H3_HIDDEN];
             for (int r = 0; r < num_video; r++) {
-                const float *hrow = packed + (size_t)(seq + r) * H3_HIDDEN;
+                const float *hrow = packed + (size_t)(off_video + r) * H3_HIDDEN;
                 double ss = 0.0;
                 for (int j = 0; j < H3_HIDDEN; j++) ss += (double)hrow[j] * hrow[j];
                 const float inv = (float)(1.0 / sqrt(ss / H3_HIDDEN + 1e-5));
