@@ -3086,14 +3086,6 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
     return id;
 }
 
-wubumm_vk_ctx_t *wubumm_vk2_create(void) {
-#if defined(_WIN32)
-    /* 1 ms process timer instead of the 15.6 ms default. Cheap, reversible, and it is the single
-     * cheapest test of the WDDM-pacing hypothesis: if the inter-dispatch gap collapses, the engine was
-     * being paced by the OS scheduler and not by the GPU, the driver, or the kernel dispatch path. */
-    static int timer_raised = 0;
-    if (!timer_raised && getenv("H3_TIMER_RES_OFF") == NULL) { timeBeginPeriod(1); timer_raised = 1; }
-#endif
 /* Opt-in Vulkan validation. Synchronization validation is the only tool that names a race; without it the
  * only evidence available is a crash whose position moves between runs, which is what we have. */
 static VkDebugUtilsMessengerEXT g_dbg_messenger = VK_NULL_HANDLE;
@@ -3106,6 +3098,15 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL wubumm_vk_dbg_cb(
             data && data->pMessage ? data->pMessage : "(null)");
     return VK_FALSE;
 }
+
+wubumm_vk_ctx_t *wubumm_vk2_create(void) {
+#if defined(_WIN32)
+    /* 1 ms process timer instead of the 15.6 ms default. Cheap, reversible, and it is the single
+     * cheapest test of the WDDM-pacing hypothesis: if the inter-dispatch gap collapses, the engine was
+     * being paced by the OS scheduler and not by the GPU, the driver, or the kernel dispatch path. */
+    static int timer_raised = 0;
+    if (!timer_raised && getenv("H3_TIMER_RES_OFF") == NULL) { timeBeginPeriod(1); timer_raised = 1; }
+#endif
 
     wubumm_vk_ctx_t *ctx = (wubumm_vk_ctx_t*)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
