@@ -36,6 +36,12 @@ def main():
     vae_path, img_path, out_bin = sys.argv[1:4]
     H = int(sys.argv[4]) if len(sys.argv) > 4 else 256
     W = int(sys.argv[5]) if len(sys.argv) > 5 else 448
+    # --frames N encodes a CLIP, not a still. A still encodes to one latent (t=1), which never
+    # exercises the decoder's temporal chunking -- and the take geometry is always t>1, so a
+    # still round trip cannot prove the path a take actually runs through.
+    frames = 1
+    if "--frames" in sys.argv:
+        frames = int(sys.argv[sys.argv.index("--frames") + 1])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float16 if device.type == "cuda" else torch.float32
 
@@ -70,11 +76,26 @@ def main():
     img = Image.open(img_path).convert("RGB")
     img = img.resize((W, H), Image.LANCZOS)
     arr = np.asarray(img).astype(np.float32) / 255.0
-    x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device, dtype)   # [1,3,H,W]
+    if frames > 1:
+        # A drift of a few pixels per frame: enough temporal structure that a chunk-boundary
+        # error in the decoder shows up as a visible jump, small enough that the latent stays
+        # a video rather than a pan.
+        clip = np.empty((frames, 3, H, W), dtype=np.float32)
+        for i in range(frames):
+            shift = int(round(6.0 * np.sin(2 * np.pi * i / max(frames - 1, 1))))
+            clip[i] = np.roll(arr, shift, axis=1).transpose(2, 0, 1)
+        x = torch.from_numpy(clip).unsqueeze(0).to(device, dtype)               # [1,3,F,H,W]
+        np.save(out_bin + ".input.npy", clip)
+    else:
+        x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device, dtype)   # [1,3,H,W]
+        np.save(out_bin + ".input.npy", arr)
     mean = torch.tensor(MEAN, device=device, dtype=dtype).view(1, 3, 1, 1)
     std = torch.tensor(STD, device=device, dtype=dtype).view(1, 3, 1, 1)
     xn = (x - mean) / std
-    xn = xn.unsqueeze(2)                                                        # [1,3,1,H,W]
+    if frames == 1:
+        xn = xn.unsqueeze(2)                                                    # [1,3,1,H,W]
+    else:
+        xn = xn.permute(0, 2, 1, 3, 4)                                          # [1,C,F,H,W]
 
     with torch.no_grad():
         h = enc(xn)

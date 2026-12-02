@@ -245,14 +245,26 @@ int main(int argc, char **argv) {
     if (o.anchor) env_set("H3_ANCHOR", o.anchor);
 
     if (!o.skip_te) {
+        /* A structured H3 prompt is three newline-separated fields (integrated_multimodal_description /
+         * overall_soundscape / non_diegetic_music). system() on Windows hands the string to cmd.exe,
+         * which treats a newline as a command separator: measured rc=1 with only the first line
+         * encoded, silently, because the encoder still wrote a file. The prompt travels in a file. */
+        FILE *pf = fopen("build/_prompt.txt", "wb");
+        if (!pf) {
+            fprintf(stderr, "h3_take: cannot write build/_prompt.txt\n");
+            return 1;
+        }
+        fwrite(prompt, 1, strlen(prompt), pf);
+        fclose(pf);
         if (o.comfy_te) {
             /* Opt-in only: the ComfyUI text stack disagreed with the reference at cos 0.0009,
              * the local encoder is at cos 0.999988044. Kept for A/B work, never the default. */
             snprintf(cmd, sizeof cmd, "\"%s\" \"tools/h3_te_server.py\" \"%s\"", PY, prompt);
             rc = take_stage("1/4 text conditioning (ComfyUI)", cmd);
         } else {
-            snprintf(cmd, sizeof cmd, "\"%s\" \"tools/h3_encode_text.py\" \"%s\" \"build/text_embeds_raw.bin\"",
-                     PY, prompt);
+            snprintf(cmd, sizeof cmd,
+                     "\"%s\" \"tools/h3_encode_text.py\" --prompt-file \"build/_prompt.txt\" "
+                     "--out \"build/text_embeds_raw.bin\"", PY);
             rc = take_stage("1/4 text conditioning (local, cos 0.999988044 vs reference)", cmd);
         }
         if (rc != 0) return rc;

@@ -237,7 +237,20 @@ def main():
     ap.add_argument('--batch', default=None,
                     help='JSON list of prompts: encode all of them in one checkpoint pass')
     ap.add_argument('--out-dir', default=None, help='with --batch: one <i>.bin per prompt')
+    ap.add_argument('--prompt-file', default=None,
+                    help='read the prompt from this UTF-8 file instead of argv -- a structured H3 '
+                         'prompt is three fields separated by newlines, and cmd.exe in a system() '
+                         'call breaks on those, so the file is the only safe transport')
+    ap.add_argument('--out', dest='out_opt', default=None, help='output .bin (same as the 2nd positional)')
     args = ap.parse_args()
+    if args.prompt_file:
+        with open(args.prompt_file, encoding='utf-8') as pf:
+            args.prompt = pf.read()
+        if args.prompt.endswith('\n'):
+            args.prompt = args.prompt[:-1]
+        print('prompt read from %s (%d chars)' % (args.prompt_file, len(args.prompt)), flush=True)
+    if args.out_opt:
+        args.out = args.out_opt
     # MEASURED against ComfyUI's MiniMaxH3TEModel_: H3 applies NO chat template -- the prompt is
     # tokenized raw (10 tokens for "a lone guitarist on a rooftop at sunset, cinematic", matching the
     # stock Qwen tokenizer id for id, while the template wrapped 19 extra tokens around it). That
