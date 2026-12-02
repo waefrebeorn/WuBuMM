@@ -3611,11 +3611,16 @@ int main(int argc, char **argv) {
                                    0u, 0u, 0u};
                   wubumm_vk_buf_t *bf[] = {x16, bo16, gpu_o};
                   if (bo16) {
-                      if (bl == 0) fprintf(stderr, "GEMM16 T1 widen A elems=%zu\n", (size_t)total_tokens * IH);
+                      if (bl == 0) fprintf(stderr, "GEMM16 T1 widen A elems=%zu (reading CUDA-exported attn buf)\n", (size_t)total_tokens * IH);
                       wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
                                           (uint32_t)((size_t)total_tokens * IH), 0, 0);
-                      if (bl == 0) fprintf(stderr, "GEMM16 T2 widen A done\n");
+                      /* Force the fence wait here, not at the end: "dispatch returned" only proves
+                       * submission. If this never returns, the widen reading CUDA-written memory is the
+                       * call that never retires - not the GEMM. */
+                      wubumm_vk_queue_wait(vk);
+                      if (bl == 0) fprintf(stderr, "GEMM16 T2 widen A RETIRED\n");
                       wubumm_vk_widen_f16(vk, bo16, bo, (uint32_t)((size_t)H * IH), 0, 0);
+                      wubumm_vk_queue_wait(vk);
                       if (bl == 0) fprintf(stderr,
                           "GEMM16 T3 widen W done, dispatching %dx%d | bytes A=%zu (need %zu) W=%zu (need %zu) C=%zu (need %zu)\n",
                           (H + 127) / 128, (total_tokens + 127) / 128,
