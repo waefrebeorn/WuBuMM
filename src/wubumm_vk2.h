@@ -240,7 +240,8 @@ int wubumm_vk_gemm_i8_rb(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *a_f32, wubumm_vk
 int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
                              wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f16,
                              uint32_t src_byte_offset, uint32_t dst_elem_offset,
-                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k);
+                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k,
+                             uint32_t scale_row_offset, uint32_t rot);
 int wubumm_vk_convrot_i8_f32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
                              wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f32,
                              uint32_t src_byte_offset, uint32_t dst_elem_offset,

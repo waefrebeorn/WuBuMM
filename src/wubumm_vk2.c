@@ -2888,7 +2888,8 @@ int wubumm_vk_gemm_i8_rb(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *a_f32, wubumm_vk
 int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
                              wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f16,
                              uint32_t src_byte_offset, uint32_t dst_elem_offset,
-                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k) {
+                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k,
+                             uint32_t scale_row_offset, uint32_t rot) {
     if (!ctx || !i8_packed || !scale || !out_f16) return -1;
     if (rows == 0 || k == 0) return -1;
     if (k % 256u) {
@@ -2901,7 +2902,39 @@ int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
      * see k (so the store had no row stride) or the scale row offset, and the last three words of
      * the push were silently dropped - the same failure mode as a register_shader push_size
      * mismatch. */
-    uint32_t p[7] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows, k, 0u, 0u };
+    /* scale_row_offset and rot were hardcoded 0 here while the shader has always read both
+     * (convrot_i8_f16.slang: scale[pc.scale_row_offset + row], and the butterfly gated on pc.rot),
+     * so an f16 dequant of a row-sliced tensor or of a rotated checkpoint could not be expressed.
+     * Both now arrive as arguments, matching convrot_i8_f32 exactly. */
+    uint32_t p[7] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows, k,
+                      scale_row_offset, rot };
+    /* The same three overrun checks as convrot_i8_f32. An oversize shader store is undefined
+     * behaviour in Vulkan and this driver aliases allocations, so it corrupts a neighbouring tensor
+     * instead of faulting - the failure that once made a 2x under-allocation look like a model bug.
+     * Destination is f16 here, hence sizeof(uint16_t), not sizeof(float). */
+    const uint64_t src_need = (uint64_t)src_byte_offset
+                            + (uint64_t)(rows - 1u) * row_stride_bytes + (uint64_t)k;
+    const uint64_t src_have = i8_packed->alloc ? i8_packed->alloc : i8_packed->size;
+    if (src_need > src_have) {
+        fprintf(stderr, "CONVROT16-INPUT-OVERRUN src needs %llu B, buffer %llu B\n",
+                (unsigned long long)src_need, (unsigned long long)src_have);
+        return -1;
+    }
+    const uint64_t dst_need = ((uint64_t)dst_elem_offset + (uint64_t)rows * (uint64_t)k)
+                            * sizeof(uint16_t);
+    const uint64_t dst_have = out_f16->alloc ? out_f16->alloc : out_f16->size;
+    if (dst_need > dst_have) {
+        fprintf(stderr, "CONVROT16-OUTPUT-OVERRUN dst needs %llu B, buffer %llu B (rows %u k %u off %u)\n",
+                (unsigned long long)dst_need, (unsigned long long)dst_have, rows, k, dst_elem_offset);
+        return -1;
+    }
+    const uint64_t sc_need = ((uint64_t)scale_row_offset + rows) * sizeof(float);
+    const uint64_t sc_have = scale->alloc ? scale->alloc : scale->size;
+    if (sc_need > sc_have) {
+        fprintf(stderr, "CONVROT16-SCALE-OVERRUN scale needs %llu B, buffer %llu B\n",
+                (unsigned long long)sc_need, (unsigned long long)sc_have);
+        return -1;
+    }
     /* H3_CONVROT_PROBE=<n>: dispatch only the first n rows. A bisect on input size, not a fix: if a
      * small dispatch returns and the full one does not, the kernel is correct-but-pathological at
      * scale (granularity), not deadlocked; if even n=1 hangs, the deadlock is in the shader body. */
