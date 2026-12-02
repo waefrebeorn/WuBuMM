@@ -46,17 +46,41 @@ def source_for(stem):
 
 
 def write_header(stem, spv_path):
+    """Regenerate a header IN THE FORMAT IT ALREADY USES.
+
+    The tree contains two shapes and they are not interchangeable:
+      * uint32_t <stem>_shader[]                      (adaln_modulate, gemm_i8_raw)
+      * const unsigned char <stem>_shader_data[] plus
+        const size_t <stem>_shader_size               (clamp, final_layer, final_layer2,
+                                                       readback, rmsnorm_generic)
+    Emitting the wrong one defines symbols nobody references and leaves the real ones stale, which is
+    what broke the first run of this script.
+    """
     data = open(spv_path, "rb").read()
-    words = struct.unpack("<%dI" % (len(data) // 4), data)
     src = os.path.basename(source_for(stem))
-    lines = ["// Auto-generated from %s" % src,
-             "static const uint32_t %s_shader[] = {" % stem]
-    for i in range(0, len(words), 8):
-        chunk = ", ".join("0x%08x" % w for w in words[i:i + 8])
-        lines.append("    " + chunk + ",")
-    lines.append("};")
-    with open(os.path.join(VK, stem + "_shader.h"), "w", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
+    hdr = os.path.join(VK, stem + "_shader.h")
+    existing = open(hdr).read() if os.path.exists(hdr) else ""
+
+    if ("unsigned char %s_shader_data[]" % stem) in existing:
+        body = ["    " + ", ".join("0x%02x" % b for b in data[i:i + 12]) + ","
+                for i in range(0, len(data), 12)]
+        out = (["// Auto-generated from %s" % src,
+                "static const unsigned char %s_shader_data[] = {" % stem]
+               + body
+               + ["};",
+                  "static const size_t %s_shader_size = %d;" % (stem, len(data))])
+    elif ("uint32_t %s_shader[]" % stem) in existing:
+        words = struct.unpack("<%dI" % (len(data) // 4), data)
+        body = ["    " + ", ".join("0x%08x" % w for w in words[i:i + 8]) + ","
+                for i in range(0, len(words), 8)]
+        out = (["// Auto-generated from %s" % src,
+                "static const uint32_t %s_shader[] = {" % stem] + body + ["};"])
+    else:
+        raise RuntimeError("no known declaration for %s in %s - refusing to guess"
+                           % (stem, os.path.basename(hdr)))
+
+    with open(hdr, "w", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
 
 
 def md5(path):
@@ -135,8 +159,13 @@ def main():
         print("rebuilding...")
         r = subprocess.run(["cmd.exe", "/c", "build_tiled.bat", "32", "16", "28", "_g16"],
                            cwd=ROOT, capture_output=True, text=True)
+        # Always persist the build output: without it a failure here is undiagnosable, which cost
+        # two full rebuild cycles on the first attempt.
+        with open(os.path.join(ROOT, "build", "_regen_build.log"), "w") as bf:
+            bf.write(r.stdout or "")
+            bf.write(r.stderr or "")
         ok = "BUILD OK" in (r.stdout or "")
-        print("  build ok=%s" % ok)
+        print("  build ok=%s (log: build/_regen_build.log)" % ok)
         if not ok:
             raise SystemExit(1)
 

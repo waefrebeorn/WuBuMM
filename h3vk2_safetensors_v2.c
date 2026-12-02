@@ -3627,7 +3627,15 @@ int main(int argc, char **argv) {
                       if (bl == 0) fprintf(stderr, "GEMM16 T2 widen A RETIRED\n");
                       if (!g_f32in)
                       wubumm_vk_widen_f16(vk, bo16, bo, (uint32_t)((size_t)H * IH), 0, 0);
-                      wubumm_vk_queue_wait(vk);
+                      /* NO fence here. The weight buffer was written by Vulkan, not by CUDA, and the
+                       * widen and the GEMM that consumes it go to the same queue, which executes in
+                       * submission order - so the dependency is already guaranteed. This fence was
+                       * diagnostic scaffolding and cost a full GPU drain on every block; keep it only
+                       * when explicitly tracing. The A-widen above DOES keep its fence because that
+                       * source buffer is written by the CUDA interop path. */
+                      if (getenv("H3_GEMM_TRACE")) {
+                          wubumm_vk_queue_wait(vk);
+                      }
                       if (bl == 0) fprintf(stderr,
                           "GEMM16 T3 widen W done, dispatching %dx%d | bytes A=%zu (need %zu) W=%zu (need %zu) C=%zu (need %zu)\n",
                           (H + 127) / 128, (total_tokens + 127) / 128,
