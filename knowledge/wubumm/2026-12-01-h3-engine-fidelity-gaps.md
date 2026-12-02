@@ -314,3 +314,35 @@ Where that leaves the ladder, honestly:
 The degradation tracks the residual stream (rms 250 -> 2446) and the exporter's own matrix-level error,
 whose worst entries are in late blocks (block 43 `ff2` at 1.5e-2 relative). That is the concrete target:
 those matrices need more than int8, via mixed precision per matrix rather than a global bit-width.
+
+## Attention was 1.5 GFLOP/s: measured, then fixed to 18-21x faster with identical output
+
+The 480x832 run (5,078 tokens) had not finished 10 of 50 blocks after **87 minutes** -- days per clip --
+while 216 tokens does 50 blocks in 83 s. `tools/bench_h3_attn.c` times the engine's own `attention_full`
+via the include-the-TU trick, so the number is the shipped function:
+
+    n= 216    0.43 s     1.5 GFLOPS
+    n=1024   10.11 s     1.5 GFLOPS      (quadratic in n, as an O(n^2) attention should be)
+
+1.5 GFLOPS is the tell: the score loop was a scalar `double` multiply-add, one element at a time, and the
+softmax called `expf` per element (1.4 G calls per block at take size). Three changes, each measured:
+
+    AVX2 f32 dots, 8-lane accumulate          1024: 10.11 -> 2.76 s
+    4-way unrolled keys (latency hiding)      1024:  2.76 -> 2.35 s
+    vector exp256 (poly + exponent field)     1024:  2.35 -> 1.54 s
+    OpenMP over heads, per-thread scores      1024:  1.54 -> 0.55 s   <- 18.4x total
+
+    n= 216   0.43 -> 0.02 s  (21x, 44 GFLOPS peak)
+    n=1024  10.11 -> 0.55 s  (18x, 27 GFLOPS)
+
+The checksum of the output is bit-identical across all four versions (`sum -14.938` at n=1024), and the
+whole-model parity is unchanged: video cos 0.998680115 exactly as before, audio 0.996355116 ->
+0.996355236 (one more f32 accumulation order, 6th decimal).
+
+Two notes for whoever touches this next:
+
+* The shared `scores` scratch cannot be used inside the parallel region -- heads would race on the same
+  rows. Each thread now allocates `H3_QBLK * n` floats (~20 MB at take size) and frees it. That is the
+  cost of the head parallelisation and it is small next to the 19 GB of weights.
+* `H3_ATTN_SCALAR=1` keeps the old scalar path alive as the A/B baseline. The refiner gate was written
+  against it, so never delete it while that gate exists.

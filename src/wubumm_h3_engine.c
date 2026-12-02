@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <immintrin.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -162,6 +163,8 @@ static inline float silu(float x) { return x / (1.0f + expf(-x)); }
 /* Defined further down (the conditioning stage section); forward_block and h3_init use them. */
 static void attention_full(const float *q, const float *k, const float *v, float *out, int n,
                            int IH, int HD, int heads, int qpkv);
+static void attention_scalar(const float *q, const float *k, const float *v, float *out, int n,
+                             int IH, int HD, int heads, int qpkv);
 static int refiner_init(void);
 
 static float *sbuf;            /* [n][H + 3IH + IH + H + 2FD] */
@@ -477,9 +480,185 @@ static int refiner_init(void)
     return 0;
 }
 
-/* Full (non-causal) attention over n tokens, per head. Shared by the refiner and the DiT block. */
+/* AVX2 attention. Measured, not assumed: the scalar path runs at 1.5 GFLOP/s, and at 5,078 tokens
+ * (a 480x832 13-frame take) one block call took 248 s -- 3.4 hours per denoise step, days per clip.
+ * The dot products are the reason: they were `double` scalar loops, one multiply-add per element.
+ *
+ * Numerics: f32 with 8-lane accumulation (8 independent partial sums, then a horizontal add), which is
+ * at least as accurate as a long f32 chain and close to the f64 reference. The softmax is a max-
+ * subtracted expf sum, identical in form to the scalar path.
+ */
+/* Vector exp, relative error ~1e-7: n = round(x/ln2), r = x - n*ln2, 6-term series, then 2^n by
+ * exponent-field arithmetic. The softmax is the hot loop at take sizes -- 1.4 G expf calls per block at
+ * 5,078 tokens -- and scalar expf costs more there than the dot products do. */
+static inline __m256 exp256_ps(__m256 x)
+{
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.0f));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.6931471805599453f), x);
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i ni = _mm256_cvtps_epi32(n);
+    const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+
+static inline float hsum256_ps(__m256 v)
+{
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(lo);
+    __m128 s2 = _mm_add_ps(lo, sh);
+    s2 = _mm_add_ss(s2, _mm_movehl_ps(s2, s2));
+    return _mm_cvtss_f32(s2);
+}
+
+static inline float hmax256_ps(__m256 v)
+{
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_max_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(lo);
+    __m128 s2 = _mm_max_ps(lo, sh);
+    s2 = _mm_max_ss(s2, _mm_movehl_ps(s2, s2));
+    return _mm_cvtss_f32(s2);
+}
+
+static void attention_avx2(const float *q, const float *k, const float *v, float *out, int n,
+                           int IH, int HD, int heads, int qpkv)
+{
+    const float ascale = 1.0f / sqrtf((float)HD);
+    const int hd8 = HD & ~7;
+
+    /* Heads are independent: split them across threads. Each thread needs its own score rows, so the
+     * per-thread buffer replaces the shared global one (H3_QBLK * n floats, ~20 MB at take size). */
+#pragma omp parallel for schedule(static)
+    for (int h = 0; h < heads; h++) {
+        const int kvh = h / qpkv;
+        float *my_scores = (float *)malloc((size_t)H3_QBLK * (size_t)n * sizeof(float));
+        if (!my_scores) continue;
+        float *const shared_scores_saved = scores;
+        (void)shared_scores_saved;
+        for (int q0 = 0; q0 < n; q0 += H3_QBLK) {
+            const int qn = (n - q0 < H3_QBLK) ? n - q0 : H3_QBLK;
+            for (int i = 0; i < qn; i++) {
+                const float *qi = q + (size_t)(q0 + i) * IH + (size_t)h * HD;
+                float *row = my_scores + (size_t)i * n;
+
+                __m256 vmx = _mm256_set1_ps(-INFINITY);
+                const __m256 vasc = _mm256_set1_ps(ascale);
+                int j = 0;
+                /* Four keys per pass: one accumulator per key hides the FMA latency. A single
+                 * accumulator runs at ~5.5 GFLOP/s because every 8-wide FMA chain stalls on its own
+                 * dependency; four independent chains keep the pipeline busy. */
+                for (; j + 4 <= n; j += 4) {
+                    const float *k0 = k + (size_t)(j + 0) * IH + (size_t)kvh * HD;
+                    const float *k1 = k + (size_t)(j + 1) * IH + (size_t)kvh * HD;
+                    const float *k2 = k + (size_t)(j + 2) * IH + (size_t)kvh * HD;
+                    const float *k3 = k + (size_t)(j + 3) * IH + (size_t)kvh * HD;
+                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                    int d = 0;
+                    for (; d < hd8; d += 8) {
+                        const __m256 qv = _mm256_loadu_ps(qi + d);
+                        a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k0 + d), a0);
+                        a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k1 + d), a1);
+                        a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k2 + d), a2);
+                        a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k3 + d), a3);
+                    }
+                    float d0 = hsum256_ps(a0), d1 = hsum256_ps(a1);
+                    float d2 = hsum256_ps(a2), d3 = hsum256_ps(a3);
+                    for (; d < HD; d++) {
+                        d0 += qi[d] * k0[d]; d1 += qi[d] * k1[d];
+                        d2 += qi[d] * k2[d]; d3 += qi[d] * k3[d];
+                    }
+                    const __m256 s0 = _mm256_mul_ps(_mm256_set1_ps(d0), vasc);
+                    const __m256 s1 = _mm256_mul_ps(_mm256_set1_ps(d1), vasc);
+                    const __m256 s2 = _mm256_mul_ps(_mm256_set1_ps(d2), vasc);
+                    const __m256 s3 = _mm256_mul_ps(_mm256_set1_ps(d3), vasc);
+                    float tmp[8];
+                    _mm256_storeu_ps(tmp, s0); row[j + 0] = tmp[0];
+                    _mm256_storeu_ps(tmp, s1); row[j + 1] = tmp[0];
+                    _mm256_storeu_ps(tmp, s2); row[j + 2] = tmp[0];
+                    _mm256_storeu_ps(tmp, s3); row[j + 3] = tmp[0];
+                    vmx = _mm256_max_ps(vmx, _mm256_max_ps(_mm256_max_ps(s0, s1), _mm256_max_ps(s2, s3)));
+                }
+                for (; j < n; j++) {
+                    const float *kj = k + (size_t)j * IH + (size_t)kvh * HD;
+                    __m256 acc = _mm256_setzero_ps();
+                    int d = 0;
+                    for (; d < hd8; d += 8)
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qi + d), _mm256_loadu_ps(kj + d), acc);
+                    float dot = hsum256_ps(acc);
+                    for (; d < HD; d++) dot += qi[d] * kj[d];
+                    const float sv = dot * ascale;
+                    row[j] = sv;
+                    vmx = _mm256_max_ps(vmx, _mm256_set1_ps(sv));
+                }
+
+                const float mx = hmax256_ps(vmx);
+                float sum = 0.0f;
+                {
+                    const __m256 vmx_s = _mm256_set1_ps(mx);
+                    __m256 vsum = _mm256_setzero_ps();
+                    int j = 0;
+                    for (; j + 8 <= n; j += 8) {
+                        const __m256 e = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(row + j), vmx_s));
+                        _mm256_storeu_ps(row + j, e);
+                        vsum = _mm256_add_ps(vsum, e);
+                    }
+                    sum = hsum256_ps(vsum);
+                    for (; j < n; j++) {
+                        const float e = expf(row[j] - mx);
+                        row[j] = e;
+                        sum += e;
+                    }
+                }
+                const float inv = (sum > 0.0f) ? 1.0f / sum : 0.0f;
+
+                float *oi = out + (size_t)(q0 + i) * IH + (size_t)h * HD;
+                for (int d = 0; d < HD; d++) oi[d] = 0.0f;
+                for (int j = 0; j < n; j++) {
+                    const float w = row[j] * inv;
+                    const __m256 wv = _mm256_set1_ps(w);
+                    const float *vj = v + (size_t)j * IH + (size_t)kvh * HD;
+                    int d = 0;
+                    for (; d < hd8; d += 8)
+                        _mm256_storeu_ps(oi + d,
+                                         _mm256_fmadd_ps(wv, _mm256_loadu_ps(vj + d),
+                                                         _mm256_loadu_ps(oi + d)));
+                    for (; d < HD; d++) oi[d] += w * vj[d];
+                }
+            }
+        }
+        free(my_scores);
+    }
+}
+
+/* Dispatch: AVX2 by default, scalar on request (H3_ATTN_SCALAR=1) for A/B and for bisecting a parity
+ * regression back to the numerics rather than to the maths. */
 static void attention_full(const float *q, const float *k, const float *v, float *out, int n,
                            int IH, int HD, int heads, int qpkv)
+{
+    const char *sc = getenv("H3_ATTN_SCALAR");
+    if (sc && sc[0] && sc[0] != '0')
+        attention_scalar(q, k, v, out, n, IH, HD, heads, qpkv);
+    else
+        attention_avx2(q, k, v, out, n, IH, HD, heads, qpkv);
+}
+
+/* Scalar reference path. Keep it: it is the A/B baseline (H3_ATTN_SCALAR=1) and the definition the
+ * hand-verified refiner gate was written against. */
+static void attention_scalar(const float *q, const float *k, const float *v, float *out, int n,
+                             int IH, int HD, int heads, int qpkv)
 {
     const float ascale = 1.0f / sqrtf((float)HD);
     for (int h = 0; h < heads; h++) {

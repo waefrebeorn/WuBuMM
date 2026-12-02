@@ -65,6 +65,17 @@ class Ckpt:
         return list(self.hdr.keys())
 
     def get(self, key):
+        t = self._get(key)
+        if os.environ.get("H3_REF_Q8") and key.startswith("blocks.") and t.dim() == 2:
+            # Round-trip through the SAME per-row int8 quantisation our engine uses
+            # (scale = max|row|/127). Running the reference model on its own quantised weights gives the
+            # exact precision ceiling of an int8 engine on this model -- no engine involved.
+            scale = t.abs().amax(dim=1, keepdim=True).clamp(min=1e-30) / 127.0
+            q = torch.round(t / scale).clamp(-127, 127)
+            t = q * scale
+        return t
+
+    def _get(self, key):
         e = self.hdr[key]
         s, t = e["data_offsets"]
         self.f.seek(self.base + s)
