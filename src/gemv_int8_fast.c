@@ -134,12 +134,24 @@ void gemm_int8_f32_batched(
     const int8_t *B, const float *scale_b,
     const float *A, float *C,
     int M, int K, int N) {
+    /* Token tiling. Without it every output row re-streams the whole activation matrix from DRAM: at
+     * N=4096, K=5376 that is 88 MB per row x 7168 rows = 632 GB, and the bench shows the price --
+     * 165 GFLOP/s at N=128 collapsing to 18.8 GFLOP/s at N=4096. Holding an 8 MB activation tile in L3
+     * and sweeping all rows over it turns those repeated DRAM reads into L3 reads.
+     *   tile bytes = NT * K * 4 <= 8 MiB, rounded to a multiple of 32 tokens. */
+    int NT = (int)((8u << 20) / (size_t)(K > 0 ? K : 1) / 4u);
+    NT -= NT % 32;
+    if (NT < 32) NT = 32;
+    if (NT > N) NT = N;
+
+    for (int s0 = 0; s0 < N; s0 += NT) {
+    const int s1 = (s0 + NT < N) ? s0 + NT : N;
     #pragma omp parallel for schedule(static)
     for (int r = 0; r < M; r++) {
         const int8_t *wrow = B + (size_t)r * K;
         float sc = scale_b[r];
 
-        for (int s = 0; s < N; s++) {
+        for (int s = s0; s < s1; s++) {
             const float *xrow = A + (size_t)s * K;
             int k = 0;
 #ifdef __AVX2__
@@ -177,5 +189,6 @@ void gemm_int8_f32_batched(
             C[(size_t)s * M + r] = (float)acc * sc;
 #endif
         }
+    }
     }
 }

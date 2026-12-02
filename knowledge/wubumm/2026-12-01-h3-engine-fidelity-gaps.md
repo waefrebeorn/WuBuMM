@@ -393,3 +393,32 @@ One false alarm worth recording: an intermediate run reported n=2048 sum -1052.7
 broken multi-panel rescale. It was the benchmark's argv parsing overwriting its own size array. The kernel
 was right; the harness was wrong. Re-measured properly, the sums match exactly. Do not debug a kernel
 against a harness you have not verified -- check the harness's own output for plausibility first.
+
+## The real wall was the GEMM: 18.8 -> 162.6 GFLOP/s by tiling tokens
+
+`tools/bench_h3_gemm.c` (the 7 int8 GEMMs of one DiT block, 385.4 M weights) was flat-out lying about the
+cost of a take, and the reason was loop order:
+
+    N=  128   block   0.60 s    165.0 GFLOP/s
+    N= 1024   block  22.76 s     34.7 GFLOP/s     <- 4.8x collapse
+    N= 4096   block 168.02 s     18.79 GFLOP/s    <- 8.8x collapse
+
+`gemm_int8_f32_batched` looped `r` (output row, OpenMP) outside and tokens inside, so every output row
+re-streamed the entire activation matrix from DRAM: at N=4096, K=5376 that is 88 MB x 7168 rows = 632 GB
+for one q/k/v GEMM. The weights were already row-resident; the activations were not.
+
+Fix: tile the token dimension so an activation tile stays in L3, and sweep all rows over it:
+
+    NT = min(N, 8 MiB / (K * 4)) rounded down to a multiple of 32     (256 at K=5376, 128 at K=14336)
+
+    N=  128   block   0.61 s    161.7 GFLOP/s
+    N= 1024   block   4.85 s    162.8 GFLOP/s     (4.7x)
+    N= 4096   block  19.42 s    162.6 GFLOP/s     (8.7x)
+
+Throughput is now flat in N, which is what a correctly cached kernel looks like. Parity is bit-identical
+to before the change (video 0.998680055, audio 0.996355057) because the per-row dot product is untouched
+-- only the loop order around it moved.
+
+Updated take arithmetic for 480x832 (5,078 tokens, one forward): ~24 s of GEMM + ~10 s of attention per
+block, so ~34 s x 50 blocks = **28 minutes per denoise step** on the Ryzen 3600, down from 3.2 hours. With
+a turbo LoRA at 2-6 forwards (see the h3-ncnn-vulkan note) a take is tens of minutes of DiT, not days.
