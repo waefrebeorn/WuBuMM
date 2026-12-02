@@ -5,6 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>      /* fabs: used by the dequant range check; -std=c11 makes the implicit decl an error */
+#include <time.h>
+/* Per-matrix copy timing. The loader measures 196 ms for 385 MB = 1.88 GB/s, and a single bulk copy of the
+ * same bytes measures 59.9 ms = 6.02 GB/s, while two copies measure 188 ms = 1.91 GB/s. So the loader looks
+ * like two passes. These four counters say which pass is which, per block. */
+static double g_wl_ms[4];
+static long   g_wl_blk = -1;
+static double wl_now(void) { return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC; }
 
 #include "h3vk2_pi3.h"
 #include "h3vk2_f16.h"   /* sim_i8_roundtrip_f16 (H3_SIM_I8 oracle) */
@@ -39,6 +46,8 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     bw->norm_q = malloc(d->HDIM * sizeof(float));
     bw->norm_k = malloc(d->HDIM * sizeof(float));
 
+    g_wl_ms[0] = g_wl_ms[1] = g_wl_ms[2] = g_wl_ms[3] = 0.0;
+    g_wl_blk = bi;
     int8_t *tmp = malloc(3 * wq_bytes);
     /* sc is reused as the staging buffer for EVERY matrix's scale tensor, so it must be sized for
      * the largest of them, not for qkv. qkv and out_proj need 3*d->IH = 21504 and d->H = 5376, but fc1
@@ -64,7 +73,10 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     /* The int8 weight read was issued TWICE here (identical call, adjacent lines). Besides doubling
      * the page-cache traffic per block it hides failures: the second call can fail while the first
      * succeeded, so the buffer looks loaded and the error vanishes. One call, checked. */
-    if (h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes) < 0) {
+    double _w0 = wl_now();
+    int _rc0 = h3vk2_wload_i8(st_qkv, name, tmp, 3 * wq_bytes);
+    g_wl_ms[0] += wl_now() - _w0;
+    if (_rc0 < 0) {
         fprintf(stderr, "BLOCKW: qkv int8 load failed for block %d (%s)\n", bi, name);
         return -1;
     }
@@ -140,7 +152,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         }
         free(tmp_out); tmp_out = NULL;
     } else {
-    h3vk2_wload_i8(st_out, name, tmp_out, wq_bytes);
+    { double _t = wl_now(); h3vk2_wload_i8(st_out, name, tmp_out, wq_bytes); g_wl_ms[1] += wl_now() - _t; }
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
     wubumm_st_get_f32_direct(st_out, name, bw->out_scale, d->H);
     if (gpu_dequant) bw->out_i8 = tmp_out;
@@ -166,7 +178,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         }
         free(tmp_fc1); tmp_fc1 = NULL;
     } else {
-    h3vk2_wload_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes);
+    { double _t = wl_now(); h3vk2_wload_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes); g_wl_ms[2] += wl_now() - _t; }
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * d->FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
@@ -193,7 +205,11 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         }
         free(tmp_fc2); tmp_fc2 = NULL;
     } else {
-    h3vk2_wload_i8(st_fc2, name, tmp_fc2, wf_bytes);
+    { double _t = wl_now(); h3vk2_wload_i8(st_fc2, name, tmp_fc2, wf_bytes); g_wl_ms[3] += wl_now() - _t; }
+    if (getenv("H3_WLOAD_DEEP"))
+        fprintf(stderr, "WDEEP blk=%d qkv %.1f out %.1f fc1 %.1f fc2 %.1f | copies %.1f ms\n",
+                g_wl_blk, g_wl_ms[0], g_wl_ms[1], g_wl_ms[2], g_wl_ms[3],
+                g_wl_ms[0] + g_wl_ms[1] + g_wl_ms[2] + g_wl_ms[3]);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, d->H);
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
