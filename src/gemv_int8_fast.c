@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* gemv_int8_fast.c — Ultra-fast INT8×FP32 GEMV with INT32 accumulation.
  * 
  * Strategy: Process 8 INT8 weights at a time, compute partial INT32 sums,
@@ -130,7 +131,7 @@ void gemv_int8_int8_avx2(
  * This is the fast path: processes all N tokens for each weight row,
  * amortizing the AVX2 overhead across tokens.
  */
-void gemm_int8_f32_batched(
+void gemm_int8_f32_rowdot(
     const int8_t *B, const float *scale_b,
     const float *A, float *C,
     int M, int K, int N) {
@@ -191,4 +192,26 @@ void gemm_int8_f32_batched(
         }
     }
     }
+}
+
+/* Dispatch by inner dimension, decided by measurement (tools/bench_gemm_mr8.c, Ryzen 5 3600):
+ *   K=5376   (q/k/v/out, ff gate+up)  mr8 209.6 GFLOP/s vs row-dot 163.6   -> mr8 wins, 1.28x
+ *   K=14336  (ff down)               mr8 154.6 GFLOP/s vs row-dot 163.6   -> row-dot wins
+ * N >= 256 matters as much as K: with few tokens the token loop has fewer iterations than threads, so
+ * every 8-row block spawns a parallel region that does almost no work -- the 47-token smoke went from
+ * 12.7 s to 45.3 s that way. Small N keeps the row-dot kernel.
+ * H3_GEMM_ROW=1 forces the old kernel for A/B.
+ */
+int gemm_int8_f32_mr8(const int8_t *B, const float *scale_b, const float *A, float *C,
+                      int M, int K, int N);
+
+void gemm_int8_f32_batched(const int8_t *B, const float *scale_b, const float *A, float *C,
+                           int M, int K, int N)
+{
+    const char *row = getenv("H3_GEMM_ROW");
+    if (!(row && row[0] && row[0] != '0') && K <= 8192 && M >= 8 && N >= 256) {
+        gemm_int8_f32_mr8(B, scale_b, A, C, M, K, N);
+        return;
+    }
+    gemm_int8_f32_rowdot(B, scale_b, A, C, M, K, N);
 }

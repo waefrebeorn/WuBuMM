@@ -422,3 +422,66 @@ to before the change (video 0.998680055, audio 0.996355057) because the per-row 
 Updated take arithmetic for 480x832 (5,078 tokens, one forward): ~24 s of GEMM + ~10 s of attention per
 block, so ~34 s x 50 blocks = **28 minutes per denoise step** on the Ryzen 3600, down from 3.2 hours. With
 a turbo LoRA at 2-6 forwards (see the h3-ncnn-vulkan note) a take is tens of minutes of DiT, not days.
+
+## Borrowing WuBuTiling's method: gate first, then time, and sweep the panel
+
+`~/code/WuBuTiling` measures nine tile/loop orders on the same GEMM and reports per-thread GFLOP/s. Two
+of its findings applied to our int8 path immediately.
+
+**1. Our kernel was at scalar speed.** Their scalar `i-k-j` reference is 32.7 GFLOP/s on one thread; our
+AVX2 per-row dot measured **30.0**. The vector code was doing the arithmetic but converting every int8
+weight to f32 *inside the token loop*, so each weight was converted once per token, and it kept one
+accumulator instead of a register tile.
+
+`src/gemm_int8_mr8.c` packs the current 8-row weight block once to an f32 panel laid out `[K][8]`, then
+holds eight `__m256` accumulators (one per token) fed by a single 32-byte panel load:
+
+    threads   row-dot        mr8        speedup
+       1      30.0 GF/s    79.8 GF/s     2.66x     <- the kernel is right
+       6     130.7         166.5         1.27x
+      12     151.9         203.2         1.34x     <- bandwidth, not FLOPs, is the limit
+
+Gate before timing, per their rule: cos 1.000000000, max|diff| 7.99e-06 (accummation order only).
+
+**2. Panel sizing was 4x of performance, not 34%.** With `H3_GEMM_NT` swept on the K=5376 shape:
+
+    NT=64    53.2 GF/s      NT=368  179.4
+    NT=128   95.6           NT=512  202.9     <- best: ~11 MB activation panel in 32 MB L3
+    NT=256  153.2           NT=1024 163.2     <- panel now competes with everything else
+
+The rule is now `NT = 12 MiB / (K*4)` rounded to a multiple of 8. Measured again by K: mr8 wins at
+K=5376 (1.34x) and *loses* at K=14336 (154.6 vs 163.6), so the dispatcher keeps row-dot for the ff-down
+matrix. And it needs `N >= 256`: at 242 tokens the token loop has fewer iterations than threads, every
+8-row block spawns a nearly empty parallel region, and the 47-token smoke went 12.7 s -> **45.3 s**. Both
+conditions are in `gemm_int8_f32_batched`.
+
+## Take-scale truth: 33.75 s per block, measured by differencing
+
+`H3_MAX_BLOCKS` was added so a take-size block can be timed without running 50 of them:
+
+    832x480 geometry, latent 13x52x30, 5104 tokens
+      H3_MAX_BLOCKS=1   36.6 s
+      H3_MAX_BLOCKS=5  171.6 s
+      => slope 33.75 s/block, 2.85 s fixed
+
+Before tiling + mr8 the same block was ~210 s of GEMM alone plus 249 s of attention. Consequences:
+
+    1 forward (50 blocks)     28 min
+    4-step turbo take         1 h 53 min        <- usable
+    50-step take              23 h 30 min
+    2-step take               57 min
+
+## V2V / partial denoise entry exists now
+
+The sampler is `x_s = x0 + s*eps` (Euler: `x_s2 = (s2/s1)*x_s1 + (1 - s2/s1)*x0`), so entering a schedule
+at sigma s0 is `x_s0 = z0 + s0*eps`. Two env hooks:
+
+    H3_INIT_LATENT=<file>    raw [24, T, H, W] f32 latent (the engine's own output format)
+    H3_START_STEP=<k>        index into the same shifted schedule; work is proportional to the rest
+
+Verified: re-entering at step 6 of 7 ran one step (13.0 s vs 90.3 s for all seven). Structure retention
+scales with entry sigma as it should -- a 3-step run started from a latent at sigma 0.96 keeps cos 0.1438
+with that latent where the same 3 steps from noise keep 0.0047.
+
+Still missing for the face recipe: a regen **mask** (tile-only redraw), and pinning pass-1 audio rows so a
+refine pass cannot re-roll the dialogue. Both are small once the entry point exists.

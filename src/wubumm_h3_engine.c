@@ -1245,10 +1245,40 @@ int main(int argc, char **argv) {
     srand(seed);
     for (size_t i = 0; i < latent_n; i++) latent[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
 
+    /* ---- V2V / partial-denoise entry -------------------------------------------------------------
+     * The sampler is x_s = x0 + s*eps (Euler: x_{s2} = (s2/s1)*x_s1 + (1 - s2/s1)*x0), so entering the
+     * schedule at sigma s0 means x_s0 = z0 + s0*eps. H3_START_STEP picks s0 out of the same shifted
+     * schedule as a full run, H3_INIT_LATENT supplies z0 as raw [24, T, H, W] floats. Starting at step 0
+     * with sigma 1.0 is a full generation conditioned on z0; starting later is the refine pass the whole
+     * community uses for faces (see knowledge/wubumm/2026-12-02-h3-face-token-density.md). */
+    int start_step = 0;
+    if (getenv("H3_START_STEP")) {
+        start_step = atoi(getenv("H3_START_STEP"));
+        if (start_step < 0) start_step = 0;
+        if (start_step > nsig - 2) start_step = nsig - 2;
+    }
+    if (getenv("H3_INIT_LATENT")) {
+        float *z0 = (float *)malloc(latent_n * sizeof(float));
+        FILE *fz = z0 ? fopen(getenv("H3_INIT_LATENT"), "rb") : NULL;
+        const size_t got = fz ? fread(z0, sizeof(float), latent_n, fz) : 0;
+        if (fz) fclose(fz);
+        if (got != latent_n) {
+            fprintf(stderr, "[H3] %s holds %zu of %zu latent values" NLE, getenv("H3_INIT_LATENT"), got,
+                    latent_n);
+            free(z0);
+            return 2;
+        }
+        const float s0 = sigmas[start_step];
+        for (size_t i = 0; i < latent_n; i++) latent[i] = z0[i] + s0 * latent[i];
+        printf("[H3] partial denoise: %s at sigma %.5f (step %d of %d, %zu values)" NLE,
+               getenv("H3_INIT_LATENT"), s0, start_step, nsig - 1, latent_n);
+        free(z0);
+    }
+
     /* ---- denoise ----------------------------------------------------------------------------- */
     float temb[H3_TE_DIM];
     const clock_t t0 = clock();
-    for (int step = 0; step + 1 < nsig; step++) {
+    for (int step = start_step; step + 1 < nsig; step++) {
         const float sigma = sigmas[step], sigma_next = sigmas[step + 1];
         wubumm_h3_t_embed(adaln_table, H3_ADALN_GRID, H3_TE_DIM, sigma, temb);
 
@@ -1297,7 +1327,9 @@ int main(int argc, char **argv) {
 
         printf("  step %d/%d sigma=%.5f: ", step + 1, nsig - 1, sigma);
         fflush(stdout);
-        for (int bl = 0; bl < H3_LAYERS; bl++) {
+        const char *maxbl_env = getenv("H3_MAX_BLOCKS");
+        const int max_bl = maxbl_env ? atoi(maxbl_env) : H3_LAYERS;
+        for (int bl = 0; bl < H3_LAYERS && bl < max_bl; bl++) {
             forward_block(&blocks[bl], packed, total_tokens, temb, adaln_idx, rot_cos, rot_sin);
             if (bl % 10 == 0) { printf("%d ", bl); fflush(stdout); }
             /* H3_DUMP_BLOCKS=<prefix> writes <prefix><bl>.f32 after every block;
