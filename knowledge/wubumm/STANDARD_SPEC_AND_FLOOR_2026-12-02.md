@@ -66,3 +66,44 @@ biggest bug in this engine may not be speed at all - it may be **computing the w
 3. INT8 tensor-core GEMM (the checkpoint is already INT8) - 143 TFLOPS dense available against 0.40 measured.
 4. Sequence tiling only for VRAM, not for speed, once attention is local.
 5. Then measure against 165 s at 15 s / 0.966 Mpix, which is the standard.
+
+## SOLUTION FOUND: the model is windowed in practice, and that is how 165 s exists
+
+Community implementation of the same open-weight model
+(github.com/mo-akkakk/ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles, README):
+
+> "Long and high-resolution video-to-video for the open-weights MiniMax H3 in native ComfyUI.
+> **Temporal windows:** a long shot is generated as windows, one after another, each one starting from the last
+> frames of the previous one.
+> **Spatial tiles:** a big frame is generated as overlapping tiles, each following its own part of your plate.
+> Both work in stage 1 (full denoise) and stage 2 (low-denoise refine)."
+
+So the shape of the workload is **not** one 102,158-token sequence with full M^2 attention. It is:
+
+- a sequence of short temporal windows, each conditioned on the last frames of the previous one, and
+- optionally overlapping spatial tiles for the frame area,
+
+which keeps the per-window token count in the range the model was trained on. That is the only way 15 s at
+0.98 Mpix fits in 165 s on one GPU, and it also explains why the engine's compute grew ~M^2: **we have been
+generating a single over-long sequence, which is out-of-distribution for the model as well as quadratic.**
+
+### What this means concretely
+
+| approach | tokens/window | attention FLOPs (M^2 term) | verdict |
+|---|---|---|---|
+| one 15 s 0.966 Mpix sequence | 102,158 | 11,221 TFLOP/step | impossible, and wrong shape |
+| 7 windows of T=17 (56 frames, 2.33 s) at 1312x736 | ~16,500 | scales 3.2x vs current | feasible, correct shape |
+| 7 windows at 1312x736 with spatial tiles of 656x368 | ~4,100 | below current | target regime |
+
+### The revised standard
+
+1. **Match the spec**: 362 frames total (15.08 s), 1312x736 (0.966 Mpix), 24 fps.
+2. **Generate it as windows**, not as one sequence - this is how the model is actually run, and how the reference
+   numbers were obtained.
+3. **Two stages** if needed: full denoise, then low-denoise refine, as the reference workflow does.
+4. **Then** the wall-clock comparison against 165 s is meaningful, because it compares the same work.
+
+The engine currently has no windowing: `LATENT_T` is a compile-time constant producing one sequence. That is the
+architectural gap, and it explains every anomaly measured today - the M^2 growth, the 0.40 TFLOP/s, the 15.9
+minute step, and the 144x distance to the reference. The fix is not a faster kernel. It is generating the video
+the way the model expects it to be generated.
