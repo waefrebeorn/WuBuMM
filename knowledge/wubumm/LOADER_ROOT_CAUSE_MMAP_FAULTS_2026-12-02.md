@@ -105,3 +105,34 @@ whole weights phase is attackable: 18.3 s -> ~3.5 s, step 23.2 -> ~8.4 s (**2.8x
 1. **Wire the verified GPU dequant kernel into the block load path** - highest value, code exists, gate exists.
 2. Then the upload half: 170 ms/block at 2.27 GB/s is one sixth of the measured staged ceiling.
 3. Page prefetch is closed as a lever; leave `H3_PREFETCH_NEXT` in-tree but off.
+
+## Correction: dequant is ALREADY on the GPU. So what is the 196 ms?
+
+The engine's own line says `WEIGHT_DEQUANT: GPU` (and crucially it does NOT say "+ CONVROT UNROTATE", so
+`convrot` is 0 for this checkpoint - the comfy_quant blob does not carry `convrot:true`, matching the loader's
+own note that these int8 linears are plain and match the F16 checkpoint at cos 0.999896). The six
+`wubumm_vk_convrot_i8_f32` calls at `h3vk2_safetensors_v2.c:701-718` are therefore dormant for this file, and
+`gpu_dequant` is already 1.
+
+So the earlier "the 196 ms is CPU dequant" is **wrong**, and the CPU-dequant fix is not the lever. The 196 ms
+is inside `h3vk2_blockw_load` but it is not dequantisation. What remains in that call:
+
+1. the INT8 bytes still have to leave the mapping - 369.6 MB per block, whether by fault, read, or copy;
+2. `wubumm_st_get_raw(st, name, ST_DTYPE_F16)` (line 56 etc.) may perform a per-element dtype conversion on
+   the host rather than a bulk copy, and a scalar loop over 369.6 MB lands squarely at the ~1.9 GB/s observed;
+3. the staging upload into `scratch_f16`.
+
+The page-fault explanation is already falsified by `H3_PREFETCH_NEXT` (196.0 ms with a full block of cover).
+
+### The discriminating probe, cheap and decisive
+
+Time a **bulk memcpy of one block's 369.8 MB range into a scratch buffer**, with nothing else running:
+
+- if bulk copy is ~40 ms (9-10 GB/s) while the load is 196 ms, the remaining ~156 ms is a **scalar per-element
+  conversion** on the host, and the fix is a bulk memcpy plus the already-verified GPU widen kernel
+  (`convrot_i8_f16` / the widen path). Expected: 196 -> ~50 ms/block, **7.3 s saved**.
+- if bulk copy is ~196 ms, the mapping itself is slow on this volume and the fix is a different read path
+  (buffered `read()` into an aligned staging ring, which the mmap literature says wins once the fault policy
+  is the limiter).
+
+Either way the number is one probe away and it decides between two different rewrites, so it goes first.
