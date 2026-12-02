@@ -175,3 +175,41 @@ Structural facts the packer states outright, which our engine does not yet imple
 
 The last three lines are RoPE inputs. If our rope t-grid differs from `_video_t_grid`, every video
 token's rotation is wrong -- and the rope gates we have only prove our own consistency.
+
+## First whole-model comparison: the input stages are exact, block 0 is where the gap starts
+
+`tools/cmp_h3_oracle.py` feeds the engine literally the tensors the oracle consumed (H3_INIT_ROWS96
+bypasses the latent<->rows layout on purpose) and diffs the final layer's rows. First result on the
+47-row sequence (text 8 | audio 26 | video 13), t = 1.0:
+
+    video rows: cos 0.976524770  max|diff| 2.108  rms 2.243251 vs 2.332575   FAIL
+    convrot weights instead: cos 0.975811720                                    (no better)
+
+So quantisation is *not* the dominant term -- convrot, which is 6x better per matrix, does not move the
+number. Bisecting the stages instead:
+
+    packed video/audio embedding   cos 1.000000000 / 1.000000119  (max|d| 3.8e-6, 6.7e-6)   EXACT
+    rope tables (47 x 96)          max|d| 2.5e-6 on cos, 2.4e-6 on sin                      EXACT
+    engine inv_freq vs 10000^(-2k/32)  max|d| 0.0                                            EXACT
+
+Per-block, engine vs oracle (`tools/cmp_h3_blocks.py`, oracle trace = 64-row blocks, engine 47):
+
+    blk  0  cos 0.992758870     blk 19  0.997883797     blk 30  0.963279545
+    blk  1  cos 0.998265743     blk 20  0.996353447     blk 35  0.908180594
+    blk  5  cos 0.998450935     blk 26  0.992688477     blk 40  0.756125689
+    blk 10  cos 0.998405159     blk 28  0.986839414     blk 43  0.711451113
+
+Two facts worth more than the headline number:
+
+1. **Block 0 is 0.99276 here but 0.99998 in the isolated block gate.** The isolated gate ran 8 random
+   tokens with RoPE forced to identity; this runs 47 real tokens with the real rotary basis. Same
+   weights, same code -- so the 7e-3 is input-dependent, and the isolated gate was flattering us.
+2. **The gap grows exactly where the residual stream explodes** (rms 108 -> 380 -> 550 -> 2500), the
+   same shape as the synthetic 50-block stack. A relative error held at ~2e-3 through block 25 says the
+   per-block math is close; the collapse after block 30 says something amplifies without bound.
+
+AdaLN slot contract, learned the hard way: `inverse_indices` is the **timestep** index per row, not the
+modality. The model forms the slot itself as `inverse_indices * ADALN_MODALITY_COUNT + token_tags`
+(_impl.py:1592) and validates the value against `len(unique_timesteps)`. Feeding tag-derived values
+raises `inverse_indices contains a value outside unique_timesteps`; feeding zeros is correct for a
+single-timestep forward. A harness that gets this wrong looks exactly like an engine bug (cos 0.9765).

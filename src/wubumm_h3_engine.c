@@ -7,6 +7,8 @@
  * Build: cl /O2 /std:c11 /Fe:build\wubumm_h3_engine.exe src\wubumm_h3_engine.c src\wubumm_h3block_q8.c /link /out:build\wubumm_h3_engine.exe
  */
 #include <stdio.h>
+
+#define NLE "\n"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -806,6 +808,17 @@ int main(int argc, char **argv) {
     const int rope_required = rope_env && rope_env[0] && rope_env[0] != '0';
     const int rope_packed = wubumm_h3_rope_tables_from_dir(weights_dir, total_tokens, rot_cos,
                                                           rot_sin, rope_required);
+    if (getenv("H3_DUMP_ROPE")) {
+        char pth[600];
+        snprintf(pth, sizeof(pth), "%scos.f32", getenv("H3_DUMP_ROPE"));
+        FILE *fr = fopen(pth, "wb");
+        if (fr) { fwrite(rot_cos, sizeof(float), (size_t)total_tokens * 96, fr); fclose(fr); }
+        snprintf(pth, sizeof(pth), "%ssin.f32", getenv("H3_DUMP_ROPE"));
+        fr = fopen(pth, "wb");
+        if (fr) { fwrite(rot_sin, sizeof(float), (size_t)total_tokens * 96, fr); fclose(fr); }
+        printf("[H3] rope tables dumped -> %s{cos,sin}.f32 (%d x 96)" NLE, getenv("H3_DUMP_ROPE"),
+               total_tokens);
+    }
     if (rope_packed < 0) {
         fprintf(stderr, "[H3] refusing to run on the legacy token-index rotary basis\n");
         return 1;
@@ -841,6 +854,28 @@ int main(int argc, char **argv) {
     for (int i = 0; i < nsig; i++) printf(" %.4f", sigmas[i]);
     printf("\n");
 
+    /* Optional: exact initial video rows. Feeding rows96 directly isolates the model math from the
+     * latent <-> rows association order, which is tested separately. */
+    float *init_rows = NULL;
+    if (getenv("H3_INIT_ROWS96")) {
+        FILE *fr = fopen(getenv("H3_INIT_ROWS96"), "rb");
+        if (!fr) {
+            fprintf(stderr, "[H3] cannot open %s\n", getenv("H3_INIT_ROWS96"));
+            return 2;
+        }
+        init_rows = malloc((size_t)num_video * H3_VIDEO_PATCH * sizeof(float));
+        const size_t want = (size_t)num_video * H3_VIDEO_PATCH;
+        const size_t got = init_rows ? fread(init_rows, sizeof(float), want, fr) : 0;
+        fclose(fr);
+        if (got != want) {
+            fprintf(stderr, "[H3] %s holds %zu of %zu rows96 values\n", getenv("H3_INIT_ROWS96"), got,
+                    want);
+            return 2;
+        }
+        printf("[H3] initial video rows: %d x %d from %s\n", num_video, H3_VIDEO_PATCH,
+               getenv("H3_INIT_ROWS96"));
+    }
+
     /* ---- noise ------------------------------------------------------------------------------- */
     unsigned seed = (getenv("H3_SEED") ? (unsigned)strtoul(getenv("H3_SEED"), NULL, 10) : 42u);
     srand(seed);
@@ -871,6 +906,8 @@ int main(int argc, char **argv) {
                             }
                 }
 
+        if (init_rows && step == 0) memcpy(rows96, init_rows, (size_t)num_video * H3_VIDEO_PATCH * sizeof(float));
+
         /* rows96 -> hidden for the video rows; the text rows come from the frozen snapshot. */
         for (int r = 0; r < num_video; r++) {
             float *y = packed + (size_t)(off_video + r) * H3_HIDDEN;
@@ -884,11 +921,58 @@ int main(int argc, char **argv) {
         }
         memcpy(packed, text_backup, (size_t)seq * H3_HIDDEN * sizeof(float));
 
+        if (getenv("H3_DUMP_EMBED") && step == 0) {
+            FILE *fe = fopen(getenv("H3_DUMP_EMBED"), "wb");
+            if (fe) {
+                fwrite(packed, sizeof(float), (size_t)total_tokens * H3_HIDDEN, fe);
+                fclose(fe);
+                printf("[H3] packed embedding dumped -> %s (%d x %d)" NLE, getenv("H3_DUMP_EMBED"),
+                       total_tokens, H3_HIDDEN);
+            }
+        }
+
         printf("  step %d/%d sigma=%.5f: ", step + 1, nsig - 1, sigma);
         fflush(stdout);
         for (int bl = 0; bl < H3_LAYERS; bl++) {
             forward_block(&blocks[bl], packed, total_tokens, temb, adaln_idx, rot_cos, rot_sin);
             if (bl % 10 == 0) { printf("%d ", bl); fflush(stdout); }
+            /* H3_DUMP_BLOCKS=<prefix> writes <prefix><bl>.f32 after every block;
+             * H3_DUMP_BLOCK=<path>:<n> writes the state after block n only. Bisecting against the
+             * reference oracle's per-block hook is how a whole-model gap gets localised. */
+            {
+                const char *pre = getenv("H3_DUMP_BLOCKS");
+                const char *one = getenv("H3_DUMP_BLOCK");
+                if (pre) {
+                    char pth[600];
+                    snprintf(pth, sizeof(pth), "%s%d.f32", pre, bl);
+                    FILE *fb = fopen(pth, "wb");
+                    if (fb) {
+                        fwrite(packed, sizeof(float), (size_t)total_tokens * H3_HIDDEN, fb);
+                        fclose(fb);
+                    }
+                } else if (one) {
+                    static int db_parsed = 0, db_n = -1;
+                    static char db_path[512];
+                    if (!db_parsed) {
+                        const char *colon = strrchr(one, ':');
+                        if (colon && (size_t)(colon - one) < sizeof(db_path)) {
+                            memcpy(db_path, one, (size_t)(colon - one));
+                            db_path[colon - one] = 0;
+                            db_n = atoi(colon + 1);
+                        }
+                        db_parsed = 1;
+                    }
+                    if (bl == db_n) {
+                        FILE *fb = fopen(db_path, "wb");
+                        if (fb) {
+                            fwrite(packed, sizeof(float), (size_t)total_tokens * H3_HIDDEN, fb);
+                            fclose(fb);
+                            printf("[H3] block %d state dumped -> %s (%d x %d)\n", bl, db_path,
+                                   total_tokens, H3_HIDDEN);
+                        }
+                    }
+                }
+            }
         }
 
         /* Final layer: normed = RMSNorm(h)*(1 + scale) + shift, with shift/scale from the final
@@ -921,6 +1005,16 @@ int main(int argc, char **argv) {
                     for (int j = 0; j < H3_HIDDEN; j++) acc += (double)fnorm[j] * w[j];
                     out[o] = (float)acc;
                 }
+            }
+        }
+
+        if (getenv("H3_DUMP_X0")) {
+            FILE *fx = fopen(getenv("H3_DUMP_X0"), "wb");
+            if (fx) {
+                fwrite(x0_rows, sizeof(float), (size_t)num_video * H3_VIDEO_PATCH, fx);
+                fclose(fx);
+                printf("[H3] x0 rows dumped -> %s (%d x %d)\n", getenv("H3_DUMP_X0"), num_video,
+                       H3_VIDEO_PATCH);
             }
         }
 

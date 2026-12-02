@@ -22,6 +22,7 @@ Two traps this file documents by construction:
 """
 import gc
 import json
+import os
 import struct
 import sys
 
@@ -48,7 +49,7 @@ torch.set_grad_enabled(False)
 TEXT_LEN = 8
 LATENT_T, LATENT_H, LATENT_W = 13, 2, 2
 AUDIO_T = LATENT_T
-TIMESTEP = 0.5
+TIMESTEP = float(os.environ.get("H3_REF_T", "0.5"))
 
 
 class Ckpt:
@@ -93,6 +94,12 @@ class StreamedBlock(torch.nn.Module):
         sd = {k: self.ck.get(prefix + k) for k in blk.state_dict().keys()}
         blk.load_state_dict(sd, assign=True)
         out = blk(*args, **kwargs)
+        trace = os.environ.get("H3_REF_TRACE")
+        if trace:
+            t = out[0] if out.dim() == 3 else out
+            t.detach().float().cpu().numpy().astype(np.float32).tofile(trace, sep="") if False else None
+            with open(trace, "ab") as fh:
+                fh.write(np.ascontiguousarray(t.detach().float().cpu().numpy()).tobytes())
         del blk, sd
         gc.collect()
         return out
@@ -139,6 +146,9 @@ def main():
         audio_x=audio_x,
         img_position_ids=fields["img_position_ids"].unsqueeze(0),
         unique_timesteps=torch.tensor([TIMESTEP], dtype=torch.float32),
+        # inverse_indices is the TIMESTEP index per row, not the modality: the model forms the
+        # AdaLN slot itself as inverse_indices * ADALN_MODALITY_COUNT + token_tags (_impl.py:1592),
+        # and validates the value against len(unique_timesteps) -- so with one timestep it must be 0.
         inverse_indices=torch.zeros(seq_len, dtype=torch.long),
         update_mask=fields["update_mask"],
         update_audio_mask=fields["audio_update_mask"],
