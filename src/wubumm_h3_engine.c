@@ -13,6 +13,9 @@
 #include <string.h>
 #include <math.h>
 #include <immintrin.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <stdint.h>
 #include <time.h>
 
@@ -158,7 +161,7 @@ static inline float silu(float x) { return x / (1.0f + expf(-x)); }
  *   - the score buffer is bounded by a query block (ncnn uses the same 1024-row cap), so a 12.5k
  *     token take does not try to allocate seq^2 per head.
  */
-#define H3_QBLK 1024
+#define H3_QBLK 128
 
 /* Defined further down (the conditioning stage section); forward_block and h3_init use them. */
 static void attention_full(const float *q, const float *k, const float *v, float *out, int n,
@@ -540,13 +543,20 @@ static void attention_avx2(const float *q, const float *k, const float *v, float
 
     /* Heads are independent: split them across threads. Each thread needs its own score rows, so the
      * per-thread buffer replaces the shared global one (H3_QBLK * n floats, ~20 MB at take size). */
+    /* One score pool, allocated ONCE: a malloc per head was faulting in 2.6 MB of fresh pages 56 times
+     * per attention call, which cost more than the arithmetic at take size. */
+    const size_t per_thread = (size_t)H3_QBLK * (size_t)n;
+    int nth = 1;
+#ifdef _OPENMP
+    nth = omp_get_max_threads();
+#endif
+    float *pool = (float *)malloc((size_t)nth * per_thread * sizeof(float));
+    if (!pool) return;
+
 #pragma omp parallel for schedule(static)
     for (int h = 0; h < heads; h++) {
         const int kvh = h / qpkv;
-        float *my_scores = (float *)malloc((size_t)H3_QBLK * (size_t)n * sizeof(float));
-        if (!my_scores) continue;
-        float *const shared_scores_saved = scores;
-        (void)shared_scores_saved;
+        float *my_scores = pool + (size_t)(omp_get_thread_num()) * per_thread;
         for (int q0 = 0; q0 < n; q0 += H3_QBLK) {
             const int qn = (n - q0 < H3_QBLK) ? n - q0 : H3_QBLK;
             for (int i = 0; i < qn; i++) {
@@ -639,8 +649,8 @@ static void attention_avx2(const float *q, const float *k, const float *v, float
                 }
             }
         }
-        free(my_scores);
     }
+    free(pool);
 }
 
 /* Dispatch: AVX2 by default, scalar on request (H3_ATTN_SCALAR=1) for A/B and for bisecting a parity

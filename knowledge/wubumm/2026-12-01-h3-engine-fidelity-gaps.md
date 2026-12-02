@@ -346,3 +346,29 @@ Two notes for whoever touches this next:
   cost of the head parallelisation and it is small next to the 19 GB of weights.
 * `H3_ATTN_SCALAR=1` keeps the old scalar path alive as the A/B baseline. The refiner gate was written
   against it, so never delete it while that gate exists.
+
+## At take size the speedup is only 3.4x, and the reason is measurable
+
+The 18x above is the n=1024 number. At the geometry a real clip needs it is much smaller:
+
+    n= 216   0.43 -> 0.02 s    (21x)
+    n=1024  10.11 -> 0.55 s    (18x)
+    n=2048     --  -> 9.46 s   (12 threads) / 23.37 s (1 thread)  <- scaling collapses
+    n=5078    249 -> 72.07 s   (3.4x)   <- a 480x832 13-frame take
+
+Thread scaling at n=2048, measured: 1 thread 23.37 s (2.6 GFLOPS), 4 threads 10.20 s (5.9), 12 threads
+9.46 s (6.4). Past four threads nothing is gained, and per-thread throughput is ~2.5 GFLOPS whether n is
+1024 or 5078. Two candidate causes were ruled out by measurement, not by argument:
+
+* score-buffer size: shrinking H3_QBLK 1024 -> 128 changed take-size time by 0.6% (73.21 -> 72.73 s)
+* score-buffer page faults: moving the per-head malloc out to one shared pool (indexed by thread id)
+  changed 73.21 -> 72.07 s
+
+What is left is the K/V access pattern: for each key row the head slice is 128 contiguous floats but
+consecutive keys are 28,672 B apart (`IH = HD * heads`), so the score loop streams with a 448-cache-line
+stride and no reuse -- arithmetic intensity ~0.06 flop/byte, which at ~25 GB/s caps it at ~1.9 GFLOPS per
+core. That matches the 2.5 GFLOPS measured. The fix is key blocking (flash-style: hold a 256-key panel in
+L2 and sweep query rows inside it so each K/V byte is reused), not more unrolling.
+
+Budget today at 480x832: 72 s of attention + ~36 s of int8 GEMM per block, so ~1.8 h per denoise step and
+days per clip. Still not shippable -- but it is 3.4x closer and the remaining cost is now located.

@@ -23,10 +23,13 @@ static double now_s(void)
 
 int main(int argc, char **argv)
 {
-    const int HD = 128, heads = 56, IH = HD * heads;
+    int HD = 128, heads = 56;
+    if (argc > 2) heads = atoi(argv[2]);
+    int IH = HD * heads;
     int sizes[8] = {216, 1024, 2048, 5078};
+    if (argc > 1 && atoi(argv[1]) > 0) { sizes[0] = atoi(argv[1]); argc--; argv++; }
     int nsizes = 4;
-    if (argc > 1) { nsizes = argc - 1; for (int i = 0; i < nsizes; i++) sizes[i] = atoi(argv[i + 1]); }
+    if (argc > 1) { nsizes = argc - 1; for (int i = 0; i < nsizes; i++) sizes[i] = atoi(argv[i + 1]); } else nsizes = 1;
 
     for (size_t si = 0; si < (size_t)nsizes; si++) {
         const int n = sizes[si];
