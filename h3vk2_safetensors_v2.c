@@ -561,6 +561,10 @@ static wubumm_vk_buf_t *sh_bq, *sh_bk, *sh_bv, *sh_bo, *sh_bfg, *sh_bf1, *sh_bf2
  * sc_elem itself to file scope made it accumulate across blocks and sent block 1's weights past
  * block 0's - a silent wrong-weights run, not a crash. */
 uint32_t g_qkv_src = 0, g_out_src = 0, g_fc1_src = 0, g_fc2_src = 0;
+/* Dedicated f16 out_proj weight buffer. Allocated ONCE at startup, never inside the block loop:
+ * creating a buffer while a command buffer is recording can stall waiting for device idle, which
+ * presents exactly like the hang this replaces. */
+static wubumm_vk_buf_t *g_bo16 = NULL;
 /* DEVICE-SIDE PARITY for the f16 weight scratch. Right now block N+1's weights are written into
  * the same memory block N's dispatches read, which is why the replay DMA must finish before the
  * block can start and can never overlap compute. Giving odd/even blocks their own half of the
@@ -1760,6 +1764,8 @@ int main(int argc, char **argv) {
          * arena of pad_rows*H is 13 MB short at T=32 and the GEMM reads past it - a device loss with no
          * message. pad_rows >= total_tokens, so this covers every consumer including the qkv CM path. */
         x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * IH * sizeof(uint16_t), 0);
+        if (!g_bo16)
+            g_bo16 = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(uint16_t), 0);
         ff16  = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
         gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
         gpu_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
@@ -3593,13 +3599,27 @@ int main(int argc, char **argv) {
                   }
               }
               if (sid16 > 0) {
-                  wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
-                                      (uint32_t)((size_t)total_tokens * IH), 0, 0);
+                  /* Dedicated f16 weight buffer with offset_B = 0, NOT a view into scratch_f16.
+                   * Binding the whole ~770 MB block scratch and addressing into it is the
+                   * maxStorageBufferRange hazard; every shader-33 call uses a dedicated weight buffer
+                   * and the standalone bench that passes v7 does too. Make this call structurally
+                   * identical to the passing case before blaming the kernel again. */
+                  wubumm_vk_buf_t *bo16 = g_bo16;
+                  if (!bo16 && bl == 0)
+                      fprintf(stderr, "GEMM16 SKIP: dedicated f16 weight buffer alloc failed - staying on 33\n");
                   uint32_t pf[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH,
-                                   0u, (uint32_t)g_out_src, 0u};
-                  wubumm_vk_buf_t *bf[] = {x16, scratch_f16, gpu_o};
-                  wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
-                                     (H + 127) / 128, (total_tokens + 127) / 128, 1);
+                                   0u, 0u, 0u};
+                  wubumm_vk_buf_t *bf[] = {x16, bo16, gpu_o};
+                  if (bo16) {
+                      wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
+                                          (uint32_t)((size_t)total_tokens * IH), 0, 0);
+                      wubumm_vk_widen_f16(vk, bo16, bo, (uint32_t)((size_t)H * IH), 0, 0);
+                      wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
+                                         (H + 127) / 128, (total_tokens + 127) / 128, 1);
+                  } else {
+                      /* never leave the GEMM unexecuted: fall back to the reference kernel */
+                      wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
+                  }
                   if (bl == 0)
                       fprintf(stderr, "GEMM16: out_proj on shader %d (%s) offB=%u\n",
                               sid16, wubumm_vk_shader_name(sid16), (uint32_t)g_out_src);
