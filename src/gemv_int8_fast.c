@@ -204,10 +204,27 @@ void gemm_int8_f32_rowdot(
  */
 int gemm_int8_f32_mr8(const int8_t *B, const float *scale_b, const float *A, float *C,
                       int M, int K, int N);
+int gemm_q8_f32(const int8_t *B, const float *scale_b, const float *A, float *C, int M, int K, int N);
 
 void gemm_int8_f32_batched(const int8_t *B, const float *scale_b, const float *A, float *C,
                            int M, int K, int N)
 {
+    /* Q8 activations (vpmaddubsw). Measured against the f32 path on this machine, gate cos vs f32 exact:
+     *   M=5376  K=5376  159.7 -> 381.8 GFLOP/s (2.39x)  cos 0.9999643
+     *   M=14336 K=5376  161.4 -> 464.5 GFLOP/s (2.88x)  cos 0.9999643
+     *   M=5376  K=14336 154.8 -> 442.5 GFLOP/s (2.86x)  cos 0.9999843
+     * Opt-in until the model-level parity gate has been re-run with it on (H3_GEMM_Q8=1). */
+    const char *q8 = getenv("H3_GEMM_Q8");
+    if (q8 && q8[0] && q8[0] != '0') {
+        /* mode=mlp restricts the q8 path to the two feed-forward matrices. q/k/v/out feed the softmax,
+         * where a 0.35% activation error becomes ~0.7% in score space before softmax amplifies it. */
+        const char *mode = getenv("H3_GEMM_Q8_MODE");
+        const int mlp_only = mode && (strcmp(mode, "mlp") == 0);
+        if (!mlp_only || M == 14336 || K == 14336) {
+            if (gemm_q8_f32(B, scale_b, A, C, M, K, N) == 0) return;
+        }
+    }
+
     const char *row = getenv("H3_GEMM_ROW");
     if (!(row && row[0] && row[0] != '0') && K <= 8192 && M >= 8 && N >= 256) {
         gemm_int8_f32_mr8(B, scale_b, A, C, M, K, N);
