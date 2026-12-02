@@ -1461,6 +1461,12 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
              * dequant faithfully turned zeros into zeros and every block's attention output
              * projected to exactly 0.0000. Submit and wait for both slots first, then grow. */
             if (upload_count) { up_flush(ctx); up_wait_slot(0); up_wait_slot(1); }
+            /* up_flush ENDS the region it submitted and then immediately BEGINS the other slot, so by
+             * here a command buffer is already in the recording state. upload_reserve begins one again,
+             * which is illegal (validation: "vkBeginCommandBuffer(): Cannot be called ... while it is
+             * still in the recording state", 3 of them = 3 grows) and left the buffer in an undefined
+             * state. Close the one up_flush opened before handing over. */
+            if (upload_cmd) vkEndCommandBuffer(upload_cmd);
             wubumm_vk_upload_reserve(ctx, size);
             if (!upload_stg_ptr || up_cap < size) {
                 fprintf(stderr, "UPLOAD: staging region %zu B cannot hold a %zu B tensor\n",
