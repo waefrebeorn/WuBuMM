@@ -460,12 +460,21 @@ static void vkprof_copy_stamp(wubumm_vk_ctx_t *ctx, VkCommandBuffer cb) {
 
 /* Sorted device-side ledger. Printed at exit so every run that sets H3_VK_TIME leaves a profile
  * behind without the caller having to remember to ask for it. */
+/* Shader id -> name, so the ledger says WHICH kernel costs the time instead of a bare integer.
+ * Populated by register_shader_named; unnamed shaders stay NULL and print as '-'. */
+const char *wubumm_vk_shader_name(int id);
+static const char *g_shader_names[VKPROF_MAX];
+const char *wubumm_vk_shader_name(int id) {
+    if (id < 0 || id >= VKPROF_MAX || !g_shader_names[id]) return "-";
+    return g_shader_names[id];
+}
+
 void wubumm_vk_prof_report(void) {
     double tot_gpu = 0.0, tot_gap = 0.0; long tot_n = 0;
     for (int i = 0; i < VKPROF_MAX; i++) { tot_gpu += vkprof_gpu_ms[i]; tot_gap += vkprof_gap_ms[i]; tot_n += vkprof_n[i]; }
     if (tot_n == 0) return;
     fprintf(stderr, "=== VKPROF (device-side, %ld dispatches) ===\n", tot_n);
-    fprintf(stderr, "  %-4s %7s %11s %9s %11s %9s %7s\n", "id", "count", "gpu_ms", "avg_ms", "gap_ms", "gap_avg", "%gpu");
+    fprintf(stderr, "  %-4s %-28s %7s %11s %9s %11s %9s %7s\n", "id", "shader", "count", "gpu_ms", "avg_ms", "gap_ms", "gap_avg", "%gpu");
     char done[VKPROF_MAX] = {0};
     for (long k = 0; k < 24; k++) {
         int best = -1; double bestv = -1.0;
@@ -473,7 +482,8 @@ void wubumm_vk_prof_report(void) {
             if (!done[i] && vkprof_n[i] > 0 && vkprof_gpu_ms[i] > bestv) { bestv = vkprof_gpu_ms[i]; best = i; }
         if (best < 0) break;
         done[best] = 1;
-        fprintf(stderr, "  %-4d %7ld %11.1f %9.2f %8.1f %9.2f %11.1f %9.2f %6.1f%%\n", best, vkprof_n[best],
+        fprintf(stderr, "  %-4d %-28s %7ld %11.1f %9.2f %8.1f %9.2f %11.1f %9.2f %6.1f%%\n", best,
+                wubumm_vk_shader_name(best), vkprof_n[best],
                 vkprof_gpu_ms[best], vkprof_gpu_ms[best] / (double)vkprof_n[best],
                 vkprof_setup_ms[best],
                 vkprof_n[best] ? vkprof_setup_ms[best] / (double)vkprof_n[best] : 0.0,
@@ -2842,6 +2852,7 @@ static int register_shader_named(wubumm_vk_ctx_t *ctx, const char *name, const v
                                  size_t spirv_size, uint32_t num_buffers, uint32_t push_size) {
     int id = register_shader(ctx, spirv, spirv_size, num_buffers, push_size);
     if (id >= 0 && id < MAX_SHADERS) ctx->shader_names[id] = name;
+    if (id >= 0 && id < VKPROF_MAX) g_shader_names[id] = name;
     return id;
 }
 
