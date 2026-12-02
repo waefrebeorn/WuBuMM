@@ -114,8 +114,12 @@ int main(int argc, char **argv) {
         float *g16 = malloc(n * sizeof(float));
         wubumm_vk_buf_t *bo16 = wubumm_vk_buf_create(ctx, n * sizeof(uint16_t), 0);
         if (!h16 || !g16 || !bo16) { fprintf(stderr, "f16 buffer create failed\n"); return 2; }
+        /* scale_row_offset=0, rot=0: this harness dequantises the whole matrix with no rotation, which
+         * is the plain case. The wrapper now takes both (it used to hardcode them), so the f16 path can
+         * finally be exercised on row-sliced and rotated tensors too - but the parity claim here is the
+         * plain one. */
         int rc16 = wubumm_vk_convrot_i8_f16(ctx, bi8, bsc, bo16, 0, 0, (uint32_t)k,
-                                           (uint32_t)rows, (uint32_t)k);
+                                           (uint32_t)rows, (uint32_t)k, 0u, 0u);
         wubumm_vk_buf_download(ctx, bo16, h16, n * sizeof(uint16_t));
         for (size_t i = 0; i < n; i++) {
             const uint32_t h = h16[i];
