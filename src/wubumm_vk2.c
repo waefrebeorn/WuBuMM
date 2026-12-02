@@ -2711,6 +2711,17 @@ static void vk_rec_flush_if_open(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *data, size_t size) {
     if (!ctx || !buf || !data) return;
     vk_rec_flush_if_open(ctx);
+    /* Bounds check. Without it an over-long `size` is an out-of-bounds host read and a SIGSEGV
+     * (run=139), which presents to the caller as a mysterious crash after a correct dispatch. */
+    {
+        size_t avail = (buf->offset < buf->size) ? (size_t)(buf->size - buf->offset) : 0;
+        if (size > avail) {
+            fprintf(stderr, "VK-DOWNLOAD-CLAMP: requested %zu but only %zu available (buf=%zu off=%zu)\n",
+                    size, avail, (size_t)buf->size, (size_t)buf->offset);
+            size = avail;
+        }
+        if (size == 0) return;
+    }
     if (buf->mapped) { memcpy(data, (const char*)buf->mapped + buf->offset, size); return; }
     const size_t CHUNK = 4 * 1024 * 1024;
     if (!ctx->staging || ctx->staging->size < CHUNK) {
