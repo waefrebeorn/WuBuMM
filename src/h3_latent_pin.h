@@ -30,4 +30,9 @@ size_t h3_pin_apply(const h3_pin_t *p, float *lat, const float *pinned);
 /* Fraction of the canvas that is generated, in [0,1]. For logging: a run where this is 0 or 1 is not a swap. */
 double h3_pin_generated_fraction(const h3_pin_t *p);
 
+/* Token-level variant for the engine, whose latent is [frames*rows*cols][channels] (token-major), not
+ * [t][h][w]. The pinned region is the top `pin_rows` of every frame, which is the band the swap keeps. */
+h3_pin_t *h3_pin_create_tokens(size_t frames, size_t rows, size_t cols, size_t pin_rows);
+size_t h3_pin_apply_tokens(const h3_pin_t *p, float *lat, const float *pinned, size_t channels);
+
 #endif /* H3_LATENT_PIN_H */

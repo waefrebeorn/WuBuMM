@@ -64,6 +64,26 @@ int main(void) {
     /* 6. inverted pin is rejected rather than silently doing nothing */
     CHECK(h3_pin_create(T, H, W, 5, 3) == NULL, "inverted range rejected");
 
+    /* --- token-level variant, which is what the engine uses: [frames][rows][cols][channels] --- */
+    {
+        const size_t F = 2, R = 4, C2 = 3, CH = 2;      /* 24 tokens x 2 channels */
+        const size_t tn = F * R * C2 * CH;
+        float *tl = (float *)malloc(tn * sizeof(float));
+        float *tp = (float *)malloc(tn * sizeof(float));
+        for (size_t i = 0; i < tn; ++i) { tl[i] = -9.0f; tp[i] = (float)i; }
+        h3_pin_t *tk = h3_pin_create_tokens(F, R, C2, 2);   /* pin top 2 of 4 rows per frame */
+        CHECK(tk != NULL, "token pin create");
+        size_t got = h3_pin_apply_tokens(tk, tl, tp, CH);
+        CHECK(got == F * 2 * C2, "token pin returns exact token count (2x2x3=12)");
+        /* pinned band of frame 0 = top 2 of 4 rows x 3 cols x 2 ch = 12 floats */
+        CHECK(memcmp(tl, tp, 2 * C2 * CH * sizeof(float)) == 0, "frame 0 pinned band byte-identical");
+        CHECK(tl[(1 * R * C2 + 2 * C2) * CH] == -9.0f, "generated band untouched in token layout");
+        CHECK(memcmp(&tl[(1 * R * C2) * CH], &tp[(1 * R * C2) * CH], 2 * C2 * CH * sizeof(float)) == 0,
+              "frame 1 pinned band byte-identical (per-frame indexing is correct)");
+        h3_pin_destroy(tk);
+        free(tl); free(tp);
+    }
+
     h3_pin_destroy(p);
     free(lat); free(pin); free(snapshot);
     printf(fails ? "PIN TEST: %d FAILURES\n" : "PIN TEST: ALL PASS\n", fails);

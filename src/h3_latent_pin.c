@@ -35,6 +35,27 @@ size_t h3_pin_apply(const h3_pin_t *p, float *lat, const float *pinned) {
     return written;
 }
 
+size_t h3_pin_apply_tokens(const h3_pin_t *p, float *lat, const float *pinned, size_t channels) {
+    if (!p || !lat || !pinned || channels == 0) return 0;
+    const size_t rows = p->r1 - p->r0;
+    if (rows == 0) return 0;
+    size_t tokens = 0;
+    for (size_t f = 0; f < p->t; ++f) {
+        /* token index of the pinned band start in this frame */
+        const size_t base = (f * p->h + p->r0) * p->w;
+        const size_t count = rows * p->w;
+        float *dst = lat + base * channels;
+        const float *src = pinned + base * channels;
+        for (size_t i = 0; i < count * channels; ++i) dst[i] = src[i];
+        tokens += count;
+    }
+    return tokens;
+}
+
+h3_pin_t *h3_pin_create_tokens(size_t frames, size_t rows, size_t cols, size_t pin_rows) {
+    return h3_pin_create(frames, rows, cols, 0, pin_rows);
+}
+
 double h3_pin_generated_fraction(const h3_pin_t *p) {
     if (!p || p->h == 0) return 0.0;
     const double pinned = (double)(p->r1 - p->r0) / (double)p->h;

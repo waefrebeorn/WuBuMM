@@ -4,6 +4,7 @@
 #include "wubumm_h3.h"
 #include "wubumm_h3block_q8.h"
 #include "wubumm_h3_rope.h"
+#include "h3_latent_pin.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -294,6 +295,32 @@ int h3_denoise(float *latents, int tokens, int hidden, int num_steps,
     int n = tokens * hidden;
     float *x_before = (float*)malloc(n * sizeof(float));
     float *velocity = (float*)malloc(n * sizeof(float));
+
+    /* Latent pinning, opt-in via H3_PIN=1 (default OFF so default-path bytes cannot change).
+     * Keeps the top band of every frame byte-exact at every step; the sampler drifts it otherwise. */
+    h3_pin_t *pin = NULL;
+    float *pin_src = NULL;
+    {
+        const char *e = getenv("H3_PIN");
+        if (e && e[0] == '1') {
+            const char *sf = getenv("H3_PIN_FRAMES"), *sr = getenv("H3_PIN_ROWS");
+            const char *sc = getenv("H3_PIN_COLS"),   *st = getenv("H3_PIN_TOP");
+            size_t fr = sf ? (size_t)atoi(sf) : 0, ro = sr ? (size_t)atoi(sr) : 0;
+            size_t co = sc ? (size_t)atoi(sc) : 0, tp = st ? (size_t)atoi(st) : 0;
+            if (fr && ro && co && tp && fr * ro * co == (size_t)tokens && tp <= ro) {
+                pin = h3_pin_create_tokens(fr, ro, co, tp);
+                pin_src = pin ? (float*)malloc((size_t)n * sizeof(float)) : NULL;
+                if (pin && pin_src) {
+                    memcpy(pin_src, latents, (size_t)n * sizeof(float));
+                    fprintf(stderr, "H3-PIN: %zux%zux%zu latent, pinning top %zu rows, %.1f%% generated\n",
+                            fr, ro, co, tp, 100.0 * h3_pin_generated_fraction(pin));
+                } else { h3_pin_destroy(pin); pin = NULL; free(pin_src); pin_src = NULL; }
+            } else {
+                fprintf(stderr, "H3-PIN: bad geometry (%zux%zux%zu top=%zu) for tokens=%d\n",
+                        fr, ro, co, tp, tokens);
+            }
+        }
+    }
     
     for (int step = 0; step < num_steps; step++) {
         float t = (float)step / (num_steps - 1);
@@ -315,7 +342,12 @@ int h3_denoise(float *latents, int tokens, int hidden, int num_steps,
         /* Euler step: x = x_before + dt * v */
         for (int i = 0; i < n; i++)
             latents[i] = x_before[i] + dt * velocity[i];
+
+        /* Re-pin every step, after the solver has moved things. Pinning only at step 0 does not work. */
+        if (pin) h3_pin_apply_tokens(pin, latents, pin_src, (size_t)hidden);
     }
+    h3_pin_destroy(pin);
+    free(pin_src);
     
     free(x_before);
     free(velocity);
