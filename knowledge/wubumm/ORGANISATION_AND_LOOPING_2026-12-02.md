@@ -70,3 +70,37 @@ That is a real constraint and it shapes step 2: a fused kernel can be built per 
 example one kernel for the seven weight GEMMs, one for attention, one for the FFN) without any grid
 sync at all, and each stage boundary removed is one bubble removed. That is strictly easier than a
 whole-model megakernel and is the version I would build first.
+
+## MEASURED: the bubble is NOT kernel setup/teardown in Vulkan
+
+Added a third timestamp per dispatch - one at the top of the command buffer, one after the barrier and
+binds, one after the dispatch - so the gap splits into "before this command buffer starts" and "inside
+the command buffer, before the shader runs". Run on the real 448x256 step, latent still a8e6515d:
+
+  id  count   kernel_ms  kernel_avg  setup_ms  setup_avg  gap_avg
+  33    352     8768.6      24.91        0.4      0.00      10.91
+  82    350      891.3       2.55        0.4      0.00      21.58
+  9     200       23.9       0.12        0.3      0.00       0.22
+  8     200       23.5       0.12        0.3      0.00       4.67
+
+**Setup is 0.4 ms in total across 352 dispatches, i.e. about one microsecond per dispatch.** The barrier
+plus descriptor binds plus pipeline bind cost essentially nothing on this driver. So the Hazy Research
+kernel-boundary bubble does NOT transfer to Vulkan/WDDM here: our 8.9 s of inter-dispatch gap is not
+kernel setup/teardown. Building a fused megakernel to remove that overhead would have bought ~0.4 ms.
+
+The gap lives entirely BEFORE the command buffer begins executing - it is queue-level pacing, not kernel
+overhead. And it is suspicious in one specific way: the per-dispatch gap is 10.9 ms for the GEMMs and
+21.6 ms for the dequant, and Windows' default timer quantum is 15.6 ms. That is the shape of WDDM
+submission batching, and it would also explain why batching 31 submits into 1 changed nothing: the cost
+is not per-submit either, it is per quantum.
+
+Cost of the instrument itself: a TOP_OF_PIPE timestamp flushes the pipeline, and 1,554 of them slowed the
+step from 23,423 to 30,191 ms (+29%). It is therefore gated behind H3_VK_BUBBLE and off by default.
+
+### Next test, in order
+1. Raise the Windows timer resolution (timeBeginPeriod(1)) around the run and re-measure the gap. If the
+   gap collapses, the engine is being paced by the OS scheduler, not by the GPU or the driver.
+2. Submit the next dispatch BEFORE waiting on the previous fence (two-deep submission), which is legal
+   because the dispatches are already serialised by the queue, and measure the same gap.
+3. Only then consider fusion - and fuse at stage boundaries, since kernel setup has now been measured as
+   negligible and is not the thing worth removing.

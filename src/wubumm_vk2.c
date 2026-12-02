@@ -388,6 +388,7 @@ static double dp_desc_ms, dp_rec_ms, dp_sub_ms, dp_wait_ms, dp_clean_ms;
 static double   vkprof_gpu_ms[VKPROF_MAX];
 static long     vkprof_n[VKPROF_MAX];
 static double   vkprof_gap_ms[VKPROF_MAX];
+static double   vkprof_setup_ms[VKPROF_MAX];   /* barrier + binds, per dispatch */
 static long     vkprof_gap_n[VKPROF_MAX];
 static double   vkprof_wall_ms;          /* host-side total across dispatches, for the busy ratio */
 static uint64_t vkprof_prev_end;
@@ -460,8 +461,10 @@ void wubumm_vk_prof_report(void) {
             if (!done[i] && vkprof_n[i] > 0 && vkprof_gpu_ms[i] > bestv) { bestv = vkprof_gpu_ms[i]; best = i; }
         if (best < 0) break;
         done[best] = 1;
-        fprintf(stderr, "  %-4d %7ld %11.1f %9.2f %11.1f %9.2f %6.1f%%\n", best, vkprof_n[best],
+        fprintf(stderr, "  %-4d %7ld %11.1f %9.2f %8.1f %9.2f %11.1f %9.2f %6.1f%%\n", best, vkprof_n[best],
                 vkprof_gpu_ms[best], vkprof_gpu_ms[best] / (double)vkprof_n[best],
+                vkprof_setup_ms[best],
+                vkprof_n[best] ? vkprof_setup_ms[best] / (double)vkprof_n[best] : 0.0,
                 vkprof_gap_ms[best], vkprof_gap_n[best] ? vkprof_gap_ms[best] / (double)vkprof_gap_n[best] : 0.0,
                 100.0 * vkprof_gpu_ms[best] / (tot_gpu > 0 ? tot_gpu : 1.0));
     }
@@ -3682,7 +3685,7 @@ static int vk_time_pool(wubumm_vk_ctx_t *ctx) {
     VkQueryPoolCreateInfo qi = {0};
     qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qi.queryCount = 2;
+    qi.queryCount = 3;   /* per dispatch: command-buffer start, dispatch start, dispatch end */
     if (vkCreateQueryPool(ctx->device, &qi, NULL, &ctx->ts_pool) != VK_SUCCESS) {
         ctx->ts_pool = VK_NULL_HANDLE;
         return -1;
@@ -3846,7 +3849,18 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &cbi);
     const int vk_timed = vk_time_on() && vk_time_pool(ctx) == 0;
-    if (vk_timed) vkCmdResetQueryPool(cmd, ctx->ts_pool, 0, 2);
+    if (vk_timed) vkCmdResetQueryPool(cmd, ctx->ts_pool, 0, 3);
+    /* Timestamp 0: the moment this command buffer STARTS on the device. Its distance from the
+     * previous dispatch's end is queue delay (the GPU had nothing to run). The distance from here to
+     * timestamp 1 is the barrier plus the binds, i.e. everything the dispatch pays before any shader
+     * work begins. Those two are the "bubble" Hazy Research attributes to kernel setup/teardown, and
+     * until now our ledger merged them into one unlabelled gap. */
+    /* OPT-IN: a TOP_OF_PIPE timestamp flushes the pipeline, and 1,554 of them cost 6.8 s - the step
+     * went 23,423 -> 30,191 ms with it enabled. So it is behind H3_VK_BUBBLE and off by default; the
+     * default ledger uses the two COMPUTE_SHADER timestamps only. */
+    const int vk_bub = getenv("H3_VK_BUBBLE") != NULL;
+    if (vk_timed && vk_bub)
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->ts_pool, 0);
     /* Memory barrier: ensure transfer writes (upload copy) are visible to shader reads */
     VkMemoryBarrier barrier = {0};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -3863,10 +3877,10 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
      * finished - which reported rmsnorm at 8.82 ms when its real cost is 0.13 ms, and would
      * silently inflate any dispatch that followed unwaited work. */
     if (vk_timed)
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 0);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 1);
     vkCmdDispatch(cmd, gx, gy, gz);
     if (vk_timed)
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ctx->ts_pool, 2);
     vkEndCommandBuffer(cmd);
     double dp_t2 = up_now_ms(); dp_rec_ms += dp_t2 - dp_t1;
 
@@ -3913,12 +3927,18 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         fprintf(stderr, "VK: wait failed %d\n", (int)waitResult);
     }
     if (vk_timed) {
-        uint64_t ts[2] = {0, 0};
-        if (vkGetQueryPoolResults(ctx->device, ctx->ts_pool, 0, 2, sizeof(ts), ts,
+        uint64_t ts[3] = {0, 0, 0};
+        const uint32_t qfirst = vk_bub ? 0u : 1u;      /* slot 0 only exists in bubble mode */
+        const uint32_t qcount = vk_bub ? 3u : 2u;
+        if (vkGetQueryPoolResults(ctx->device, ctx->ts_pool, qfirst, qcount,
+                                 sizeof(uint64_t) * qcount, ts + qfirst,
                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            const double dev_ms = (double)(ts[1] - ts[0]) * (double)ctx->ts_period_ns / 1e6;
+            const double dev_ms = (double)(ts[2] - ts[1]) * (double)ctx->ts_period_ns / 1e6;
+            const double setup_ms = vk_bub
+                ? (double)(ts[1] - ts[0]) * (double)ctx->ts_period_ns / 1e6 : 0.0;
             if (shader_id >= 0 && shader_id < VKPROF_MAX) {
                 vkprof_gpu_ms[shader_id] += dev_ms;
+                vkprof_setup_ms[shader_id] += setup_ms;
                 vkprof_n[shader_id]++;
                 if (vkprof_prev_valid && ts[0] >= vkprof_prev_end) {
                     vkprof_gap_ms[shader_id] += (double)(ts[0] - vkprof_prev_end) *
@@ -3931,7 +3951,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
             vkprof_ts_period_ns = (double)ctx->ts_period_ns;
             if (!vkprof_reg) { vkprof_reg = 1; atexit(wubumm_vk_prof_report); }
             vkprof_wall_ms += (dp_t4 - dp_t0);
-            vkprof_prev_end = ts[1];
+            vkprof_prev_end = ts[2];
             vkprof_prev_valid = 1;
             vkprof_copy_drain(ctx);
             if (getenv("H3_VK_TIME_VERBOSE"))
