@@ -73,3 +73,39 @@ contents.
 That is the whole fix: **remove the `if (gpu_dequant) disabled` branch** and register the INT8 buffers in the
 plan. Expected upload 292 -> ~30 ms/block at the measured 13.12 GB/s, weights phase 376 -> ~114 ms/block,
 step ~21.1 -> **~9.2 s** steady state.
+
+## Correction to the previous section: it is not a guard to delete, it is a branch to add
+
+`src/h3vk2_ubatch.c` contains **no r2x references at all**. `h3vk2_ub_add(ub, vk, buf, host_ptr, bytes)`
+always writes through the mapped BAR pointer, in every mode. The r2x staging machinery exists only on the F16
+path, which uploads through `h3vk2_ub_add_off` into `scratch_f16` under a different code path.
+
+So the INT8 upload is not excluded by one `if` in `h3vk2_safetensors_v2.c:1693`; that `if` merely refuses to
+turn r2x on, and turning it on would change nothing, because `h3vk2_ub_add` would keep writing BAR regardless.
+The real work is **a staging branch inside the upload batcher**.
+
+### Why the number is worth the work
+
+The staging ring is `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` host memory (no DEVICE_LOCAL, VRAM unaffected).
+A memcpy from a resident image into that ring runs at the measured **10.86 GB/s**, and `vkCmdCopyBuffer` then
+moves it device-side at the measured **13.12 GB/s**, asynchronously, on the copy engine.
+
+So the host-side cost of an upload stops being "stream 385 MB through a BAR aperture at 2.27 GB/s (292 ms)" and
+becomes "memcpy 385 MB into a hot ring at 10.86 GB/s (~35 ms)", with the device transfer overlapped under the
+previous block's compute. **That is an 8x reduction in the host stall**, and it is the same idea as the
+resident image one layer down: give each copy a fast source and a fast destination instead of a big cold buffer
+and a narrow window.
+
+### The exact work
+
+1. `h3vk2_ub_add`: if `wubumm_vk_r2x_mode == 1`, memcpy the payload into the staging ring at the running cursor
+   and record `{dst, dst_off, size, src_off}` in `r2x_plan[parity]` instead of writing the BAR pointer.
+2. `h3vk2_ub_end`: end the batch exactly as today, so `R2X_MAX_ITEMS` overflow still forces a wait and a fresh
+   batch rather than dropping an upload (the bug already documented at lines 640-650).
+3. `wubumm_vk_r2x_stage_end(parity)`: issue the recorded `vkCmdCopyBuffer`s and let the existing fence for that
+   parity order them before the dequant dispatches.
+4. Remove the `if (gpu_dequant) disabled` branch at 1693 so `H3_R2X=1` can turn staging on, and keep the
+   `wubumm_vk_r2x_mode == 1` early return at the dequant site only for the pass that has not been copied yet.
+5. Gate: latent must stay `a8e6515d`. If it does not, the ordering in step 3 is wrong, not the idea.
+
+Expected: upload 292 -> ~35 ms/block, weights phase 376 -> ~119 ms/block, step 21.1 -> **~9.4 s** steady state.
