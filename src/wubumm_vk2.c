@@ -2748,8 +2748,11 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         VkCommandBufferAllocateInfo ai = {0};
         ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
-        VkCommandBuffer cmd;
-        vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(ctx->device, &ai, &cmd) != VK_SUCCESS || cmd == VK_NULL_HANDLE) {
+            fprintf(stderr, "VK-DOWNLOAD-ALLOC-FAIL at done=%zu\n", done);
+            return;
+        }
         VkCommandBufferBeginInfo bi = {0};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2770,6 +2773,11 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
         vkQueueWaitIdle(ctx->queue);
         vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+        if (!stg->mapped) {
+            fprintf(stderr, "VK-DOWNLOAD-NOMAP: staging buffer has no host mapping (size=%zu) - "
+                            "aborting instead of memcpy from NULL (this was a SIGSEGV)\n", (size_t)stg->size);
+            return;
+        }
         memcpy((char*)data + done, stg->mapped, n);
         done += n;
     }
