@@ -374,6 +374,106 @@ int wubumm_vk_dispatch_count(void) { return vk_dispatch_count; }
  * buffer + free descriptor set). Teardown is the "allocate-and-free" pattern that the
  * Vulkan command-buffer guidance calls the worst-performing recycling strategy. */
 static double dp_desc_ms, dp_rec_ms, dp_sub_ms, dp_wait_ms, dp_clean_ms;
+
+/* ── VKPROF: device-side per-shader ledger (H3_VK_TIME=1) ──────────────────────────────────────
+ * Device timestamps answer the one question a host wall clock cannot: is the GPU BUSY or is it
+ * IDLE waiting for the next submit? For every dispatch we record (a) the GPU time it took, from
+ * two timestamps around the dispatch, and (b) the GAP between the previous dispatch's end and this
+ * dispatch's start on the device clock. With one vkQueueSubmit + vkWaitForFences per dispatch, a
+ * large gap means the GPU finished and sat idle while the CPU allocated a descriptor set, created
+ * a fence and submitted again - i.e. the queue is starving, and the fix is batching, not a faster
+ * kernel. Timestamps come from the same queue in submission order, so a difference across two
+ * submissions is a valid duration on one clock domain. */
+#define VKPROF_MAX 512
+static double   vkprof_gpu_ms[VKPROF_MAX];
+static long     vkprof_n[VKPROF_MAX];
+static double   vkprof_gap_ms[VKPROF_MAX];
+static long     vkprof_gap_n[VKPROF_MAX];
+static double   vkprof_wall_ms;          /* host-side total across dispatches, for the busy ratio */
+static uint64_t vkprof_prev_end;
+static int      vkprof_prev_valid;
+static int      vkprof_on(void) { static int v = -1; if (v < 0) v = getenv("H3_VK_TIME") ? 1 : 0; return v; }
+
+/* ── COPY timestamps ───────────────────────────────────────────────────────────────────────────
+ * The dispatch ledger alone cannot separate "GPU idle" from "GPU busy running the 385 MB upload
+ * copy", because both appear in the gap between two dispatches on a single queue. Stamping the
+ * copy commands into their own pool makes the three terms add up: kernel + copy + true idle. */
+static VkDevice    vkdev_for_report = VK_NULL_HANDLE;   /* the exit-time report has no ctx */
+static double      vkprof_ts_period_ns = 1.0;
+static VkQueryPool vkprof_copy_pool = VK_NULL_HANDLE;
+static uint32_t    vkprof_copy_idx = 0;
+static uint32_t    vkprof_copy_cap = 0;
+static uint32_t    vkprof_copy_consumed = 0;
+static double      vkprof_copy_ms = 0.0;
+static long        vkprof_copy_n = 0;
+
+/* The exit-time report cannot call vkGetQueryPoolResults: by then the VkDevice is destroyed and the
+ * loader rejects it ("vkGetQueryPoolResults: Invalid device"). So copy results are drained here,
+ * while a live device handle is in hand, and the report only prints the accumulator. */
+static void vkprof_copy_drain(wubumm_vk_ctx_t *ctx) {
+    if (!ctx || vkprof_copy_pool == VK_NULL_HANDLE) return;
+    uint32_t ready = (vkprof_copy_idx / 2u) * 2u;   /* only whole begin/end pairs */
+    if (ready <= vkprof_copy_consumed) return;
+    uint32_t n = ready - vkprof_copy_consumed;
+    static uint64_t raw[8192];
+    if (n > 8192u) n = 8192u;
+    if (vkGetQueryPoolResults(ctx->device, vkprof_copy_pool, vkprof_copy_consumed, n,
+                              sizeof(uint64_t) * n, raw, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    for (uint32_t i = 0; i + 1 < n; i += 2) {
+        vkprof_copy_ms += (double)(raw[i + 1] - raw[i]) * (double)ctx->ts_period_ns / 1e6;
+        vkprof_copy_n++;
+    }
+    vkprof_copy_consumed += n;
+}
+static void vkprof_copy_stamp(wubumm_vk_ctx_t *ctx, VkCommandBuffer cb) {
+    if (!getenv("H3_VK_TIME") || !ctx) return;
+    if (vkprof_copy_pool == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo qi = {0};
+        qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = vkprof_copy_cap = 8192;
+        if (vkCreateQueryPool(ctx->device, &qi, NULL, &vkprof_copy_pool) != VK_SUCCESS) {
+            vkprof_copy_pool = VK_NULL_HANDLE; vkprof_copy_cap = 0; return;
+        }
+    }
+    if (vkprof_copy_idx >= vkprof_copy_cap) return;
+    /* A freshly created query pool is NOT in the reset state, and neither is a slot that has already
+     * been written once. Without this per-slot reset vkGetQueryPoolResults returns VK_NOT_READY and
+     * the copy column silently reads zero - which is exactly what happened on the first attempt. */
+    vkCmdResetQueryPool(cb, vkprof_copy_pool, vkprof_copy_idx, 1);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, vkprof_copy_pool, vkprof_copy_idx++);
+}
+
+/* Sorted device-side ledger. Printed at exit so every run that sets H3_VK_TIME leaves a profile
+ * behind without the caller having to remember to ask for it. */
+void wubumm_vk_prof_report(void) {
+    double tot_gpu = 0.0, tot_gap = 0.0; long tot_n = 0;
+    for (int i = 0; i < VKPROF_MAX; i++) { tot_gpu += vkprof_gpu_ms[i]; tot_gap += vkprof_gap_ms[i]; tot_n += vkprof_n[i]; }
+    if (tot_n == 0) return;
+    fprintf(stderr, "=== VKPROF (device-side, %ld dispatches) ===\n", tot_n);
+    fprintf(stderr, "  %-4s %7s %11s %9s %11s %9s %7s\n", "id", "count", "gpu_ms", "avg_ms", "gap_ms", "gap_avg", "%gpu");
+    char done[VKPROF_MAX] = {0};
+    for (long k = 0; k < 24; k++) {
+        int best = -1; double bestv = -1.0;
+        for (int i = 0; i < VKPROF_MAX; i++)
+            if (!done[i] && vkprof_n[i] > 0 && vkprof_gpu_ms[i] > bestv) { bestv = vkprof_gpu_ms[i]; best = i; }
+        if (best < 0) break;
+        done[best] = 1;
+        fprintf(stderr, "  %-4d %7ld %11.1f %9.2f %11.1f %9.2f %6.1f%%\n", best, vkprof_n[best],
+                vkprof_gpu_ms[best], vkprof_gpu_ms[best] / (double)vkprof_n[best],
+                vkprof_gap_ms[best], vkprof_gap_n[best] ? vkprof_gap_ms[best] / (double)vkprof_gap_n[best] : 0.0,
+                100.0 * vkprof_gpu_ms[best] / (tot_gpu > 0 ? tot_gpu : 1.0));
+    }
+    double copy_ms = vkprof_copy_ms; long copy_n = vkprof_copy_n;
+    if (copy_n)
+        fprintf(stderr, "  copies: %ld x vkCmdCopyBuffer, %.1f ms total, %.2f ms avg, %.1f%% of wall\n",
+                copy_n, copy_ms, copy_ms / (double)copy_n,
+                vkprof_wall_ms > 0 ? 100.0 * copy_ms / vkprof_wall_ms : 0.0);
+    fprintf(stderr, "  TOTAL gpu %.1f ms | device-idle gap %.1f ms (%.1f%% of gpu) | host span %.1f ms (busy %.1f%%)\n",
+            tot_gpu, tot_gap, 100.0 * tot_gap / (tot_gpu > 0 ? tot_gpu : 1.0), vkprof_wall_ms,
+            vkprof_wall_ms > 0 ? 100.0 * tot_gpu / vkprof_wall_ms : 0.0);
+}
 double wubumm_vk_dp_desc(void)  { return dp_desc_ms; }
 double wubumm_vk_dp_rec(void)   { return dp_rec_ms; }
 double wubumm_vk_dp_sub(void)   { return dp_sub_ms; }
@@ -1318,6 +1418,14 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
          * Grow AFTER the flush (upload_cmd is fresh) and BEFORE recording, because reallocating
          * while the command buffer holds copies would leave them pointing at a destroyed VkBuffer. */
         if (size > up_cap) {
+            /* DRAIN BEFORE GROWING. upload_stg_alloc() destroys and recreates the staging VkBuffer;
+             * any copy already RECORDED into the live command buffer still points at the old handle,
+             * and vkCmdCopyBuffer against a destroyed buffer is silently dropped - the destination
+             * keeps whatever it held. Measured here: the INT8 out_proj matrix arrived in VRAM as
+             * 0/4096 nonzero bytes while i8_qkv (115 MB, flushed earlier) was correct, so the
+             * dequant faithfully turned zeros into zeros and every block's attention output
+             * projected to exactly 0.0000. Submit and wait for both slots first, then grow. */
+            if (upload_count) { up_flush(ctx); up_wait_slot(0); up_wait_slot(1); }
             wubumm_vk_upload_reserve(ctx, size);
             if (!upload_stg_ptr || up_cap < size) {
                 fprintf(stderr, "UPLOAD: staging region %zu B cannot hold a %zu B tensor\n",
@@ -1340,7 +1448,9 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
                 hc.srcOffset = head;
                 hc.dstOffset = (VkDeviceSize)buf->offset + dst_off;   /* view base + intra */
                 hc.size = size;
+                vkprof_copy_stamp(ctx, upload_cmd);
                 vkCmdCopyBuffer(upload_cmd, imp->buffer, buf->buffer, 1, &hc);
+                vkprof_copy_stamp(ctx, upload_cmd);
                 upload_stg_used += size;   /* keep the region accounting identical */
                 upload_count++;
                 up_pending++;
@@ -1355,6 +1465,7 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
             fprintf(stderr, "UPLOAD: up_slot=%d out of range (expected 0..1) -- resetting to 0\n", up_slot);
             up_slot = 0;
         }
+        int slot_used = up_slot;
         size_t soff = up_base[up_slot] + upload_stg_used;
         /* Bounds check before the host write. A realloc invalidates every offset recorded against the
          * previous mapping, and an out-of-range soff here is a plain heap overflow that presents as a
@@ -1382,7 +1493,9 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
         pcopy.srcOffset = soff;
         pcopy.dstOffset = (VkDeviceSize)buf->offset + dst_off;   /* view base + intra */
         pcopy.size = size;
+        vkprof_copy_stamp(ctx, upload_cmd);
         vkCmdCopyBuffer(upload_cmd, upload_stg_buf, buf->buffer, 1, &pcopy);
+        vkprof_copy_stamp(ctx, upload_cmd);
         upload_stg_used += size;
         upload_count++;
         up_pending++;
@@ -1391,6 +1504,12 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
          * concurrently; flushing only on overflow put the single split at the end of the
          * batch, where there was nothing left to overlap (measured: no gain). */
         up_flush(ctx);
+        if (getenv("H3_UPLOAD_TRACE"))
+            fprintf(stderr, "UPADD buf=%p dstoff=%zu size=%zu soff=%zu slot=%d used=%zu "
+                            "base=[%zu,%zu] cap=%zu stg=%p queue=%d\n",
+                    (void *)buf->buffer, (size_t)buf->offset + dst_off, size, soff, slot_used,
+                    upload_stg_used, up_base[0], up_base[1], up_cap, (void *)upload_stg_buf,
+                    (int)(upload_queue != VK_NULL_HANDLE));
         return;
     }
     /* Capacity is reserved up-front (wubumm_vk_upload_reserve). Never grow
@@ -2550,8 +2669,14 @@ void wubumm_vk_buf_flush(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
     vkFlushMappedMemoryRanges(ctx->device, 1, &range);
 }
 
+/* A readback must never observe dispatches that exist only in a recorded (unsubmitted) command
+ * buffer, so every download first closes an open record session. Declared here because g_rec lives
+ * further down the file. */
+static void vk_rec_flush_if_open(wubumm_vk_ctx_t *ctx);
+
 void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *data, size_t size) {
     if (!ctx || !buf || !data) return;
+    vk_rec_flush_if_open(ctx);
     if (buf->mapped) { memcpy(data, (const char*)buf->mapped + buf->offset, size); return; }
     const size_t CHUNK = 4 * 1024 * 1024;
     if (!ctx->staging || ctx->staging->size < CHUNK) {
@@ -2635,6 +2760,63 @@ void wubumm_vk_buf_destroy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
 }
 
 /* ---- Context ---- */
+
+/* Fused INT8 dequant (+ optional ConvRot inverse) into an F32 destination. This is the kernel the
+ * engine uses for INT8 checkpoints: the f16 variant it replaces could not fill an f32 buffer (it
+ * packed halves, skipped the row term in its store address and ignored the per-matrix scale base). */
+int wubumm_vk_convrot_i8_f32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
+                             wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f32,
+                             uint32_t src_byte_offset, uint32_t dst_elem_offset,
+                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k,
+                             uint32_t scale_row_offset, uint32_t rot) {
+    if (!ctx || !i8_packed || !scale || !out_f32) return -1;
+    if (rows == 0 || k == 0) return -1;
+    if (k % 256u) {
+        fprintf(stderr, "convrot_i8_f32: k=%u is not a multiple of 256 (ConvRot groups)\n", k);
+        return -1;
+    }
+    int id = wubumm_vk_shader_id(ctx, "convrot_i8_f32_shader");
+    if (id < 0) { fprintf(stderr, "convrot_i8_f32: shader not registered\n"); return -1; }
+    /* Both ranges are checked against the PARENT allocation before dispatch. A shader store past the
+     * end of its buffer is undefined behaviour in Vulkan and this driver aliases the allocations, so
+     * an oversize write corrupts a neighbouring tensor instead of faulting - the exact failure that
+     * made a 2x weight-buffer under-allocation look like a model bug. */
+    const uint64_t src_need = (uint64_t)src_byte_offset
+                            + (uint64_t)(rows - 1u) * row_stride_bytes + (uint64_t)k;
+    const uint64_t src_have = i8_packed->alloc ? i8_packed->alloc : i8_packed->size;
+    if (src_need > src_have) {
+        fprintf(stderr, "CONVROT-INPUT-OVERRUN src needs %llu B, buffer %llu B\n",
+                (unsigned long long)src_need, (unsigned long long)src_have);
+        return -1;
+    }
+    const uint64_t dst_need = ((uint64_t)dst_elem_offset + (uint64_t)rows * (uint64_t)k) * sizeof(float);
+    const uint64_t dst_have = out_f32->alloc ? out_f32->alloc : out_f32->size;
+    if (dst_need > dst_have) {
+        fprintf(stderr, "CONVROT-OUTPUT-OVERRUN dst needs %llu B, buffer %llu B (rows %u k %u off %u)\n",
+                (unsigned long long)dst_need, (unsigned long long)dst_have, rows, k, dst_elem_offset);
+        return -1;
+    }
+    const uint64_t sc_need = ((uint64_t)scale_row_offset + rows) * sizeof(float);
+    const uint64_t sc_have = scale->alloc ? scale->alloc : scale->size;
+    if (sc_need > sc_have) {
+        fprintf(stderr, "CONVROT-SCALE-OVERRUN scale needs %llu B, buffer %llu B\n",
+                (unsigned long long)sc_need, (unsigned long long)sc_have);
+        return -1;
+    }
+    uint32_t p[7] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows, k, scale_row_offset, rot };
+    wubumm_vk_buf_t *bufs[3] = { i8_packed, scale, out_f32 };
+    /* rot=0 runs the vectorised path: 256 invocations x 32 elements = 8192 k-elements per
+     * workgroup. rot!=0 keeps the 256-element butterfly group. Sizing the grid for the wrong path
+     * silently dequantises only part of the matrix (or reads past the end), so it is derived here
+     * from the same `rot` that is pushed to the shader. */
+    uint32_t gx = rot ? (k / 256u) : ((k + 8191u) / 8192u);
+    int rc = wubumm_vk_dispatch(ctx, id, bufs, 3, p, 7, gx, rows, 1u);
+    if (getenv("H3_CONVROT_CALLS"))
+        fprintf(stderr, "CONVROT-CALL id=%d src=%p dst=%p srcbuf=%p dstbuf=%p rows=%u k=%u stride=%u sbase=%u rot=%u rc=%d\n",
+                id, (void *)i8_packed, (void *)out_f32, (void *)i8_packed->buffer,
+                (void *)out_f32->buffer, rows, k, row_stride_bytes, scale_row_offset, rot, rc);
+    return rc;
+}
 
 static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
                            uint32_t num_buffers, uint32_t push_size);
@@ -3345,7 +3527,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * src/h3vk2_blockw.c is the next step, gated on cos >= 0.999 vs the f16 latent and
      * PHASE blocks < 2177 ms. 4 buffers, 4 push constants. */
     #include "vulkan/convrot_i8_f16_shader.h"
+    #include "vulkan/convrot_i8_f32_shader.h"
     register_shader(ctx, convrot_i8_f16_shader, (size_t)convrot_i8_f16_shader_size, 3, 4);
+    register_shader(ctx, convrot_i8_f32_shader, (size_t)convrot_i8_f32_shader_size, 3, 7);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
@@ -3515,6 +3699,13 @@ uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id) {
 
 /* Record mode: dispatches issued while this is non-NULL are recorded, not submitted. */
 static wubumm_vk_batch_t *g_rec = NULL;
+
+static void vk_rec_flush_if_open(wubumm_vk_ctx_t *ctx) {
+    if (!g_rec) return;
+    wubumm_vk_batch_t *b = g_rec;
+    g_rec = NULL;
+    wubumm_vk_batch_submit(b);
+}
 
 void wubumm_vk_record_begin(wubumm_vk_ctx_t *ctx) {
     /* H3_NO_RECORD=1 disables batching entirely, so every dispatch submits and completes on its own. This is
@@ -3719,8 +3910,26 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         if (vkGetQueryPoolResults(ctx->device, ctx->ts_pool, 0, 2, sizeof(ts), ts,
                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             const double dev_ms = (double)(ts[1] - ts[0]) * (double)ctx->ts_period_ns / 1e6;
-            fprintf(stderr, "VK_TIME shader=%d grid=%ux%ux%u %.3f ms\n", shader_id, gx, gy, gz,
-                    dev_ms);
+            if (shader_id >= 0 && shader_id < VKPROF_MAX) {
+                vkprof_gpu_ms[shader_id] += dev_ms;
+                vkprof_n[shader_id]++;
+                if (vkprof_prev_valid && ts[0] >= vkprof_prev_end) {
+                    vkprof_gap_ms[shader_id] += (double)(ts[0] - vkprof_prev_end) *
+                                                (double)ctx->ts_period_ns / 1e6;
+                    vkprof_gap_n[shader_id]++;
+                }
+            }
+            static int vkprof_reg = 0;
+            vkdev_for_report = ctx->device;
+            vkprof_ts_period_ns = (double)ctx->ts_period_ns;
+            if (!vkprof_reg) { vkprof_reg = 1; atexit(wubumm_vk_prof_report); }
+            vkprof_wall_ms += (dp_t4 - dp_t0);
+            vkprof_prev_end = ts[1];
+            vkprof_prev_valid = 1;
+            vkprof_copy_drain(ctx);
+            if (getenv("H3_VK_TIME_VERBOSE"))
+                fprintf(stderr, "VK_TIME shader=%d grid=%ux%ux%u %.3f ms\n", shader_id, gx, gy, gz,
+                        dev_ms);
         }
     }
     vkDestroyFence(ctx->device, fence, NULL);
@@ -3740,6 +3949,7 @@ void wubumm_vk_wait(wubumm_vk_ctx_t *ctx) {
     if (ctx && ctx->device) vkDeviceWaitIdle(ctx->device);
 }
 void wubumm_vk_queue_wait(wubumm_vk_ctx_t *ctx) {
+    if (g_rec) wubumm_vk_record_flush(ctx);
     if (ctx && ctx->queue) vkQueueWaitIdle(ctx->queue);
 }
 

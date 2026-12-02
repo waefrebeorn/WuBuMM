@@ -233,7 +233,16 @@ int main(int argc, char **argv) {
      * (BLOCK0 INPUT, c_block_input_full.bin, c_block0_output.bin) is unreachable from this driver, which is why
      * those files were never produced by any take -- the oracle had nothing to compare against. */
     if (!getenv("H3_FORCE_DEBUG")) env_set("H3_NO_DEBUG", "1");
+    char audio_path[1024];
+    snprintf(audio_path, sizeof audio_path, "%s_audio.bin", o.out);
     setenv_int("H3_AUDIO_ROWS", o.audio_rows);
+    /* The audio latent is a PER-RUN artefact. It used to live at one fixed path, so a concurrent
+     * run with the audio stream disabled could overwrite it with NUM_PATCHES rows of video data
+     * between the sample stage and the decode stage -- the take then decoded 9.80 s of video tensor
+     * as audio against a 0.917 s clip, which is heard as rain. Name it after the output, hand the
+     * same path to the engine and to the decoder, and tell the decoder how many rows to expect. */
+    setenv("H3_AUDIO_LATENT_OUT", audio_path, 1);
+    setenv_int("AUDIO_EXPECT_ROWS", o.audio_rows);
     /* Geometry must be exported BEFORE the stages run: stage 2 (the 1-step probe) is what WRITES build/c_cos_sin.bin,
      * and its token count is text + audio + video patches. Setting H3_VIDEO_PATCHES after the probe made the table
      * always use the 784-patch default, which was correct only at the 16x28 default geometry -- any --h/--w produced
@@ -289,9 +298,9 @@ int main(int argc, char **argv) {
     }
 
     snprintf(cmd, sizeof cmd,
-             "\"%s\" \"tools/make_take.py\" \"build/out_auto.bin\" --audio \"build/h3_dit_audio_latent.bin\" "
+             "\"%s\" \"tools/make_take.py\" \"build/out_auto.bin\" --audio \"%s\" "
              "--fps 24 --out \"%s\" --h %d --w %d --device %s%s",
-             PY, o.out, o.h, o.w, o.decode_device, o.no_tiling ? " --no-tiling" : "");
+             PY, audio_path, o.out, o.h, o.w, o.decode_device, o.no_tiling ? " --no-tiling" : "");
     if ((rc = take_stage("decode + mux", cmd)) != 0) return rc;
 
     printf("\nwrote %s.mp4\n", o.out);

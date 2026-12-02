@@ -208,6 +208,8 @@ double wubumm_vk_dp_rec(void);
 double wubumm_vk_dp_sub(void);
 double wubumm_vk_dp_wait(void);
 double wubumm_vk_dp_clean(void);
+/* Device-side per-shader ledger (H3_VK_TIME=1). Printed automatically at exit. */
+void   wubumm_vk_prof_report(void);
 void wubumm_vk_dp_reset(void);
 
 /* How many storage buffers a registered shader's descriptor set declares. Callers hard-code
@@ -239,6 +241,11 @@ int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
                              wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f16,
                              uint32_t src_byte_offset, uint32_t dst_elem_offset,
                              uint32_t row_stride_bytes, uint32_t rows, uint32_t k);
+int wubumm_vk_convrot_i8_f32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
+                             wubumm_vk_buf_t *scale, wubumm_vk_buf_t *out_f32,
+                             uint32_t src_byte_offset, uint32_t dst_elem_offset,
+                             uint32_t row_stride_bytes, uint32_t rows, uint32_t k,
+                             uint32_t scale_row_offset, uint32_t rot);
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,

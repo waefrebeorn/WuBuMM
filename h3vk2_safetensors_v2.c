@@ -610,21 +610,33 @@ if (gpu_dequant && bw->qkv_i8) {
     }
     if (res_on)
         fprintf(stderr, "RES bl=%d cached=%d r2x=%d\n", bl, res_cached, wubumm_vk_r2x_mode);
-    wubumm_vk_upload_begin(vk);
+    /* ONE BLOCK IS BIGGER THAN THE STAGING REGION, and the raw upload layer drops what does not
+     * fit: "VK-UPLOAD: BATCH OVERFLOW (115691520 + 38535168 > 149159936) with 2 copies already
+     * recorded - refusing to grow mid-batch". A refused upload is not an error return - the
+     * destination simply keeps its previous contents, which on first use are zeros. Every block
+     * therefore multiplied by an empty out_proj/fc1/fc2: measured i8_out = 0/4096 nonzero bytes in
+     * VRAM, block-0 out_proj output exactly 0.0000, and a latent byte-identical for 1 and 50
+     * blocks. The region is sized from the FIRST tensor (115 MB -> 149 MB), while a block needs
+     * qkv 115 MB + out 38 MB + fc1 154 MB + fc2 77 MB ~= 385 MB. h3vk2_ub_* exists for exactly
+     * this: when the region fills it ends the batch, waits, and starts a fresh one, so nothing is
+     * dropped. The f16 path below already did this; the INT8 path did not. */
+    double t_w0 = h3_now_s();
+    h3vk2_ub_begin(ub, vk);
     if (!res_cached) {
-        wubumm_vk_upload_add(vk, i8_qkv, bw->qkv_i8, (size_t)3*IH*H);
-        wubumm_vk_upload_add(vk, sc_qkv, bw->qkv_scale, (size_t)3*IH*sizeof(float));
-        wubumm_vk_upload_add(vk, i8_out, bw->out_i8, (size_t)IH*H);
-        wubumm_vk_upload_add(vk, sc_out, bw->out_scale, (size_t)H*sizeof(float));
-        wubumm_vk_upload_add(vk, i8_fc1, bw->fc1_i8, (size_t)2*FD*H);
-        wubumm_vk_upload_add(vk, sc_fc1, bw->fc1_scale, (size_t)2*FD*sizeof(float));
-        wubumm_vk_upload_add(vk, i8_fc2, bw->fc2_i8, (size_t)FD*H);
-        wubumm_vk_upload_add(vk, sc_fc2, bw->fc2_scale, (size_t)H*sizeof(float));
+        h3vk2_ub_add(ub, vk, i8_qkv, bw->qkv_i8, (size_t)3*IH*H);
+        h3vk2_ub_add(ub, vk, sc_qkv, bw->qkv_scale, (size_t)3*IH*sizeof(float));
+        h3vk2_ub_add(ub, vk, i8_out, bw->out_i8, (size_t)IH*H);
+        h3vk2_ub_add(ub, vk, sc_out, bw->out_scale, (size_t)H*sizeof(float));
+        h3vk2_ub_add(ub, vk, i8_fc1, bw->fc1_i8, (size_t)2*FD*H);
+        h3vk2_ub_add(ub, vk, sc_fc1, bw->fc1_scale, (size_t)2*FD*sizeof(float));
+        h3vk2_ub_add(ub, vk, i8_fc2, bw->fc2_i8, (size_t)FD*H);
+        h3vk2_ub_add(ub, vk, sc_fc2, bw->fc2_scale, (size_t)H*sizeof(float));
     }
-    wubumm_vk_upload_add(vk, gpu_qkw, qkw, sizeof(qkw));
-    wubumm_vk_upload_add(vk, norm1_w, bw->norm1, H*sizeof(float));
-    wubumm_vk_upload_add(vk, norm2_w, bw->norm2, H*sizeof(float));
-    wubumm_vk_upload_end(vk);
+    h3vk2_ub_add(ub, vk, gpu_qkw, qkw, sizeof(qkw));
+    h3vk2_ub_add(ub, vk, norm1_w, bw->norm1, H*sizeof(float));
+    h3vk2_ub_add(ub, vk, norm2_w, bw->norm2, H*sizeof(float));
+    h3vk2_ub_end(ub, vk);
+    double t_wup = h3_now_s();
     /* Only mark resident after the bytes actually reached VRAM. In r2x STAGE mode (== 1) the
      * uploads above were recorded into a plan, not executed, so marking the block cached here
      * would make the next step skip an upload that never happened and read stale bytes. When
@@ -642,49 +654,98 @@ if (gpu_dequant && bw->qkv_i8) {
  * comfy_quant markers around weights that are NOT rotated, and un-rotating those drove a layer to
  * cos 0.0615. The gate before this becomes the default: cos >= 0.999 vs the f16 latent and
  * PHASE blocks < 2177 ms. Note k is an ELEMENT count while the row stride is in BYTES. */
-    const int convrot_gpu = getenv("H3_CONVROT_GPU") != NULL;
+    /* One dequant kernel for both paths and every width. convrot_i8_f16 wrote PACKED F16 and
+     * addressed its store as `dst_elem_offset + grp*256 + lane` -- no row term -- so every row
+     * stamped the same 256 floats; it also read `scale[row]` with no per-matrix offset. Every
+     * destination here is f32 (the f32 upload branch memcpys into bq..bf2, wubumm_vk_widen_f16
+     * writes f32 into them, gemm_tiled binds StructuredBuffer<float>), so convrot_i8_f32 stores
+     * floats, includes the `row*k` term and takes the scale row base. Measured before the switch:
+     * the i8 checkpoint through the f16 kernel gave latent cos 0.0376 vs the f16 reference.
+     * H3_CONVROT_GPU now only selects the rotation, not the kernel. */
+    const uint32_t rot = getenv("H3_CONVROT_GPU") ? 1u : 0u;
     int convrot_rc = 0;
     for (int qi = 0; qi < 3; qi++) {
-        uint32_t dp[] = {(uint32_t)(qi*IH*H), 0, (uint32_t)(IH*H), (uint32_t)H};
-        wubumm_vk_buf_t *dst = qi==0?bq:(qi==1?bk:bv);
+        wubumm_vk_buf_t *dq = qi==0?bq:(qi==1?bk:bv);
         if (getenv("H3_FILLPROBE") && bl == 0 && qi == 0)
             fprintf(stderr, "FILL dst=%p scratch=%p bo=%p bfg=%p\n",
-                    (void *)dst->buffer, (void *)scratch_f16->buffer,
+                    (void *)dq->buffer, (void *)scratch_f16->buffer,
                     (void *)bo->buffer, (void *)bfg->buffer);
-        if (convrot_gpu) {
-            int rr = wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, dst, (uint32_t)(qi*IH*H), 0,
-                                              (uint32_t)H, (uint32_t)IH, (uint32_t)H);
-            if (rr != 0) { convrot_rc = rr; fprintf(stderr, "CONVROT qkv[%d] rc=%d\n", qi, rr); }
-        } else {
-        wubumm_vk_buf_t *db[] = {i8_qkv, sc_qkv, dst};
-        wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db, 3, dp, 4,
-                           ((uint32_t)(IH*H)+255)/256, 1, 1);
-        }
+        /* bq/bk/bv are THREE separate buffers holding IH*H floats each, so only the SOURCE advances
+         * across q/k/v; the destination offset is 0. Advancing both wrote 2x past bq and bk, i.e.
+         * into whatever the allocator put next. */
+        int rr = wubumm_vk_convrot_i8_f32(vk, i8_qkv, sc_qkv, dq,
+                                          (uint32_t)(qi*IH*H), 0,
+                                          (uint32_t)H, (uint32_t)IH, (uint32_t)H,
+                                          (uint32_t)(qi*IH), rot);
+        if (rr != 0) { convrot_rc = rr; fprintf(stderr, "DEQ qkv[%d] rc=%d\n", qi, rr); }
     }
-    if (convrot_gpu) {
-        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_out, sc_out, bo, 0, 0, (uint32_t)H, (uint32_t)IH, (uint32_t)H);
-        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, bfg, 0, 0, (uint32_t)H, (uint32_t)(2*FD), (uint32_t)H);
-        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, bf1, (uint32_t)(FD*H), 0, (uint32_t)H, (uint32_t)FD, (uint32_t)H);
-        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, bf2, 0, 0, (uint32_t)FD, (uint32_t)H, (uint32_t)FD);
-        /* Only now are the pinned buffers actually filled. Marking this earlier registered a block as
-         * cached before its dequant had run. */
-        if (res_on && convrot_rc == 0) res_state[bl] = 1;
-        if (getenv("H3_CONVROT_TRACE"))
-            fprintf(stderr, "CONVROT block %d: path=GPU rc=%d (rows qkv=%d out=%d fc1=%d fc1b=%d fc2=%d)\n",
-                    bl, convrot_rc, IH, IH, 2*FD, FD, H);
-    } else {
-    { uint32_t dp[]={0,0,(uint32_t)(IH*H),(uint32_t)IH};
-      wubumm_vk_buf_t *db[]={i8_out,sc_out,bo};
-      wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(IH*H)+255)/256,1,1); }
-    { uint32_t dp[]={0,0,(uint32_t)(2*FD*H),(uint32_t)H};
-      wubumm_vk_buf_t *db[]={i8_fc1,sc_fc1,bfg};
-      wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(2*FD*H)+255)/256,1,1); }
-    { uint32_t dp[]={(uint32_t)(FD*H),0,(uint32_t)(FD*H),(uint32_t)H};
-      wubumm_vk_buf_t *db[]={i8_fc1,sc_fc1,bf1};
-      wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
-    { uint32_t dp[]={0,0,(uint32_t)(FD*H),(uint32_t)FD};
-      wubumm_vk_buf_t *db[]={i8_fc2,sc_fc2,bf2};
-      wubumm_vk_dispatch(vk, SHADER_DEQUANT_I8, db,3,dp,4,((uint32_t)(FD*H)+255)/256,1,1); }
+    /* out_proj is [H, IH]: stride IH, H rows, k=IH. The old call passed (stride H, rows IH, k H),
+     * i.e. the transposed shape. */
+    convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_out, sc_out, bo, 0, 0,
+                                           (uint32_t)IH, (uint32_t)H, (uint32_t)IH, 0, rot);
+    /* fc1 is [2*FD, H] on disk but the two halves live in two buffers: bfg holds the gate half and
+     * bf1 the up half, FD rows each. Writing 2*FD rows into bfg (sized FD*H) overran into bf1. */
+    convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_fc1, sc_fc1, bfg, 0, 0,
+                                           (uint32_t)H, (uint32_t)FD, (uint32_t)H, 0, rot);
+    /* fc1's second FD rows land in bf1 and their scales start at FD, not 0. */
+    convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_fc1, sc_fc1, bf1, (uint32_t)(FD*H), 0,
+                                           (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
+    convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_fc2, sc_fc2, bf2, 0, 0,
+                                           (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
+    double t_wdeq = h3_now_s();
+    if (getenv("H3_TIMING"))
+        fprintf(stderr, "    WSTAT bl=%d upload=%.1fms dequant=%.1fms\n",
+                bl, (t_wup - t_w0) * 1000.0, (t_wdeq - t_wup) * 1000.0);
+    /* Only now are the pinned buffers actually filled. Marking this earlier registered a block as
+     * cached before its dequant had run. */
+    if (res_on && convrot_rc == 0) res_state[bl] = 1;
+    if (getenv("H3_CONVROT_TRACE"))
+        fprintf(stderr, "DEQ block %d: rot=%u rc=%d (out stride=%u rows=%u k=%u)\n",
+                bl, rot, convrot_rc, (unsigned)IH, (unsigned)H, (unsigned)IH);
+    /* Fill audit: a dequant whose GEMM still reads zeros means the bytes never landed in the buffer
+     * the GEMM binds. bo is the half of the block that showed up as exactly [0.0000, 0.0000] after
+     * out_proj while the CPU path showed [-160.6, 87.0], so sample it (and its neighbour bk, which
+     * is known good) at the same instant. */
+    if (getenv("H3_CONVROT_TRACE") && bl == 0) {
+        float *chk = malloc((size_t)4096 * sizeof(float));
+        if (chk) {
+            /* The host-side source first: a zero scale column turns a correct INT8 matrix into an
+             * all-zero weight tensor, and that is invisible from the GPU side alone. */
+            if (bw->out_i8 && bw->out_scale)
+                fprintf(stderr, "HOSTSRC out_i8[0..7]=%d %d %d %d %d %d %d %d  out_scale[0..3]=%.8f %.8f %.8f %.8f  fc2_scale0=%.8f\n",
+                        bw->out_i8[0], bw->out_i8[1], bw->out_i8[2], bw->out_i8[3],
+                        bw->out_i8[4], bw->out_i8[5], bw->out_i8[6], bw->out_i8[7],
+                        bw->out_scale[0], bw->out_scale[1], bw->out_scale[2], bw->out_scale[3],
+                        bw->fc2_scale ? bw->fc2_scale[0] : -1.0f);
+            else fprintf(stderr, "HOSTSRC out_i8=%p out_scale=%p\n", (void *)bw->out_i8, (void *)bw->out_scale);
+            /* The source side of the same question: a zero INT8 matrix in VRAM dequantises to an
+             * all-zero weight tensor and looks identical from the output side to a dispatch that
+             * never ran. Read the raw bytes the shader will fetch. */
+            { int8_t *ib = malloc((size_t)4096);
+              if (ib) {
+                  const struct { const char *nm; wubumm_vk_buf_t *b; } ir[2] = { {"i8_out", i8_out}, {"i8_qkv", i8_qkv} };
+                  for (int ii = 0; ii < 2; ii++) {
+                      wubumm_vk_buf_download(vk, ir[ii].b, ib, (size_t)4096);
+                      int nz = 0; for (int k2 = 0; k2 < 4096; k2++) if (ib[k2]) nz++;
+                      fprintf(stderr, "SRCAUDIT %s size=%zu nz=%d/4096 first8=%d %d %d %d %d %d %d %d\n",
+                              ir[ii].nm, ir[ii].b->size, nz,
+                              (int)ib[0], (int)ib[1], (int)ib[2], (int)ib[3],
+                              (int)ib[4], (int)ib[5], (int)ib[6], (int)ib[7]);
+                  }
+                  free(ib);
+              } }
+            const struct { const char *nm; wubumm_vk_buf_t *b; } pr[3] = { {"bo", bo}, {"bk", bk}, {"sc_out", sc_out} };
+            for (int pi2 = 0; pi2 < 3; pi2++) {
+                wubumm_vk_buf_download(vk, pr[pi2].b, chk, (size_t)4096 * sizeof(float));
+                double ss = 0; int nz = 0; float mn = 1e30f, mx = -1e30f;
+                for (int i = 0; i < 4096; i++) { ss += (double)chk[i] * chk[i]; if (chk[i] != 0.0f) nz++;
+                    if (chk[i] < mn) mn = chk[i]; if (chk[i] > mx) mx = chk[i]; }
+                fprintf(stderr, "FILLAUDIT %s size=%zu alloc=%zu rms=%.6f nz=%d/4096 range=[%.5f, %.5f] first4=%.5f %.5f %.5f %.5f\n",
+                        pr[pi2].nm, pr[pi2].b->size, pr[pi2].b->alloc, sqrt(ss / 4096.0), nz, mn, mx,
+                        chk[0], chk[1], chk[2], chk[3]);
+            }
+            free(chk);
+        }
     }
                 } else {
 h3vk2_ub_begin(ub, vk);
@@ -2821,6 +2882,20 @@ int main(int argc, char **argv) {
                 if (!hPrefetch) { fprintf(stderr, "PREFETCH: CreateThread failed\n"); free(pc); }
             }
             double t_compute0 = t_upload_done;
+            /* BLOCK BATCHING. Measured before this change: 31 dispatches per block, each with its
+             * own vkAllocateDescriptorSets + vkCreateFence + vkQueueSubmit + vkWaitForFences, and
+             * DP accounting showed wait=285 ms/block while the kernels themselves totalled far
+             * less - the GPU drained after every kernel by construction. Recording the whole block
+             * into one command buffer turns 31 submits into one. Readbacks and queue waits flush an
+             * open session implicitly (vk_rec_flush_if_open), so debug paths stay correct.
+             * H3_NO_BLOCK_BATCH=1 restores one-submit-per-dispatch for A/B. */
+            /* OPT-IN ONLY (H3_BLOCK_BATCH=1). Measured 2026-12-02: batching the block changed the
+             * latent md5 a8e6515d.. -> ce11a6aa.. for ZERO speedup (23,883 ms vs 23,074 ms), which
+             * reproduces the race already documented in wubumm_vk_batch_add ("stable maxdiff 57 vs
+             * 6e-5 per dispatch"). A default that silently changes output bytes is not acceptable,
+             * so the per-dispatch path stays the shipped path until the batch barrier problem is
+             * actually solved. */
+            if (getenv("H3_BLOCK_BATCH")) wubumm_vk_record_begin(vk);
 
             /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
             float *params = malloc(ADALN_SZ * sizeof(float));
@@ -3452,6 +3527,9 @@ int main(int argc, char **argv) {
             } else {
               uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_attn_buf, bo, gpu_o};
+              if (getenv("H3_CONVROT_CALLS") && bl == 0)
+                  fprintf(stderr, "OUTGEMM bo=%p buf=%p range=%zu A=%p C=%p\n", (void *)bo,
+                          (void *)bo->buffer, bo->size, (void *)gpu_attn_buf->buffer, (void *)gpu_o->buffer);
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
             }
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
@@ -3694,6 +3772,7 @@ int main(int argc, char **argv) {
             }
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
+            wubumm_vk_record_flush(vk);   /* one submit, one fence for the whole block */
             double t_compute_done = h3_now_s();
             g_t_prev_done = t_compute_done;
             if (getenv("H3_TIMING")) {

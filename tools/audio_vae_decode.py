@@ -114,6 +114,18 @@ def main():
         with open(lat_path, "rb") as fh:
             rows, cols = struct.unpack("ii", fh.read(8))
             z = np.frombuffer(fh.read(), dtype=np.float32).reshape(rows, cols)
+        # HARD GUARD: the row count is the number of audio time steps and it is fixed by the
+        # video geometry (H3_AUDIO_ROWS). A stale file from an earlier audio-disabled run holds
+        # NUM_PATCHES rows of VIDEO data instead, and decoding it produces a plausible-length
+        # signal of the wrong thing -- measured: 784 rows -> 392 frames/ch -> 9.80 s muxed against
+        # a 0.917 s clip, which is heard as rain. Refuse instead of shipping it.
+        expect = os.environ.get("AUDIO_EXPECT_ROWS")
+        if expect and int(expect) != rows:
+            sys.exit("AUDIO LATENT MISMATCH: %s holds %d rows, this geometry needs %d "
+                     "(%.2f s of audio against %.2f s of video). The engine did not write the "
+                     "audio latent for this run -- re-run with the audio stream enabled instead "
+                     "of decoding a stale artefact." %
+                     (lat_path, rows, int(expect), rows / 2 * 800 / 32000.0, int(expect) / 2 * 800 / 32000.0))
     # The H3 audio tokeniser is 32 latent channels that already fold stereo, so the 84 DiT
     # audio rows are 84 TIME STEPS, not 2 x 42. Splitting them channel-major scrambles the
     # timeline into something that decodes to a DC-heavy ring.
