@@ -67,7 +67,8 @@ def main():
     print(f"rope_inv_freq present: {os.path.exists(f'{WD}/rope_inv_freq.f32')}")
 
     env = {**os.environ, "H3_LATENT_T": "13", "H3_INIT_ROWS96": "build/_cmp_rows96.f32",
-           "H3_AUDIO_LATENT": "build/_cmp_audio.f32", "H3_DUMP_X0": "build/_cmp_x0.f32"}
+           "H3_AUDIO_LATENT": "build/_cmp_audio.f32", "H3_DUMP_X0": "build/_cmp_x0.f32",
+           "H3_DUMP_AUDIO": "build/_cmp_audio_out.f32"}
     r = subprocess.run([ENGINE, "build/_dummy_text5120.f32", "build/_cmp_latent.f32", "1", "32", "32"],
                        env=env, capture_output=True, text=True)
     print("engine rc", r.returncode)
@@ -83,8 +84,13 @@ def main():
     rms_g, rms_w = float(np.sqrt((got_v ** 2).mean())), float(np.sqrt((want_v ** 2).mean()))
     mx = float(np.abs(got_v - want_v).max())
     print(f"\nvideo rows: cos {cos:.9f}  max|diff| {mx:.4g}  rms {rms_g:.6f} vs {rms_w:.6f}")
-    print(f"oracle audio rms {float(np.sqrt((want_a ** 2).mean())):.6f} (engine audio out not wired yet)")
-    print("H3 MODEL:", "PASS" if cos >= 0.999 else "FAIL")
+    got_a = np.fromfile("build/_cmp_audio_out.f32", dtype=np.float32).reshape(N_AUDIO, AUD)
+    cos_a = float(got_a.ravel() @ want_a.ravel() /
+                  (np.linalg.norm(got_a) * np.linalg.norm(want_a) + 1e-30))
+    rms_ga, rms_wa = float(np.sqrt((got_a ** 2).mean())), float(np.sqrt((want_a ** 2).mean()))
+    print(f"audio rows: cos {cos_a:.9f}  max|diff| {np.abs(got_a - want_a).max():.4g}  "
+          f"rms {rms_ga:.6f} vs {rms_wa:.6f}")
+    print("H3 MODEL:", "PASS" if min(cos, cos_a) >= 0.999 else "FAIL")
     return 0 if cos >= 0.999 else 1
 
 

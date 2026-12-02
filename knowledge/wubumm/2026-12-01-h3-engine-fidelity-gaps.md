@@ -283,3 +283,34 @@ Hand-edited traps in this loop, both silent:
   itself (`_apply_rope_qk`, attention.py:262). Passing separate cos and sin makes it read sin from
   `cos[:, 48:]`, which produced a 5% error that looked exactly like an engine bug.
 * the packed block takes `[seq, hidden]` with no batch dim, and `cu_seqlens` as `[0, seq]`.
+
+## The audio head is now a verifiable output, and the refiner is ruled out as the limiter
+
+The final layer computes `video_out(h)` and `audio_out(h)` over the **same** normed+modulated hidden
+state (one modality for the final layer, `_impl.py:1048`), then selects rows. The engine now does both:
+
+    video rows  cos 0.998680115   max|diff| 0.6469   rms 2.281495 vs 2.332575
+    audio rows  cos 0.996355116   max|diff| 0.53     rms 1.273575 vs 1.283965
+
+Audio sits lower than video because the audio rows are themselves noise (their own rms is 1.28), but it
+is the same order, which is what a shared hidden state should give.
+
+Next question was whether the refiner's 1.3e-4 text error drives the residual gap. It does not:
+`H3_TEXT_ROWS=<file>` overrides the refined conditioning with the oracle's own rows, and
+
+    with our refiner     video cos 0.998680115
+    with oracle's rows   video cos 0.998646736     <- slightly WORSE, i.e. refiner error is not limiting
+
+So all of the remaining 1.3e-3 lives in the 50 int8 DiT blocks, not in conditioning. The final layer is
+not implicated either: `final_layer_video_out_weight.f32` and `audio_out_weight.f32` are exported **fp32**
+(2,064,384 and 688,128 bytes, n=516096), so the head is exact given a correct hidden state.
+
+Where that leaves the ladder, honestly:
+
+    embeddings    1.000000000     rope        exact (1 ulp)      final layer   exact (fp32)
+    refiner       0.99987         blocks 0-26 ~0.99999           blocks 37+   0.9985 -> 0.9878
+    whole model   0.998680 (video) / 0.996355 (audio)
+
+The degradation tracks the residual stream (rms 250 -> 2446) and the exporter's own matrix-level error,
+whose worst entries are in late blocks (block 43 `ff2` at 1.5e-2 relative). That is the concrete target:
+those matrices need more than int8, via mixed precision per matrix rather than a global bit-width.

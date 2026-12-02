@@ -755,6 +755,7 @@ int main(int argc, char **argv) {
     float *rot_cos = malloc((size_t)total_tokens * H3_ROPE_DIM * sizeof(float));
     float *rot_sin = malloc((size_t)total_tokens * H3_ROPE_DIM * sizeof(float));
     float *text_backup = malloc((size_t)seq * H3_HIDDEN * sizeof(float));
+    float *x0_audio = malloc((size_t)num_audio * 32 * sizeof(float));   /* final layer's audio head */
     const int AUD = 32;                     /* audio_latents_dim */
     float *audio_lat = calloc((size_t)num_audio * AUD, sizeof(float));
     if (!packed || !latent || !rows96 || !x0_rows || !x0_latent || !token_tags || !adaln_idx ||
@@ -777,9 +778,25 @@ int main(int argc, char **argv) {
                H3_HIDDEN * sizeof(float));
     memcpy(text_backup, packed, (size_t)seq * H3_HIDDEN * sizeof(float));
 
+    /* H3_TEXT_ROWS=<file>: override the refined conditioning with [seq x 5376] rows from disk. This is
+     * how the refiner's own error gets separated from the DiT blocks' error in a whole-model diff. */
+    if (getenv("H3_TEXT_ROWS")) {
+        FILE *ft = fopen(getenv("H3_TEXT_ROWS"), "rb");
+        if (ft) {
+            size_t want = (size_t)seq * H3_HIDDEN;
+            size_t got = fread(text_backup, sizeof(float), want, ft);
+            fclose(ft);
+            memcpy(packed, text_backup, (size_t)seq * H3_HIDDEN * sizeof(float));
+            printf("[H3] text rows overridden from %s (%zu of %zu)" NLE, getenv("H3_TEXT_ROWS"), got,
+                   want);
+        } else {
+            fprintf(stderr, "[H3] cannot open %s" NLE, getenv("H3_TEXT_ROWS"));
+        }
+    }
+
     /* Audio rows: audio_patch_proj(32) + bias per row, like video_patch_proj. Without these rows the
      * video tokens are missing attention context -- the reference forward always has them. */
-    if (!audio_lat) { fprintf(stderr, "OOM allocating the audio latent\n"); return 1; }
+    if (!audio_lat || !x0_audio) { fprintf(stderr, "OOM allocating the audio buffers\n"); return 1; }
     {
         const char *ap = getenv("H3_AUDIO_LATENT");   /* optional raw f32 [num_audio * 32] */
         if (ap) {
@@ -1011,6 +1028,34 @@ int main(int argc, char **argv) {
                     for (int j = 0; j < H3_HIDDEN; j++) acc += (double)fnorm[j] * w[j];
                     out[o] = (float)acc;
                 }
+            }
+            /* Audio head: the reference final layer is `video_out(h), audio_out(h)` over the SAME
+             * normed+modulated hidden state (there is one modality for the final layer, so the audio
+             * rows take the identical shift/scale). Without this the audio rows only ever served as
+             * attention context and have no prediction to verify. */
+            for (int r = 0; r < num_audio; r++) {
+                const float *hrow = packed + (size_t)(off_audio + r) * H3_HIDDEN;
+                double ss = 0.0;
+                for (int j = 0; j < H3_HIDDEN; j++) ss += (double)hrow[j] * hrow[j];
+                const float inv = (float)(1.0 / sqrt(ss / H3_HIDDEN + 1e-5));
+                for (int j = 0; j < H3_HIDDEN; j++)
+                    fnorm[j] = hrow[j] * inv * final_norm_w[j] * (1.0f + fscale[j]) + fshift[j];
+                float *out = x0_audio + (size_t)r * 32;
+                for (int o = 0; o < 32; o++) {
+                    const float *w = final_audio_w + (size_t)o * H3_HIDDEN;
+                    double acc = final_audio_b[o];
+                    for (int j = 0; j < H3_HIDDEN; j++) acc += (double)fnorm[j] * w[j];
+                    out[o] = (float)acc;
+                }
+            }
+        }
+
+        if (getenv("H3_DUMP_AUDIO")) {
+            FILE *fa = fopen(getenv("H3_DUMP_AUDIO"), "wb");
+            if (fa) {
+                fwrite(x0_audio, sizeof(float), (size_t)num_audio * 32, fa);
+                fclose(fa);
+                printf("[H3] audio x0 dumped -> %s (%d x 32)" NLE, getenv("H3_DUMP_AUDIO"), num_audio);
             }
         }
 

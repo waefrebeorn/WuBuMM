@@ -106,9 +106,13 @@ class StreamedBlock(torch.nn.Module):
                 torch.as_tensor(ci).detach().cpu().numpy().tofile(pre + "_slots.i64")
             rc = kwargs.get("rope_cache")
             if rc is not None:
-                c, s_ = rc
-                np.ascontiguousarray(c.detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_cos.f32")
-                np.ascontiguousarray(s_.detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_sin.f32")
+                # rope_cache is ONE combined [S, 96] = cat(cos[:48], sin[:48]); the block splits it
+                # itself (_apply_rope_qk), so the second element is None -- assuming a (cos, sin)
+                # tuple here raised AttributeError on None.
+                c = rc[0] if isinstance(rc, (tuple, list)) else rc
+                np.ascontiguousarray(c.detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_rope.f32")
+                if isinstance(rc, (tuple, list)) and len(rc) > 1 and rc[1] is not None:
+                    np.ascontiguousarray(rc[1].detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_sin.f32")
             print(f"[oracle] block-0 input dumped -> {pre}*", flush=True)
         out = blk(*args, **kwargs)
         trace = os.environ.get("H3_REF_TRACE")
