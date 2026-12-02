@@ -169,3 +169,36 @@ This is now a targeted refactor of one function with a measured target, not an i
 between the phase table and here has been falsified in order: kernel setup (0.4 ms), batching (0 gain), timer
 resolution (0.7%), page faults (1.7 ms with a full block of prefetch cover), CPU dequant (engine reports GPU).
 What is left is a per-element loop that a memcpy and a verified kernel already replace.
+
+## Addressing is the lever (user's point, confirmed in our allocation code)
+
+`src/wubumm_vk2.c:227-239` allocates upload buffers by **preferring
+`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (BAR memory)** and only falling back to plain HOST_VISIBLE if
+that fails. On a 2080 SUPER the BAR window is a fraction of the 385 MB block, so writing a block's weights via
+a host pointer lands in the classic BAR-write trap: the host is streaming into a small aperture with no
+copy engine involved, which is exactly the **2.27 GB/s** measured for the 170 ms upload half.
+
+The engine already measured the alternative on this same rig: **13.12 GB/s** for staged copies - the same
+bytes, a different address, 5.8x faster. So the upload half is not a bandwidth limit, it is an allocation and
+addressing choice.
+
+The same principle explains the read half. `tmp` is a plain `malloc` staging buffer filled by
+`h3vk2_wload_i8`, and the whole block then has to leave the mapping into it; a bulk copy from the mapping
+measures **5.93 GB/s (61 ms)**, while the engine achieves 1.95 GB/s (196 ms). Whatever the intermediate step
+is, it is not a memcpy of aligned contiguous memory, and alignment plus width of the copy is what sets that
+5.93 -> 1.95 gap.
+
+### Consolidated target, both halves addressed properly
+
+| path | now | with correct addressing | basis |
+|---|---|---|---|
+| block read | 196 ms/block | ~61 ms | bulk mapped copy measured at 5.93 GB/s |
+| upload | 170 ms/block | ~30 ms | staged 13.12 GB/s measured on this rig |
+| weights phase | 18.3 s | ~4.6 s | 50 x (61 + 30) ms |
+
+Step 23.2 s -> **~9.5 s (2.4x)**, and neither change touches the maths: one is "stop writing through a BAR
+aperture", the other is "copy contiguous aligned bytes instead of per-element work".
+
+The general lesson for the rest of the engine, which is the user's point stated as a rule: **the same tensor at
+a different address, alignment, or memory type runs at a different speed and exposes a different TFLOP
+ceiling.** Buffer placement is a performance parameter, not an implementation detail.
