@@ -202,3 +202,26 @@ aperture", the other is "copy contiguous aligned bytes instead of per-element wo
 The general lesson for the rest of the engine, which is the user's point stated as a rule: **the same tensor at
 a different address, alignment, or memory type runs at a different speed and exposes a different TFLOP
 ceiling.** Buffer placement is a performance parameter, not an implementation detail.
+
+## Probe correction: 1.91 GB/s is the signature of TWO copies, not of reuse
+
+    one copy, mmap -> fresh buffer      59.9 ms   6.02 GB/s
+    two copies, mmap -> temp -> buffer 188.2 ms   1.91 GB/s
+
+The second arm is NOT evidence that a reused destination is slow - `buf[:] = mm[...]` allocates a 369 MB
+temporary first, so it performs two copies. Read correctly, it is a calibration:
+
+**1.91 GB/s == two 369 MB copies. The engine's loader runs at 1.88 GB/s, i.e. the same signature.**
+
+So `h3vk2_blockw_load` is paying roughly two passes over every block, while one pass costs 59.9 ms. And it is
+NOT `h3vk2_wload_i8`, which is already a plain `memcpy` (`src/h3vk2_wload.c:52`) - the duplicate pass lives
+next to it. The documented candidate is the r2x staging path, which by its own comment does an
+"mmap->host memcpy" and is active whenever residency is off.
+
+Expected if the second pass is removed: 196 -> ~60 ms per block, **6.8 s off the step**, before the upload
+half is touched at all.
+
+### Next instrument (localises it in one run)
+Four timers around the four matrix copies (qkv, out, fc1, fc2) plus one around the r2x staging memcpy, summed
+per block. If the four copies total ~60 ms and staging is ~130 ms, the duplicate pass is named exactly and the
+fix is to delete it or make residency the default.
