@@ -3611,11 +3611,16 @@ int main(int argc, char **argv) {
                                    0u, 0u, 0u};
                   wubumm_vk_buf_t *bf[] = {x16, bo16, gpu_o};
                   if (bo16) {
+                      if (bl == 0) fprintf(stderr, "GEMM16 T1 widen A elems=%zu\n", (size_t)total_tokens * IH);
                       wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
                                           (uint32_t)((size_t)total_tokens * IH), 0, 0);
+                      if (bl == 0) fprintf(stderr, "GEMM16 T2 widen A done\n");
                       wubumm_vk_widen_f16(vk, bo16, bo, (uint32_t)((size_t)H * IH), 0, 0);
+                      if (bl == 0) fprintf(stderr, "GEMM16 T3 widen W done, dispatching %dx%d\n",
+                                           (H + 127) / 128, (total_tokens + 127) / 128);
                       wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
                                          (H + 127) / 128, (total_tokens + 127) / 128, 1);
+                      if (bl == 0) fprintf(stderr, "GEMM16 T4 dispatch returned\n");
                   } else {
                       /* never leave the GEMM unexecuted: fall back to the reference kernel */
                       wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
