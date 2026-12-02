@@ -385,6 +385,18 @@ static double dp_desc_ms, dp_rec_ms, dp_sub_ms, dp_wait_ms, dp_clean_ms;
  * kernel. Timestamps come from the same queue in submission order, so a difference across two
  * submissions is a valid duration on one clock domain. */
 #define VKPROF_MAX 512
+/* Windows timer resolution. The inter-dispatch gap measures 10.9 ms for the GEMMs and 21.6 ms for the
+ * dequant against a 15.6 ms default scheduler quantum, which is the signature of WDDM submission
+ * batching rather than anything the GPU is doing. Declared here instead of including <windows.h>:
+ * a mid-file windows.h drags in min/max macros after the Vulkan headers are already in, and this is
+ * the entire API surface we need. timeBeginPeriod(1) raises the process quantum to 1 ms. */
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+__declspec(dllimport) unsigned int __stdcall timeBeginPeriod(unsigned int);
+__declspec(dllimport) unsigned int __stdcall timeEndPeriod(unsigned int);
+#pragma comment(lib, "winmm.lib")
+#endif
+
 static double   vkprof_gpu_ms[VKPROF_MAX];
 static long     vkprof_n[VKPROF_MAX];
 static double   vkprof_gap_ms[VKPROF_MAX];
@@ -2979,6 +2991,13 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
 }
 
 wubumm_vk_ctx_t *wubumm_vk2_create(void) {
+#if defined(_WIN32)
+    /* 1 ms process timer instead of the 15.6 ms default. Cheap, reversible, and it is the single
+     * cheapest test of the WDDM-pacing hypothesis: if the inter-dispatch gap collapses, the engine was
+     * being paced by the OS scheduler and not by the GPU, the driver, or the kernel dispatch path. */
+    static int timer_raised = 0;
+    if (!timer_raised && getenv("H3_TIMER_RES_OFF") == NULL) { timeBeginPeriod(1); timer_raised = 1; }
+#endif
     wubumm_vk_ctx_t *ctx = (wubumm_vk_ctx_t*)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     
@@ -3940,8 +3959,8 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                 vkprof_gpu_ms[shader_id] += dev_ms;
                 vkprof_setup_ms[shader_id] += setup_ms;
                 vkprof_n[shader_id]++;
-                if (vkprof_prev_valid && ts[0] >= vkprof_prev_end) {
-                    vkprof_gap_ms[shader_id] += (double)(ts[0] - vkprof_prev_end) *
+                if (vkprof_prev_valid && ts[1] >= vkprof_prev_end) {
+                    vkprof_gap_ms[shader_id] += (double)(ts[1] - vkprof_prev_end) *
                                                 (double)ctx->ts_period_ns / 1e6;
                     vkprof_gap_n[shader_id]++;
                 }
