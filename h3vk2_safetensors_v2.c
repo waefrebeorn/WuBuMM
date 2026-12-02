@@ -1756,7 +1756,10 @@ int main(int argc, char **argv) {
               f1_16 = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
               f2_16 = wubumm_vk_buf_create(vk, (size_t)H  * FD * sizeof(uint16_t), 0);
           } }
-        x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(uint16_t), 0);
+        /* Sized by IH, not H: out_proj consumes an activation row of width IH (56 heads x 128), so an
+         * arena of pad_rows*H is 13 MB short at T=32 and the GEMM reads past it - a device loss with no
+         * message. pad_rows >= total_tokens, so this covers every consumer including the qkv CM path. */
+        x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * IH * sizeof(uint16_t), 0);
         ff16  = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
         gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
         gpu_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
