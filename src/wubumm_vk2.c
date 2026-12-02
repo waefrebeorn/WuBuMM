@@ -4009,7 +4009,13 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     for (uint32_t i = 0; i < num_bufs; i++) {
         bi[i].buffer = buffers[i]->buffer;
         bi[i].offset = buffers[i]->offset;
-        bi[i].range = buffers[i]->size;
+        /* range must describe the bytes from `offset` to the END of the allocation, not the whole
+         * allocation: with offset 1096704 and size 78167040 the old range read 1096704 bytes past the
+         * end (validation: "range (78167040) is larger than buffer size (78167040) - offset (1096704)").
+         * That over-run is the out_proj corruption candidate, so it is fixed rather than silenced. */
+        bi[i].range = (buffers[i]->size > buffers[i]->offset)
+                    ? buffers[i]->size - buffers[i]->offset
+                    : buffers[i]->size;
         /* The resolved descriptor at submit time, in the path the engine actually uses. */
         if (getenv("H3_DUMP_DESC")) {
             fprintf(stderr, "DESC b=%u shader=%d %llx off=%llu range=%llu pc=[%u %u %u %u]\n",
@@ -4302,7 +4308,9 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
     for (uint32_t i = 0; i < num_bufs; i++) {
         bi[i].buffer = buffers[i]->buffer;
         bi[i].offset = buffers[i]->offset;
-        bi[i].range  = buffers[i]->size;
+        bi[i].range  = (buffers[i]->size > buffers[i]->offset)
+                     ? buffers[i]->size - buffers[i]->offset
+                     : buffers[i]->size;
         /* Dump what the GPU is actually handed. Every previous theory in this arc was about what
          * the code INTENDS to compute; this prints the resolved descriptor at submit time, so a
          * base applied twice (descriptor + push constant) becomes visible instead of inferred. */
