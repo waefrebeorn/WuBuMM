@@ -372,3 +372,24 @@ L2 and sweep query rows inside it so each K/V byte is reused), not more unrollin
 
 Budget today at 480x832: 72 s of attention + ~36 s of int8 GEMM per block, so ~1.8 h per denoise step and
 days per clip. Still not shippable -- but it is 3.4x closer and the remaining cost is now located.
+
+## Key-blocked attention: 7.1x at take size, same answer
+
+`attention_tiled` (src, `H3_QB 128` query rows x `H3_KB 256` key panel, online softmax) holds the K/V
+panel in L2 and sweeps 128 query rows through it, so each K/V byte is reused 128 times instead of being
+re-streamed per row. Measured on the shipped function:
+
+    n= 216    0.02 s   (was 0.43 scalar, 0.06 row-at-a-time AVX2)
+    n=1024    0.55 -> same order, 12 threads
+    n=2048    9.46 -> 1.65 s    (36.5 GFLOPS)
+    n=5078   72.07 -> 10.09 s   (36.6 GFLOPS)   <- 480x832 13-frame take, 7.1x
+
+Correctness was checked the only way that counts: the bench's output checksum against the f64 scalar
+reference at n = 216, 256, 300, 512, 1024, 2048 and 5078, all identical (-14.938 at n=1024, -29.288 at
+n=2048, -71.933 at n=5078). Whole-model parity is unchanged: video 0.998680055 (was 0.998680115),
+audio 0.996355057.
+
+One false alarm worth recording: an intermediate run reported n=2048 sum -1052.741 and looked like a
+broken multi-panel rescale. It was the benchmark's argv parsing overwriting its own size array. The kernel
+was right; the harness was wrong. Re-measured properly, the sums match exactly. Do not debug a kernel
+against a harness you have not verified -- check the harness's own output for plausibility first.
