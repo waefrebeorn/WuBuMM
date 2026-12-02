@@ -120,8 +120,26 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_upload(vk, bW, W, sizeof(uint16_t) * (size_t)N * K);
     wubumm_vk_wait_uploads(vk);
 
-    int rc = wubumm_vk_gemm_f16cm(vk, bC, bA, bW, M, N, K);
-    if (rc != 0) { printf("f16cm rc=%d (needs M%%128 N%%128 K%%16)\n", rc); return 1; }
+    /* GEMM_V7=1 dispatches gemm_tiled_v7_shader through the generic path instead of the cooperative-matrix
+     * wrapper. Same buffers, same tensors, same CPU reference - so a hang here is the shader, while success
+     * here with a hang in the engine would be a call-site problem. */
+    int rc;
+    const char *v7 = getenv("GEMM_V7");
+    if (v7 && atoi(v7)) {
+        int sid = wubumm_vk_shader_id_by_name(vk, getenv("GEMM_KERNEL") ? getenv("GEMM_KERNEL")
+                                                  : "gemm_tiled_v7_shader");
+        printf("GEMM_V7: shader id=%d for '%s'\n", sid,
+               getenv("GEMM_KERNEL") ? getenv("GEMM_KERNEL") : "gemm_tiled_v7_shader");
+        if (sid <= 0) { printf("no such shader\n"); return 1; }
+        uint32_t pr[6] = {(uint32_t)M, (uint32_t)N, (uint32_t)K, 0u, 0u, 0u};
+        wubumm_vk_buf_t *bf[3] = {bA, bW, bC};
+        rc = wubumm_vk_dispatch(vk, sid, bf, 3, pr, 6,
+                                (uint32_t)((N + 127) / 128), (uint32_t)((M + 127) / 128), 1);
+        printf("GEMM_V7: dispatch returned %d\n", rc);
+    } else {
+        rc = wubumm_vk_gemm_f16cm(vk, bC, bA, bW, M, N, K);
+    }
+    if (rc != 0) { printf("f16cm rc=%d (needs M%128 N%128 K%16)\n", rc); return 1; }
     wubumm_vk_buf_download(vk, bC, C, sizeof(float) * (size_t)M * N);
 
     const uint32_t rows[] = { 0, 1, 15, 16, 17, 31, 32, 33, 63, 64, M - 1 };
