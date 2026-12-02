@@ -2163,6 +2163,25 @@ void wubumm_vk_wait_uploads(wubumm_vk_ctx_t *ctx) {
 /* Legacy single-upload function (uses batch path internally) */
 void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size) {
     if (!ctx || !buf || !data) return;
+    /* Refuse an oversize copy instead of issuing it. vkCmdCopyBuffer with dstOffset + size past the
+     * end of the buffer is undefined behaviour; on this driver the tail was silently dropped, which
+     * is how a 2x-under-allocated weight buffer (dc0dc62 sized bq..bf2 as f16 while both their
+     * writer and their GEMM are f32) still "ran" and produced a mosaic instead of an error. Check
+     * against `alloc` -- the parent allocation -- because on a view `size` is a length that starts
+     * at `offset`; fall back to `size` for buffers created without an explicit alloc. Loud, never
+     * silent: a refused upload leaves stale bytes and must be visible in the log. */
+    {
+        const size_t room = buf->alloc ? buf->alloc : buf->size;
+        const size_t need = (size_t)buf->offset + size;
+        if (room && need > room) {
+            static int overruns = 0;
+            if (overruns++ < 24)
+                fprintf(stderr, "VK-UPLOAD-OVERRUN: refusing %zu bytes at offset %u into a %zu-byte "
+                                "buffer (%zu over) -- the caller sized the buffer for a different element width\n",
+                        size, (unsigned)buf->offset, room, need - room);
+            return;
+        }
+    }
     if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset, data, size); return; }
     /* Persistent staging buffer (allocated once, reused) */
     static VkBuffer stg_buf = VK_NULL_HANDLE;

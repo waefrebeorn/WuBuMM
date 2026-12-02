@@ -2002,13 +2002,25 @@ int main(int argc, char **argv) {
     size_t out_packed_elems = (size_t)(H * IH + 3) / 4;
     size_t fc1_packed_elems = (size_t)(FD * H + 3) / 4;
     size_t fc2_packed_elems = (size_t)(H * FD + 3) / 4;
-    /* Weight buffers — device-local for fast GPU reads during GEMM */
-    /* These hold the output of convrot_i8_f16, whose binding is
-     *     layout(set=0, binding=2) writeonly buffer OBuf { uint out16[]; };
-     * i.e. PACKED F16, two halves per uint. They were allocated at sizeof(float) -- double the size
-     * the data needs -- which wasted ~770 MB of VRAM per block and is why only ~3 blocks could be
-     * pinned instead of 7. The f16 cell is the real width; see wubu-f16-bits for the format. */
-    const size_t wcell = sizeof(uint16_t);
+    /* Weight buffers — device-local for fast GPU reads during GEMM.
+     *
+     * CELL WIDTH IS sizeof(float), and it is load-bearing. Two writers and one reader, all 4 B/elem:
+     *   - f32 checkpoints: h3vk2_ub_add(ub, vk, bq, bw->qkv, IH*H*sizeof(float)) copies f32 in;
+     *   - f16 checkpoints: wubumm_vk_widen_f16() WIDENS f16 -> f32 into bq..bf2 (its dst is f32 by
+     *     contract, see src/wubumm_vk2.c:2103 "Widen src_f16 into dst_f32");
+     *   - the GEMM reads them: gemm_tiled (shader 33) declares `StructuredBuffer<float> B`.
+     *
+     * dc0dc62 sized these `sizeof(uint16_t)` by reasoning only about convrot_i8_f16's packed-f16
+     * output, and that was a 2x under-allocation of all seven matrices (IH*H = 38,535,168 elems,
+     * so each was 77 MB short). Every widen then ran 77 MB past the end of its buffer -- silent
+     * VRAM corruption, measured as the 16-px mosaic: T=7 latent neighbour-cos 0.517 against 0.905
+     * for the healthy build one commit earlier. Pinning resident blocks in the same commit is what
+     * made the smaller number look like a VRAM-budget decision rather than a bug.
+     *
+     * The INT8 dequant path is the outlier: convrot_i8_f16 writes PACKED F16. It must dequantise to
+     * an f16 staging region and then widen into these f32 buffers (or gain an f32 output variant).
+     * Never resize the GEMM's buffers to match a writer that disagrees with the reader. */
+    const size_t wcell = sizeof(float);
     bq = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
     bk = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
     bv = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
@@ -2106,14 +2118,18 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 res_bytes += (size_t)3*IH*H + (size_t)IH*H + (size_t)2*FD*H + (size_t)FD*H;
-                /* The tier the INT8-path GEMM reads: 7 f16 buffers, 735 MB per block (see below). */
-                res_f32[i][0] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(uint16_t), 0);
-                res_f32[i][1] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(uint16_t), 0);
-                res_f32[i][2] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(uint16_t), 0);
-                res_f32[i][3] = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(uint16_t), 0);
-                res_f32[i][4] = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
-                res_f32[i][5] = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(uint16_t), 0);
-                res_f32[i][6] = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(uint16_t), 0);
+                /* The tier the GEMM reads: 7 FLOATS per weight element, not halves. The GEMM
+                 * (gemm_tiled, shader 33) binds `StructuredBuffer<float> B`, and widen_f16 writes
+                 * f32 here, so sizeof(uint16_t) under-allocated this tier by 2x as well -- and
+                 * because these are the buffers that actually get pinned, an H3_RESIDENT run
+                 * corrupted exactly the blocks it cached. Sized as the consumer reads them. */
+                res_f32[i][0] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
+                res_f32[i][1] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
+                res_f32[i][2] = wubumm_vk_buf_create(vk, (size_t)IH * H * sizeof(float), 0);
+                res_f32[i][3] = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(float), 0);
+                res_f32[i][4] = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
+                res_f32[i][5] = wubumm_vk_buf_create(vk, (size_t)FD * H * sizeof(float), 0);
+                res_f32[i][6] = wubumm_vk_buf_create(vk, (size_t)H * FD * sizeof(float), 0);
                 for (int q = 0; q < 7; q++) {
                     if (!res_f32[i][q]) {
                         fprintf(stderr, "H3_RESIDENT=%d: F32 tier allocation failed at block %d slot %d. "
