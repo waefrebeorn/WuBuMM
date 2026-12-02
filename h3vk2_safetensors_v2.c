@@ -3627,8 +3627,13 @@ int main(int argc, char **argv) {
                           (size_t)x16->size, (size_t)total_tokens * IH * 2,
                           (size_t)bo16->size, (size_t)H * IH * 2,
                           (size_t)gpu_o->size, (size_t)total_tokens * H * 4);
+                      if (bl == 0) fprintf(stderr,
+                          "GEMM16 push M=%u N=%u K=%u (IH=%u tokens=%u H=%u)\n",
+                          pf[0], pf[1], pf[2], (uint32_t)IH, (uint32_t)total_tokens, (uint32_t)H);
                       wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
                                          (H + 127) / 128, (total_tokens + 127) / 128, 1);
+                      if (bl == 0) { wubumm_vk_queue_wait(vk);
+                          fprintf(stderr, "GEMM16 T4b GEMM RETIRED\n"); }
                       if (bl == 0) fprintf(stderr, "GEMM16 T4 dispatch returned\n");
                   } else {
                       /* never leave the GEMM unexecuted: fall back to the reference kernel */
