@@ -40,3 +40,36 @@ alone promised, because the upload regression eats 6.1 s of it.
    needs the working-set quota raised, so it is second.
 3. Then the step is text 3.87 + weights ~3.3 + blocks 1.0 = **~8.2 s**, matching the earlier projection - but
    only with both halves fixed.
+
+## Why staging has never been exercised: it is disabled exactly on our path
+
+`h3vk2_safetensors_v2.c:1693-1703`:
+
+    const char *r2 = getenv("H3_R2X");
+    if (r2 && atoi(r2) != 0) {
+        if (gpu_dequant) fprintf(stderr, "R2X: disabled (INT8 dequant path needs its own dispatches)\n");
+        else if (wubumm_vk_r2x_reserve(vk, (size_t)820 * 2 << 20) == 0) r2x_on = 1;
+        ...
+
+Our checkpoint runs with `gpu_dequant` on (the engine prints `WEIGHT_DEQUANT: GPU`), so **`H3_R2X=1` is a
+no-op for every weight upload in this run**. The staged-copy path - the one that measured 13.12 GB/s - has
+never been applied to the weights we actually load. That is why the upload sits at 2.27 GB/s through the BAR
+aperture: not because staging is missing, but because staging is explicitly excluded from the INT8 path.
+
+`wubumm_vk_r2x_reserve(vk, 820 * 2 MB)` is host-visible/coherent/cached host memory with no DEVICE_LOCAL, so
+adding the INT8 buffers to the staging plan costs no VRAM - the reservation already exists and is sized for two
+whole blocks.
+
+### The change, precisely
+
+The staging plan (`r2x_plan[2][R2X_MAX_ITEMS]`, `wubumm_vk_r2x_stage_begin/end`) already records
+`{dst, dst_off, size, src_off}` items per block parity and issues `vkCmdCopyBuffer` from the staging ring at
+fence time. What it needs for the INT8 path is for the four weight buffers (`qkv_i8`, `out_i8`, `fc1_i8`,
+`fc2_i8`) plus their scale buffers to be registered as staging items instead of being written through the
+mapped BAR pointer - and for the dequant dispatch to consume the staged copy exactly as it consumes the BAR
+write today, which it does, because by dispatch time both are just device-local buffers with identical
+contents.
+
+That is the whole fix: **remove the `if (gpu_dequant) disabled` branch** and register the INT8 buffers in the
+plan. Expected upload 292 -> ~30 ms/block at the measured 13.12 GB/s, weights phase 376 -> ~114 ms/block,
+step ~21.1 -> **~9.2 s** steady state.
