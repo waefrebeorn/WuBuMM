@@ -88,3 +88,30 @@ handing back to the original AT its own cut gave entry **0.21x** and exit within
 delta, with outside-splice difference **exactly 0**. Token spans: frames group in 17s, each group is 5
 tokens covering (1,4,4,4,4) frames, so every fifth token is a singleton on a 17-multiple — "frames 45-47"
 becomes "regenerate 43..50".
+
+## The audio half was frozen — a real correctness bug, now fixed
+
+Reading the Inpaint Tools note ("H3 denoises video and audio as one joint latent, so a schedule cannot set
+per-modality behaviour") made me look at the audio path, and it was wrong in a way parity could never catch:
+`audio_lat` was allocated, patched into the audio rows **once before the step loop**, and never updated. Every
+step after the first conditioned on the step-0 (zero) audio embedding, and the audio output was whatever the
+last step predicted from it. Single-forward parity is blind to this by construction — it compares one forward.
+
+Now, in lockstep with video:
+
+    audio latent noised at the same sigma (H3_AUDIO_INIT=noise; default stays zero so the oracle gate is
+    unaffected), re-patched into the audio rows every step, Euler-stepped with the same (sigma, sigma_next),
+    and pinnable with H3_AUDIO_MASK=0
+
+Verified (32x32, 3-step schedule, final sigma_next = 0):
+
+    H3_AUDIO_MASK=0, 3 steps -> final audio latent bit-identical to the entry latent   max|d| 0.0
+    no pin,          3 steps -> audio latent moves                                  max|d| 4.22
+
+So the joint AV denoise is now symmetric, and `H3_AUDIO_MASK=0` gives us the engine side of the node's
+"audio-only re-roll against a fixed picture" (their cost: 845 s full vs 360 s audio-only, picture
+bit-preserved).
+
+**Known deviation, recorded deliberately:** real generations must pass `H3_AUDIO_INIT=noise`. The oracle was
+built with zero audio rows, so parity keeps zeros by default; flipping the default (and re-basing the oracle)
+is a one-line change plus a gate rebase, not a design question.

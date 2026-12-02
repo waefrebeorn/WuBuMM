@@ -1245,6 +1245,17 @@ int main(int argc, char **argv) {
     srand(seed);
     for (size_t i = 0; i < latent_n; i++) latent[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
 
+    /* H3 denoises video and audio as ONE joint latent (`NestedTensor([video, audio])`), so the audio half
+     * is noised at the same sigma and Euler-stepped in lockstep -- it is not a frozen context. Parity
+     * keeps the historical zero-audio convention by default (the oracle was built that way); a real
+     * generation must pass H3_AUDIO_INIT=noise. */
+    const char *ainit = getenv("H3_AUDIO_INIT");
+    if (ainit && ainit[0] == 'n')
+        for (size_t i = 0; i < (size_t)num_audio * 32; i++)
+            audio_lat[i] = ((float)rand() / RAND_MAX - 0.5f) * 2.0f;
+    float *audio0 = malloc((size_t)num_audio * 32 * sizeof(float));   /* entry audio latent, for pinning */
+    if (audio0) memcpy(audio0, audio_lat, (size_t)num_audio * 32 * sizeof(float));
+
     /* ---- V2V / partial-denoise entry -------------------------------------------------------------
      * The sampler is x_s = x0 + s*eps (Euler: x_{s2} = (s2/s1)*x_s1 + (1 - s2/s1)*x0), so entering the
      * schedule at sigma s0 means x_s0 = z0 + s0*eps. H3_START_STEP picks s0 out of the same shifted
@@ -1344,6 +1355,19 @@ int main(int argc, char **argv) {
                 }
 
         if (init_rows && step == 0) memcpy(rows96, init_rows, (size_t)num_video * H3_VIDEO_PATCH * sizeof(float));
+
+        /* audio latent -> audio rows, once per step. This mirrors the video patchify above; without it
+         * every step after the first conditioned on the step-0 audio embedding. */
+        for (int r = 0; r < num_audio; r++) {
+            float *row = packed + (size_t)(off_audio + r) * H3_HIDDEN;
+            const float *a = audio_lat + (size_t)r * 32;
+            for (int o = 0; o < H3_HIDDEN; o++) {
+                double acc = audio_patch_b[o];
+                const float *w = audio_patch_w + (size_t)o * 32;
+                for (int j = 0; j < 32; j++) acc += (double)w[j] * (double)a[j];
+                row[o] = (float)acc;
+            }
+        }
 
         /* rows96 -> hidden for the video rows; the text rows come from the frozen snapshot. */
         for (int r = 0; r < num_video; r++) {
@@ -1485,6 +1509,17 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* Audio Euler step, in lockstep with the video above. H3_AUDIO_MASK=0 pins the audio half to its
+         * entry latent: the engine-side form of the nested denoise mask [zeros(video), ones(audio)] the
+         * Comfy nodes use to re-roll sound against a fixed picture (845 s full gen vs 360 s audio-only
+         * re-roll on their 3090). */
+        {
+            const char *am = getenv("H3_AUDIO_MASK");
+            if (am && atof(am) < 0.5f && audio0)
+                memcpy(x0_audio, audio0, (size_t)num_audio * 32 * sizeof(float));
+            wubumm_h3_euler_step(audio_lat, x0_audio, sigma, sigma_next, (size_t)num_audio * 32);
+        }
+
         /* unpatchify x0, then one Euler step in latent space:
          *   ratio = sigma_next/sigma;  latent = ratio*latent + (1-ratio)*x0 */
         for (int tt = 0; tt < LT_TOK; tt++)
@@ -1526,6 +1561,14 @@ int main(int argc, char **argv) {
 
     free(packed); free(token_tags); free(adaln_idx); free(text_backup);
     free(rot_cos); free(rot_sin); free(text_embeds);
+    if (getenv("H3_DUMP_AUDIO_LAT")) {
+        FILE *fq = fopen(getenv("H3_DUMP_AUDIO_LAT"), "wb");
+        if (fq) {
+            fwrite(audio_lat, sizeof(float), (size_t)num_audio * 32, fq);
+            fclose(fq);
+            printf("[H3] audio latent dumped -> %s (%d x 32)" NLE, getenv("H3_DUMP_AUDIO_LAT"), num_audio);
+        }
+    }
     free(latent); free(rows96); free(x0_rows); free(x0_latent);
     return 0;
 }
