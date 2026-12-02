@@ -653,6 +653,106 @@ static void attention_avx2(const float *q, const float *k, const float *v, float
     free(pool);
 }
 
+/* ---- Cross-modal query routing -------------------------------------------------------------
+ *
+ * H3 puts text, audio and video rows in ONE attention sequence, so every query reads every key.
+ * That is what gives the model its lip-sync, and it is also why rewriting `overall_soundscape:`
+ * remodels the set and why dubbing a line into another language recasts the cast: the audio rows
+ * are keys the video rows read, and vice versa.
+ *
+ * Routing keeps one forward pass and gives each query segment its own key gains:
+ *
+ *     score(q, k) += log2(gain[segment(q)][segment(k)])
+ *
+ * A gain of 0 is an exact -inf mask, so audio queries stop reading video keys entirely (a
+ * "sight-to-sound firewall": the soundtrack can no longer see the picture), or video queries stop
+ * reading a second text block, and so on. Nothing is retrained and NFE does not change.
+ *
+ * Configured by H3_ROUTE, comma separated `src>dst=gain` over the segment names text, audio, video,
+ * pad (e.g. H3_ROUTE="audio>video=0"). Unset means every gain is 1 and the score path is byte-for-
+ * byte the path it was before this existed.
+ */
+#define H3_ROUTE_MAXSEG 4
+enum { H3_SEG_TEXT = 0, H3_SEG_AUDIO = 1, H3_SEG_VIDEO = 2, H3_SEG_PAD = 3 };
+
+static int g_route_on = 0;
+static int g_route_nseg = 3;
+static int g_route_start[H3_ROUTE_MAXSEG + 1];          /* row offsets, [nseg+1] */
+static float g_route_gain[H3_ROUTE_MAXSEG][H3_ROUTE_MAXSEG];
+
+static const char *const route_names[H3_ROUTE_MAXSEG] = { "text", "audio", "video", "pad" };
+
+static int route_name_to_seg(const char *s, size_t len) {
+    for (int i = 0; i < H3_ROUTE_MAXSEG; i++)
+        if (strlen(route_names[i]) == len && !strncmp(s, route_names[i], len)) return i;
+    return -1;
+}
+
+/* Called once the segment boundaries are known: [text | audio | video | pad]. */
+static void route_layout(int n_text, int n_audio, int n_video, int n_pad) {
+    g_route_start[H3_SEG_TEXT] = 0;
+    g_route_start[H3_SEG_AUDIO] = n_text;
+    g_route_start[H3_SEG_VIDEO] = n_text + n_audio;
+    g_route_start[H3_SEG_PAD] = n_text + n_audio + n_video;
+    g_route_start[H3_ROUTE_MAXSEG] = n_text + n_audio + n_video + n_pad;
+    g_route_nseg = (n_pad > 0) ? 4 : 3;
+}
+
+static void route_init(void) {
+    for (int i = 0; i < H3_ROUTE_MAXSEG; i++)
+        for (int j = 0; j < H3_ROUTE_MAXSEG; j++) g_route_gain[i][j] = 1.0f;
+
+    const char *spec = getenv("H3_ROUTE");
+    if (!spec || !spec[0]) return;
+
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        char *gt = strchr(tok, '>');
+        char *eq = strchr(tok, '=');
+        if (!gt || !eq || eq < gt) {
+            fprintf(stderr, "[H3] H3_ROUTE: cannot parse '%s' (want src>dst=gain)\n", tok);
+            continue;
+        }
+        const int src = route_name_to_seg(tok, (size_t)(gt - tok));
+        const int dst = route_name_to_seg(gt + 1, (size_t)(eq - gt - 1));
+        const float g = (float)atof(eq + 1);
+        if (src < 0 || dst < 0) {
+            fprintf(stderr, "[H3] H3_ROUTE: unknown segment in '%s' (text, audio, video, pad)\n", tok);
+            continue;
+        }
+        g_route_gain[src][dst] = g;
+        g_route_on = 1;
+    }
+    if (g_route_on) {
+        printf("[H3] route: ");
+        for (int i = 0; i < H3_ROUTE_MAXSEG; i++)
+            for (int j = 0; j < H3_ROUTE_MAXSEG; j++)
+                if (g_route_gain[i][j] != 1.0f)
+                    printf("%s>%s=%.3g ", route_names[i], route_names[j], g_route_gain[i][j]);
+        printf(NLE);
+    }
+}
+
+static int route_seg_of_row(int row) {
+    for (int i = g_route_nseg - 1; i >= 0; i--)
+        if (row >= g_route_start[i]) return i;
+    return 0;
+}
+
+/* log2 gain per (query segment, key row): the additive bias the score path consumes. */
+static float *route_key_bias(int n) {
+    if (!g_route_on) return NULL;
+    float *b = (float *)malloc((size_t)g_route_nseg * (size_t)n * sizeof(float));
+    if (!b) { fprintf(stderr, "[H3] route: OOM for key bias\n"); return NULL; }
+    for (int qs = 0; qs < g_route_nseg; qs++)
+        for (int j = 0; j < n; j++) {
+            const float g = g_route_gain[qs][route_seg_of_row(j)];
+            b[(size_t)qs * n + j] = (g > 0.0f) ? log2f(g) : -INFINITY;
+        }
+    return b;
+}
+
 /* Key-blocked (flash-style) attention. Replaces the row-at-a-time loop whose K/V reads had a
  * 28,672-byte stride and no reuse: measured 2.5 GFLOPS per thread, scaling dead past four threads.
  *
@@ -679,6 +779,8 @@ static void attention_tiled(const float *q, const float *k, const float *v, floa
 #endif
     float *pool = (float *)malloc((size_t)nth * per_thread * sizeof(float));
     if (!pool) return;
+    /* Cross-modal routing bias, [query segment][key row]; NULL when H3_ROUTE is unset. */
+    const float *kb = route_key_bias(n);
 
 #pragma omp parallel for schedule(static)
     for (int h = 0; h < heads; h++) {
@@ -741,6 +843,12 @@ static void attention_tiled(const float *q, const float *k, const float *v, floa
                         float dot = hsum256_ps(a0);
                         for (; d < HD; d++) dot += qi[d] * kj[d];
                         row[j] = dot * ascale;
+                    }
+                    /* Routing: log2 gain per key, one pass over the score row instead of a branch
+                     * per score. row[] covers keys j0..j0+kn-1 for this (query, key block). */
+                    if (kb) {
+                        const float *kbr = kb + (size_t)route_seg_of_row(i0 + i) * (size_t)n + j0;
+                        for (int t = 0; t < kn; t++) row[t] += kbr[t];
                     }
                     (void)vasc;
                 }
@@ -852,6 +960,7 @@ static void attention_tiled(const float *q, const float *k, const float *v, floa
         }
     }
     free(pool);
+    free((void *)kb);
 }
 
 /* Dispatch: AVX2 by default, scalar on request (H3_ATTN_SCALAR=1) for A/B and for bisecting a parity
@@ -860,14 +969,18 @@ static void attention_full(const float *q, const float *k, const float *v, float
                            int IH, int HD, int heads, int qpkv)
 {
     const char *sc = getenv("H3_ATTN_SCALAR");
-    if (sc && sc[0] && sc[0] != '0') {
+    /* Routing is implemented in the key-blocked path only. Falling back to the scalar or simple path
+     * with H3_ROUTE set would report a firewall that was never applied, so routing wins. */
+    if (g_route_on && ((sc && sc[0] && sc[0] != '0') || getenv("H3_ATTN_SIMPLE")))
+        fprintf(stderr, "[H3] route: H3_ATTN_SCALAR/H3_ATTN_SIMPLE ignored, routing needs the tiled path\n");
+    if (sc && sc[0] && sc[0] != '0' && !g_route_on) {
         attention_scalar(q, k, v, out, n, IH, HD, heads, qpkv);
         return;
     }
     /* DEFAULT: key-blocked. Verified at n = 216, 256, 300, 512, 1024, 2048, 5078 -- identical checksum
      * to the scalar path at every size (e.g. n=2048: -29.288, n=5078: -71.933) and 7x faster at take size.
      * `H3_ATTN_SIMPLE=1` keeps the row-at-a-time AVX2 path for A/B; `H3_ATTN_SCALAR=1` the f64 reference. */
-    if (getenv("H3_ATTN_SIMPLE")) {
+    if (getenv("H3_ATTN_SIMPLE") && !g_route_on) {
         attention_avx2(q, k, v, out, n, IH, HD, heads, qpkv);
         return;
     }
@@ -1142,6 +1255,9 @@ int main(int argc, char **argv) {
         (size_t)H3_LATENT_CH * (size_t)latent_t * (size_t)latent_h * (size_t)latent_w;
     printf("[H3] Latent %d x %d x %d -> %d video rows, %d tokens total\n", latent_t, latent_h,
            latent_w, num_video, total_tokens);
+    /* Cross-modal routing (H3_ROUTE). Segments are the packing order: text | audio | video. */
+    route_init();
+    route_layout(seq, num_audio, num_video, 0);
 
     float *packed = calloc((size_t)total_tokens * H3_HIDDEN, sizeof(float));
     float *latent = malloc(latent_n * sizeof(float));
@@ -1266,13 +1382,40 @@ int main(int argc, char **argv) {
     const char *pts_env = getenv("H3_SIGMA_POINTS");
     const int sigma_points = (pts_env && atoi(pts_env) > 1) ? atoi(pts_env) : num_steps + 1;
     float sigmas[WUBUMM_H3_MAX_SIGMAS];
-    int nsig = wubumm_h3_sigmas_shifted(sigma_points, shift, sigmas, WUBUMM_H3_MAX_SIGMAS);
+    int nsig;
+    char grid_name[32] = "shifted-linspace";
+    /* pi-H3 students (minimax_h3_pi2step / pi4step, and every pdd/dmad LoRA trained against them)
+     * were distilled on a specific grid: equal steps in unshifted time with a shorter final step,
+     * then the flow shift. That is NOT the generic linspace -- for 2 steps it is 0.993767, 0.865340, 0
+     * against the linspace's 1.0, 0.5, 0. Stepping a 2-step student on a 4-step linspace spends three
+     * steps where it was never trained and then jumps to zero in one move: the take moves, but every
+     * frame reinvents the scene. That is what "garbled movement" looks like from the sampler side.
+     * H3_PI_STEPS=2|4 selects the trained grid (Wan2GP dwd.py: pi_h3_sigmas, PI_MAX_RAW_T, 0.6). */
+    const char *pi_env = getenv("H3_PI_STEPS");
+    const int pi_steps = (pi_env && atoi(pi_env) >= 2) ? atoi(pi_env) : 0;
+    if (pi_steps) {
+        if (pi_steps != 2 && pi_steps != 4) {
+            fprintf(stderr, "[H3] H3_PI_STEPS=%d has no trained grid (only 2 and 4)\n", pi_steps);
+            return 2;
+        }
+        const double first = (pi_steps == 2) ? 0.93 : 0.96;                       /* PI_MAX_RAW_T */
+        const double last = first * 0.6 / ((double)(pi_steps - 1) + 0.6);         /* PI_FINAL_STEP_SCALE */
+        for (int i = 0; i < pi_steps; i++) {
+            const double raw = first + (last - first) * (double)i / (double)(pi_steps - 1);
+            sigmas[i] = (float)((double)shift * raw / (1.0 + ((double)shift - 1.0) * raw));
+        }
+        sigmas[pi_steps] = 0.0f;
+        nsig = pi_steps + 1;
+        snprintf(grid_name, sizeof grid_name, "pi%d", pi_steps);
+    } else {
+        nsig = wubumm_h3_sigmas_shifted(sigma_points, shift, sigmas, WUBUMM_H3_MAX_SIGMAS);
+    }
     if (nsig < 2) {
         fprintf(stderr, "bad sigma schedule (points=%d shift=%.3f)\n", sigma_points, shift);
         return 2;
     }
-    printf("[H3] Sigmas (points=%d, shift=%.2f):", sigma_points, shift);
-    for (int i = 0; i < nsig; i++) printf(" %.4f", sigmas[i]);
+    printf("[H3] Sigmas (%s, shift=%.2f):", grid_name, shift);
+    for (int i = 0; i < nsig; i++) printf(" %.6f", sigmas[i]);
     printf("\n");
 
     /* Optional: exact initial video rows. Feeding rows96 directly isolates the model math from the
