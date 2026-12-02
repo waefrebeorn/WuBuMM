@@ -42,3 +42,29 @@ This also reorders the whole optimisation list. At 1 s the step was 79% weight l
 loaded once per step regardless of T, so their 18 s is now a *fixed* cost against a compute term that has grown
 51x per block. **The GEMM issue rate (4.06 TFLOP/s measured, 7.72 available on the f16 path) is now the thing
 that matters, and the loader work of this session is 3% of the 10-second step.**
+
+## Live attribution of the 17.9 s/block, measured not guessed
+
+From the running T=82 log at block 27:
+
+    ATTN-SYNC: cuda_span=1266.20ms   (27 calls)
+    ATTN-SYNC total = 34.8 s over 27 blocks = 1.29 s/block
+    58 CUDA_INTEROP lines
+
+So the CUDA interop attention sync is **1.29 s/block, 34.8 s of 484.6 s = 7%**. It is not the dominant term,
+which rules out the first thing to blame.
+
+What is left is the arithmetic: M grew 909 -> 9,309 (10.2x) and the block went 347 ms -> 17,922 ms. Compute scales
+with M; the T-independent parts (weights 385 MB, dequant, upload 32 ms) do not. So at T=82 the block is
+**compute-bound**, exactly as the token scaling predicted, and the 211 ms/block unaccounted term at T=7 must
+also scale with M or the split does not close.
+
+That fixes the priority order for the 10-second workload, measured rather than assumed:
+
+1. **GEMM issue rate** - 4.06 TFLOP/s achieved against 7.72 measured available. At M=9,309 this is the whole
+   step.
+2. **The unaccounted per-block term** (211 ms at T=7) - now the second largest, and it grows with M.
+3. Sequence tiling to hold the transient footprint flat, which buys VRAM headroom (408 MiB is too little) and
+   is what makes bigger M possible at all.
+4. Weight loading (the 18 s fixed cost) - now ~3% of a 10-second step, and already improved 5.5 s by this
+   session's resident image.
