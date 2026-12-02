@@ -2871,7 +2871,11 @@ int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
     }
     int id = wubumm_vk_shader_id(ctx, "convrot_i8_f16_shader");
     if (id < 0) { fprintf(stderr, "convrot_i8_f16: shader not registered\n"); return -1; }
-    uint32_t p[4] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows };
+    /* 7 words now, matching convrot_i8_f32 and the shader's push block. With 4 the shader could not
+     * see k (so the store had no row stride) or the scale row offset, and the last three words of
+     * the push were silently dropped - the same failure mode as a register_shader push_size
+     * mismatch. */
+    uint32_t p[7] = { src_byte_offset, dst_elem_offset, row_stride_bytes, rows, k, 0u, 0u };
     /* H3_CONVROT_PROBE=<n>: dispatch only the first n rows. A bisect on input size, not a fix: if a
      * small dispatch returns and the full one does not, the kernel is correct-but-pathological at
      * scale (granularity), not deadlocked; if even n=1 hangs, the deadlock is in the shader body. */
@@ -2885,7 +2889,7 @@ int wubumm_vk_convrot_i8_f16(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *i8_packed,
         }
     }
     wubumm_vk_buf_t *bufs[3] = { i8_packed, scale, out_f16 };
-    return wubumm_vk_dispatch(ctx, id, bufs, 3, p, 4, k / 256u, rows, 1u);
+    return wubumm_vk_dispatch(ctx, id, bufs, 3, p, 7, k / 256u, rows, 1u);
 }
 
 static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv_size,
@@ -3528,7 +3532,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * PHASE blocks < 2177 ms. 4 buffers, 4 push constants. */
     #include "vulkan/convrot_i8_f16_shader.h"
     #include "vulkan/convrot_i8_f32_shader.h"
-    register_shader(ctx, convrot_i8_f16_shader, (size_t)convrot_i8_f16_shader_size, 3, 4);
+    /* push_size 7, not 4: the shader now declares {src, dst, stride, rows, k, scale_row_offset,
+     * rot}. A push_size smaller than the shader's block is silently zero-filled, which is how the
+     * row stride stayed 0. */
+    register_shader(ctx, convrot_i8_f16_shader, (size_t)convrot_i8_f16_shader_size, 3, 7);
     register_shader(ctx, convrot_i8_f32_shader, (size_t)convrot_i8_f32_shader_size, 3, 7);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);

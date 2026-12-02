@@ -104,6 +104,45 @@ int main(int argc, char **argv) {
            rot_moved ? "YES" : "NO (push constant lost)");
     if (!rot_moved) fails++;
 
+    /* ---- f16 destination: convrot_i8_f16, rot=0 ----------------------------------------
+     * This path was unusable and nothing had ever exercised it: the store had no row term, so only
+     * the first 256 elements of each row were written and every other row read back as whatever
+     * was in the buffer. So the check is not just "does it match q*scale" - it also asserts that
+     * every row was written at all, which is what a missing row stride silently breaks. */
+    {
+        uint16_t *h16 = malloc(n * sizeof(uint16_t));
+        float *g16 = malloc(n * sizeof(float));
+        wubumm_vk_buf_t *bo16 = wubumm_vk_buf_create(ctx, n * sizeof(uint16_t), 0);
+        if (!h16 || !g16 || !bo16) { fprintf(stderr, "f16 buffer create failed\n"); return 2; }
+        int rc16 = wubumm_vk_convrot_i8_f16(ctx, bi8, bsc, bo16, 0, 0, (uint32_t)k,
+                                           (uint32_t)rows, (uint32_t)k);
+        wubumm_vk_buf_download(ctx, bo16, h16, n * sizeof(uint16_t));
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t h = h16[i];
+            const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+            float v;
+            if (e == 0) v = ldexpf((float)m, -24);
+            else if (e == 31) v = m ? NAN : INFINITY;
+            else v = ldexpf((float)(m | 0x400u), (int)e - 25);
+            g16[i] = s ? -v : v;
+        }
+        double dot = 0, ng = 0, nr = 0, maxabs = 0;
+        long written = 0;
+        for (size_t i = 0; i < n; i++) {
+            const double g = g16[i], r = cpu0[i];
+            dot += g * r; ng += g * g; nr += r * r;
+            const double d = fabs(g - r);
+            if (d > maxabs) maxabs = d;
+            if (g != 0.0 || r == 0.0) written++;
+        }
+        const double cos = (ng > 0 && nr > 0) ? dot / (sqrt(ng) * sqrt(nr)) : 0.0;
+        /* f16 has ~3 decimal digits: 1e-3 relative on a max element is the storage floor, not a bug. */
+        const int ok16 = (rc16 == 0) && (cos >= 0.99999) && (maxabs <= 2e-3) && (written == (long)n);
+        if (!ok16) fails++;
+        printf("%-22s cos %.7f  maxabs %.3e  written %ld/%ld  -> %s\n",
+               "f16 rot=0 vs q*scale", cos, maxabs, written, (long)n, ok16 ? "PASS" : "FAIL");
+    }
+
     printf("CONVROT-GPU PARITY: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;
 }
