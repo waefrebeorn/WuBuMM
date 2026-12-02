@@ -213,3 +213,24 @@ modality. The model forms the slot itself as `inverse_indices * ADALN_MODALITY_C
 (_impl.py:1592) and validates the value against `len(unique_timesteps)`. Feeding tag-derived values
 raises `inverse_indices contains a value outside unique_timesteps`; feeding zeros is correct for a
 single-timestep forward. A harness that gets this wrong looks exactly like an engine bug (cos 0.9765).
+
+## Why a 480x832 take is not 90 seconds: the arithmetic, not a guess
+
+A 13-frame 480x832 latent is 30x52 patches = 5,070 video rows, so 5,078 tokens. Per DiT block the
+matrix work is roughly
+
+    qkv + o    4 x 5078 x 5376 x 5376   = 0.59 TFLOP
+    mlp        3 x 5078 x 5376 x 14336  = 1.17 TFLOP
+    total      ~1.8 TFLOP per block, x50 = ~90 TFLOP per denoise step
+
+At the ~50 GFLOP/s this Ryzen 5 3600 sustains on the int8 GEMV/GEMM path, one step is ~30 minutes, so a
+20-step take is ~10 hours. Measured supports it: 216 tokens = 83 s (dominated by the same fixed weight
+traffic), and the 480x832 run is still inside `step 1/1` after 40 minutes at block 3+.
+
+Consequence for the build order: **the take path needs the GPU (or a blocked sgemm) before sampler
+quality matters.** Spending the next week on a 0.98 -> 0.999 parity chase while a take costs 10 hours
+would be polishing a machine that cannot ship a clip. The parity work still gates correctness, but the
+throughput number is now a stated constraint rather than a surprise.
+
+The earlier `rc=15` on this same geometry was transient: the identical command now runs past block 0
+and keeps going, so it was memory pressure from the other processes of the moment, not a code limit.

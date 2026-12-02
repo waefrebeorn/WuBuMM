@@ -93,6 +93,23 @@ class StreamedBlock(torch.nn.Module):
         prefix = f"blocks.{self.idx}."
         sd = {k: self.ck.get(prefix + k) for k in blk.state_dict().keys()}
         blk.load_state_dict(sd, assign=True)
+        if self.idx == 0 and os.environ.get("H3_REF_TRACE_IN"):
+            pre = os.environ["H3_REF_TRACE_IN"]
+            hs = args[0] if args else kwargs.get("hidden_states")
+            hp = hs[0] if hs.dim() == 3 else hs
+            np.ascontiguousarray(hp.detach().float().cpu().numpy()).tofile(pre + "_hidden.f32")
+            te = kwargs.get("timestep_embedding")
+            if te is not None:
+                np.ascontiguousarray(te.detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_temb.f32")
+            ci = kwargs.get("combined_indices")
+            if ci is not None:
+                torch.as_tensor(ci).detach().cpu().numpy().tofile(pre + "_slots.i64")
+            rc = kwargs.get("rope_cache")
+            if rc is not None:
+                c, s_ = rc
+                np.ascontiguousarray(c.detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_cos.f32")
+                np.ascontiguousarray(s_.detach().float().cpu().numpy().reshape(-1)).tofile(pre + "_sin.f32")
+            print(f"[oracle] block-0 input dumped -> {pre}*", flush=True)
         out = blk(*args, **kwargs)
         trace = os.environ.get("H3_REF_TRACE")
         if trace:
