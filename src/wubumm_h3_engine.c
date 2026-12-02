@@ -1257,11 +1257,24 @@ int main(int argc, char **argv) {
         if (start_step < 0) start_step = 0;
         if (start_step > nsig - 2) start_step = nsig - 2;
     }
+    float *init_lat = NULL;   /* z0, resident: the regen mask pins cells to it every step */
     if (getenv("H3_INIT_LATENT")) {
         float *z0 = (float *)malloc(latent_n * sizeof(float));
         FILE *fz = z0 ? fopen(getenv("H3_INIT_LATENT"), "rb") : NULL;
-        const size_t got = fz ? fread(z0, sizeof(float), latent_n, fz) : 0;
-        if (fz) fclose(fz);
+        size_t got = 0;
+        if (fz) {
+            /* our own saved latents start with a 4-int header [C, T, H, W]; accept bare floats too */
+            int hdr[4] = {0, 0, 0, 0};
+            const size_t hr = fread(hdr, sizeof(int), 4, fz);
+            if (hr == 4 && hdr[0] == H3_LATENT_CH && hdr[1] == latent_t && hdr[2] == latent_h &&
+                hdr[3] == latent_w)
+                got = fread(z0, sizeof(float), latent_n, fz);
+            else {
+                rewind(fz);
+                got = fread(z0, sizeof(float), latent_n, fz);
+            }
+            fclose(fz);
+        }
         if (got != latent_n) {
             fprintf(stderr, "[H3] %s holds %zu of %zu latent values" NLE, getenv("H3_INIT_LATENT"), got,
                     latent_n);
@@ -1272,7 +1285,37 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < latent_n; i++) latent[i] = z0[i] + s0 * latent[i];
         printf("[H3] partial denoise: %s at sigma %.5f (step %d of %d, %zu values)" NLE,
                getenv("H3_INIT_LATENT"), s0, start_step, nsig - 1, latent_n);
-        free(z0);
+        init_lat = z0;
+    }
+
+    /* ---- regenerate mask ------------------------------------------------------------------------
+     * One f32 per video token cell, [T][H][W] in token order (each cell is 32x32 px: 2x2 latents at
+     * 16x). 1 = regenerate, 0 = pin. Pinned cells have the model's x0 replaced by z0 at every step, so
+     * their trajectory is z0 + sigma*eps and they land on z0 exactly -- the same semantic ComfyUI gives
+     * a nested denoise mask (`out = out*mask + latent_image*(1-mask)`), and the reason untouched regions
+     * come back identical rather than similar. Needs H3_INIT_LATENT; a mask without z0 has nothing to
+     * pin to. */
+    float *vmask = NULL;
+    if (getenv("H3_MASK")) {
+        const size_t cells = (size_t)LT_TOK * (size_t)LH_TOK * (size_t)LW_TOK;
+        if (!init_lat) {
+            fprintf(stderr, "[H3] H3_MASK needs H3_INIT_LATENT (nothing to pin to)" NLE);
+            return 2;
+        }
+        vmask = (float *)malloc(cells * sizeof(float));
+        FILE *fm = vmask ? fopen(getenv("H3_MASK"), "rb") : NULL;
+        const size_t gm = fm ? fread(vmask, sizeof(float), cells, fm) : 0;
+        if (fm) fclose(fm);
+        if (gm != cells) {
+            fprintf(stderr, "[H3] %s holds %zu of %zu mask cells" NLE, getenv("H3_MASK"), gm, cells);
+            free(vmask);
+            vmask = NULL;
+            return 2;
+        }
+        size_t live = 0;
+        for (size_t i = 0; i < cells; i++) if (vmask[i] >= 0.5f) live++;
+        printf("[H3] regen mask: %zu of %zu token cells live (%.1f%%), %zu pinned" NLE, live, cells,
+               100.0 * (double)live / (double)cells, cells - live);
     }
 
     /* ---- denoise ----------------------------------------------------------------------------- */
@@ -1459,6 +1502,7 @@ int main(int argc, char **argv) {
                                 x0_latent[dst] =
                                     row[((c * H3_VIDEO_PATCH_T) * H3_VIDEO_PATCH_H + p) *
                                             H3_VIDEO_PATCH_W + q];
+                                if (vmask && vmask[r] < 0.5f) x0_latent[dst] = init_lat[dst];
                             }
                 }
         if (wubumm_h3_euler_step(latent, x0_latent, sigma, sigma_next, latent_n) != 0) {
