@@ -3616,8 +3616,12 @@ int main(int argc, char **argv) {
                                           (uint32_t)((size_t)total_tokens * IH), 0, 0);
                       if (bl == 0) fprintf(stderr, "GEMM16 T2 widen A done\n");
                       wubumm_vk_widen_f16(vk, bo16, bo, (uint32_t)((size_t)H * IH), 0, 0);
-                      if (bl == 0) fprintf(stderr, "GEMM16 T3 widen W done, dispatching %dx%d\n",
-                                           (H + 127) / 128, (total_tokens + 127) / 128);
+                      if (bl == 0) fprintf(stderr,
+                          "GEMM16 T3 widen W done, dispatching %dx%d | bytes A=%zu (need %zu) W=%zu (need %zu) C=%zu (need %zu)\n",
+                          (H + 127) / 128, (total_tokens + 127) / 128,
+                          (size_t)x16->size, (size_t)total_tokens * IH * 2,
+                          (size_t)bo16->size, (size_t)H * IH * 2,
+                          (size_t)gpu_o->size, (size_t)total_tokens * H * 4);
                       wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
                                          (H + 127) / 128, (total_tokens + 127) / 128, 1);
                       if (bl == 0) fprintf(stderr, "GEMM16 T4 dispatch returned\n");
