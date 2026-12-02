@@ -247,7 +247,15 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
     PrefetchCtx *c = (PrefetchCtx *)p;
     c->t_start = h3_now_s();
     fprintf(stderr, "PREFETCH thread start block %d\n", c->bi+1);
-    if (h3vk2_blockw_load(gw, c->st, c->bi, &g_dims, gpu_dequant, gpu_widen, c->bw) < 0) {
+    /* Split the 367 ms per-block "weights" phase: this call is disk read + INT8 dequant on the CPU,
+     * and whatever the phase costs beyond it is the VRAM upload and the wait for this thread. Without
+     * this stamp the loader was a single opaque number and the 3.4x decision could not be targeted. */
+    double wl_t0 = h3_now_s();
+    int wl_rc = h3vk2_blockw_load(gw, c->st, c->bi, &g_dims, gpu_dequant, gpu_widen, c->bw);
+    double wl_ms = (h3_now_s() - wl_t0) * 1000.0;
+    if (getenv("H3_WLOAD_SPLIT"))
+        fprintf(stderr, "WLOAD blk=%d read+dequant %.1f ms\n", c->bi, wl_ms);
+    if (wl_rc < 0) {
         fprintf(stderr, "PREFETCH: failed block %d\n", c->bi + 1);
         memset(c->bw, 0, sizeof(*c->bw));
     }
