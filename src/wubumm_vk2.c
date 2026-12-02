@@ -3484,6 +3484,12 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     register_shader_named(ctx, "h3_vae_repack_shader", h3_vae_repack, (size_t)h3_vae_repack_size, 2, 5);
     #include "vulkan/gemm_tiled_f16.h"
     register_shader_named(ctx, "gemm_tiled_f16_shader", gemm_tiled_f16, (size_t)gemm_tiled_f16_size, 3, 6);
+    /* gemm_tiled_v7: 8x8 register blocking (64 accumulators, 4.0 FMA per shared load) on half tiles, where
+     * gemm_tiled is 4x4 (2.0 FMA per load). Same contract as the f16 kernel - half A, half B, float C, and
+     * the same six push words - so a call site switches by name without changing its push block.
+     * Selectable via H3_GEMM_KERNEL; default path untouched. */
+    #include "vulkan/gemm_tiled_v7.h"
+    register_shader_named(ctx, "gemm_tiled_v7_shader", gemm_tiled_v7_shader, (size_t)gemm_tiled_v7_shader_size, 3, 6);
     #include "vulkan/h3_cast_f16.h"
     register_shader_named(ctx, "h3_cast_f16_shader", h3_cast_f16, (size_t)h3_cast_f16_size, 2, 1);
 

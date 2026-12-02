@@ -3564,19 +3564,40 @@ int main(int argc, char **argv) {
                * can read straight out of the shared scratch_f16 at out_src instead of needing its own
                * buffer - which is what the widen step already prepared. Default OFF: the default bytes
                * must not move, and this is the first call site wired, not a proven path. */
-              const int use_g16 = getenv("H3_GEMM_F16") ? atoi(getenv("H3_GEMM_F16")) : 0;
+              /* out_proj is [H out, IH in]: A is the attention output, total_tokens wide by IH, and
+               * B is the weight, H rows by IH - so K is IH, NOT H. Widening only total_tokens*H
+               * elements leaves the shader reading A[row*IH + k] far past the buffer: that is an
+               * out-of-bounds read and it kills the run with no message, which is exactly what
+               * happened on the first attempt. Check the arena size and say so instead. */
+              const char *kname = getenv("H3_GEMM_KERNEL");
+              const int use_g16 = kname || (getenv("H3_GEMM_F16") ? atoi(getenv("H3_GEMM_F16")) : 0);
               int sid16 = -1;
-              if (use_g16 && x16 && scratch_f16)
-                  sid16 = wubumm_vk_shader_id_by_name(vk, "gemm_tiled_f16_shader");
+              if (use_g16) {
+                  const size_t need_a = (size_t)total_tokens * IH * sizeof(uint16_t);
+                  if (!x16 || !scratch_f16) {
+                      if (bl == 0) fprintf(stderr,
+                          "GEMM16 SKIP: f16 activation arena absent (x16=%p scratch_f16=%p) - staying on 33\n",
+                          (void *)x16, (void *)scratch_f16);
+                  } else if (x16->size < need_a) {
+                      if (bl == 0) fprintf(stderr,
+                          "GEMM16 SKIP: activation arena too small (%zu < %zu needed for %u x %u) - staying on 33\n",
+                          (size_t)x16->size, need_a, (uint32_t)total_tokens, (uint32_t)IH);
+                  } else {
+                      sid16 = wubumm_vk_shader_id_by_name(vk, kname ? kname : "gemm_tiled_f16_shader");
+                      if (sid16 <= 0 && bl == 0)
+                          fprintf(stderr, "GEMM16 SKIP: no shader named %s - staying on 33\n",
+                                  kname ? kname : "gemm_tiled_f16_shader");
+                  }
+              }
               if (sid16 > 0) {
                   wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
-                                      (uint32_t)((size_t)total_tokens * H), 0, 0);
+                                      (uint32_t)((size_t)total_tokens * IH), 0, 0);
                   uint32_t pf[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH,
                                    0u, (uint32_t)g_out_src, 0u};
                   wubumm_vk_buf_t *bf[] = {x16, scratch_f16, gpu_o};
                   wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
-                                     (H + 63) / 64, (total_tokens + 63) / 64, 1);
-                  if (getenv("H3_GEMM_F16") && bl == 0)
+                                     (H + 127) / 128, (total_tokens + 127) / 128, 1);
+                  if (bl == 0)
                       fprintf(stderr, "GEMM16: out_proj on shader %d (%s) offB=%u\n",
                               sid16, wubumm_vk_shader_name(sid16), (uint32_t)g_out_src);
               } else {
