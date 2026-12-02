@@ -485,3 +485,50 @@ with that latent where the same 3 steps from noise keep 0.0047.
 
 Still missing for the face recipe: a regen **mask** (tile-only redraw), and pinning pass-1 audio rows so a
 refine pass cannot re-roll the dialogue. Both are small once the entry point exists.
+
+## Attention: the P*V loop was re-reading V once per query row
+
+`bench_h3_attn` at take size (5,078 tokens) read 10.59 s / 34.9 GFLOP/s. Two defects in the P*V inner
+loop:
+
+1. the accumulator round-tripped through memory on **every 8 MACs**
+   (`_mm256_storeu_ps(a+d, fmadd(w, loadu(vj+d), loadu(a+d)))` — a load and a store per vector FMA), and
+2. the loop order was query-outer, key-inner, so **each query row re-read the whole V block**: at KB=256
+   that is 128 KB per query, ~16 MB per 128x256 tile instead of 128 KB.
+
+Rewritten as four queries x sixteen lanes with keys swept once and the accumulators held in eight ymm
+registers (rows past the tile clamp to the last valid query so the inner loop stays branch-free; their
+results are simply not stored). Then softmax moved to `exp2f(x*log2e)`, which is the same value as `expf`
+to the last ulp.
+
+    attention @5078 tokens   10.59 s -> 7.68 s   (48.2 GFLOP/s, 1.38x)
+    checksum                 -71.933 before and after  <- identical, so the tiling is numerically inert
+    model parity             audio rows cos 0.996355057, unchanged
+
+A first attempt at the tiling wrote `acc` with plain stores instead of accumulating, and the bench checksum
+caught it (`-71.933` -> `-2.931`). Keep the checksum in the bench: it is the only reason that bug did not
+ship.
+
+Take-scale block, differenced with `H3_MAX_BLOCKS`: 36.6/171.6 -> 34.1/164.7 => **32.65 s/block**.
+
+## int8 activations: 2.9x GEMM for 4e-3 of model parity
+
+`src/gemm_int8_q8.c` is the Q8 shape llama.cpp uses: quantize the activation per token row
+(`scale = amax/127`), then `vpmaddubsw`/`vpmaddwd` for 32 MACs per instruction with the sign trick
+(`|q|` unsigned x `w*sign(q)` signed). Results, gated against the f32 path:
+
+    M=5376  K=5376    159.7 -> 381.8 GFLOP/s (2.39x)   gate cos 0.9999643
+    M=14336 K=5376    161.4 -> 464.5 GFLOP/s (2.88x)   gate cos 0.9999643
+    M=5376  K=14336   154.8 -> 442.5 GFLOP/s (2.86x)   gate cos 0.9999843
+
+but the **model-level** gate says no: video rows 0.998680 -> 0.994608 with all GEMMs on q8, and 0.994419
+with q8 restricted to the two MLP matrices. So the loss is not concentrated in the attention projections the
+way a 0.35% activation error on Q would suggest — it is distributed, and it compounds across 350 GEMMs.
+`H3_GEMM_Q8=1` keeps it opt-in for draft takes; the default f32 path is unchanged.
+
+The fix that should recover parity while keeping the throughput is the packed-lane variant: repack the
+weights so each `vpmaddwd` lane carries a *different* 32-element block, then the eight accumulator lanes are
+eight block partial sums and one `cvtpi32_ps` + FMA with eight block scales replaces the per-block horizontal
+sum entirely (and per-32 block scales cut the quantization error ~5.6x versus per-row). Written up here
+before it is built so the measurement that decides it is already specified: per-GEMM gate cos >= 0.999995
+and model parity >= 0.998.

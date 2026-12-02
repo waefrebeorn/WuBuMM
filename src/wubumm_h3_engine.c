@@ -752,7 +752,9 @@ static void attention_tiled(const float *q, const float *k, const float *v, floa
                         if (row[j] > bmax) bmax = row[j];
                     const float m_old = rowm[i];
                     const float m_new = (bmax > m_old) ? bmax : m_old;
-                    const float corr = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                    /* exp2f(x*log2e) is the same value as expf(x) to the last ulp and avoids expf's
+                     * extra range reduction; softmax is scale invariant so the base change is exact. */
+                    const float corr = (m_old == -INFINITY) ? 0.0f : exp2f((m_old - m_new) * 1.4426950408889634f);
                     float *a = acc + (size_t)i * HD;
                     if (corr != 1.0f) {
                         const __m256 vc = _mm256_set1_ps(corr);
@@ -763,21 +765,76 @@ static void attention_tiled(const float *q, const float *k, const float *v, floa
                     }
                     float sum = 0.0f;
                     for (int j = 0; j < kn; j++) {
-                        const float w = expf(row[j] - m_new);
+                        const float w = exp2f((row[j] - m_new) * 1.4426950408889634f);
                         row[j] = w;
                         sum += w;
                     }
                     rowl[i] = rowl[i] * corr + sum;
                     rowm[i] = m_new;
-                    for (int j = 0; j < kn; j++) {
-                        const float w = row[j];
-                        const float *vj = v + (size_t)(j0 + j) * IH + (size_t)kvh * HD;
-                        const __m256 wv = _mm256_set1_ps(w);
-                        int d = 0;
-                        for (; d < hd8; d += 8)
-                            _mm256_storeu_ps(a + d, _mm256_fmadd_ps(wv, _mm256_loadu_ps(vj + d),
-                                                                   _mm256_loadu_ps(a + d)));
-                        for (; d < HD; d++) a[d] += w * vj[d];
+                }
+
+                /* P*V, register tiled: four queries x sixteen lanes, keys swept once. The obvious
+                 * i-then-j form had two defects -- the accumulator round-tripped through memory on every
+                 * 8 MACs (`storeu(a+d, fmadd(..., loadu(a+d)))`), and every query row re-read the whole V
+                 * block, so a 128-query x 256-key tile moved 16 MB of V instead of 128 KB. Here each V
+                 * element is loaded once and feeds four queries from registers. Rows past the tile are
+                 * clamped to the last valid query so the inner loop stays branch-free; their results are
+                 * simply not stored. */
+                for (int i = 0; i < qn; i += 4) {
+                    const int ir = (i + 4 <= qn) ? 4 : qn - i;
+                    const float *rp[4];
+                    for (int k = 0; k < 4; k++)
+                        rp[k] = sc + (size_t)((i + k < qn) ? (i + k) : (qn - 1)) * H3_KB;
+                    int dc = 0;
+                    for (; dc + 16 <= HD; dc += 16) {
+                        /* continue from whatever previous key blocks left in acc, not from zero */
+                        const float *q0 = acc + (size_t)(i + ((ir > 0) ? 0 : 0)) * HD + dc;
+                        const float *q1 = acc + (size_t)(i + ((ir > 1) ? 1 : ir - 1)) * HD + dc;
+                        const float *q2 = acc + (size_t)(i + ((ir > 2) ? 2 : ir - 1)) * HD + dc;
+                        const float *q3 = acc + (size_t)(i + ((ir > 3) ? 3 : ir - 1)) * HD + dc;
+                        __m256 a00 = _mm256_loadu_ps(q0), a01 = _mm256_loadu_ps(q0 + 8);
+                        __m256 a10 = _mm256_loadu_ps(q1), a11 = _mm256_loadu_ps(q1 + 8);
+                        __m256 a20 = _mm256_loadu_ps(q2), a21 = _mm256_loadu_ps(q2 + 8);
+                        __m256 a30 = _mm256_loadu_ps(q3), a31 = _mm256_loadu_ps(q3 + 8);
+                        for (int j = 0; j < kn; j++) {
+                            const float *vj = v + (size_t)(j0 + j) * IH + (size_t)kvh * HD + dc;
+                            const __m256 v0 = _mm256_loadu_ps(vj);
+                            const __m256 v1 = _mm256_loadu_ps(vj + 8);
+                            const __m256 w0 = _mm256_set1_ps(rp[0][j]);
+                            const __m256 w1 = _mm256_set1_ps(rp[1][j]);
+                            const __m256 w2 = _mm256_set1_ps(rp[2][j]);
+                            const __m256 w3 = _mm256_set1_ps(rp[3][j]);
+                            a00 = _mm256_fmadd_ps(w0, v0, a00);
+                            a01 = _mm256_fmadd_ps(w0, v1, a01);
+                            a10 = _mm256_fmadd_ps(w1, v0, a10);
+                            a11 = _mm256_fmadd_ps(w1, v1, a11);
+                            a20 = _mm256_fmadd_ps(w2, v0, a20);
+                            a21 = _mm256_fmadd_ps(w2, v1, a21);
+                            a30 = _mm256_fmadd_ps(w3, v0, a30);
+                            a31 = _mm256_fmadd_ps(w3, v1, a31);
+                        }
+                        if (ir > 0) { _mm256_storeu_ps(acc + (size_t)(i + 0) * HD + dc, a00);
+                                      _mm256_storeu_ps(acc + (size_t)(i + 0) * HD + dc + 8, a01); }
+                        if (ir > 1) { _mm256_storeu_ps(acc + (size_t)(i + 1) * HD + dc, a10);
+                                      _mm256_storeu_ps(acc + (size_t)(i + 1) * HD + dc + 8, a11); }
+                        if (ir > 2) { _mm256_storeu_ps(acc + (size_t)(i + 2) * HD + dc, a20);
+                                      _mm256_storeu_ps(acc + (size_t)(i + 2) * HD + dc + 8, a21); }
+                        if (ir > 3) { _mm256_storeu_ps(acc + (size_t)(i + 3) * HD + dc, a30);
+                                      _mm256_storeu_ps(acc + (size_t)(i + 3) * HD + dc + 8, a31); }
+                    }
+                    for (; dc < HD; dc++) {
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                        for (int j = 0; j < kn; j++) {
+                            const float vv = v[(size_t)(j0 + j) * IH + (size_t)kvh * HD + dc];
+                            s0 += rp[0][j] * vv;
+                            s1 += rp[1][j] * vv;
+                            s2 += rp[2][j] * vv;
+                            s3 += rp[3][j] * vv;
+                        }
+                        if (ir > 0) acc[(size_t)(i + 0) * HD + dc] += s0;
+                        if (ir > 1) acc[(size_t)(i + 1) * HD + dc] += s1;
+                        if (ir > 2) acc[(size_t)(i + 2) * HD + dc] += s2;
+                        if (ir > 3) acc[(size_t)(i + 3) * HD + dc] += s3;
                     }
                 }
             }
