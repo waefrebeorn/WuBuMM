@@ -234,3 +234,52 @@ throughput number is now a stated constraint rather than a surprise.
 
 The earlier `rc=15` on this same geometry was transient: the identical command now runs past block 0
 and keeps going, so it was memory pressure from the other processes of the moment, not a code limit.
+
+## The bug that the isolated gate could not see: partial rotary applied across the whole head
+
+Whole-model cos went **0.9765 -> 0.9987** (max|diff| 2.108 -> 0.647) from one two-line fix.
+
+Symptom that pinned it: the engine's block-0 output on the real 47-row sequence read 0.99276 against
+the fp32 reference, rms 112.85 vs 107.86, while the same block on 8 random tokens read 0.99998. Same
+weights, same code -- so the difference had to be something the isolated gate removed: RoPE, which that
+gate forced to identity. Checking the rope *tables* found nothing (max|d| 2.5e-6), so the error was in
+how they were applied:
+
+    bug   for (int d = 0; d < HD/2; d++)      /* 64 pairs over the full 128-dim head */
+              pairs qr[d] with qr[d + HD/2]  /* offset 64 */
+    ref   rotary_dim = 6 * rope_inv_freq_len = 96, _rotate_half on that slice only:
+          chunk(-1, 2) -> cat(-x2, x1), i.e. 48 pairs, d with d+48, dims 96..127 untouched
+
+With cos=1, sin=0 both forms are identical, which is why the identity-rope gate was blind to it.
+
+After the fix, per block against the oracle:
+
+    blk 0  0.999973655      blk 20 0.999991059      blk 36 0.999023557
+    blk 5  0.999991477      blk 30 0.999955595      blk 40 0.994828522
+    blk 10 0.999991477      blk 33 0.999729156      blk 43 0.987759531
+
+Twenty-seven consecutive blocks at 0.99999, rms matching to four decimals. The drift only becomes
+visible after block 36, exactly where the residual stream climbs 1084 -> 2446, i.e. where int8 weight
+error has somewhere to accumulate. `first block below 0.999: 37`.
+
+Whole model, final video rows, 47-token sequence, t=1.0:
+
+    plain   cos 0.998680115   max|diff| 0.6469   rms 2.281495 vs 2.332575
+    convrot cos 0.993957937   max|diff| 1.397    rms 2.218177 vs 2.332575
+
+Convrot is now clearly *worse* over the full stack although it is better per single block (0.999996 vs
+0.999983). That inversion is the open question -- and it means plain int8 is the base to keep.
+
+Decomposition that made this findable (`tools/cmp_h3_block0_decomp.py`, all four numbers on one input):
+
+    A  fp32 block(oracle input) vs oracle trace   cos 1.000000119   <- harness and rope call are right
+    B  fp32 block(engine input) vs A              cos 0.999988258   <- our input costs only 1.2e-5
+    C  engine block-0 vs A                        cos 0.992758870   <- BEFORE the fix
+    D  engine block-0 vs B                        cos 0.992786825   <- BEFORE the fix
+
+Hand-edited traps in this loop, both silent:
+
+* `rope_cache` for a block is ONE combined `[S, 96]` = `cat(cos[:48], sin[:48])`; the block splits it
+  itself (`_apply_rope_qk`, attention.py:262). Passing separate cos and sin makes it read sin from
+  `cos[:, 48:]`, which produced a 5% error that looked exactly like an engine bug.
+* the packed block takes `[seq, hidden]` with no batch dim, and `cu_seqlens` as `[0, seq]`.

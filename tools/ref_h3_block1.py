@@ -50,7 +50,11 @@ del sd
 
 x = torch.from_numpy(hidden)                       # packed: [seq, H] (no batch dim)
 ci = torch.from_numpy(tags.astype(np.int64))       # slots for t_idx 0
-rc = (torch.from_numpy(cos), torch.from_numpy(sin))   # [S, rot]: _apply_rope_qk unsqueezes heads itself
+# The block takes ONE combined cache [S, 96] = cat(cos[:48], sin[:48]) and splits it itself
+# (_apply_rope_qk, attention.py:262). Passing separate cos and sin makes it read sin from cos[:, 48:]
+# -- which silently produced a 5% error here and looked like an engine bug.
+cache = np.concatenate([cos[:, :48], sin[:, :48]], axis=-1)
+rc = (torch.from_numpy(cache), None)
 cu = torch.tensor([0, SEQ], dtype=torch.int32)
 
 try:

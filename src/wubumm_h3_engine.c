@@ -271,15 +271,21 @@ static void forward_block(h3_block_t *b, float *x, int seq,
                 qr[d] = qr[d] * qinv * b->nq_w[d];
                 kr[d] = kr[d] * kinv * b->nk_w[d];
             }
-            for (int d = 0; d < HD / 2; d++) {
+            /* PARTIAL rotary, half-split over the FIRST 96 dims. This used to rotate HD/2 = 64 pairs
+             * across the full 128-dim head, i.e. it rotated dims 96..127 (which must pass through) and
+             * paired d with d+64 instead of d+48. Both are invisible when the rope is forced to identity,
+             * which is exactly why the isolated 8-token gate read 0.99998 while the real sequence read
+             * 0.99276. Reference: rotary_dim = 6 * rope_inv_freq_len = 96, _rotate_half on that slice
+             * pairs d with d+48 (attention.py:_rotate_half, chunk(-1, 2) -> cat(-x2, x1)). */
+            for (int d = 0; d < H3_ROPE_DIM / 2; d++) {
                 const float cr = rot_cos[s * H3_ROPE_DIM + d];
                 const float sn = rot_sin[s * H3_ROPE_DIM + d];
-                const float q0 = qr[d], q1 = qr[d + HD / 2];
+                const float q0 = qr[d], q1 = qr[d + H3_ROPE_DIM / 2];
                 qr[d] = q0 * cr - q1 * sn;
-                qr[d + HD / 2] = q0 * sn + q1 * cr;
-                const float k0 = kr[d], k1 = kr[d + HD / 2];
+                qr[d + H3_ROPE_DIM / 2] = q0 * sn + q1 * cr;
+                const float k0 = kr[d], k1 = kr[d + H3_ROPE_DIM / 2];
                 kr[d] = k0 * cr - k1 * sn;
-                kr[d + HD / 2] = k0 * sn + k1 * cr;
+                kr[d + H3_ROPE_DIM / 2] = k0 * sn + k1 * cr;
             }
         }
     }
