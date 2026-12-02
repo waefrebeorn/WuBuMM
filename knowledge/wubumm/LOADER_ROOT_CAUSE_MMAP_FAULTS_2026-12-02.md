@@ -136,3 +136,36 @@ Time a **bulk memcpy of one block's 369.8 MB range into a scratch buffer**, with
   is the limiter).
 
 Either way the number is one probe away and it decides between two different rewrites, so it goes first.
+
+## MEASURED: bulk copy from the mapping is 61 ms. The loader is 196 ms.
+
+Direct probe against the same file the engine maps, best of 3, block-sized span:
+
+    blocks.1  369 MB bulk copy  60.7 ms  = 5.93 GB/s
+    blocks.25 369 MB bulk copy  63.8 ms  = 5.65 GB/s
+
+So the mapping can move a block in **61 ms**, and `h3vk2_blockw_load` takes **196 ms**. The missing
+**135 ms per block (69% of the call) is per-element work on the host**, not I/O, not page faults, and not
+dequantisation (which the engine reports as already on the GPU).
+
+### What that is worth, and what to change
+
+| component | now | achievable | x50 |
+|---|---|---|---|
+| block read | 196 ms | ~61 ms bulk copy | 9.8 s -> 3.05 s (**6.75 s saved**) |
+| conversion to the device format | inside the 196 ms | GPU widen (exists) | included above |
+| upload + wait | 170 ms | <= 74 ms at the 13.12 GB/s measured ceiling | 8.5 s -> 3.7 s (**4.8 s saved**) |
+
+Both together: weights phase 18.3 s -> ~6.8 s, step 23.2 -> **~11.7 s (2.0x)**, with no model change.
+
+### The change, precisely
+
+In `h3vk2_blockw_load`, replace the per-tensor `wubumm_st_get_raw(..., ST_DTYPE_F16)` element-wise path with
+(a) one bulk copy of the block's contiguous 369.8 MB span into the staging buffer - the density measurement
+proves a single memcpy covers it - and (b) the widen/convert step on the GPU, where `convrot_i8_f16` already
+passes its gate at `written 38535168/38535168` and cos 1.0000000.
+
+This is now a targeted refactor of one function with a measured target, not an investigation. Every hypothesis
+between the phase table and here has been falsified in order: kernel setup (0.4 ms), batching (0 gain), timer
+resolution (0.7%), page faults (1.7 ms with a full block of prefetch cover), CPU dequant (engine reports GPU).
+What is left is a per-element loop that a memcpy and a verified kernel already replace.
