@@ -3659,14 +3659,19 @@ int main(int argc, char **argv) {
                                          (total_tokens + g_tile16 - 1) / g_tile16, 1);
                       if (bl == 0) { wubumm_vk_queue_wait(vk);
                           fprintf(stderr, "GEMM16 T4b GEMM RETIRED\n"); }
-                      if (bl == 0) fprintf(stderr, "GEMM16 T4 dispatch returned\n");
+                      if (bl == 0) { fprintf(stderr, "GEMM16 T4 dispatch returned\n"); fflush(stderr); }
                   } else {
                       /* never leave the GEMM unexecuted: fall back to the reference kernel */
                       wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
                   }
-                  if (bl == 0)
+                  if (bl == 0) {
+                      /* Flush every step: with stderr redirected, the CRT block-buffers it, so a missing
+                       * print proves nothing about how far the code got. That ambiguity cost a diagnosis. */
+                      const char *nm16 = wubumm_vk_shader_name(sid16);
                       fprintf(stderr, "GEMM16: out_proj on shader %d (%s) offB=%u\n",
-                              sid16, wubumm_vk_shader_name(sid16), (uint32_t)g_out_src);
+                              sid16, nm16 ? nm16 : "?", (uint32_t)g_out_src);
+                      fflush(stderr);
+                  }
               } else {
                   wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
               }
