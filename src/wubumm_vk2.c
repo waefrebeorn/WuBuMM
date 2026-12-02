@@ -2722,7 +2722,17 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         }
         if (size == 0) return;
     }
-    if (buf->mapped) { memcpy(data, (const char*)buf->mapped + buf->offset, size); return; }
+    if (getenv("H3_DL_TRACE"))
+        fprintf(stderr, "DL-ENTER buf=%p mapped=%p off=%zu size=%zu buf_size=%zu data=%p\n",
+                (void*)buf, (void*)buf->mapped, (size_t)buf->offset, size,
+                (size_t)buf->size, data);
+    if (buf->mapped) {
+        if (getenv("H3_DL_TRACE")) fprintf(stderr, "DL-MEMCPY start\n");
+        memcpy(data, (const char*)buf->mapped + buf->offset, size);
+        if (getenv("H3_DL_TRACE")) fprintf(stderr, "DL-MEMCPY done\n");
+        return;
+    }
+    if (getenv("H3_DL_TRACE")) fprintf(stderr, "DL-STAGING path\n");
     const size_t CHUNK = 4 * 1024 * 1024;
     if (!ctx->staging || ctx->staging->size < CHUNK) {
         if (ctx->staging) wubumm_vk_buf_destroy(ctx, ctx->staging);
