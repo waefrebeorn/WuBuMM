@@ -3501,6 +3501,16 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
      * Selectable via H3_GEMM_KERNEL; default path untouched. */
     #include "vulkan/gemm_tiled_v7.h"
     register_shader_named(ctx, "gemm_tiled_v7_shader", gemm_tiled_v7_shader, (size_t)gemm_tiled_v7_shader_size, 3, 6);
+    /* gemm_tiled_v8: shader 33's launch geometry (64x64 tile) with v7's 8x8 blocking and half shared tiles.
+     * Because the tile is 64 the grid is the one shader 33 already uses, so this isolates "does 8x8 blocking pay"
+     * from "does the 128 tile change what the submit path does". */
+    #include "vulkan/gemm_tiled_v8.h"
+    register_shader_named(ctx, "gemm_tiled_v8_shader", gemm_tiled_v8_shader, (size_t)gemm_tiled_v8_shader_size, 3, 6);
+    /* gemm_tiled_v9: same 8x8 blocking on FLOAT A/B storage. Consumes the attention output and the f32 weights
+     * directly, so it needs no widen and no f16 scratch at all - shader 33's plumbing with twice the FMA per
+     * shared load. */
+    #include "vulkan/gemm_tiled_v9.h"
+    register_shader_named(ctx, "gemm_tiled_v9_shader", gemm_tiled_v9_shader, (size_t)gemm_tiled_v9_shader_size, 3, 6);
     #include "vulkan/h3_cast_f16.h"
     register_shader_named(ctx, "h3_cast_f16_shader", h3_cast_f16, (size_t)h3_cast_f16_size, 2, 1);
 

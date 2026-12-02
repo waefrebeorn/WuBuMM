@@ -3610,8 +3610,14 @@ int main(int argc, char **argv) {
                   uint32_t pf[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH,
                                    0u, 0u, 0u};
                   wubumm_vk_buf_t *bf[] = {x16, bo16, gpu_o};
+                  /* H3_GEMM_F32IN=1 selects a kernel whose A/B are float storage buffers. It binds the raw
+                   * attention output and the raw f32 weights, so both widens are skipped entirely. */
+                  static int g_f32in = -1;
+                  if (g_f32in < 0) { const char *e = getenv("H3_GEMM_F32IN"); g_f32in = e ? atoi(e) : 0; }
+                  if (g_f32in) { bf[0] = gpu_attn_buf; bf[1] = bo; }
                   if (bo16) {
-                      if (bl == 0) fprintf(stderr, "GEMM16 T1 widen A elems=%zu (reading CUDA-exported attn buf)\n", (size_t)total_tokens * IH);
+                      if (bl == 0) fprintf(stderr, "GEMM16 T1 f32in=%d\n", g_f32in);
+                      if (!g_f32in)
                       wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
                                           (uint32_t)((size_t)total_tokens * IH), 0, 0);
                       /* Force the fence wait here, not at the end: "dispatch returned" only proves
@@ -3619,6 +3625,7 @@ int main(int argc, char **argv) {
                        * call that never retires - not the GEMM. */
                       wubumm_vk_queue_wait(vk);
                       if (bl == 0) fprintf(stderr, "GEMM16 T2 widen A RETIRED\n");
+                      if (!g_f32in)
                       wubumm_vk_widen_f16(vk, bo16, bo, (uint32_t)((size_t)H * IH), 0, 0);
                       wubumm_vk_queue_wait(vk);
                       if (bl == 0) fprintf(stderr,
@@ -3630,8 +3637,18 @@ int main(int argc, char **argv) {
                       if (bl == 0) fprintf(stderr,
                           "GEMM16 push M=%u N=%u K=%u (IH=%u tokens=%u H=%u)\n",
                           pf[0], pf[1], pf[2], (uint32_t)IH, (uint32_t)total_tokens, (uint32_t)H);
+                      /* Launch the tile size the selected kernel actually uses; v7 is 128, v8 and
+                       * the f16 kernel are 64. Wrong tile = uncovered outputs, so this is read from
+                       * the environment next to the kernel name rather than assumed. */
+                      static uint32_t g_tile16 = 0;
+                      if (!g_tile16) {
+                          const char *ts = getenv("H3_GEMM_TILE");
+                          g_tile16 = ts ? (uint32_t)atoi(ts) : 64u;
+                          if (!g_tile16) g_tile16 = 64u;
+                      }
                       wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
-                                         (H + 127) / 128, (total_tokens + 127) / 128, 1);
+                                         (H + g_tile16 - 1) / g_tile16,
+                                         (total_tokens + g_tile16 - 1) / g_tile16, 1);
                       if (bl == 0) { wubumm_vk_queue_wait(vk);
                           fprintf(stderr, "GEMM16 T4b GEMM RETIRED\n"); }
                       if (bl == 0) fprintf(stderr, "GEMM16 T4 dispatch returned\n");
