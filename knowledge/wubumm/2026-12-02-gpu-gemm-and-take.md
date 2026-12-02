@@ -40,6 +40,22 @@ crashed the device once (`bench_f16cm 512 5376 5376` → `VK: DEVICE LOST!`), wh
 measured 3.4–12.2 TFLOP/s. f16 also carries 11 mantissa bits against int8 activations' 7, so it is both faster and
 more accurate than quantising activations.
 
+### What a block costs when nothing waits on the CPU
+
+`tools/bench_gemm_gpu_chain.c` keeps the activation on the device between GEMMs (`run_dev` then `f32_to_f16`
+in place), which is the shape a transformer block has:
+
+```
+chain: M=448 N=K=5376  7 GEMMs/block x 3 blocks  (207.17 GFLOP/block)
+weights resident: 78 ms for 7 x 28.9 MB INT8
+  block 1: 17.99 ms total  2.57 ms/GEMM  11517.5 GFLOP/s
+best block: 17.99 ms  (2.57 ms/GEMM, 11,517 GFLOP/s)
+projection at 50 blocks: 0.90 s per forward
+```
+
+The same 207 GFLOP at the CPU's best kernel (382 GFLOP/s) is **542 ms per block, 27 s per forward** — so the block
+loop is 30x, and the 78 ms of weight residency is paid once per model, not once per step.
+
 ## 2. The take renders an image — the mosaic was the text embed
 
 `build/local/take_dec02.mp4.mp4`: 4 steps, t=7, 448x256, 22 frames, `rc=0`, audio muxed
