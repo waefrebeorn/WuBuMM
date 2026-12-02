@@ -3514,6 +3514,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     /* gemm_tiled_v10: v9 with TN=4, i.e. 32 accumulators per thread instead of 64. Threshold probe. */
     #include "vulkan/gemm_tiled_v10.h"
     register_shader_named(ctx, "gemm_tiled_v10_shader", gemm_tiled_v10_shader, (size_t)gemm_tiled_v10_shader_size, 3, 6);
+    /* gemm_tiled_v11: generated, every accumulator a distinct scalar with literal indices. */
+    #include "vulkan/gemm_tiled_v11.h"
+    register_shader_named(ctx, "gemm_tiled_v11_shader", gemm_tiled_v11_shader, (size_t)gemm_tiled_v11_shader_size, 3, 6);
     #include "vulkan/h3_cast_f16.h"
     register_shader_named(ctx, "h3_cast_f16_shader", h3_cast_f16, (size_t)h3_cast_f16_size, 2, 1);
 
