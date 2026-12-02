@@ -3044,7 +3044,10 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
     VkPushConstantRange pcr = {0};
     pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pcr.offset = 0;
+    /* Shaders declare a 32-byte push block; declaring less leaves bytes past the range undefined
+     * (validation: "range [0, 32] outside the VkPushConstantRange of [0, 24]"). A superset is legal. */
     pcr.size = push_size * sizeof(uint32_t);
+    if (pcr.size < 32) pcr.size = 32;
     pl_info.pushConstantRangeCount = 1;
     pl_info.pPushConstantRanges = &pcr;
     VkPipelineLayout layout;
@@ -3115,7 +3118,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "WuBuMM";
-    app.apiVersion = VK_API_VERSION_1_2;
+    /* Device reports 1.4.351 and our coopmat shaders carry SPV_KHR_cooperative_matrix, which requires
+     * SPIR-V 1.6 / Vulkan 1.3. Declaring 1.2 made every coopmat pipeline technically illegal (9 validation
+     * errors). 1.3 is the minimum that legalises them. */
+    app.apiVersion = VK_API_VERSION_1_3;
     const char *inst_exts[] = {
         VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME
@@ -3352,8 +3358,12 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         fprintf(stderr, "VK: shaderFloat16=%d storageBuffer16Bit=%d uniformStorage16Bit=%d\n",
                 v12.shaderFloat16, st16.storageBuffer16BitAccess, st16.uniformAndStorageBuffer16BitAccess);
     }
-    int want_f16 = (s_has_coopmat || s_has_coopmat_nv) && v12.shaderFloat16 &&
-                   st16.storageBuffer16BitAccess;
+    /* Validation proved this gate is wrong: shaders declare 16-bit StorageBuffer and Uniform
+     * variables whether or not the cooperative-matrix path is taken, so gating the features on coopmat
+     * left them off for every other shader (22 validation errors, undefined behaviour in the driver).
+     * Enable both whenever the device advertises them - they are process-wide flags, not a mode. */
+    int want_f16 = v12.shaderFloat16 && st16.storageBuffer16BitAccess &&
+                   st16.uniformAndStorageBuffer16BitAccess;
 
     if (want_f16 || s_has_coopmat || s_has_coopmat_nv) {
         void *head = NULL, *tail = NULL;
@@ -3362,7 +3372,13 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
             st16.storageBuffer16BitAccess = VK_TRUE;
             st16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
             v12.pNext = &st16;
-            head = tail = &v12;
+            /* head is v12 but the TAIL must be st16: setting tail=&v12 meant the next append
+             * overwrote v12.pNext and severed st16 from the chain, so the 16-bit storage features
+             * never reached vkCreateDevice no matter that they were set to VK_TRUE. That is why the
+             * validator kept reporting "storageBuffer16BitAccess was not enabled" while the device
+             * query printed 1 for every one of the three flags. */
+            head = &v12;
+            tail = &st16;
         }
         if (s_has_coopmat) {
             cm_feat.cooperativeMatrix = VK_TRUE;
