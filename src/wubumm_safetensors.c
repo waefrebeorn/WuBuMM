@@ -478,6 +478,8 @@ static void wubu_prefetch_range(const void *p, size_t n) {
 }
 #endif
 
+void wubumm_st_prefetch_range(const void *p, size_t n) { wubu_prefetch_range(p, n); }
+
 /* ── conversion helpers ── */
 
 static float bf16_to_f32_val(uint16_t h) {

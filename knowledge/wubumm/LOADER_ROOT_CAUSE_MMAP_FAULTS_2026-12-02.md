@@ -74,3 +74,34 @@ So the 367 ms is not one problem, it is two nearly equal ones, and they need dif
 
 Together: **14.7 s of the 23.27 s step**, taking it to ~8.6 s (2.7x) - and both fixes are inside the
 streaming path, not the model, not the math, not the loop.
+
+## The fault hypothesis is DEAD. The 196 ms is CPU dequant.
+
+Two runs, same binary, latent a8e6515d both times:
+
+| configuration | WLOAD mean | weights phase mean | cum |
+|---|---|---|---|
+| baseline | 197.7 ms | 367.2 ms | 23,265.3 ms |
+| `H3_PREFETCH_MMAP=1` (existing accessor-level prefetch) | 198.5 ms | 367.2 ms | 23,304.4 ms |
+| `H3_PREFETCH_NEXT=1` (new: fault the whole next block in, one block of cover) | **196.0 ms** | **366.1 ms** | **23,192.3 ms** |
+
+Prefetching the entire 369.8 MB next-block span a full block ahead moved the number by 1.7 ms. That is
+within run-to-run noise, and it falsifies the page-fault diagnosis: if the loader were paying demand faults,
+faulting the range ahead under 367 ms of cover would have collapsed it toward the arena's 9.66 GB/s.
+
+**Conclusion: the pages are already resident and `h3vk2_blockw_load`'s 196 ms is CPU work** - the INT8 ->
+f32/f16 repack with ConvRot rotation, done on the host for 369.6 MB per block. 196 ms x 50 = **9.6 s of the
+23.2 s step is host CPU dequantisation.**
+
+That is a much better position than a page-fault fix, because **the GPU version already exists and is already
+verified**: the vectorised `convrot_i8_f32` kernel measures **19 ms/block, bit-exact**, and the f16 variant
+passed its gate with `written 38535168/38535168` and cos 1.0000000. At 19 ms instead of 196 ms the read+dequant
+half drops from 9.6 s to 0.95 s: **8.65 s saved**, without touching the model, the maths or the loop.
+
+Combined with the 8.5 s upload half (170 ms/block at 2.27 GB/s against a measured 13.12 GB/s ceiling), the
+whole weights phase is attackable: 18.3 s -> ~3.5 s, step 23.2 -> ~8.4 s (**2.8x**).
+
+### Ordered next steps
+1. **Wire the verified GPU dequant kernel into the block load path** - highest value, code exists, gate exists.
+2. Then the upload half: 170 ms/block at 2.27 GB/s is one sixth of the measured staged ceiling.
+3. Page prefetch is closed as a lever; leave `H3_PREFETCH_NEXT` in-tree but off.

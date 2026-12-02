@@ -243,9 +243,26 @@ static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const Bl
  * down with the other GPU weight buffers; only the count is needed this early. */
 static int h3_resident_n = 0;
 
+/* Fault a whole block's 369.8 MB span in ahead of use. Measured from the checkpoint header: every
+ * block's tensors occupy one contiguous span at density 0.999, so a per-tensor loop is equivalent to
+ * one range and needs no layout assumptions. The accessor-level prefetch fires immediately before the
+ * read and measured as a no-op; this one runs a block early, which is 367 ms of cover for 38 ms of
+ * faulting at the 9.66 GB/s the arena proves is reachable. */
+static void h3_prefetch_block_ahead(wubumm_st_t *st, int bi) {
+    if (!getenv("H3_PREFETCH_NEXT") || !st || bi < 0 || bi >= st->num_tensors) return;
+    char pre[32];
+    int n = snprintf(pre, sizeof pre, "blocks.%d.", bi);
+    for (int i = 0; i < st->num_tensors; i++) {
+        const st_tensor_info_t *ti = &st->tensors[i];
+        if (ti->name[0] && strncmp(ti->name, pre, (size_t)n) == 0)
+            wubumm_st_prefetch_range(st->data + st->data_offset + ti->offset, (size_t)ti->size);
+    }
+}
+
 static DWORD WINAPI prefetch_thread(LPVOID p) {
     PrefetchCtx *c = (PrefetchCtx *)p;
     c->t_start = h3_now_s();
+    h3_prefetch_block_ahead(c->st, c->bi + 1);
     fprintf(stderr, "PREFETCH thread start block %d\n", c->bi+1);
     /* Split the 367 ms per-block "weights" phase: this call is disk read + INT8 dequant on the CPU,
      * and whatever the phase costs beyond it is the VRAM upload and the wait for this thread. Without

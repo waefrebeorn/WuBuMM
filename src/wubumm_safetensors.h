@@ -58,6 +58,11 @@ typedef struct {
 } wubumm_st_t;
 
 wubumm_st_t *wubumm_st_open(const char *path);
+
+/* Fault a mapped range in ahead of use. Exported so the block loader can prefetch block N+1 while
+ * block N is computing, instead of the accessor prefetching the tensor it is about to read (which
+ * measured as a no-op: 198.5 ms/block with H3_PREFETCH_MMAP=1 against 197.7 ms without). */
+void wubumm_st_prefetch_range(const void *p, size_t n);
 void wubumm_st_close(wubumm_st_t *st);
 
 /* Get raw pointer to tensor data (NULL if not found or wrong dtype) */
