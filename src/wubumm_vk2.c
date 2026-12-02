@@ -464,6 +464,15 @@ static void vkprof_copy_stamp(wubumm_vk_ctx_t *ctx, VkCommandBuffer cb) {
  * Populated by register_shader_named; unnamed shaders stay NULL and print as '-'. */
 const char *wubumm_vk_shader_name(int id);
 static const char *g_shader_names[VKPROF_MAX];
+int wubumm_vk_shader_id_by_name(wubumm_vk_ctx_t *ctx, const char *name)
+{
+    if (!ctx || !name) return -1;
+    for (int i = 0; i < MAX_SHADERS; i++) {
+        const char *n = ctx->shader_names[i];
+        if (n && strcmp(n, name) == 0) return i;
+    }
+    return -1;
+}
 const char *wubumm_vk_shader_name(int id) {
     if (id < 0 || id >= VKPROF_MAX || !g_shader_names[id]) return "-";
     return g_shader_names[id];

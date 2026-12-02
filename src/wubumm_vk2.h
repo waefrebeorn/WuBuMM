@@ -126,6 +126,10 @@ void wubumm_vk_gemm_force(int v);   /* 0 auto, 1 force v6, 2 force v9 (bench onl
  * row-major, C is f32 [M][N]. Returns -1 for shapes it cannot tile (M%128, N%128, K%32). */
 /* prints every cooperative-matrix (M,N,K,types) tuple the device publishes */
 void wubumm_vk_dump_coopmat_props(wubumm_vk_ctx_t *ctx);
+/* Reverse of wubumm_vk_shader_name: resolve a registered shader by name so a call site can select
+ * a kernel by identity instead of by a positional id that drifts as shaders are added.
+ * Returns -1 if no shader has that name. */
+int  wubumm_vk_shader_id_by_name(wubumm_vk_ctx_t *ctx, const char *name);
 /* diagnostic: single-tile int8 GEMM writing int32, for isolating muladd from tiling */
 /* source-built f16 cooperative-matrix GEMM (src/vulkan/gemm_f16cm.comp), f32 output */
 int  wubumm_vk_gemm_f16cm(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,

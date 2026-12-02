@@ -3559,7 +3559,29 @@ int main(int argc, char **argv) {
               if (getenv("H3_CONVROT_CALLS") && bl == 0)
                   fprintf(stderr, "OUTGEMM bo=%p buf=%p range=%zu A=%p C=%p\n", (void *)bo,
                           (void *)bo->buffer, bo->size, (void *)gpu_attn_buf->buffer, (void *)gpu_o->buffer);
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
+              /* H3_GEMM_F16=1: run out_proj on gemm_tiled_f16_shader (half A, half B, float C).
+               * The shader's push block is {M, N, K, offset_A, offset_B, offset_C} in ELEMENTS, so B
+               * can read straight out of the shared scratch_f16 at out_src instead of needing its own
+               * buffer - which is what the widen step already prepared. Default OFF: the default bytes
+               * must not move, and this is the first call site wired, not a proven path. */
+              const int use_g16 = getenv("H3_GEMM_F16") ? atoi(getenv("H3_GEMM_F16")) : 0;
+              int sid16 = -1;
+              if (use_g16 && x16 && scratch_f16)
+                  sid16 = wubumm_vk_shader_id_by_name(vk, "gemm_tiled_f16_shader");
+              if (sid16 > 0) {
+                  wubumm_vk_widen_f16(vk, x16, gpu_attn_buf,
+                                      (uint32_t)((size_t)total_tokens * H), 0, 0);
+                  uint32_t pf[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)IH,
+                                   0u, (uint32_t)g_out_src, 0u};
+                  wubumm_vk_buf_t *bf[] = {x16, scratch_f16, gpu_o};
+                  wubumm_vk_dispatch(vk, sid16, bf, 3, pf, 6,
+                                     (H + 63) / 64, (total_tokens + 63) / 64, 1);
+                  if (getenv("H3_GEMM_F16") && bl == 0)
+                      fprintf(stderr, "GEMM16: out_proj on shader %d (%s) offB=%u\n",
+                              sid16, wubumm_vk_shader_name(sid16), (uint32_t)g_out_src);
+              } else {
+                  wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1);
+              }
             }
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double t_ffn0 = h3_now_s();
