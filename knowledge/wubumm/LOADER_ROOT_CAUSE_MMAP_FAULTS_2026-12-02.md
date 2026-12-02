@@ -54,3 +54,23 @@ named rather than guessed.
 `H3_WLOAD_SPLIT=1` (added this session) stamps `h3vk2_blockw_load` itself, so read+dequant is separated from
 the rest of the 367 ms phase. If read+dequant is ~350 ms of the 367, the fault policy is the whole problem and
 fix 1 or 2 applies. If it is small, the remainder is the VRAM upload and the target changes.
+
+## MEASURED split (H3_WLOAD_SPLIT=1, latent a8e6515d, cum 23,265.3 ms)
+
+| component | per block | x50 | effective rate | share of step |
+|---|---|---|---|---|
+| read + INT8 dequant (`h3vk2_blockw_load`) | **197.7 ms** | 9,687.9 ms | 385 MB / 0.198 s = **1.95 GB/s** | 41.7% |
+| remainder: VRAM upload + prefetch wait | **169.5 ms** | 8,475.9 ms | 385 MB / 0.170 s = **2.27 GB/s** | 36.4% |
+| weights phase total | 367.2 ms | 18,359.9 ms | 1.05 GB/s | 78.1% |
+
+So the 367 ms is not one problem, it is two nearly equal ones, and they need different fixes:
+
+1. **Read+dequant at 1.95 GB/s.** That is page-cache speed, matching the 2.20-2.57 GB/s measured earlier and
+   confirming the mmap fault-policy diagnosis: the arena touches the same file at 9.66 GB/s. Fix is the
+   reader/consumer decoupling or PrefetchVirtualMemory. Ceiling: 9.69 s -> ~2.0 s, **7.7 s saved**.
+2. **Upload+wait at 2.27 GB/s.** This is not the loader at all - it is the host-to-device path, running at
+   roughly one sixth of what the transfer probes measured (13.12 GB/s staged). Ceiling: 8.48 s -> ~1.5 s,
+   **7.0 s saved**.
+
+Together: **14.7 s of the 23.27 s step**, taking it to ~8.6 s (2.7x) - and both fixes are inside the
+streaming path, not the model, not the math, not the loop.
