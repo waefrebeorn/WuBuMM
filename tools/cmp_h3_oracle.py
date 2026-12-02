@@ -90,8 +90,9 @@ def main():
     rms_ga, rms_wa = float(np.sqrt((got_a ** 2).mean())), float(np.sqrt((want_a ** 2).mean()))
     print(f"audio rows: cos {cos_a:.9f}  max|diff| {np.abs(got_a - want_a).max():.4g}  "
           f"rms {rms_ga:.6f} vs {rms_wa:.6f}")
-    print("H3 MODEL:", "PASS" if min(cos, cos_a) >= 0.999 else "FAIL")
-    return 0 if cos >= 0.999 else 1
+    MIN = float(os.environ.get("H3_PARITY_MIN", "0.999"))
+    print(f"H3 MODEL: {'PASS' if min(cos, cos_a) >= MIN else 'FAIL'} (threshold {MIN})")
+    return 0 if min(cos, cos_a) >= MIN else 1
 
 
 if __name__ == "__main__":

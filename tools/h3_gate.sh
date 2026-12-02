@@ -52,7 +52,19 @@ build_convrot() {
 }
 stage "convrot unit" build_convrot
 stage "convrot unit run" ./build/test_h3_convrot.exe
+stage "whole-model parity vs oracle" model_parity
 stage "convrot exported weights" "$PY" tools/check_h3_convrot_weights.py
+
+# Whole-model parity against the reference oracle. This is the stage that would have caught the partial
+# rotary bug (0.9765) -- the isolated 8-token block gate could not, because it forces RoPE to identity.
+# Threshold 0.995 is the current int8 floor (video 0.998680, audio 0.996355), set so a real regression
+# trips while the known quantisation gap does not.
+model_parity() {
+    [ -f build/_ref_h3_video.f32 ] && [ -f build/_ref_h3_audio.f32 ] || {
+        echo "   (no oracle dumps: run tools/ref_h3_oracle.py first)"; return 1; }
+    H3_PARITY_MIN=0.995 "$PY" tools/cmp_h3_oracle.py
+}
+
 
 # Conditioning stage: the exported condition_proj/token_refiner must be the checkpoint's weights, and
 # the engine's forward must agree with a torch run of those same weights. The second stage is the one
