@@ -3094,6 +3094,19 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     static int timer_raised = 0;
     if (!timer_raised && getenv("H3_TIMER_RES_OFF") == NULL) { timeBeginPeriod(1); timer_raised = 1; }
 #endif
+/* Opt-in Vulkan validation. Synchronization validation is the only tool that names a race; without it the
+ * only evidence available is a crash whose position moves between runs, which is what we have. */
+static VkDebugUtilsMessengerEXT g_dbg_messenger = VK_NULL_HANDLE;
+static VKAPI_ATTR VkBool32 VKAPI_CALL wubumm_vk_dbg_cb(
+        VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
+        const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
+    (void)type; (void)user;
+    fprintf(stderr, "VK-VALIDATION[%s] %s\n",
+            (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" : "WARN",
+            data && data->pMessage ? data->pMessage : "(null)");
+    return VK_FALSE;
+}
+
     wubumm_vk_ctx_t *ctx = (wubumm_vk_ctx_t*)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     
@@ -3106,15 +3119,56 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
         VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME
     };
+    const char *inst_exts2[3];
+    uint32_t n_ext2 = 0;
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(inst_exts)/sizeof(inst_exts[0])); ++i) inst_exts2[n_ext2++] = inst_exts[i];
+    int want_val = 0;
+    { const char *ve = getenv("H3_VK_VALIDATE"); if (ve && ve[0] == '1') want_val = 1; }
+    const char *val_layers[1] = { "VK_LAYER_KHRONOS_validation" };
+    VkValidationFeatureEnableEXT val_feats[2] = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
+        VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT
+    };
+    VkValidationFeaturesEXT val_features = {0};
+    val_features.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    val_features.enabledValidationFeatureCount = 2;
+    val_features.pEnabledValidationFeatures = val_feats;
+    if (want_val) inst_exts2[n_ext2++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+
     VkInstanceCreateInfo inst_info = {0};
     inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     inst_info.pApplicationInfo = &app;
-    inst_info.enabledExtensionCount = (uint32_t)(sizeof(inst_exts)/sizeof(inst_exts[0]));
-    inst_info.ppEnabledExtensionNames = inst_exts;
+    inst_info.enabledExtensionCount = n_ext2;
+    inst_info.ppEnabledExtensionNames = inst_exts2;
+    if (want_val) {
+        inst_info.enabledLayerCount = 1;
+        inst_info.ppEnabledLayerNames = val_layers;
+        inst_info.pNext = &val_features;
+        fprintf(stderr, "VK: validation layers ON (sync validation + best practices)\n");
+    }
     if (vkCreateInstance(&inst_info, NULL, &ctx->instance) != VK_SUCCESS) {
         fprintf(stderr, "VK: failed to create instance\n"); free(ctx); return NULL;
     }
     
+    if (want_val) {
+        PFN_vkCreateDebugUtilsMessengerEXT mk =
+            (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(ctx->instance, "vkCreateDebugUtilsMessengerEXT");
+        if (mk) {
+            VkDebugUtilsMessengerCreateInfoEXT d = {0};
+            d.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+            d.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                                VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+            d.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+            d.pfnUserCallback = wubumm_vk_dbg_cb;
+            if (mk(ctx->instance, &d, NULL, &g_dbg_messenger) != VK_SUCCESS)
+                fprintf(stderr, "VK: messenger create failed\n");
+        } else {
+            fprintf(stderr, "VK: vkCreateDebugUtilsMessengerEXT unavailable\n");
+        }
+    }
+
     /* Physical device */
     uint32_t nphys = 0;
     vkEnumeratePhysicalDevices(ctx->instance, &nphys, NULL);
