@@ -54,6 +54,7 @@ typedef struct {
 #ifdef _WIN32
     void *h_file;
     void *h_map;
+    void *resident;   /* H3_RESIDENT_IMAGE: the whole file read once into committed memory */
 #endif
 } wubumm_st_t;
 

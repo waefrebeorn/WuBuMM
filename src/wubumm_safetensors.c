@@ -175,6 +175,50 @@ static int mmap_file_win32(wubumm_st_t *st, const char *path) {
     }
     st->file_size = fs.QuadPart;
 
+    /* H3_RESIDENT_IMAGE=1: read the whole checkpoint once into committed memory and serve every
+     * read from there. Measured on this rig: any path that reads the file - mmap walk, ReadFile into
+     * VirtualAlloc - lands at 1.96-2.76 GB/s, while a memcpy inside a resident 19.55 GB buffer runs at
+     * 10.86 GB/s (tools/bench_mmap_read.c, tools/bench_buffered_read.c). So the per-step cost of
+     * streaming 19.25 GB of weights falls from 9.2 s to 1.77 s, paid for by one 10 s expand at startup.
+     * This is the Wii romcnv model: expand once, never redo the work at runtime. Failure is non-fatal -
+     * we fall through to the mapping. */
+    st->resident = NULL;
+    if (getenv("H3_RESIDENT_IMAGE")) {
+        const SIZE_T want = (SIZE_T)st->file_size;
+        void *img = VirtualAlloc(NULL, want, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!img) {
+            fprintf(stderr, "RESIDENT-IMAGE: VirtualAlloc %.2f GB FAILED (%lu), using the mapping\r\n",
+                    (double)want / 1073741824.0, GetLastError());
+        } else {
+            LARGE_INTEGER zero; zero.QuadPart = 0;
+            SetFilePointerEx(st->h_file, zero, NULL, FILE_BEGIN);
+            size_t off = 0; int ok = 1;
+            const double t0 = (double)GetTickCount64() / 1000.0;
+            while (off < (size_t)st->file_size) {
+                DWORD w = (DWORD)(((size_t)st->file_size - off) > (64u << 20)
+                                  ? (64u << 20) : ((size_t)st->file_size - off));
+                DWORD got = 0;
+                if (!ReadFile(st->h_file, (char *)img + off, w, &got, NULL) || got == 0) { ok = 0; break; }
+                off += got;
+            }
+            const double dt = (double)GetTickCount64() / 1000.0 - t0;
+            if (ok) {
+                st->resident = img;
+                st->data = (uint8_t *)img;
+                fprintf(stderr, "RESIDENT-IMAGE: %.2f GB in %.1f s (%.2f GB/s), served at memcpy speed\r\n",
+                        (double)off / 1073741824.0, dt, dt > 0 ? (double)off / dt / 1e9 : 0.0);
+            } else {
+                VirtualFree(img, 0, MEM_RELEASE);
+                fprintf(stderr, "RESIDENT-IMAGE: read failed at %.2f GB, using the mapping\r\n",
+                        (double)off / 1073741824.0);
+            }
+        }
+    }
+    if (st->data) {
+        /* already resident: no mapping, no prefetch hint, nothing else to do */
+        if (!getenv("H3_ST_ARENA")) return 0;
+        return 0;
+    }
     st->h_map = CreateFileMappingW(st->h_file, NULL, PAGE_READONLY, 0, 0, NULL);
     if (!st->h_map) {
         CloseHandle(st->h_file);
@@ -210,7 +254,8 @@ static int mmap_file_win32(wubumm_st_t *st, const char *path) {
 }
 
 static void unmap_file_win32(wubumm_st_t *st) {
-    if (st->data) UnmapViewOfFile(st->data);
+    if (st->resident) { VirtualFree(st->resident, 0, MEM_RELEASE); st->resident = NULL; st->data = NULL; }
+    else if (st->data) UnmapViewOfFile(st->data);
     if (st->h_map) CloseHandle(st->h_map);
     if (st->h_file && st->h_file != (void *)(intptr_t)-1) CloseHandle(st->h_file);
 }
