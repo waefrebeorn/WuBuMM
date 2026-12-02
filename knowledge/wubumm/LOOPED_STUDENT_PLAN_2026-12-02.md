@@ -55,3 +55,21 @@ today needs 19.5 GB streamed can become a resident model with tensor cores on.
   temporal check has to accompany it, or we will ship a fast model that looks wrong in motion.
 - Loop count per token or per step may want to be adaptive; that is a later question than whether the
   student matches at all.
+
+## The adapter path already exists in this engine (checked, not assumed)
+
+grep of the source turns up real LoRA plumbing, so per-loop adapters are not a new subsystem:
+
+- `src/h3vk2_blockw.c` has `pi3_adapter` and calls `pi3_apply_lora(lname, bw->out, H, IH, 0)`,
+  `pi3_apply_lora(lname, bw->fc1, 2*FD, H, 0)` and `pi3_apply_lora(lname, bw->fc2, H, FD, 0)`,
+  i.e. adapters are applied to out_proj, fc1 and fc2 while block weights are prepared.
+- `h3vk2_wload_pick(wl, pi3_has(name) ? pi3_adapter : st, name)` selects adapter-aware weights per
+  tensor, so an adapter can be present for one matrix and absent for another.
+- The rank-0 path derives the adapter's shape rather than assuming it, and a shape that cannot fit is
+  fatal instead of a silently skipped adapter.
+
+Consequence for the plan: a per-loop adapter does NOT have to cost anything per dispatch. Fold
+W + BA once at load and the runtime sees a plain matrix. One per-loop LoRA at rank 16 is 1.75 M
+params (6.7 MB fp32) across qkv, out, fc1 and fc2; 48 loop positions is 320 MB on disk and 48 small
+folds at load. So the engine can already execute "one physical block behaving like twelve" without a
+new inference path - what it cannot yet do is train the adapters, and that is a separate rig task.
