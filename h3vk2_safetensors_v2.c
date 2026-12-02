@@ -1693,7 +1693,11 @@ int main(int argc, char **argv) {
     int r2x_on = 0;
     { const char *r2 = getenv("H3_R2X");
       if (r2 && atoi(r2) != 0) {
-          if (gpu_dequant) fprintf(stderr, "R2X: disabled (INT8 dequant path needs its own dispatches)\n");
+          /* The INT8 path used to be excluded here, on the theory that its dequant needs its own
+           * dispatches. It does - and it already has them: the dequant site returns early in stage mode
+           * (wubumm_vk_r2x_mode == 1) and the replay pass runs them once the copy has landed. Staging is
+           * a host-side route for the same bytes, so there was never a reason to refuse it. */
+          if (0) fprintf(stderr, "R2X: disabled (INT8 dequant path needs its own dispatches)\n");
           /* TWO blocks of staging, not one: parity 0 and parity 1 each own a half (see
            * wubumm_vk_r2x_stage_begin). Reserving one block and resetting the cursor to 0 for both
            * parities made the two in-flight blocks alias in staging. Host memory only - the reserve

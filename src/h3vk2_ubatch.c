@@ -48,6 +48,15 @@ void h3vk2_ub_add(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
         wubumm_vk_upload_end(vk);
         h3vk2_ub_begin(ub, vk);
     }
+    /* STAGED upload (r2x parity mode). The measured reason this exists: writing these weights through the
+     * mapped BAR pointer streams 385 MB per block at 2.27 GB/s = 292 ms of host stall. A memcpy into the
+     * host-visible/coherent/cached ring runs at 10.86 GB/s and vkCmdCopyBuffer then moves it device-side at
+     * 13.12 GB/s on the copy engine, overlapped under the previous block's compute. Same bytes, fast source
+     * and fast destination instead of a cold buffer through a narrow window. */
+    if (wubumm_vk_r2x_mode == 1 && wubumm_vk_r2x_stage_add(b, 0, d, sz) == 0) {
+        ub->used += sz; ub->count++;
+        return;
+    }
     wubumm_vk_upload_add(vk, b, d, sz);
     ub->used += sz; ub->count++;
 }
@@ -63,6 +72,10 @@ void h3vk2_ub_add_off(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
     if (ub->count && ub->used + sz > wubumm_vk_upload_capacity()) {
         wubumm_vk_upload_end(vk);
         h3vk2_ub_begin(ub, vk);
+    }
+    if (wubumm_vk_r2x_mode == 1 && wubumm_vk_r2x_stage_add(b, off, d, sz) == 0) {
+        ub->used += sz; ub->count++;
+        return;
     }
     wubumm_vk_upload_add_off(vk, b, off, d, sz);
     ub->used += sz; ub->count++;
