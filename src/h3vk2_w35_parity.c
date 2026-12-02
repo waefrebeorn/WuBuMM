@@ -20,9 +20,7 @@ static uint32_t rd_u32(FILE *f) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
-static int run_one(int bits) {
-    char path[256];
-    snprintf(path, sizeof(path), "build/w35_ref_b%d.bin", bits);
+static int run_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "W35 GATE: missing %s (run tools/gen_w35_parity.py)\n", path);
@@ -36,15 +34,16 @@ static int run_one(int bits) {
     }
     const int64_t n = (int64_t)rd_u32(f);
     const int64_t k = (int64_t)rd_u32(f);
-    const int fb = (int)rd_u32(f);
+    const int fb = (int)rd_u32(f); /* the width is what the vector says it is */
     const int64_t group = (int64_t)rd_u32(f);
     const int convrot = (int)rd_u32(f);
     const int cb_levels = (int)rd_u32(f);
-    if (fb != bits) {
-        fprintf(stderr, "W35 GATE: %s says %d bits, expected %d\n", path, fb, bits);
+    if (fb != 3 && fb != 4 && fb != 5 && fb != 6) {
+        fprintf(stderr, "W35 GATE: %s declares unsupported width %d\n", path, fb);
         fclose(f);
         return 2;
     }
+    const int bits = fb;
     const int64_t groups = k / group;
     const int64_t stride = h3w35_row_bytes(k, bits);
 
@@ -110,17 +109,25 @@ static int run_one(int bits) {
     return (ok_q8 && ok_f) ? 0 : 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     if (h3w35_selftest() != 0) return 1;
     if (wubumm_convrot_selftest() != 0) {
         fprintf(stderr, "W35 GATE: convrot selftest failed\n");
         return 1;
     }
     int rc = 0;
-    const int widths[4] = {3, 5, 4, 6};
-    for (int i = 0; i < 4; i++) {
-        const int r = run_one(widths[i]);
-        if (r != 0) rc = 1;
+    if (argc > 1) {
+        /* explicit vectors: build/w35_real_b3.bin ... (width read from each file's header) */
+        for (int i = 1; i < argc; i++) {
+            if (run_file(argv[i]) != 0) rc = 1;
+        }
+    } else {
+        const int widths[4] = {3, 5, 4, 6};
+        for (int i = 0; i < 4; i++) {
+            char path[256];
+            snprintf(path, sizeof(path), "build/w35_ref_b%d.bin", widths[i]);
+            if (run_file(path) != 0) rc = 1;
+        }
     }
     printf("W35 GATE: %s\n", rc ? "FAIL" : "ALL PASS");
     return rc;
