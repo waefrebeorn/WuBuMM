@@ -92,6 +92,7 @@ static double up_now_ms(void) {
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <malloc.h>
 #include <vulkan/vulkan.h>
 #include <windows.h>
 
@@ -2722,6 +2723,19 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         }
         if (size == 0) return;
     }
+    /* Destination capacity is NOT known to this function and was not checked anywhere: two call sites were
+     * observed passing 78,167,040 bytes with destinations 36,864 bytes apart, which is a heap smash that surfaces
+     * later as a SIGSEGV wherever the corruption lands. _msize asks the allocator directly, so this both proves the
+     * mismatch and prevents it. */
+#ifdef _MSC_VER
+    {
+        size_t cap = _msize(data);
+        if (size > cap) {
+            fprintf(stderr, "VK-DOWNLOAD-DST-CLAMP: requested %zu but destination holds only %zu\n", size, cap);
+            size = cap;
+        }
+    }
+#endif
     if (getenv("H3_DL_TRACE"))
         fprintf(stderr, "DL-ENTER buf=%p mapped=%p off=%zu size=%zu buf_size=%zu data=%p\n",
                 (void*)buf, (void*)buf->mapped, (size_t)buf->offset, size,
