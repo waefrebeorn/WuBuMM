@@ -1875,8 +1875,31 @@ int main(int argc, char **argv) {
         { const char *hs = getenv("H3_HIVE_SLOTS");
           g_hive_slots = hs ? atoi(hs) : 2;
           wubu_hive_layout_t lay;
-          if (g_hive_slots > 0 && wubu_hive_layout_h3(&lay, IH, H, FD) == 0
-              && (g_hive = wubu_hive_create(g_hive_slots, &lay)) != NULL) {
+          const int layout_ok = (g_hive_slots > 0 && wubu_hive_layout_h3(&lay, IH, H, FD) == 0);
+          if (layout_ok && getenv("H3_GEMM_I8RAW")) {
+              /* LOW-VRAM MODE, done the hive way: drop fc1's f16 expansion from the LAYOUT instead of
+               * allocating it and ignoring it. The gate/up GEMMs read int8 + scale directly, so those
+               * two tensors genuinely do not need to exist in the slot.
+               *
+               * fc1_gate and fc1_up are FD*H elements each at f16 = 154 MB each, per SLOT; the slot
+               * was ~694 MB, so this takes it to ~540 MB and the 2-slot hive from ~1.79 GB to
+               * ~1.39 GB - the 616 MB this mode is for. The fields are cumulative offsets, so fc2 and
+               * slot_elems move down by the same amount to keep the slot contiguous.
+               */
+              const size_t drop = (size_t)2 * FD * H;
+              if (lay.slot_elems > drop) {
+                  lay.fc1_gate = lay.fc2 - drop;
+                  lay.fc1_up   = lay.fc2 - drop;
+                  lay.fc2      = lay.fc2 - drop;
+                  lay.slot_elems = lay.slot_elems - drop;
+                  fprintf(stderr, "HIVE: LOW-VRAM layout - fc1 f16 expansion removed, "
+                                  "%.1f MB/slot freed\n", (double)drop * sizeof(uint16_t) / 1048576.0);
+              } else {
+                  fprintf(stderr, "HIVE: LOW-VRAM layout requested but slot_elems=%zu too small\n",
+                          lay.slot_elems);
+              }
+          }
+          if (layout_ok && (g_hive = wubu_hive_create(g_hive_slots, &lay)) != NULL) {
               g_hive_slot_elems = lay.slot_elems;
               g_hive_off_qkv = lay.qkv; g_hive_off_fc1g = lay.fc1_gate;
               g_hive_off_fc1u = lay.fc1_up; g_hive_off_fc2 = lay.fc2;
