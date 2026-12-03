@@ -80,6 +80,26 @@ block keeps the 64-row tile and the warp count, and doubles occupancy.
 | `f16vec4` staging | slower; and the GPU implements 4-wide vectors as three scalar ops |
 | single-copy readback | slower (memory overdraw), 10.33 ms/call stands |
 
+## The int8 lever, mapped (where the code already is)
+
+Hardware ceiling: **INT8 tensor = 178.4 TOPS** vs FP16-with-FP32-accumulate 44.6 — a **4x** headroom, and
+the GEMM is 45% of a block at 41% of the FP16 ceiling. The kernels are already in the tree:
+
+| what | where |
+|---|---|
+| `wubumm_vk_gemm_cmat_i8raw()` fused dequant, 128x128 | `src/wubumm_vk2.c:2173` (dispatch `N/128 x M/128`, 6 buffers) |
+| `wubumm_vk_gemm_cmat_i8()` **native int8, i32 accumulate, 16 warps** | `src/wubumm_vk2.c:2349` — **never dispatched** |
+| `wubumm_vk_gemm_cmat_i8cm_probe()` 16x16 correctness probe | `src/wubumm_vk2.c:2339` |
+| registration | `src/wubumm_vk2.c:3827` |
+| shader includes | `src/wubumm_vk2.c:93, 116, 117` |
+
+`i8raw` is already characterised: bit-identical but **3x slower** (93 re-reads, dequant per call) — that is
+why it is a low-VRAM feature and can never be a speed feature.
+
+`i8cm` is the real lever and it takes `a_i8`: **quantised activations**. The engine produces f16 activations,
+so the work is not "turn it on" — it is quantise activations, run the int8 MMA, and measure the drift, then
+ship it as a precision mode beside `H3_ATTN_FAST` if the numbers hold.
+
 ## Reproduce
 
 ```
