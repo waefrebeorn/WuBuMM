@@ -3379,7 +3379,11 @@ int main(int argc, char **argv) {
                 static int qkv_cmat = -1;
                 if (qkv_cmat < 0) {
                     const char *e = getenv("H3_QKV_CMAT");
-                    qkv_cmat = (e && e[0] && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
+                    /* Default ON. It used to be opt-in, which meant the default binary ran the f32
+                     * QKV/out GEMM (shader 33): 1,238 ms/block with it versus ~8,200 ms without, so
+                     * anyone who did not know the env var was running 6.6x slower than the engine
+                     * can go. H3_QKV_CMAT=0 still forces the old path for A/B. */
+                    qkv_cmat = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
                 }
                 if (qkv_cmat && scratch_f16 && x16 && g_f16_weights_ready && pad_rows >= 64) {
                     const size_t slice = (size_t)IH * H;
