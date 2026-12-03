@@ -801,10 +801,15 @@ if (gpu_dequant && bw->qkv_i8) {
      *      to fp32 shader 33 - 90.3% of device time at 2,163 ms per dispatch.
      * The f32 buffers are only filled on the actual f32 path; filling both would pay twice. */
     if (h3_f16 && fg16 && f1_16 && f2_16) {
+        /* LOW-VRAM MODE: when the FFN gate/up GEMMs read int8 directly, these two expansions must not
+         * be built at all - spending 30.4 ms to fill a buffer nothing reads is the exact waste this
+         * mode exists to remove. fc2 still needs its f16 copy, so only the first two are gated. */
+        if (!getenv("H3_GEMM_I8RAW")) {
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, fg16, 0, 0,
                                                (uint32_t)H, (uint32_t)FD, (uint32_t)H, 0, rot);
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, f1_16, (uint32_t)(FD*H), 0,
                                                (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
+        }
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, f2_16, 0, 0,
                                                (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
         /* QKV + out_proj into the same f16 scratch the coopmat QKV path reads. The offsets are
@@ -4002,9 +4007,33 @@ int main(int argc, char **argv) {
                             (unsigned long long)(fg16->offset + FG_BY(bl)));
                 const double tf0 = h3_now_s();
                 { wubumm_vk_buf_t fg_par = *fg16; fg_par.offset += (uint32_t)FG_BY(bl);
-                  wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H); }
+                  /* LOW-VRAM MODE (H3_GEMM_I8RAW=1), not a speed path. Measured: bit-identical to
+                   * v10 (cos 1.000000000 / maxabs 0.000e+00) but 1,023 -> 3,094 ms per block, because
+                   * a 128-row M tile re-reads the weight tile M/128 = 93 times, so the dequant is
+                   * paid 93x instead of once. On a card where the 616 MB of f16 expansion is what
+                   * forces x onto the PCIe bus, that trade is worth taking; on a card with room it
+                   * never is. Gate half: int8 bytes [0, FD*H), scale row 0. */
+                  int r_i8 = -1;
+                  if (getenv("H3_GEMM_I8RAW"))
+                      r_i8 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_gate, x16, i8_fc1, sc_fc1,
+                                                       (uint32_t)pad_rows, FD, H, 0u);
+                  if (r_i8 != 0) {
+                      if (getenv("H3_GEMM_I8RAW"))
+                          fprintf(stderr, "I8RAW gate rc=%d - falling back to v6\n", r_i8);
+                      wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H);
+                  } }
                 { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);
-                wubumm_vk_gemm_coopmat_v6(vk, gpu_up,   x16, &f1_par, (uint32_t)pad_rows, FD, H); }
+                  /* up half: int8 bytes [FD*H, 2*FD*H), scale rows start at FD */
+                  wubumm_vk_buf_t w8u = *i8_fc1; w8u.offset += (uint32_t)(FD * H);
+                  int r_i8u = -1;
+                  if (getenv("H3_GEMM_I8RAW"))
+                      r_i8u = wubumm_vk_gemm_cmat_i8raw(vk, gpu_up, x16, &w8u, sc_fc1,
+                                                        (uint32_t)pad_rows, FD, H, (uint32_t)FD);
+                  if (r_i8u != 0) {
+                      if (getenv("H3_GEMM_I8RAW"))
+                          fprintf(stderr, "I8RAW up rc=%d - falling back to v6\n", r_i8u);
+                      wubumm_vk_gemm_coopmat_v6(vk, gpu_up, x16, &f1_par, (uint32_t)pad_rows, FD, H);
+                  } }
                 if (getenv("H3_GEMM_T"))
                     fprintf(stderr, "GT bl=%d fc1=%.1fms\n", bl, (h3_now_s() - tf0) * 1000.0);
             } else {
