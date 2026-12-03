@@ -2274,8 +2274,12 @@ int main(int argc, char **argv) {
      * H3_SCHED=simple restores the old behaviour. */
     int sched_mode = 3;
     if (sched_env && !strcmp(sched_env, "sigma")) sched_mode = 1;      /* the pre-2026-11-24 grid */
+    else if (sched_env && !strcmp(sched_env, "simple")) sched_mode = 1; /* documented above; the old default */
     else if (sched_env && !strcmp(sched_env, "lowbias")) sched_mode = 2;
     else if (sched_env && !strcmp(sched_env, "pi")) sched_mode = 3;
+    else if (sched_env && *sched_env)
+        fprintf(stderr, "H3 WARNING: unknown H3_SCHED='%s' (valid: simple, sigma, lowbias, pi); using pi\n",
+                sched_env);
     if (sched_mode == 3) {
         /* The pi grid is built FOR the distilled adapters. Selecting it with no adapter loaded silently
          * pairs the base model with a grid it was never trained on -- a whole session of step-count
