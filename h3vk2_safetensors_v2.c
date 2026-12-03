@@ -1788,15 +1788,16 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
     wubumm_vk_buf_t *gpu_gate_p = NULL, *gpu_up_p = NULL, *gpu_o_p = NULL;
     if (h3_f16) {
-        /* Default is ONE hive slot, not two. Each f16 slot is 735 MB of an 8 GB card, and the card
-         * was measured at 7,691/8,192 MiB with two: every allocation that did not fit fell back to
-         * system RAM and ran at PCIe speed. Measured 2-block compute at T=13,190:
-         *   slots=2  1,245.9 ms/block   bcast 19.9 ms/dispatch  (6 of 6 modulation tensors in RAM)
-         *   slots=1  1,153.7 / 1,130.1  bcast 10.7 ms/dispatch  (3 of 6 now in VRAM)
-         * The lost load/compute overlap is smaller than the eviction it causes. H3_HIVE_SLOTS=2
-         * restores the old behaviour, =0 disables the hive entirely. */
+        /* TWO slots, and the second one is not optional - it is a correctness requirement, not a
+         * prefetch luxury. One slot looks 92 ms/block faster (1,130 vs 1,242 ms) and passes a
+         * single-block parity check, but two independent 2-block runs at slots=1 both give
+         * cos 0.119 against the slots=2 result (which reproduces the pre-change reference at
+         * cos 1.000000000, maxabs 0). With one slot, block N+1 dequantises into the same 735 MB
+         * while block N's GEMMs are still reading it: a cross-block race, invisible to the
+         * one-block gate. Do not shrink this until the double buffer is replaced by something
+         * that is still two buffers. */
         { const char *hs = getenv("H3_HIVE_SLOTS");
-          g_hive_slots = hs ? atoi(hs) : 1;
+          g_hive_slots = hs ? atoi(hs) : 2;
           wubu_hive_layout_t lay;
           if (g_hive_slots > 0 && wubu_hive_layout_h3(&lay, IH, H, FD) == 0
               && (g_hive = wubu_hive_create(g_hive_slots, &lay)) != NULL) {
