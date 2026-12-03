@@ -1,0 +1,132 @@
+#version 450
+// gemm_coopmat_i8raw.comp — v10's exact tiling and MMA order, with the WEIGHT operand dequantised
+// during staging instead of being materialised as an f16 copy first.
+//
+// Why this exists: `convrot_i8_f16` costs 30.4 ms/block and reruns for EVERY block (measured:
+// "f16 expansion stays shared, dequant reruns per step", RES cached=0 on both blocks), and the f16
+// copies it writes are four 154 MB DEVICE_LOCAL buffers = 616 MB on a card that is at 7.6 GB of 8.
+// So the bytes are paid twice and the memory is paid forever. Teaching staging to read int8 and
+// write the SAME f16 values into shared removes both, and cannot move a bit: the MMA sees f16 in
+// shared exactly as before, in the same k order.
+//
+// Conversion reproduced exactly from src/vulkan/convrot_i8_f16.slang (the oracle):
+//   bi  = row * row_stride_bytes + col                (row_stride_bytes == K for contiguous [rows,K])
+//   iv  = int((packed[bi>>2] >> ((bi&3)*8)) & 0xFF); if (iv >= 128) iv -= 256;
+//   g   = float(iv) * scale[scale_row_offset + row];  // one f32 multiply
+//   f16 = float16_t(g)                                // round to nearest even
+//
+// rot (the ConvRot butterfly, strides {64,16,4,1}, 0.5 per stage) is NOT implemented here on
+// purpose. This checkpoint is not rotated, and applying the butterfly to unrotated weights drove a
+// layer to cos 0.0615. If a rotated checkpoint ever needs this path, the butterfly must run on the
+// 256-element group in shared before the MMA - not before staging, because a group spans columns.
+//
+// Requires M % 128 == 0, N % 128 == 0, K % 32 == 0 (same as v10), and K % 256 == 0 if rot support
+// is ever added.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf  { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer W8buf { uint w8p[]; };   /* int8 bytes, 4 per word */
+layout(set = 0, binding = 2) buffer        Cbuf  { float c[]; };
+layout(set = 0, binding = 3) readonly buffer A32buf { uvec4 a32[]; };
+layout(set = 0, binding = 4) readonly buffer W32buf { uvec4 w32[]; }; /* unused, keeps layout parity */
+layout(set = 0, binding = 5) readonly buffer Sbuf  { float scale[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint scale_row_offset;
+    uint rot;                 /* must be 0; reserved so the push size can never silently change */
+} pc;
+
+shared float16_t sA[128][32];
+shared float16_t sB[128][32];
+
+/* signed byte `n` (0..7) of two consecutive words, scaled and rounded to f16 */
+#define DEQ8(dst, row, col, w0, w1, s)                                        \
+    { uint b0 = (w0 >>  0u) & 0xFFu, b1 = (w0 >>  8u) & 0xFFu;                \
+      uint b2 = (w0 >> 16u) & 0xFFu, b3 = (w0 >> 24u) & 0xFFu;                \
+      uint b4 = (w1 >>  0u) & 0xFFu, b5 = (w1 >>  8u) & 0xFFu;                \
+      uint b6 = (w1 >> 16u) & 0xFFu, b7 = (w1 >> 24u) & 0xFFu;                \
+      dst[row][col + 0u] = float16_t((float(int(b0) - (b0 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 1u] = float16_t((float(int(b1) - (b1 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 2u] = float16_t((float(int(b2) - (b2 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 3u] = float16_t((float(int(b3) - (b3 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 4u] = float16_t((float(int(b4) - (b4 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 5u] = float16_t((float(int(b5) - (b5 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 6u] = float16_t((float(int(b6) - (b6 >= 128u ? 256 : 0))) * s); \
+      dst[row][col + 7u] = float16_t((float(int(b7) - (b7 >= 128u ? 256 : 0))) * s); }
+
+#define UNPACK8(dst, row, col, v)                              \
+    { vec2 p0 = unpackHalf2x16(v.x);                           \
+      dst[row][col + 0u] = float16_t(p0.x);                    \
+      dst[row][col + 1u] = float16_t(p0.y);                    \
+      vec2 p1 = unpackHalf2x16(v.y);                           \
+      dst[row][col + 2u] = float16_t(p1.x);                    \
+      dst[row][col + 3u] = float16_t(p1.y);                    \
+      vec2 p2 = unpackHalf2x16(v.z);                           \
+      dst[row][col + 4u] = float16_t(p2.x);                    \
+      dst[row][col + 5u] = float16_t(p2.y);                    \
+      vec2 p3 = unpackHalf2x16(v.w);                           \
+      dst[row][col + 6u] = float16_t(p3.x);                    \
+      dst[row][col + 7u] = float16_t(p3.y); }
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint wm   = (warp >> 2u) * 32u;
+    uint wn   = (warp & 3u) * 32u;
+
+    uint i = gl_WorkGroupID.y * 128u;
+    uint j = gl_WorkGroupID.x * 128u;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0, A1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00, C01, C10, C11;
+
+    uint r0 = i + wm, c0 = j + wn;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Z =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    C00 = Z; C01 = Z; C10 = Z; C11 = Z;
+
+    uint srow = tid >> 2u;
+    uint scol = (tid & 3u) * 8u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        /* A: activations, already f16 - identical to v10 */
+        uint abase = ((i + srow) * pc.K + k0 + scol) >> 3u;
+        uvec4 av = a32[abase];
+        UNPACK8(sA, srow, scol, av);
+
+        /* W: int8 bytes -> the same f16 values convrot would have written */
+        uint wb = ((j + srow) * pc.K + k0 + scol) >> 2u;
+        uint w0 = w8p[wb], w1 = w8p[wb + 1u];
+        float s = scale[pc.scale_row_offset + j + srow];
+        DEQ8(sB, srow, scol, w0, w1, s);
+
+        barrier();
+        memoryBarrierShared();
+
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coopMatLoad(A0, sA[0], (wm +  0u) * 32u + kk, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(A1, sA[0], (wm + 16u) * 32u + kk, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B0, sB[0], (wn +  0u) * 32u + kk, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(B1, sB[0], (wn + 16u) * 32u + kk, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            C00 = coopMatMulAdd(A0, B0, C00);
+            C01 = coopMatMulAdd(A0, B1, C01);
+            C10 = coopMatMulAdd(A1, B0, C10);
+            C11 = coopMatMulAdd(A1, B1, C11);
+        }
+        barrier();
+    }
+
+    coopMatStore(C00, c, (r0 +  0u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C01, c, (r0 +  0u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C10, c, (r0 + 16u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C11, c, (r0 + 16u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+}
