@@ -253,6 +253,10 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
         props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
         if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
+            /* Silent fallback to system RAM is a performance cliff, not a detail: every shader that
+             * touches this buffer then runs at PCIe line rate. Say so out loud. */
+            fprintf(stderr, "VK-BUF: DEVICE_LOCAL alloc FAILED size=%zu (type=%u) - falling back to host\n",
+                    size, ai.memoryTypeIndex);
             props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
             if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
