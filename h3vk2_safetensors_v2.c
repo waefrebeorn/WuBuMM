@@ -731,6 +731,27 @@ if (gpu_dequant && bw->qkv_i8) {
                                                (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, f2_16, 0, 0,
                                                (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
+        /* QKV + out_proj into the same f16 scratch the coopmat QKV path reads. The offsets are
+         * fixed by construction: the widen pass lays qkv first at element 0 and out at 3*IH*H, so
+         * an i8 checkpoint can fill the identical slots without that pass ever running. Doing this
+         * here (not in the widen block above) matters: the widen block sits after the r2x stage-
+         * pass return, so it never executes when weights come from an i8 file - which is exactly
+         * why the QKV coopmat guards were unreachable rather than merely disabled. */
+        if (scratch_f16 && i8_qkv && sc_qkv) {
+            const uint32_t q_el = PAR_EL(bl);
+            const uint32_t o_el = PAR_EL(bl) + 3u * (uint32_t)((size_t)IH * H);
+            convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, scratch_f16, 0,
+                                                   q_el, (uint32_t)H, (uint32_t)IH, (uint32_t)H, 0, rot);
+            convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, scratch_f16, (uint32_t)((size_t)IH * H),
+                                                   q_el + (uint32_t)((size_t)IH * H), (uint32_t)H, (uint32_t)IH, (uint32_t)H, (uint32_t)IH, rot);
+            convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_qkv, sc_qkv, scratch_f16, (uint32_t)(2 * (size_t)IH * H),
+                                                   q_el + (uint32_t)(2 * (size_t)IH * H), (uint32_t)H, (uint32_t)IH, (uint32_t)H, (uint32_t)(2 * IH), rot);
+            convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_out, sc_out, scratch_f16, 0,
+                                                   o_el, (uint32_t)IH, (uint32_t)H, (uint32_t)IH, 0, rot);
+            g_qkv_src = 0;
+            g_out_src = 3u * (uint32_t)((size_t)IH * H);
+            if (convrot_rc == 0) g_f16_weights_ready = 1;
+        }
         if (convrot_rc == 0) g_i8_f16_ready = 1;
         else fprintf(stderr, "DEQ f16 rc=%d - FFN stays on the f32 path\n", convrot_rc);
     } else {
