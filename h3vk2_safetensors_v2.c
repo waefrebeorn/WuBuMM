@@ -851,8 +851,9 @@ if (gpu_dequant && bw->qkv_i8) {
     }
     double t_wdeq = h3_now_s();
     if (getenv("H3_TIMING"))
-        fprintf(stderr, "    WSTAT bl=%d upload=%.1fms dequant=%.1fms\n",
-                bl, (t_wup - t_w0) * 1000.0, (t_wdeq - t_wup) * 1000.0);
+        fprintf(stderr, "    WSTAT bl=%d upload=%.1fms dequant=%.1fms bytes=%.1fMB\n",
+                bl, (t_wup - t_w0) * 1000.0, (t_wdeq - t_wup) * 1000.0,
+                h3vk2_ub_bytes(ub) / 1048576.0);
     /* Only now are the pinned buffers actually filled. Marking this earlier registered a block as
      * cached before its dequant had run. */
     if (res_on && convrot_rc == 0) res_state[bl] = 1;
