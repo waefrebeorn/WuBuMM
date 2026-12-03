@@ -58,6 +58,14 @@ static double up_now_ms(void) {
 #include "vulkan/silu_shader.h"
 #include "vulkan/elementwise_mul_shader.h"
 #include "vulkan/elementwise_add_shader.h"
+#include "vulkan/elementwise_mul_rows_shader.h"
+#include "vulkan/elementwise_add_rows_shader.h"
+
+/* Ids of the row-mode elementwise shaders. Assigned at registration because register_shader()
+ * numbers shaders positionally (ctx->num_shaders++). They are appended at the END of the list so no
+ * existing #define SHADER_* ordinal moves; hardcoding the numbers here would rot on the next insert. */
+int wubumm_vk_mul_rows_id = -1;
+int wubumm_vk_add_rows_id = -1;
 #include "vulkan/layernorm_shader.h"
 #include "vulkan/bf16_read_shader.h"
 #include "vulkan/f16_to_f32_shader.h"
@@ -3749,6 +3757,15 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     register_shader(ctx, convrot_i8_f16_shader, (size_t)convrot_i8_f16_shader_size, 3, 7);
     register_shader(ctx, convrot_i8_f32_shader, (size_t)convrot_i8_f32_shader_size, 3, 7);
 
+/* Row-mode elementwise ops: y = a * rows[which] and y = a + rows[which], where the operand is a
+ * 3-row AdaLN table (text/audio/video) instead of a per-token [total_tokens x hdim] tensor. The six
+ * such tensors cost 6 x 245 MB of VRAM (which did not fit, so they ran at PCIe speed) and 243 ms per
+ * block. Appended LAST on purpose: ids are positional, so inserting earlier would renumber shaders
+ * 33/74/86 and silently break those dispatches. */
+wubumm_vk_mul_rows_id = register_shader(ctx, elementwise_mul_rows_shader,
+                                        (size_t)elementwise_mul_rows_shader_size, 3, 4);
+wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
+                                        (size_t)elementwise_add_rows_shader_size, 3, 4);
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
     
