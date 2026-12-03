@@ -547,46 +547,49 @@ static wubumm_vk_buf_t h3_mod_slice(int m, int hdim) {
     return b;
 }
 static void h3_mod_stage(wubumm_vk_ctx_t *vk, const float *params, int hdim) {
-    static const int   offs[6] = {1, 0, 2, 4, 3, 5};
-    static const float adds[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-    /* Unrolled with literal constants: the table-indexed form produced the right values for
-     * m=1..5 but wrote params[row 0] into m=0 (the row the attention branch consumes), so the
-     * indexing is spelled out rather than trusted. */
-    (void)offs; (void)adds;
-    if (!g_mod_host) g_mod_host = (float *)malloc((size_t)6 * 3 * hdim * sizeof(float));
-    if (!g_mod_rows) g_mod_rows = wubumm_vk_buf_create(vk, (size_t)6 * 3 * hdim * sizeof(float), 0);
-    if (!g_mod_host || !g_mod_rows) return;
-#define MODROW(mi, OFF, ADD)                                                           for (int t = 0; t < 3; t++)                                                            for (int i = 0; i < hdim; i++)                                                         g_mod_host[((size_t)(mi) * 3 + t) * hdim + i] =                                        params[(size_t)t * 6 * hdim + (size_t)(OFF) * hdim + i] + (ADD);
-    MODROW(1, 0, 0.0f)   /* shift_msa  = params[0]      */
-    MODROW(2, 2, 0.0f)   /* gate_msa   = params[2]      */
-    MODROW(3, 4, 1.0f)   /* scale_mlp  = 1 + params[4]  */
-    MODROW(4, 3, 0.0f)   /* shift_mlp  = params[3]      */
-    MODROW(5, 5, 0.0f)   /* gate_mlp   = params[5]      */
-    MODROW(0, 1, 1.0f)   /* scale_msa  = 1 + params[1]  */
-    if (getenv("H3_MOD_VERIFY")) {
-        fprintf(stderr, "MODP hdim=%d p0=%.6f p5376=%.6f p%dxH=%.6f host0=%.6f host3H=%.6f\n",
-                hdim, params[0], params[(size_t)1 * hdim], 1, params[(size_t)5 * hdim],
-                g_mod_host[0], g_mod_host[(size_t)3 * hdim]);
-    }
-#undef MODROW
-    if (getenv("H3_MOD_VERIFY")) {
-        for (int m = 0; m < 6; m++)
-            fprintf(stderr, "MODS m=%d off=%d add=%.2f  params[off*H+0]=%.6f  wrote=%.6f\n",
-                    m, offs[m], adds[m], params[(size_t)offs[m] * hdim],
-                    g_mod_host[(size_t)m * 3 * hdim]);
-    }
-    wubumm_vk_buf_upload(vk, g_mod_rows, g_mod_host, (size_t)6 * 3 * hdim * sizeof(float));
-    if (getenv("H3_MOD_VERIFY")) {
-        /* CPU-side check of what was staged: table 0 (s_msa) must sit near 1.0 because add=+1.0,
-         * tables 1/2 (sc/g) near 0. If these are right and the result is still wrong, the fault is
-         * in the shader or the binding, not in the row extraction. */
-        for (int m = 0; m < 6; m++) {
-            const float *row0 = g_mod_host + (size_t)m * 3 * hdim;
-            double mn = 1e30, mx = -1e30;
-            for (int i = 0; i < hdim; i++) { if (row0[i] < mn) mn = row0[i]; if (row0[i] > mx) mx = row0[i]; }
-            fprintf(stderr, "MODV m=%d row0 min=%.6f max=%.6f head=[%.5f %.5f %.5f]\n",
-                    m, mn, mx, row0[0], row0[1], row0[2]);
+    const size_t bytes = (size_t)6 * 3 * hdim * sizeof(float);
+    if (!g_mod_rows) g_mod_rows = wubumm_vk_buf_create(vk, bytes, 1);
+    if (!g_mod_rows) return;
+    if (!g_mod_host) g_mod_host = (float *)malloc(bytes);
+    if (!g_mod_host) return;
+    float *D = (float *)g_mod_host;
+    if (g_mod_rows->mapped) D = (float *)g_mod_rows->mapped;
+    /* Six explicit per-table loops, no table of offsets, no macro, destination arithmetic spelled
+     * out. Table m occupies [m*3*H, (m+1)*3*H) and holds three rows: t=0 video, t=1 text, t=2 audio,
+     * exactly like h3_bcast's rows[] layout. Offsets into params: scale=1(+1.0), shift=0, gate=2,
+     * scale_mlp=4(+1.0), shift_mlp=3, gate_mlp=5. */
+    for (int t = 0; t < 3; t++) {
+        const float *S = params + (size_t)t * 6 * hdim;
+        float *d0 = D + (size_t)t * hdim;
+        float *d1 = D + ((size_t)3 + t) * hdim;
+        float *d2 = D + ((size_t)6 + t) * hdim;
+        float *d3 = D + ((size_t)9 + t) * hdim;
+        float *d4 = D + ((size_t)12 + t) * hdim;
+        float *d5 = D + ((size_t)15 + t) * hdim;
+        const float *p1 = S + hdim;
+        const float *p4 = S + (size_t)4 * hdim;
+        const float *p3 = S + (size_t)3 * hdim;
+        const float *p2 = S + (size_t)2 * hdim;
+        const float *p5 = S + (size_t)5 * hdim;
+        for (int i = 0; i < hdim; i++) {
+            d0[i] = p1[i] + 1.0f;   /* scale_msa */
+            d1[i] = S[i];           /* shift_msa */
+            d2[i] = p2[i];          /* gate_msa  */
+            d3[i] = p4[i] + 1.0f;   /* scale_mlp */
+            d4[i] = p3[i];          /* shift_mlp */
+            d5[i] = p5[i];          /* gate_mlp  */
         }
+    }
+    if (D == g_mod_host)
+        wubumm_vk_buf_upload(vk, g_mod_rows, g_mod_host, bytes);
+    if (getenv("H3_MOD_VERIFY")) {
+        fprintf(stderr,
+                "MODX hdim=%d mapped=%d  t0r0=%.6f t1r0=%.6f t2r0=%.6f t3r0=%.6f t4r0=%.6f t5r0=%.6f"
+                "  expect t0=%.6f t1=%.6f t3=%.6f\n",
+                hdim, g_mod_rows->mapped ? 1 : 0,
+                D[0], D[(size_t)3 * hdim], D[(size_t)6 * hdim],
+                D[(size_t)9 * hdim], D[(size_t)12 * hdim], D[(size_t)15 * hdim],
+                params[hdim] + 1.0f, params[0], params[(size_t)4 * hdim] + 1.0f);
     }
 }
 /* GPU weight buffers for one block. File-scope so prepare_block_weights() can be called
@@ -3217,6 +3220,13 @@ int main(int argc, char **argv) {
                 }
                 fprintf(stderr, "    gate_mlp: range=[%.6f, %.6f]\n", gmin, gmax);
             }
+            /* Stage the six AdaLN tables HERE, before params is freed. The call used to sit
+             * further down the block, after free(params) at this line - a use-after-free that read
+             * whatever the allocator had put back on the heap. That is why the staged tables held
+             * plausible-looking but wrong values (table 0 the shift row, params[0] sometimes 1e22)
+             * and why every diagnostic printed different numbers on every run. */
+            h3_mod_stage(vk, params, H);
+            if (getenv("H3_MOD_VERIFY")) fprintf(stderr, "MODGEO total=%d text_len=%d video_start=%d audio_rows=%d H=%d\n", total_tokens, text_len, video_start, audio_rows, H);
             free(params);
 
             
@@ -3298,8 +3308,6 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
-            h3_mod_stage(vk, params, H);
-            if (getenv("H3_MOD_VERIFY")) fprintf(stderr, "MODGEO total=%d text_len=%d video_start=%d audio_rows=%d H=%d\n", total_tokens, text_len, video_start, audio_rows, H);   /* six 3-row AdaLN tables, 387 KB */
             /* 1b. Modulate: x = x * (1 + scale_msa) + shift_msa */
             /* First: x *= (1 + scale) using elementwise_mul with (1+scale) */
             { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_S_MSA, H);
