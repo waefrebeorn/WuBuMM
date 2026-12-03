@@ -93,6 +93,11 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_i8raw_shader.h"
 #include "vulkan/gemm_coopmat_v11_shader.h"
 #include "vulkan/gemm_coopmat_v12_shader.h"
+#include "vulkan/gemm_coopmat_v13_shader.h"
+/* v13: v11 with a PADDED shared stride (40 halves = 80 B = 20 dwords). A row of 32 halves is 16
+ * dwords, so column-major B loads hit banks (16*i)%32 = only {0,16} -> a 16-way bank conflict.
+ * 40 halves gives gcd(20,32)=4. Values are untouched, only placement, so it must stay bit-identical. */
+static int s_gemm_v13_id = -1;
 /* v12: 256x256, 32 warps. Halves BOTH operand streams vs v11 (weight re-reads by the taller M tile,
  * activation re-reads by the wider N tile). 32 KB shared is free here because 1024 threads already
  * caps residency at one workgroup/SM. Opt-in until measured. */
@@ -2203,6 +2208,18 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     /* v11 (256x128, 32 warps) ahead of v10 when asked for. pad_rows is 12032 = 47 x 256 at 11,984
      * tokens, so the M guard is satisfiable without touching the padding. Falls through to v10 for
      * any shape it cannot tile, same rule that made v9/v10 safe. */
+    static int use_v13 = -1;
+    /* DEFAULT ON. Five interleaved runs each, ranges NON-OVERLAPPING, all bit-identical to a26
+     * (cos 1.000000000 / maxabs 0.000e+00):
+     *   v11 (stride 32): 927.14 / 927.27 / 933.22 / 941.51 / 945.33 ms
+     *   v13 (stride 40): 773.98 / 777.31 / 784.09 / 791.34 / 791.83 ms
+     * -154 ms/block = 16.4%, six noise floors wide, from ONE constant. H3_NO_CMAT_V13=1 restores v11. */
+    if (use_v13 < 0) use_v13 = getenv("H3_NO_CMAT_V13") ? 0 : 1;
+    if (use_v13 && s_gemm_v13_id >= 0 && !(M % 256u) && !(N % 128u) && !(K % 32u)) {
+        uint32_t p13[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b13[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v13_id, b13, 5, p13, 4, N / 128u, M / 256u, 1);
+    }
     static int use_v12 = -1;
     /* FALSIFIED on measurement (2 runs, bit-identical cos 1.000000000 / maxabs 0):
      *   v11 928.08 / 930.98 ms      v12 4469.18 / 4470.26 ms  -> 4.8x SLOWER
@@ -3796,6 +3813,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             gemm_coopmat_v11_shader_size, 5, 4);
             s_gemm_v12_id = register_shader(ctx, gemm_coopmat_v12_shader,
                                             gemm_coopmat_v12_shader_size, 5, 4);
+            s_gemm_v13_id = register_shader(ctx, gemm_coopmat_v13_shader,
+                                            gemm_coopmat_v13_shader_size, 5, 4);
             /* Say it out loud. register_shader returns a negative id on failure and every caller just
              * checks `id < 0`, so a failed registration used to be invisible until something was
              * dispatched - the "gate that cannot fail" failure mode. One line makes it a fact in the
