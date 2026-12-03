@@ -191,6 +191,9 @@ static unsigned int _gauss_seed = 42;
  * separate buffers, which is the byte-identical reference path. */
 static wubu_hive_t *g_hive = NULL;
 static size_t g_hive_slot_elems = 0;
+/* LOW-VRAM level 2 (H3_GEMM_I8RAW=2) drops fc2's f16 expansion as well, which means f2_16 must not
+ * exist. Set once where the hive layout is built, read at the view block and at the fc2 GEMM. */
+static int g_h3_lv2 = 0;
 static int    g_hive_slots = 0;
 static size_t g_hive_off_qkv = 0, g_hive_off_fc1g = 0, g_hive_off_fc1u = 0, g_hive_off_fc2 = 0;
 /* The slot is a PURE FUNCTION of the block index. It used to come from the mutable global
@@ -979,7 +982,7 @@ uint32_t sc_elem = 0;
 }
 /* FFN fc2: [H, FD] */
 {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
-    if (bw->fc2_f16 && h3_f16) {
+    if (bw->fc2_f16 && h3_f16 && f2_16) {
         h3vk2_ub_add_off(ub, vk, f2_16, F2_BY(bl), bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
     } else if (bw->fc2_f16) {
         fc2_src = sc_elem;
@@ -1886,7 +1889,18 @@ int main(int argc, char **argv) {
                * ~1.39 GB - the 616 MB this mode is for. The fields are cumulative offsets, so fc2 and
                * slot_elems move down by the same amount to keep the slot contiguous.
                */
-              const size_t drop = (size_t)2 * FD * H;
+              const size_t drop1 = (size_t)2 * FD * H;
+              /* Level 2 also drops fc2: another H*FD elements. f2_16 is NULLed after the view block
+               * below, because a view whose offset+size exceeds the shrunken slot is an invalid
+               * Vulkan range even if it is never dispatched. */
+              const char *lv = getenv("H3_GEMM_I8RAW");
+              /* Level 2 (drop fc2 too) SEGFAULTED on the first run (a73, rc=139) right after the
+               * layout shrank to 588.0 MB, so it is hard-disabled here rather than left reachable.
+               * The crash is a real finding, not a theory: something below still dereferences f2_16 or
+               * writes fc2's region through a view that assumes the old slot size. Level 1 (fc1 only,
+               * 588 MiB freed, bit-identical) is unaffected and stays on. */
+              g_h3_lv2 = 0;
+              const size_t drop = drop1;
               if (lay.slot_elems > drop) {
                   lay.fc1_gate = lay.fc2 - drop;
                   lay.fc1_up   = lay.fc2 - drop;
@@ -1929,6 +1943,10 @@ int main(int argc, char **argv) {
                   fg16->offset  = (uint32_t)(g_hive_off_fc1g * sizeof(uint16_t)); fg16->size  = s1;
                   f1_16->offset = (uint32_t)(g_hive_off_fc1u * sizeof(uint16_t)); f1_16->size = s1;
                   f2_16->offset = (uint32_t)(g_hive_off_fc2  * sizeof(uint16_t)); f2_16->size = s2;
+                  /* Level 2 dropped fc2 from the layout, so this view would exceed the slot. It is
+                   * not merely unused - an out-of-range view is invalid at bind time - so it must not
+                   * exist at all. */
+                  if (g_h3_lv2) { free(f2_16); f2_16 = NULL; }
                   /* Bisect: share ONLY scratch_f16, keep the three FFN buffers separate. If this
                    * reproduces 4a18d01e then the divergence comes from the FFN tensors aliasing
                    * one handle, not from the scratch view. */
@@ -4112,8 +4130,21 @@ int main(int argc, char **argv) {
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
                 gpu_o = gpu_o_p;
                 const double t2f0 = h3_now_s();
-                { wubumm_vk_buf_t f2_par = *f2_16; f2_par.offset += (uint32_t)F2_BY(bl);
-              wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &f2_par, (uint32_t)pad_rows, H, FD); }
+                { /* Level 2 reads fc2 straight from int8, so f2_16 does not exist and must never be
+                   * dereferenced - take the branch before touching the view. */
+                  int r_fc2 = -1;
+                  if (g_h3_lv2) {
+                      r_fc2 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_o, ff16, i8_fc2, sc_fc2,
+                                                        (uint32_t)pad_rows, H, FD, 0u);
+                  } else {
+                      wubumm_vk_buf_t f2_par = *f2_16; f2_par.offset += (uint32_t)F2_BY(bl);
+                      r_fc2 = wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &f2_par,
+                                                        (uint32_t)pad_rows, H, FD);
+                  }
+                  if (r_fc2 != 0) {
+                      fprintf(stderr, "FFN fc2 GEMM failed rc=%d (lv2=%d)\n", r_fc2, g_h3_lv2);
+                      return -42;
+                  } }
                 if (getenv("H3_GEMM_T"))
                     fprintf(stderr, "GT bl=%d fc2=%.1fms\n", bl, (h3_now_s() - t2f0) * 1000.0);
             } else {
