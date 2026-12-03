@@ -3667,8 +3667,15 @@ int main(int argc, char **argv) {
                   if (bl == 0) {
                       /* Flush every step: with stderr redirected, the CRT block-buffers it, so a missing
                        * print proves nothing about how far the code got. That ambiguity cost a diagnosis. */
+                      /* A/B RESULT: with this %s removed the run completed; with it as a plain %s the
+                       * run died inside vfprintf (ASAN: h3vk2_safetensors_v2.c:3671). Every name
+                       * registered is a string literal, so the argument cannot dangle - which leaves a
+                       * runaway scan: vfprintf walks a string with no terminator it can trust. Bounding
+                       * the conversion at 63 characters makes that impossible while keeping the
+                       * diagnostic, so the next run tells us whether the string was the cause or whether
+                       * this call was merely where unrelated corruption surfaced. */
                       const char *nm16 = wubumm_vk_shader_name(sid16);
-                      fprintf(stderr, "GEMM16: out_proj on shader %d (%s) offB=%u\n",
+                      fprintf(stderr, "GEMM16: out_proj on shader %d (%.63s) offB=%u\n",
                               sid16, nm16 ? nm16 : "?", (uint32_t)g_out_src);
                       fflush(stderr);
                   }
