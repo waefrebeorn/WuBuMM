@@ -11,3 +11,6 @@ echo TOOLS BUILD OK
 cl /O2 /std:c11 /W3 /nologo /I include /Fe:build\regen_spirv.exe tools\regen_spirv.c src\wubu_md5.c /Fo:build\ >nul
 if errorlevel 1 ( echo REGEN_SPIRV BUILD FAILED & exit /b 1 )
 echo REGEN_SPIRV BUILD OK
+cl /O2 /std:c11 /W3 /nologo /Fe:build\spv_extract.exe tools\spv_extract.c /Fo:build\ >nul
+if errorlevel 1 ( echo SPV_EXTRACT BUILD FAILED & exit /b 1 )
+echo SPV_EXTRACT BUILD OK

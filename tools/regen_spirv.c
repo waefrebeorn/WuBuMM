@@ -63,6 +63,30 @@ static const gate_t GATES[2] = {
       "H3_NBLOCKS", "3", "H3_RESIDENT_IMAGE", "1", "H3_R2X", "1" }
 };
 
+/* Crash recovery: a *.bak next to a shader means a previous run never reached its verdict -
+ * the process died or was interrupted. Restoring from those is the only way to know the tree is
+ * at its committed state before probing, because the probe compares against the CURRENT module and
+ * a dirty module poisons every comparison (observed: clamp.spv left at 1.5 while the commit says
+ * 1.0, after which all 38 modules "failed to reproduce"). */
+static void recover_interrupted_runs(void) {
+    struct _finddata_t fd;
+    intptr_t h = _findfirst(VK_DIR "/*.bak", &fd);
+    if (h == -1) return;
+    int n = 0;
+    do {
+        if (fd.attrib & _A_SUBDIR) continue;
+        char bak[512], target[512];
+        _snprintf(bak, sizeof bak, "%s/%s", VK_DIR, fd.name);
+        _snprintf(target, sizeof target, "%.*s", (int)(strlen(bak) - 4), bak);
+        if (copy_file(bak, target) == 0) {
+            remove(bak);
+            n++;
+        }
+    } while (_findnext(h, &fd) == 0);
+    _findclose(h);
+    if (n) printf("recovered %d file(s) from an interrupted run (.bak)\n", n);
+}
+
 static void die(const char *msg) { fprintf(stderr, "ERROR: %s\n", msg); }
 
 static int read_version(const char *path, int *maj, int *mnr) {
@@ -81,6 +105,53 @@ static int read_version(const char *path, int *maj, int *mnr) {
 }
 
 static int file_exists(const char *p) { return _access(p, 0) == 0; }
+
+/* Recipes, in the order they are tried:
+ *   0: glslangValidator -V --target-env vulkan1.0|vulkan1.2     (GLSL .comp source)
+ *   1: slangc direct              -profile spirv_1_0|spirv_1_3  (Slang .slang source)
+ *   2: slangc -emit-spirv-via-glsl -profile spirv_1_0|spirv_1_3  (Slang compiled through glslang)
+ *
+ * Recipe 2 is why two .slang modules here carry "OpSource GLSL 450": slangc's glslang path
+ * generates GLSL and runs glslang, so the module reports GLSL even though the source is Slang.
+ * Which recipe a module used is NOT guessable from the directory listing, and guessing it
+ * recompiles a different shader - which is exactly what made a rejected run look like
+ * "SPIR-V 1.5 changed the numerics". So it is measured: a recipe must reproduce the committed
+ * module byte-for-byte before it is allowed to touch anything.
+ */
+static int compile_one(const char *src, const char *out, int recipe, int upgrade) {
+    char cmd[2048];
+    const char *env  = upgrade ? "vulkan1.2" : "vulkan1.0";
+    const char *prof = upgrade ? "spirv_1_3" : "spirv_1_0";
+    if (recipe == 0) {
+        _snprintf(cmd, sizeof cmd, "%s -V --target-env %s -o %s %s 2>&1", GLSLANG, env, out, src);
+    } else if (recipe == 1) {
+        _snprintf(cmd, sizeof cmd, "%s -target spirv -profile %s -entry main -stage compute -o %s %s 2>&1",
+                  SLANGC, prof, out, src);
+    } else {
+        _snprintf(cmd, sizeof cmd,
+                  "%s -target spirv -emit-spirv-via-glsl -profile %s -entry main -stage compute -o %s %s 2>&1",
+                  SLANGC, prof, out, src);
+    }
+    remove(out);
+    return run_capture(cmd, NULL);
+}
+
+static int files_equal(const char *a, const char *b) {
+    FILE *fa = fopen(a, "rb");
+    FILE *fb = fopen(b, "rb");
+    if (!fa || !fb) { if (fa) fclose(fa); if (fb) fclose(fb); return 0; }
+    int same = 1;
+    for (;;) {
+        unsigned char ba[8192], bb[8192];
+        size_t na = fread(ba, 1, sizeof ba, fa);
+        size_t nb = fread(bb, 1, sizeof bb, fb);
+        if (na != nb || memcmp(ba, bb, na) != 0) { same = 0; break; }
+        if (na == 0) break;
+    }
+    fclose(fa);
+    fclose(fb);
+    return same;
+}
 
 static int copy_file(const char *from, const char *to) {
     FILE *in = fopen(from, "rb");
@@ -188,6 +259,8 @@ int main(int argc, char **argv) {
         else { die("unknown argument"); return 1; }
     }
 
+    recover_interrupted_runs();
+
     /* Command lines are built UNQUOTED on purpose. cmd.exe strips the outer quote pair of a
      * _popen command line that begins with a quote, which fails with "The system cannot find the
      * path specified" and looks like a missing binary. Unquoted is only safe while no path has a
@@ -273,32 +346,30 @@ int main(int argc, char **argv) {
 
     int reason = 0;
     for (int i = 0; i < nmods && reason == 0; ++i) {
-        char src[512] = {0};
-        char try1[512], try2[512];
-        _snprintf(try1, sizeof try1, "%s/%s.slang", VK_DIR, mods[i].stem);
-        _snprintf(try2, sizeof try2, "%s/%s.comp", VK_DIR, mods[i].stem);
-        int is_glsl = 0;
-        if (file_exists(try1)) memcpy(src, try1, sizeof src);
-        else if (file_exists(try2)) { memcpy(src, try2, sizeof src); is_glsl = 1; }
-        else { printf("  no source for %s, skipping\n", mods[i].stem); continue; }
+        char spv[512], hdr[512], probe[512], glsl[512], slang[512];
+        _snprintf(spv,   sizeof spv,   "%s/%s.spv", VK_DIR, mods[i].stem);
+        _snprintf(hdr,   sizeof hdr,   "%s/%s_shader.h", VK_DIR, mods[i].stem);
+        _snprintf(probe, sizeof probe, "build/_probe.spv");
+        _snprintf(glsl,  sizeof glsl,  "%s/%s.comp", VK_DIR, mods[i].stem);
+        _snprintf(slang, sizeof slang, "%s/%s.slang", VK_DIR, mods[i].stem);
 
-        char spv[512], cmd[2048];
-        _snprintf(spv, sizeof spv, "%s/%s.spv", VK_DIR, mods[i].stem);
-        if (is_glsl) {
-            /* GLSL compute: slangc does not take these reliably, glslangValidator does. */
-            _snprintf(cmd, sizeof cmd, "%s -V --target-env %s -o %s %s 2>&1",
-                      GLSLANG, TARGET_ENV, spv, src);
-        } else {
-            /* Slang needs an explicit entry+stage, and the SPIR-V version comes from the PROFILE:
-             * -target-env is not a slangc option (that was the first failure of the Python run). */
-            _snprintf(cmd, sizeof cmd,
-                      "%s -target spirv -profile spirv_1_5 -entry main -stage compute -o %s %s 2>&1",
-                      SLANGC, spv, src);
+        /* Determine the recipe by REPRODUCING the committed module byte-for-byte. */
+        int recipe = -1;
+        for (int r = 0; r < 3 && recipe < 0; ++r) {
+            const char *cand = (r == 0) ? glsl : slang;
+            if (!file_exists(cand)) continue;
+            if (compile_one(cand, probe, r, 0) != 0) continue;
+            if (files_equal(probe, spv)) recipe = r;
         }
+        if (recipe < 0) {
+            printf("  SKIP %-16s: no recipe reproduces the committed module (source drift)\n", mods[i].stem);
+            fflush(stdout);
+            continue;
+        }
+        const char *src = (recipe == 0) ? glsl : slang;
 
-        int rc = run_capture(cmd, NULL);
-        if (rc != 0) {
-            printf("  COMPILE FAILED for %s (rc=%d)\n", mods[i].stem, rc);
+        if (compile_one(src, spv, recipe, 1) != 0) {
+            printf("  COMPILE FAILED for %s (recipe %d)\n", mods[i].stem, recipe);
             reason = 1;
             break;
         }
@@ -310,8 +381,7 @@ int main(int argc, char **argv) {
             break;
         }
 
-        char hdr[512], hcmd[1024];
-        _snprintf(hdr, sizeof hdr, "%s/%s_shader.h", VK_DIR, mods[i].stem);
+        char hcmd[1024];
         _snprintf(hcmd, sizeof hcmd, "%s %s %s 2>&1", SPV2H, spv, hdr);
         int hrc = run_capture(hcmd, NULL);
         if (hrc != 0) {
