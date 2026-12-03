@@ -1,0 +1,109 @@
+#version 450
+// gemm_coopmat_v14.comp — v13 (256x128, 32 warps, padded stride) with a K chunk of 64.
+//
+// v13 halved the bank conflict by padding 32 -> 40 halves. This halves the BARRIER count instead:
+// v13 does barrier, 2 MMAs, barrier per 32-wide K chunk; v14 does barrier, 4 MMAs, barrier per 64.
+// Barriers per block of K drop by half, and each barrier drains 32 warps.
+//
+// Why K=64 is legal NOW when it cost 38% in the earlier experiment: that run used the 512-thread v10
+// block, where doubling shared dropped residency from 2 workgroups/SM to 1 and halved the resident
+// warps. This block is 1024 threads - the hardware maximum - so residency is already one workgroup/SM
+// and extra shared memory costs nothing until the 64 KB limit.
+//
+// Shared: sA[256][72] = 36 KB + sB[128][72] = 18 KB = 54 KB. Under 64 KB.
+// Stride 72 halves = 144 B = 36 dwords, gcd(36,32) = 4 - the same conflict class as v13's 40.
+// Values untouched, so the result must stay bit-identical.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf  { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer Wbuf  { float16_t w[]; };
+layout(set = 0, binding = 2) buffer        Cbuf  { float c[]; };
+layout(set = 0, binding = 3) readonly buffer A32buf { uvec4 a32[]; };
+layout(set = 0, binding = 4) readonly buffer W32buf { uvec4 w32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+#define PADW 72u
+shared float16_t sA[256][72];
+shared float16_t sB[128][72];
+
+#define UNPACK8(dst, row, col, v)                              \
+    { vec2 p0 = unpackHalf2x16(v.x);                           \
+      dst[row][col + 0u] = float16_t(p0.x);                    \
+      dst[row][col + 1u] = float16_t(p0.y);                    \
+      vec2 p1 = unpackHalf2x16(v.y);                           \
+      dst[row][col + 2u] = float16_t(p1.x);                    \
+      dst[row][col + 3u] = float16_t(p1.y);                    \
+      vec2 p2 = unpackHalf2x16(v.z);                           \
+      dst[row][col + 4u] = float16_t(p2.x);                    \
+      dst[row][col + 5u] = float16_t(p2.y);                    \
+      vec2 p3 = unpackHalf2x16(v.w);                           \
+      dst[row][col + 6u] = float16_t(p3.x);                    \
+      dst[row][col + 7u] = float16_t(p3.y); }
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint wm   = (warp >> 2u) * 32u;         // 8 row-groups of 32
+    uint wn   = (warp & 3u) * 32u;          // 4 col-groups of 32
+
+    uint i = gl_WorkGroupID.y * 256u;
+    uint j = gl_WorkGroupID.x * 128u;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0, A1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00, C01, C10, C11;
+
+    uint r0 = i + wm, c0 = j + wn;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Z =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    C00 = Z; C01 = Z; C10 = Z; C11 = Z;
+
+    uint srow  = tid >> 2u;                 // 0..255
+    uint scol  = (tid & 3u) * 8u;           // 0,8,16,24 (+32 for the second half of the chunk)
+    const bool stage_b = (tid < 512u);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 64u) {
+        uvec4 av0 = a32[((i + srow) * pc.K + k0 + scol)       >> 3u];
+        uvec4 av1 = a32[((i + srow) * pc.K + k0 + scol + 32u) >> 3u];
+        UNPACK8(sA, srow, scol,        av0);
+        UNPACK8(sA, srow, scol + 32u,  av1);
+
+        if (stage_b) {
+            uvec4 wv0 = w32[((j + srow) * pc.K + k0 + scol)       >> 3u];
+            uvec4 wv1 = w32[((j + srow) * pc.K + k0 + scol + 32u) >> 3u];
+            UNPACK8(sB, srow, scol,       wv0);
+            UNPACK8(sB, srow, scol + 32u, wv1);
+        }
+
+        barrier();
+        memoryBarrierShared();
+
+        for (uint kk = 0u; kk < 64u; kk += 16u) {
+            coopMatLoad(A0, sA[0], (wm +  0u) * PADW + kk, PADW, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(A1, sA[0], (wm + 16u) * PADW + kk, PADW, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B0, sB[0], (wn +  0u) * PADW + kk, PADW, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(B1, sB[0], (wn + 16u) * PADW + kk, PADW, gl_CooperativeMatrixLayoutColumnMajor);
+            C00 = coopMatMulAdd(A0, B0, C00);
+            C01 = coopMatMulAdd(A0, B1, C01);
+            C10 = coopMatMulAdd(A1, B0, C10);
+            C11 = coopMatMulAdd(A1, B1, C11);
+        }
+        barrier();
+    }
+
+    coopMatStore(C00, c, (r0 +  0u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C01, c, (r0 +  0u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C10, c, (r0 + 16u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C11, c, (r0 + 16u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+}

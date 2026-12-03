@@ -94,6 +94,10 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v11_shader.h"
 #include "vulkan/gemm_coopmat_v12_shader.h"
 #include "vulkan/gemm_coopmat_v13_shader.h"
+#include "vulkan/gemm_coopmat_v14_shader.h"
+/* v14: v13 with a 64-wide K chunk (stride 72 halves, gcd 4). Halves the barrier count; the 54 KB of
+ * shared is free because 1024 threads already pin residency to one workgroup/SM. */
+static int s_gemm_v14_id = -1;
 /* v13: v11 with a PADDED shared stride (40 halves = 80 B = 20 dwords). A row of 32 halves is 16
  * dwords, so column-major B loads hit banks (16*i)%32 = only {0,16} -> a 16-way bank conflict.
  * 40 halves gives gcd(20,32)=4. Values are untouched, only placement, so it must stay bit-identical. */
@@ -2208,6 +2212,19 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     /* v11 (256x128, 32 warps) ahead of v10 when asked for. pad_rows is 12032 = 47 x 256 at 11,984
      * tokens, so the M guard is satisfiable without touching the padding. Falls through to v10 for
      * any shape it cannot tile, same rule that made v9/v10 safe. */
+    /* v14 (K chunk 64) is NOT REACHABLE: it needs sA[256][72] + sB[128][72] = 54.0 KB of static shared,
+     * past the 48 KB this GPU gives a compute workgroup, and the first dispatch returned
+     * VK_ERROR_DEVICE_LOST (-4) on every submit. Measured, not guessed. Keeping the branch dead rather
+     * than env-gated, because a crash behind an env var is still a crash - the same rule that retired
+     * the level-2 hive path. The shader and its header stay in the tree as evidence.
+     * Barrier count therefore cannot be halved at this tile size: 384 rows x stride x 2 <= 48 KB caps
+     * the stride at 64 halves, and 64 halves = 32 dwords = gcd(32,32) = 32-way conflicts. Dead end. */
+    static int use_v14 = 0;
+    if (0 && use_v14 && s_gemm_v14_id >= 0 && !(M % 256u) && !(N % 128u) && !(K % 64u)) {
+        uint32_t p14[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b14[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v14_id, b14, 5, p14, 4, N / 128u, M / 256u, 1);
+    }
     static int use_v13 = -1;
     /* DEFAULT ON. Five interleaved runs each, ranges NON-OVERLAPPING, all bit-identical to a26
      * (cos 1.000000000 / maxabs 0.000e+00):
@@ -3815,6 +3832,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             gemm_coopmat_v12_shader_size, 5, 4);
             s_gemm_v13_id = register_shader(ctx, gemm_coopmat_v13_shader,
                                             gemm_coopmat_v13_shader_size, 5, 4);
+            s_gemm_v14_id = register_shader(ctx, gemm_coopmat_v14_shader,
+                                            gemm_coopmat_v14_shader_size, 5, 4);
             /* Say it out loud. register_shader returns a negative id on failure and every caller just
              * checks `id < 0`, so a failed registration used to be invisible until something was
              * dispatched - the "gate that cannot fail" failure mode. One line makes it a fact in the
