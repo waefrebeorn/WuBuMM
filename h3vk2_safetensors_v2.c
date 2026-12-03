@@ -677,7 +677,12 @@ static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const Bl
 if (gpu_dequant && bw->qkv_i8) {
     if (getenv("H3_CONVROT_TRACE"))
         fprintf(stderr, "DEQ block %d: path=INT8 gpu_dequant=%d qkv_i8=%p convrot_env=%d\n",
-                bl, gpu_dequant, (void *)bw->qkv_i8, getenv("H3_CONVROT_GPU") != NULL);
+                bl, gpu_dequant, (void *)bw->qkv_i8,
+                /* CONVROT rotation DISABLED: measured 2026-12-03, enabling it (it was presence-tested,
+                 * so even =0 turned it on) gives cos -0.005348262 / maxabs 9.603e+02 against a26 while
+                 * costing the same 786 ms. Broken, not an optimisation - and presence-testing made it
+                 * fire for anyone who set the variable to 0 to turn it OFF. */
+                0);
     /* 2026-11-26: ONE submit for the whole block's weights.
      * The old path did 8 x (vkQueueSubmit + vkQueueWaitIdle) per
      * block, serializing 385 MB of copies against every dequant
@@ -771,7 +776,13 @@ if (gpu_dequant && bw->qkv_i8) {
      * floats, includes the `row*k` term and takes the scale row base. Measured before the switch:
      * the i8 checkpoint through the f16 kernel gave latent cos 0.0376 vs the f16 reference.
      * H3_CONVROT_GPU now only selects the rotation, not the kernel. */
-    const uint32_t rot = getenv("H3_CONVROT_GPU") ? 1u : 0u;
+    const uint32_t rot = 0u;
+    /* The ConvRot-rotation variant is disabled: measured 2026-12-03 it yields cos -0.005348262 /
+     * maxabs 9.603e+02 vs a26 (garbage) at the same ~786 ms, and it used to be PRESENCE-tested, so
+     * setting H3_CONVROT_GPU=0 to turn it off actually turned it on. */
+    if (getenv("H3_CONVROT_GPU"))
+        fprintf(stderr, "WARN H3_CONVROT_GPU ignored: rotation path is numerically broken (cos -0.0053), "
+                        "plain dequant is correct.\n");
     int convrot_rc = 0;
     /* f16 tensor-core path binds scratch_f16, never bq/bk/bv, so this f32 fill is 4 x ~175 ms
      * of writes nothing reads. Fill only when the f16 path is off; H3_GEMM_F16=0 restores both. */
