@@ -4364,19 +4364,26 @@ int main(int argc, char **argv) {
             float *audio = (float*)malloc((size_t)(audio_rows > 0 ? audio_rows : NUM_PATCHES) * AUDIO_CH * sizeof(float));
             /* Final layer operates on gpu_x (H per token), NOT patches_cpu (96 per patch). */
             float *audio_x = (float*)malloc(x_bytes);
-            /* Reliable readback: storage -> storage -> host-visible (shader 42) */
+            /* Reliable readback: storage -> storage -> host-visible (shader 42) - two dispatches kept
+             * because that is a documented workaround for an unreliable readback on Turing.
+             *
+             * What changed: the two scratch buffers were created and destroyed EVERY block - a 245 MB
+             * device allocation (one of the allocations that was FAILING and silently falling back to
+             * host memory) plus a 245 MB host allocation, twice per 2-step run. Both sizes already
+             * exist as live scratch, so reuse them instead of churning 490 MB per block. */
             {
-                wubumm_vk_buf_t *ac = wubumm_vk_buf_create(vk, x_bytes, 0);
-                wubumm_vk_buf_t *ar = wubumm_vk_buf_create(vk, x_bytes, 1);
-                uint32_t ap[] = {(uint32_t)(total_tokens * H)};
-                wubumm_vk_buf_t *ab0[] = {gpu_x, ac};
-                wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), ab0, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
-                wubumm_vk_wait(vk);
-                wubumm_vk_buf_t *ab1[] = {ac, ar};
-                wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), ab1, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
-                wubumm_vk_wait(vk);
-                wubumm_vk_buf_download(vk, ar, audio_x, x_bytes);
-                wubumm_vk_buf_destroy(vk, ac); wubumm_vk_buf_destroy(vk, ar);
+                wubumm_vk_buf_t *ac = gpu_temp;
+                wubumm_vk_buf_t *ar = gpu_x_staging;
+                if (ac && ar) {
+                    uint32_t ap[] = {(uint32_t)(total_tokens * H)};
+                    wubumm_vk_buf_t *ab0[] = {gpu_x, ac};
+                    wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), ab0, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
+                    wubumm_vk_wait(vk);
+                    wubumm_vk_buf_t *ab1[] = {ac, ar};
+                    wubumm_vk_dispatch(vk, wubumm_vk_shader_readback(), ab1, 2, ap, 1, (total_tokens*H+255)/256, 1, 1);
+                    wubumm_vk_wait(vk);
+                    wubumm_vk_buf_download(vk, ar, audio_x, x_bytes);
+                }
             }
             const float *audio_xv = audio_x + (size_t)text_len * H;
 
