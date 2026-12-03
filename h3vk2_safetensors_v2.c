@@ -1772,9 +1772,17 @@ int main(int argc, char **argv) {
     int pad_rows = ((total_tokens + 63) / 64) * 64;
 
     wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
-    wubumm_vk_buf_t *gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_up = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_ff = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    /* The fp32 FFN intermediates are allocated ONLY for the fp32 path. Under h3_f16 the tensor-core
+     * block below rebinds gpu_gate/gpu_up/gpu_ff to the padded buffers (gpu_*_p), so the unpadded
+     * 3 x 755 MB allocations were never touched. They still occupied 2.26 GB of an 8 GB card, which
+     * pushed the AdaLN modulation tensors (6 x 283 MB) into system RAM - and every shader reading
+     * them ran at 14 GB/s, which is PCIe 3.0 x16 speed (measured: bcast 20.2 ms for 283 MB). */
+    wubumm_vk_buf_t *gpu_gate = h3_f16 ? NULL : wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_up   = h3_f16 ? NULL : wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    /* gpu_ff stays unconditional: under h3_f16 the FFN rebinds gate and up to the padded buffers but
+     * swiglu still writes the UNPADDED gpu_ff, so this one is real. (Proved by the first attempt at
+     * this patch segfaulting with gpu_ff = NULL: swiglu indexed past the end of a padded row count.) */
+    wubumm_vk_buf_t *gpu_ff   = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
     /* f16 tensor-core FFN buffers (only allocated when H3_VK_F16 is on) */
     fg16 = NULL; f1_16 = NULL; f2_16 = NULL;
     wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
