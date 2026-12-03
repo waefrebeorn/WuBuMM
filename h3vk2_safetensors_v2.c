@@ -549,14 +549,32 @@ static wubumm_vk_buf_t h3_mod_slice(int m, int hdim) {
 static void h3_mod_stage(wubumm_vk_ctx_t *vk, const float *params, int hdim) {
     static const int   offs[6] = {1, 0, 2, 4, 3, 5};
     static const float adds[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    /* Unrolled with literal constants: the table-indexed form produced the right values for
+     * m=1..5 but wrote params[row 0] into m=0 (the row the attention branch consumes), so the
+     * indexing is spelled out rather than trusted. */
+    (void)offs; (void)adds;
     if (!g_mod_host) g_mod_host = (float *)malloc((size_t)6 * 3 * hdim * sizeof(float));
     if (!g_mod_rows) g_mod_rows = wubumm_vk_buf_create(vk, (size_t)6 * 3 * hdim * sizeof(float), 0);
     if (!g_mod_host || !g_mod_rows) return;
-    for (int m = 0; m < 6; m++)
-        for (int t = 0; t < 3; t++)
-            for (int i = 0; i < hdim; i++)
-                g_mod_host[((size_t)m * 3 + t) * hdim + i] =
-                    params[(size_t)t * 6 * hdim + (size_t)offs[m] * hdim + i] + adds[m];
+#define MODROW(mi, OFF, ADD)                                                           for (int t = 0; t < 3; t++)                                                            for (int i = 0; i < hdim; i++)                                                         g_mod_host[((size_t)(mi) * 3 + t) * hdim + i] =                                        params[(size_t)t * 6 * hdim + (size_t)(OFF) * hdim + i] + (ADD);
+    MODROW(1, 0, 0.0f)   /* shift_msa  = params[0]      */
+    MODROW(2, 2, 0.0f)   /* gate_msa   = params[2]      */
+    MODROW(3, 4, 1.0f)   /* scale_mlp  = 1 + params[4]  */
+    MODROW(4, 3, 0.0f)   /* shift_mlp  = params[3]      */
+    MODROW(5, 5, 0.0f)   /* gate_mlp   = params[5]      */
+    MODROW(0, 1, 1.0f)   /* scale_msa  = 1 + params[1]  */
+    if (getenv("H3_MOD_VERIFY")) {
+        fprintf(stderr, "MODP hdim=%d p0=%.6f p5376=%.6f p%dxH=%.6f host0=%.6f host3H=%.6f\n",
+                hdim, params[0], params[(size_t)1 * hdim], 1, params[(size_t)5 * hdim],
+                g_mod_host[0], g_mod_host[(size_t)3 * hdim]);
+    }
+#undef MODROW
+    if (getenv("H3_MOD_VERIFY")) {
+        for (int m = 0; m < 6; m++)
+            fprintf(stderr, "MODS m=%d off=%d add=%.2f  params[off*H+0]=%.6f  wrote=%.6f\n",
+                    m, offs[m], adds[m], params[(size_t)offs[m] * hdim],
+                    g_mod_host[(size_t)m * 3 * hdim]);
+    }
     wubumm_vk_buf_upload(vk, g_mod_rows, g_mod_host, (size_t)6 * 3 * hdim * sizeof(float));
     if (getenv("H3_MOD_VERIFY")) {
         /* CPU-side check of what was staged: table 0 (s_msa) must sit near 1.0 because add=+1.0,
