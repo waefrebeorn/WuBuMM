@@ -592,6 +592,7 @@ double g_t_tail = 0.0;
  * run on the prefetch thread (R2X stage/replay) instead of only inline under compute. */
 static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const BlockWeights *bw,
                                   int bl, const int *phys, int h3_f16) {
+    double _ub_t0 = 0.0, _ub_t1 = 0.0;   /* H3_WLOAD_SPLIT: split the weight phase */
     /* Audit range for this block: every large binding must fall inside its own slot. */
     if (g_hive && getenv("H3_R2X_AUDIT")) {
         const size_t sb = (size_t)g_hive_slot_elems * sizeof(uint16_t);
@@ -698,6 +699,9 @@ if (gpu_dequant && bw->qkv_i8) {
      * H3_CONVROT_GPU now only selects the rotation, not the kernel. */
     const uint32_t rot = getenv("H3_CONVROT_GPU") ? 1u : 0u;
     int convrot_rc = 0;
+    /* f16 tensor-core path binds scratch_f16, never bq/bk/bv, so this f32 fill is 4 x ~175 ms
+     * of writes nothing reads. Fill only when the f16 path is off; H3_GEMM_F16=0 restores both. */
+    if (!h3_f16) {
     for (int qi = 0; qi < 3; qi++) {
         wubumm_vk_buf_t *dq = qi==0?bq:(qi==1?bk:bv);
         if (getenv("H3_FILLPROBE") && bl == 0 && qi == 0)
@@ -717,6 +721,7 @@ if (gpu_dequant && bw->qkv_i8) {
      * i.e. the transposed shape. */
     convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_out, sc_out, bo, 0, 0,
                                            (uint32_t)IH, (uint32_t)H, (uint32_t)IH, 0, rot);
+    }
     /* FFN weights: when the f16 tensor-core path is on, dequantise STRAIGHT INTO the f16 staging
      * the coopmat GEMMs bind (fg16/f1_16/f2_16). Two things fall out of that:
      *   1. half the write traffic of the f32 dequant (which measured 1,800 ms/block, 8.3%);
@@ -822,6 +827,7 @@ if (gpu_dequant && bw->qkv_i8) {
     }
                 } else {
 h3vk2_ub_begin(ub, vk);
+    _ub_t0 = getenv("H3_WLOAD_SPLIT") ? h3_now_s() : 0.0;
 /* F16 widen bookkeeping: sc_elem is the element cursor into scratch_f16. */
 uint32_t qkv_src = 0, out_src = 0, fc1_src = 0, fc2_src = 0;
 uint32_t sc_elem = 0;
@@ -908,8 +914,10 @@ uint32_t sc_elem = 0;
         h3vk2_ub_add(ub, vk, bf2, bw->fc2, fc2_bytes);
     }
 }
+    _ub_t1 = getenv("H3_WLOAD_SPLIT") ? h3_now_s() : 0.0;
 h3vk2_ub_end(ub, vk);
-
+    if (getenv("H3_WLOAD_SPLIT"))
+        fprintf(stderr, "PREP ub_add=%.1fms ub_end=%.1fms\n", (_ub_t1-_ub_t0)*1000.0, (h3_now_s()-_ub_t1)*1000.0);
 if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before widen/parity */
     /* CHUNK MODE ONLY: the widens below read the region the chunk copies are filling, so drain
      * every fence and quiesce the device before they run. In the non-chunk path the replay already
