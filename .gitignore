@@ -47,3 +47,8 @@ research_notes/
 
 # build_tiled.bat geometry stamp artifact
 _g16
+
+# scratch build tags / outputs
+_a[0-9]*
+_d[0-9]*
+build/h3vk2_pi_tiled_*
