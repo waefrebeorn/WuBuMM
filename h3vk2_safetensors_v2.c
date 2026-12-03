@@ -1252,7 +1252,13 @@ int main(int argc, char **argv) {
      * same reduction, not a different computation. H3_CUDA_ATTN=2 restores the tiled kernel,
      * H3_ATTN_VK=1 the Vulkan shader (60 x 645 ms = 38.7 s: still the slow one). */
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN"))
-                        : (getenv("H3_ATTN_VK") ? 0 : 3);
+                        /* H3_ATTN_VK=1 (Vulkan h3_attn_v6) is REFUSED, not offered: measured at
+                         * 60 calls x 645 ms = 38.7 s/block AND cos 0.9857 - 49x slower than the
+                         * CUDA flash kernel while also being numerically wrong. A switch that can
+                         * only produce a wrong answer slowly is a trap, so it warns and stays on 3. */
+                        : (getenv("H3_ATTN_VK") && fprintf(stderr,
+                              "WARN H3_ATTN_VK ignored: the Vulkan attention shader is 38.7 s/block "
+                              "and cos 0.9857 (wrong). Using CUDA flash (mode 3).\n"), 3);
     int use_cuda_interop = getenv("H3_NO_CUDA_INTEROP") ? 0
                            : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 1);
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
