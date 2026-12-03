@@ -266,6 +266,12 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
         }
     }
     vkBindBufferMemory(ctx->device, buf->buffer, buf->memory, 0);
+    if (size >= 16u * 1024u * 1024u) {
+        /* Census: where does 8 GB of VRAM actually go? Only host-visible buffers printed before, so
+         * every device-local allocation was invisible and "VRAM is full" was unanswerable. */
+        fprintf(stderr, "VK-ALLOC: size=%zu type=%u %s\n", size, ai.memoryTypeIndex,
+                host_visible ? "HOST/VISIBLE" : "DEVICE_LOCAL");
+    }
     if (host_visible) {
         fprintf(stderr, "VK-BUF: size=%zu type=%u mapped=", size, ai.memoryTypeIndex);
         VkResult mr = vkMapMemory(ctx->device, buf->memory, 0, size, 0, &buf->mapped);
