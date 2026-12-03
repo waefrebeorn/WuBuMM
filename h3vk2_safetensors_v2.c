@@ -1372,6 +1372,7 @@ int main(int argc, char **argv) {
 
     /* Create Vulkan context */
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
+    if (getenv("H3_I8_SELFTEST")) { const int rc = wubumm_vk_i8gemm_selftest(vk); (void)rc; }
     if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); return 1; }
     fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
     /* Any dispatch whose buffer count disagrees with the registered descriptor set is a drifted

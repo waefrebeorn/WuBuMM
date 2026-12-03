@@ -2354,6 +2354,47 @@ int wubumm_vk_gemm_coopmat_i8_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_i32
     return wubumm_vk_dispatch(ctx, s_gemm_i8cm_probe_id, bufs, 3, p, 4, N / 16u, M / 16u, 1);
 }
 
+/* Self-test for the int8 cooperative-matrix GEMM: synthetic int8 operands checked against a CPU
+ * integer reference, so "does the int8 path compute the right integers" is answered before anyone builds
+ * a quantisation pipeline on top of it. 128x128x32 satisfies the kernel's M%128 / N%128 / K%32 guards. */
+int wubumm_vk_i8gemm_selftest(wubumm_vk_ctx_t *ctx) {
+    const uint32_t M = 128u, N = 128u, K = 32u;
+    int8_t *a = (int8_t *)malloc((size_t)M * K), *w = (int8_t *)malloc((size_t)N * K);
+    int32_t *ref = (int32_t *)malloc((size_t)M * N * sizeof(int32_t));
+    for (uint32_t i = 0; i < M; i++)
+        for (uint32_t k = 0; k < K; k++)
+            a[(size_t)i * K + k] = (int8_t)((int)((i * 7u + k * 13u) % 17u) - 8);
+    for (uint32_t n = 0; n < N; n++)
+        for (uint32_t k = 0; k < K; k++)
+            w[(size_t)n * K + k] = (int8_t)((int)((n * 5u + k * 3u) % 19u) - 9);
+    for (uint32_t i = 0; i < M; i++)
+        for (uint32_t n = 0; n < N; n++) {
+            int32_t s = 0;
+            for (uint32_t k = 0; k < K; k++) s += (int32_t)a[(size_t)i * K + k] * (int32_t)w[(size_t)n * K + k];
+            ref[(size_t)i * N + n] = s;
+        }
+    wubumm_vk_buf_t *ba = wubumm_vk_buf_create(ctx, (size_t)M * K, 1);
+    wubumm_vk_buf_t *bw = wubumm_vk_buf_create(ctx, (size_t)N * K, 1);
+    wubumm_vk_buf_t *bc = wubumm_vk_buf_create(ctx, (size_t)M * N * sizeof(float), 1);
+    float *out = (float *)malloc((size_t)M * N * sizeof(float));
+    if (!ba || !bw || !bc || !out) { fprintf(stderr, "I8SELFTEST alloc failed\n"); return 1; }
+    wubumm_vk_buf_upload(ctx, ba, a, (size_t)M * K);
+    wubumm_vk_buf_upload(ctx, bw, w, (size_t)N * K);
+    wubumm_vk_buf_zero(ctx, bc, (size_t)M * N * sizeof(float));
+    const int rc = wubumm_vk_gemm_coopmat_i8(ctx, bc, ba, bw, M, N, K);
+    wubumm_vk_buf_download(ctx, bc, out, (size_t)M * N * sizeof(float));
+    int bad = 0; float worst = 0.f; float sample_got = 0.f, sample_ref = 0.f;
+    for (size_t t = 0; t < (size_t)M * N; t++) {
+        const float d = fabsf(out[t] - (float)ref[t]);
+        if (d > worst) { worst = d; sample_got = out[t]; sample_ref = (float)ref[t]; }
+        if (d > 0.5f) bad++;
+    }
+    fprintf(stderr, "I8SELFTEST rc=%d worst=%.1f got=%.0f ref=%.0f mismatches=%d/%u %s\n",
+            rc, worst, sample_got, sample_ref, bad, M * N, bad ? "FAIL" : "PASS");
+    free(a); free(w); free(ref); free(out);
+    return bad ? 1 : 0;
+}
+
 int wubumm_vk_gemm_coopmat_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
                               uint32_t M, uint32_t N, uint32_t K) {
