@@ -100,6 +100,25 @@ why it is a low-VRAM feature and can never be a speed feature.
 so the work is not "turn it on" — it is quantise activations, run the int8 MMA, and measure the drift, then
 ship it as a precision mode beside `H3_ATTN_FAST` if the numbers hold.
 
+
+## Env-switch audit (2026-12-03) — the default path was healthy, the alternates were not
+
+Rule adopted: **a path that is both slower and less correct is refused out loud; a path that is merely
+slower but correct stays available and labelled.**
+
+| switch | measured | verdict |
+|---|---|---|
+| `H3_QKV_CMAT=0` | 8,774 ms (11.1x slower) AND cos -0.079 | refused (f44b2a2) |
+| `H3_CONVROT_GPU` | cos -0.0053 at the same 786 ms; also presence-tested, so =0 turned it ON | refused (e2ff927) |
+| `H3_ATTN_VK=1` | 38.7 s/block (49x) AND cos 0.9857 | refused (8664c68) |
+| `H3_CUDA_ATTN=2` | 2,401.95 ms, attn 2,010.52 ms (5.1x), maxabs 0.918 but correct | kept, documented |
+| `H3_GEMM_I8RAW=1` | 2,957.62 ms (3.75x slower), cos 1.000000000, maxabs 0 | kept: VRAM relief only |
+| `H3_GEMM_F16=0` | 777.16 ms, cos 1.000000000, maxabs 0 | clean |
+
+Two defects of the same shape: **presence-tested env vars**, where setting `=0` to disable a path enabled
+it. `H3_ATTN_FAST` had the same bug on the fast attention path (it made both A/B arms run the same kernel
+and report identical cos). Parse the VALUE, never the pointer.
+
 ## Reproduce
 
 ```
