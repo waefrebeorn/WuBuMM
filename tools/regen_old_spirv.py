@@ -164,10 +164,19 @@ def main():
         with open(os.path.join(ROOT, "build", "_regen_build.log"), "w") as bf:
             bf.write(r.stdout or "")
             bf.write(r.stderr or "")
-        ok = "BUILD OK" in (r.stdout or "")
-        print("  build ok=%s (log: build/_regen_build.log)" % ok)
+        # Decide success on the exit code, not on a string in stdout. An empty capture previously
+        # read as "build failed", so the pipeline rolled back three times without ever testing the
+        # real compiler verdict - the log it wrote was empty and nobody noticed.
+        out = (r.stdout or "") + (r.stderr or "")
+        ok = (r.returncode == 0)
+        print("  build rc=%d ok=%s (log: build/_regen_build.log)" % (r.returncode, ok))
         if not ok:
+            print("  --- build output (tail) ---")
+            for line in out.strip().splitlines()[-25:]:
+                print("  " + line[:200])
             raise SystemExit(1)
+        if not out.strip():
+            print("  note: build produced no output but exited 0; trusting the exit code")
 
         print("md5 gates:")
         if not run_gates():

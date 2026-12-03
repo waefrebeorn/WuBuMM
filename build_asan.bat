@@ -18,12 +18,15 @@ set LIB=%LIB%;C:\VulkanSDK\1.4.357.0\Lib;C:\Program Files\NVIDIA GPU Computing T
    src\wubumm_vk_arena.c src\wubumm_vk2.c ^
    src\wubumm_safetensors.c ^
    src\wubumm_convrot.c ^
+   src\wubu_sha256.c ^
+   src\wubu_hive.c ^
+   src\h3_geom.c ^
    src\wubumm_h3_text.c ^
   src\h3_text_cache.c ^
   src\h3_linear.c ^
    build\cuda_h3_attn.obj ^
    build\cuda_h3_attn_tiled.obj ^
-   /I src /I src\vulkan ^
+   /I src /I src\vulkan /I include ^
    /link vulkan-1.lib cudart.lib cublas.lib
 if errorlevel 1 (
   echo ASAN BUILD FAILED

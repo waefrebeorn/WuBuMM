@@ -130,6 +130,12 @@ void wubumm_vk_dump_coopmat_props(wubumm_vk_ctx_t *ctx);
  * a kernel by identity instead of by a positional id that drifts as shaders are added.
  * Returns -1 if no shader has that name. */
 int  wubumm_vk_shader_id_by_name(wubumm_vk_ctx_t *ctx, const char *name);
+/* Forward direction. This was defined in wubumm_vk2.c and declared ONLY there, so every other
+ * translation unit that called it compiled an implicit-int prototype, truncated the returned
+ * pointer to 32 bits and then dereferenced the sign-extended result as a string. That is the
+ * SIGSEGV at the f16 out_proj site (ASAN: access-violation reading 0xffffffffa38897e0 inside
+ * _stdio_common_vfprintf_s, i.e. fprintf's %s). Returns "-" for an unknown id, never NULL. */
+const char *wubumm_vk_shader_name(int id);
 /* diagnostic: single-tile int8 GEMM writing int32, for isolating muladd from tiling */
 /* source-built f16 cooperative-matrix GEMM (src/vulkan/gemm_f16cm.comp), f32 output */
 int  wubumm_vk_gemm_f16cm(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
