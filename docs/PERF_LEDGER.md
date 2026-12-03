@@ -1,0 +1,91 @@
+# WuBuMM H3 — measured performance ledger (TU104 / RTX 2080 SUPER, sm_75, 8 GiB)
+
+Every number below came from a run on this machine. Anything that failed is kept, with the measurement
+that killed it, so it does not get re-attempted.
+
+## Geometry
+LATENT_T=107 / H=16 / W=28 → 11,984 patches, `pad_rows = 12032 = 47×256`, H=5376, IH=7168, FD=14336,
+HEADS=56, HDIM=128. Attention work per block: T=11,984, H=56, D=128 → 2.06e12 MACs ≈ **4.1 TFLOP**.
+
+## Block time, fp32 reference → now
+
+| stage | ms/block | note |
+|---|---|---|
+| fp32 baseline | 21,727.6 | the origin |
+| v10 (128×128 coopmat) | ~1,023–1,036 | session start |
+| v11 (256×128, 32 warps) | ~917–946 | +9%, bit-identical |
+| **v13 (256×128, shared stride 32→40)** | **773.98–791.83** | **+16.4%, bit-identical — DEFAULT** |
+| full 2-step run, mean | 884.0 | 100 block-computes, min 762.3 (block 0 pays context creation) |
+| `H3_ATTN_FAST=1` | 596.23 | −23.8%, correct but NOT byte-identical |
+
+**Default is 28× the fp32 baseline.** All defaults keep `cos 1.000000000 / maxabs 0.000e+00` against `a26`.
+
+## Where a 782 ms block actually goes (VKPROF + CUDA_INTEROP)
+
+| component | ms | share | runs on |
+|---|---|---|---|
+| CUDA flash attention (mode 3) | 392.5 | 50% | CUDA — invisible to VKPROF |
+| gemm_coopmat_v13 (7 calls @50.6) | 353.9 | 45% | Vulkan |
+| convrot_i8_f16 (7 calls) | 29.4 | 4% | Vulkan |
+| readback_shader (2 calls @10.33) | 20.7 | 3% | Vulkan |
+| gemm_tiled (shader 33) | 7.6 | 1% | Vulkan |
+| elementwise / swiglu / rmsnorm / add_rows | ~22 | 3% | Vulkan |
+| weight upload | ~30 | — | PCIe, wire speed |
+
+The tell that attention was CUDA: VKPROF reports `TOTAL gpu 437 ms` against a 782 ms block. The ~345 ms it
+cannot see is the CUDA kernel. `H3_CUDA_INTEROP=1` prints `attn call 392.46 ms (mode=3)`.
+
+## Attention: the tile sweep (standalone bench, PARITY line first, TIMING second)
+
+`bash build_flash_attn2.sh` → `./build/bench_attn_flash.exe 11984 56 128 3`
+
+| BM | BN | shared | blocks/SM | ms | GFLOP/s | verdict |
+|---|---|---|---|---|---|---|
+| 64 | 64 | 51,456 B | 1 | 370.3 | 11,120 | exact, current default |
+| 64 | **16** | 25,344 B | **2** | **201.2** | **20,470** | **1.84× — correct, not exact** |
+| 32 | 32 | 25,728 B | 2 | 552.2 | — | correct, 49% slower |
+| 128 | 64 | 68,096 B | — | fails | — | launch fails, PARITY cos 0 |
+
+Lesson that cost two attempts: the occupancy lever is **resident bytes**, not rows of Q. Shrinking the K/V
+block keeps the 64-row tile and the warp count, and doubles occupancy.
+
+## VRAM / low-VRAM mode (`H3_GEMM_I8RAW=1`)
+
+- frees **588 MiB** per slot, resident allocations that fail: **5 → 3**, dequant 30.3 → 18.3 ms/block
+- costs about +2 s/block; this is a **memory** feature, not a speed feature
+- 49 blocks × 367.8 MB = 18 GB of int8 weights cannot be resident in 8 GiB — the ring must stream
+- level 2 (also dropping fc2) segfaults rc=139 at 588.0 MB slots; root cause still unknown, disabled in source
+
+## Hardware ceilings, measured not assumed
+
+- shared memory: **48 KB usable per compute workgroup** (64 KB total) — v14's 54.0 KB request returned
+  `VK_ERROR_DEVICE_LOST` (submit rc −4)
+- stride ≤ 64 halves at 384 staged rows, and 64 halves = 32 dwords = gcd 32 = 32-way bank conflicts → on
+  this card you can have a conflict-free stride **or** a halved barrier count, never both
+- **no `cp.async` on Turing** (sm_80+ only); the substitute is register-prefetch double buffering, which
+  keeps summation order and therefore keeps bit-identity
+- PCIe 3.0 ×16 practical ≈ 12–13 GB/s; measured 367.8 MB ÷ 29.7 ms = **12.4 GB/s** → upload is at wire
+  speed and the DMA line of inquiry is closed
+
+## Falsified, with their numbers
+
+| idea | result |
+|---|---|
+| K chunk 64 (v14) | 54.0 KB shared > 48 KB ceiling → DEVICE_LOST |
+| 256×256 tile (v12) | 4,469 ms, 4.8× slower — 8 accumulators = 64 C registers, spill |
+| BM=128 attention | 68,096 B shared → launch fails |
+| BM=32/BN=32 attention | 552.2 ms, 49% slower |
+| async double-buffered staging | upload 0.0 ms but block +79 ms — defers, does not overlap |
+| fused i8 dequant into GEMM | bit-identical but 3× slower (93 re-reads) → low-VRAM only |
+| `f16vec4` staging | slower; and the GPU implements 4-wide vectors as three scalar ops |
+| single-copy readback | slower (memory overdraw), 10.33 ms/call stands |
+
+## Reproduce
+
+```
+bash build_tiled.sh 107 16 28 _aNN          # builds (nvcc objects + cl engine)
+H3_NO_DEBUG=1 H3_NBLOCKS=1 H3_TIMING=1 H3_CUDA_INTEROP=1 ./build/h3vk2_pi_tiled_aNN.exe \
+    C:/HOT/models/h3/minimax_h3_pi2step_i8.safetensors 1 C:/HOT/cache/out.bin
+```
+Compare against `C:/HOT/cache/a26.bin` with cos + maxabs; **cos must be 1.000000000 and maxabs 0.000e+00**
+for anything on `main`.
