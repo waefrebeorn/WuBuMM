@@ -1871,12 +1871,25 @@ int main(int argc, char **argv) {
     }
     /* Self-labelling: the binary states which path it is on, so no one has to infer it
      * from env defaults or from a doc that may be stale. Vulkan is the canonical path;
-     * CUDA attention is an optional accelerator selected by H3_CUDA_ATTN. */
-    fprintf(stderr, "H3: PATHS vulkan=canonical attention=%s gemm=%s ffn=%s\n",
-            use_cuda_attn >= 3 ? "cuda-flash" : use_cuda_attn == 2 ? "cuda-tiled" :
-            use_cuda_attn == 1 ? "cuda-perhead" : "vulkan-shader",
-            getenv("H3_GEMM_KERNEL") ? getenv("H3_GEMM_KERNEL") : "gemm_tiled(f32,shader33)",
-            h3_f16 ? "f16-tensor-core" : "f32");
+     * CUDA attention is an optional accelerator selected by H3_CUDA_ATTN.
+     *
+     * This line used to print "gemm=gemm_tiled(f32,shader33)" unconditionally, which was a lie on
+     * every default run: the dispatch selects coopmat v10 (128x128, 16 warps) unless H3_NO_CMAT_V10
+     * is set. A label that cannot be wrong is worse than no label - it makes the profile look like
+     * the f32 path while the tensor-core one does the work. */
+    {
+        const char *k = getenv("H3_GEMM_KERNEL");
+        const char *gemm = k ? k
+            : (getenv("H3_NO_CMAT_V10")
+                  ? (getenv("H3_NO_CMAT_V9") ? "gemm_tiled(shader33,f32)" : "coopmat_v9(128x64,8w)")
+                  : "coopmat_v10(128x128,16w)");
+        fprintf(stderr, "H3: PATHS vulkan=canonical attention=%s gemm=%s ffn=%s ffn_gemm=%s\n",
+                use_cuda_attn >= 3 ? "cuda-flash" : use_cuda_attn == 2 ? "cuda-tiled" :
+                use_cuda_attn == 1 ? "cuda-perhead" : "vulkan-shader",
+                gemm,
+                h3_f16 ? "f16-tensor-core" : "f32",
+                h3_f16 ? "coopmat_v6(f16)" : "shader33(f32)");
+    }
 
     wubumm_vk_buf_t *gpu_temb = wubumm_vk_buf_create(vk, TE * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_cos_sin = wubumm_vk_buf_create(vk, (size_t)total_tokens * 96 * sizeof(float), 0);
