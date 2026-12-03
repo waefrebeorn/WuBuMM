@@ -120,7 +120,10 @@
 #define SHADER_QK_NORM_ROPE   30  /* h3_qknorm_rope_v4: 3 buffers {Q,K,cos_sin}, push{N,HEADS,HDIM,ROPE_DIM,STRIDE,total_workgroups} */
 #define SHADER_RMSNORM_V2     18  /* rmsnorm_v2: per-row RMSNorm, 2 buffers, push{3} */
 #define SHADER_SWIGLU         21  /* swiglu: out = SiLU(gate)*up, 3 buffers, push{4} */
-#define SHADER_ELEMWISE_ADD   9   /* elementwise_add: c = a + b, 3 buffers, push{4} */
+#define SHADER_ELEMWISE_ADD   9
+/* Row-mode elementwise shader ids: assigned at registration (positional), not hardcoded. */
+extern int wubumm_vk_mul_rows_id;
+extern int wubumm_vk_add_rows_id;   /* elementwise_add: c = a + b, 3 buffers, push{4} */
 #define SHADER_ELEMWISE_MUL   8   /* elementwise_mul: c = a * b, 3 buffers, push{4} */
 #define SHADER_ADALN_MOD      17  /* adaln_modulate: rmsnorm(x)*gamma+beta, 3 buffers, push{5} */
 #define SHADER_H3_ATTN_V6     24  /* h3_attention_v6: chunked attention, 4 buffers, push{4} */
@@ -520,7 +523,54 @@ static void h3_bcast_gpu(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *dst, const float 
                          (uint32_t)text_len, (uint32_t)mid_end);
     g_bcast_gpu_ms += (h3_now_s() - t0) * 1000.0;
 }
-
+/* --- AdaLN modulation fusion ---------------------------------------------------------------
+ * Six tensors x [total_tokens x H] f32 = 6 x 245 MB were materialised per block by h3_bcast_gpu.
+ * On an 8 GB card they did not fit: they were allocated DEVICE_LOCAL, failed, and fell back to
+ * HOST_VISIBLE (the log's "VK-BUF: size=257703936 type=3"), so bcast (6 x 19.9 ms) and the
+ * elementwise reads ran at 14 GB/s = PCIe 3.0 x16 line rate. But each tensor is only THREE rows
+ * (text / audio / video) repeated across tokens. Stage the six 3-row tables once (387 KB) and let
+ * the consumer index them by token class: no materialisation, no PCIe traffic, 1.47 GB of VRAM back.
+ * The rows are laid out table-major: [m][tag][i], m in MOD_* order below. */
+#define MOD_S_MSA  0
+#define MOD_SC_MSA 1
+#define MOD_G_MSA  2
+#define MOD_S_MLP  3
+#define MOD_SC_MLP 4
+#define MOD_G_MLP  5
+#define MOD_MID    ((audio_rows > 0) ? video_start : text_len)
+static wubumm_vk_buf_t *g_mod_rows = NULL;
+static float *g_mod_host = NULL;
+/* A view of one 3-row table inside the staged buffer (same idiom as the fg16 offset copies). */
+static wubumm_vk_buf_t h3_mod_slice(int m, int hdim) {
+    wubumm_vk_buf_t b = *g_mod_rows;
+    b.offset += (uint32_t)((size_t)m * 3 * hdim * sizeof(float));
+    return b;
+}
+static void h3_mod_stage(wubumm_vk_ctx_t *vk, const float *params, int hdim) {
+    static const int   offs[6] = {1, 0, 2, 4, 3, 5};
+    static const float adds[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    if (!g_mod_host) g_mod_host = (float *)malloc((size_t)6 * 3 * hdim * sizeof(float));
+    if (!g_mod_rows) g_mod_rows = wubumm_vk_buf_create(vk, (size_t)6 * 3 * hdim * sizeof(float), 0);
+    if (!g_mod_host || !g_mod_rows) return;
+    for (int m = 0; m < 6; m++)
+        for (int t = 0; t < 3; t++)
+            for (int i = 0; i < hdim; i++)
+                g_mod_host[((size_t)m * 3 + t) * hdim + i] =
+                    params[(size_t)t * 6 * hdim + (size_t)offs[m] * hdim + i] + adds[m];
+    wubumm_vk_buf_upload(vk, g_mod_rows, g_mod_host, (size_t)6 * 3 * hdim * sizeof(float));
+    if (getenv("H3_MOD_VERIFY")) {
+        /* CPU-side check of what was staged: table 0 (s_msa) must sit near 1.0 because add=+1.0,
+         * tables 1/2 (sc/g) near 0. If these are right and the result is still wrong, the fault is
+         * in the shader or the binding, not in the row extraction. */
+        for (int m = 0; m < 6; m++) {
+            const float *row0 = g_mod_host + (size_t)m * 3 * hdim;
+            double mn = 1e30, mx = -1e30;
+            for (int i = 0; i < hdim; i++) { if (row0[i] < mn) mn = row0[i]; if (row0[i] > mx) mx = row0[i]; }
+            fprintf(stderr, "MODV m=%d row0 min=%.6f max=%.6f head=[%.5f %.5f %.5f]\n",
+                    m, mn, mx, row0[0], row0[1], row0[2]);
+        }
+    }
+}
 /* GPU weight buffers for one block. File-scope so prepare_block_weights() can be called
  * from the prefetch thread (R2X stage) as well as inline from the block loop. */
 static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_qkw,
@@ -1897,12 +1947,15 @@ int main(int argc, char **argv) {
 
     /* AdaLN param buffers (broadcast to total_tokens * H) */
     size_t adaln_bytes = (size_t)total_tokens * H * sizeof(float);
-    wubumm_vk_buf_t *gpu_s_msa = wubumm_vk_buf_create(vk, adaln_bytes, 0);
-    wubumm_vk_buf_t *gpu_sc_msa = wubumm_vk_buf_create(vk, adaln_bytes, 0);
-    wubumm_vk_buf_t *gpu_g_msa = wubumm_vk_buf_create(vk, adaln_bytes, 0);
-    wubumm_vk_buf_t *gpu_s_mlp = wubumm_vk_buf_create(vk, adaln_bytes, 0);
-    wubumm_vk_buf_t *gpu_sc_mlp = wubumm_vk_buf_create(vk, adaln_bytes, 0);
-    wubumm_vk_buf_t *gpu_g_mlp = wubumm_vk_buf_create(vk, adaln_bytes, 0);
+    /* 6 x adaln_bytes = 1.47 GB that never fit and fell back to system RAM (PCIe-speed reads).
+     * The compute path indexes the staged 3-row tables instead; these exist only for the debug
+     * downloads, which are off by default anyway (do_debug costs ~80x). */
+    wubumm_vk_buf_t *gpu_s_msa  = getenv("H3_DEBUG") ? wubumm_vk_buf_create(vk, adaln_bytes, 0) : NULL;
+    wubumm_vk_buf_t *gpu_sc_msa = getenv("H3_DEBUG") ? wubumm_vk_buf_create(vk, adaln_bytes, 0) : NULL;
+    wubumm_vk_buf_t *gpu_g_msa  = getenv("H3_DEBUG") ? wubumm_vk_buf_create(vk, adaln_bytes, 0) : NULL;
+    wubumm_vk_buf_t *gpu_s_mlp  = getenv("H3_DEBUG") ? wubumm_vk_buf_create(vk, adaln_bytes, 0) : NULL;
+    wubumm_vk_buf_t *gpu_sc_mlp = getenv("H3_DEBUG") ? wubumm_vk_buf_create(vk, adaln_bytes, 0) : NULL;
+    wubumm_vk_buf_t *gpu_g_mlp  = getenv("H3_DEBUG") ? wubumm_vk_buf_create(vk, adaln_bytes, 0) : NULL;
 
     /* Upload video patches and apply video_patch_proj */
     wubumm_vk_buf_t *gpu_patches = wubumm_vk_buf_create(vk, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float), 0);
@@ -3101,8 +3154,7 @@ int main(int argc, char **argv) {
             /* Broadcast shift/scale across all tokens (repeat H values total_tokens times) */
             {
                 /* No host buffer: h3_bcast_gpu replicates the modulation rows on the GPU. */
-                h3_bcast_gpu(vk, gpu_s_msa, params, 1 * H, 1.0f, total_tokens, text_len,
-                                   video_start, audio_rows, H); /* 1 + scale_msa */
+
                 /* Debug */
                 {
                     float bmin=1e30f, bmax=-1e30f;
@@ -3112,8 +3164,7 @@ int main(int argc, char **argv) {
                     }
                     fprintf(stderr, "    scale_msa (1+scale): range=[%.6f, %.6f]\n", bmin, bmax);
                 }
-                h3_bcast_gpu(vk, gpu_sc_msa, params, 0 * H, 0.0f, total_tokens, text_len,
-                                   video_start, audio_rows, H); /* shift_msa */
+
                 /* Debug */
                 {
                     float bmin=1e30f, bmax=-1e30f;
@@ -3123,17 +3174,13 @@ int main(int argc, char **argv) {
                     }
                     fprintf(stderr, "    shift_msa: range=[%.6f, %.6f]\n", bmin, bmax);
                 }
-                h3_bcast_gpu(vk, gpu_s_mlp, params, 4 * H, 1.0f, total_tokens, text_len,
-                                   video_start, audio_rows, H); /* 1 + scale_mlp */
-                h3_bcast_gpu(vk, gpu_sc_mlp, params, 3 * H, 0.0f, total_tokens, text_len,
-                                   video_start, audio_rows, H); /* shift_mlp */
+
+
             }
             /* Gate values (per-token, but same for all tokens) */
             {
-                h3_bcast_gpu(vk, gpu_g_msa, params, 2 * H, 0.0f, total_tokens, text_len,
-                                   video_start, audio_rows, H); /* gate_msa */
-                h3_bcast_gpu(vk, gpu_g_mlp, params, 5 * H, 0.0f, total_tokens, text_len,
-                                   video_start, audio_rows, H); /* gate_mlp */
+
+
             }
             /* Debug: check gate values */
             {
@@ -3233,14 +3280,18 @@ int main(int argc, char **argv) {
                 free(dbg);
             }
 
+            h3_mod_stage(vk, params, H);
+            if (getenv("H3_MOD_VERIFY")) fprintf(stderr, "MODGEO total=%d text_len=%d video_start=%d audio_rows=%d H=%d\n", total_tokens, text_len, video_start, audio_rows, H);   /* six 3-row AdaLN tables, 387 KB */
             /* 1b. Modulate: x = x * (1 + scale_msa) + shift_msa */
             /* First: x *= (1 + scale) using elementwise_mul with (1+scale) */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_msa, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_msa, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_S_MSA, H);
+              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
+              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_SC_MSA, H);
+              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
+              wubumm_vk_dispatch(vk, wubumm_vk_add_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* H3_XH1=1: dump h1, the attention branch's modulated input (the tensor the QKV GEMM consumes).
              * This is the last uncompared tensor in the block: h2 (MLP modulation) was proven exact, rope and
@@ -3819,9 +3870,11 @@ int main(int argc, char **argv) {
             }
 
             /* 5. Gated residual: x += gate * o */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_g_msa, gpu_o, gpu_temp};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            /* multiply is commutative, so the table takes the b slot and o the a slot */
+            { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_G_MSA, H);
+              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
+              wubumm_vk_buf_t *bufs[] = {gpu_o, &ms_, gpu_temp};
+              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
@@ -3871,12 +3924,14 @@ int main(int argc, char **argv) {
             /* Swap: gpu_x = gpu_rms_out for subsequent operations */
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
             /* 6b. Modulate: x = x * (1 + scale_mlp) + shift_mlp */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_s_mlp, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, gpu_sc_mlp, gpu_x};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_S_MLP, H);
+              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
+              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_SC_MLP, H);
+              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
+              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
+              wubumm_vk_dispatch(vk, wubumm_vk_add_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
 
             /* Debug: after second AdaLN modulate */
             if (do_debug) {
@@ -3996,7 +4051,7 @@ int main(int argc, char **argv) {
                 float dmin=1e30f, dmax=-1e30f;
                 for (int i = 0; i < NUM_PATCHES * H; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After FFN down: full range=[%.4f, %.4f]\n", dmin, dmax);
-                wubumm_vk_buf_download(vk, gpu_g_mlp, dbg, x_bytes);
+                if (gpu_g_mlp) wubumm_vk_buf_download(vk, gpu_g_mlp, dbg, x_bytes);
                 dmin=1e30f; dmax=-1e30f;
                 for (int i = 0; i < 100; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    Gate MLP: first 100 vals range=[%.4f, %.4f]\n", dmin, dmax);
@@ -4004,9 +4059,11 @@ int main(int argc, char **argv) {
             }
 
             /* 10. Gated residual */
-            { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
-              wubumm_vk_buf_t *bufs[] = {gpu_g_mlp, gpu_o, gpu_temp};
-              wubumm_vk_dispatch(vk, SHADER_ELEMWISE_MUL, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+            /* multiply is commutative, so the table takes the b slot and o the a slot */
+            { wubumm_vk_buf_t ms_g_mlp = h3_mod_slice(MOD_G_MLP, H);
+              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
+              wubumm_vk_buf_t *bufs[] = {gpu_o, &ms_g_mlp, gpu_temp};
+              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
             /* H3_XDL=1: dump the stage-10 multiply's inputs and output so the gate's INDEXING can be
              * settled by arithmetic instead of inference. The gated residual is x = res + gate*o, and
              * the measured effective gate is ~1 for text rows and ~2e-3 for video rows in one dispatch,
@@ -4017,7 +4074,7 @@ int main(int argc, char **argv) {
                 float *_g = malloc((size_t)H * sizeof(float));
                 float *_o = malloc(_n * sizeof(float));
                 float *_t = malloc(_n * sizeof(float));
-                wubumm_vk_buf_download(vk, gpu_g_mlp, _g, (size_t)H * sizeof(float));
+                if (gpu_g_mlp) wubumm_vk_buf_download(vk, gpu_g_mlp, _g, (size_t)H * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_o, _o, _n * sizeof(float));
                 wubumm_vk_buf_download(vk, gpu_temp, _t, _n * sizeof(float));
                 { FILE *f1 = fopen("build/xdl_g.bin", "wb"); fwrite(_g, 1, (size_t)H * sizeof(float), f1); fclose(f1);
