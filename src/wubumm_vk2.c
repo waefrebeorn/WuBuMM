@@ -90,6 +90,11 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v6_shader.h"
 #include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v10_shader.h"
+#include "vulkan/gemm_coopmat_i8raw_shader.h"
+/* v10 tiling, but the int8 weight operand is dequantised during staging, so the 616 MB f16
+ * expansion never has to exist. Declared here rather than next to the other gemm ids because the
+ * registration and the dispatch below are the only two places that touch it. */
+static int s_gemm_i8raw_id = -1;
 #include "vulkan/gemm_i8cm_shader.h"
 #include "vulkan/gemm_i8cm_probe_shader.h"
 #include "vulkan/gemm_f16cm_shader.h"   /* int8 cooperative-matrix GEMM, source: src/vulkan/gemm_coopmat_i8.comp */
@@ -2136,6 +2141,29 @@ int wubumm_vk_rmsnorm(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *x, wubumm_vk_buf_t 
     return wubumm_vk_dispatch(ctx, id, bufs, 3, p, 3, rows, 1, 1);
 }
 
+/* C[M,N] = A[M,K] @ dequant(W_int8[N,K])^T, v10's tiling and MMA order.
+ *
+ * The point is memory, not arithmetic: the materialise-then-GEMM path writes a 616 MB f16 expansion
+ * that is a per-slot view inside the hive, so a 2-slot ring over 49 blocks can never keep it alive --
+ * the dequant is paid again on every block (measured 30.4 ms, RES cached=0 throughout). Staging the
+ * dequant leaves the identical f16 values in shared in the identical k order, so the result is
+ * bit-identical while the expansion never exists.
+ *
+ * scale_row_offset is the row base into the per-row scale table: q/k/v are slices of one qkv matrix,
+ * so it is qi*IH for those and 0 for out_proj/fc1/fc2. rot is not expressible here on purpose -- this
+ * path is for checkpoints that are NOT ConvRot-rotated, and un-rotating one drove cos to 0.0615. */
+int wubumm_vk_gemm_cmat_i8raw(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                              wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i8,
+                              wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t scale_row_offset) {
+    if (!ctx || !c_f32 || !a_f16 || !w_i8 || !scale) return -1;
+    if (s_gemm_i8raw_id < 0) return -1;
+    if ((M % 128u) || (N % 128u) || (K % 32u)) return -1;   /* same guards as v10 */
+    uint32_t p[5] = { M, N, K, scale_row_offset, 0u };
+    wubumm_vk_buf_t *b[6] = { a_f16, w_i8, c_f32, a_f16, a_f16, scale };
+    return wubumm_vk_dispatch(ctx, s_gemm_i8raw_id, b, 6, p, 5, N / 128u, M / 128u, 1);
+}
+
 int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                               uint32_t M, uint32_t N, uint32_t K) {
@@ -3721,6 +3749,11 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                            gemm_coopmat_v9_shader_size, 5, 4);
             s_gemm_v10_id = register_shader(ctx, gemm_coopmat_v10_shader,
                                             gemm_coopmat_v10_shader_size, 5, 4);
+            /* 6 bindings (A f16, W int8 words, C, A uvec4, unused, scale) and a 5-word push that
+             * carries scale_row_offset: the per-row scale table is sliced for q/k/v, so the row base
+             * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */
+            s_gemm_i8raw_id = register_shader(ctx, gemm_coopmat_i8raw_shader,
+                                              gemm_coopmat_i8raw_shader_size, 6, 5);
             /* int8 path: A and W are int8 tiles, C is f32, one 128x128 tile over 16 subgroups. */
             s_gemm_i8cm_id = register_shader(ctx, gemm_i8cm_shader, gemm_i8cm_shader_size, 3, 4);
             s_gemm_i8cm_probe_id = register_shader(ctx, gemm_i8cm_probe_shader,
