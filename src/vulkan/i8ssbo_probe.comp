@@ -1,0 +1,29 @@
+// i8ssbo_probe.comp - does READING an int8_t[] storage buffer survive many workgroups on this device?
+//
+// Context: the int8 cooperative-matrix GEMM computes correctly in one 128x128 tile and then takes the GPU
+// down (VK_ERROR_DEVICE_LOST) as soon as the grid grows. The minimal int8 coopmat probe fails the same way,
+// so the suspicion moves off the tiling and onto one of the three things they share: int8 SSBO storage,
+// int8 cooperative matrices, or int8 arithmetic types. This shader contains NO cooperative matrix and NO
+// int8 arithmetic - it only loads int8 bytes and accumulates them as int32 - so if it survives a large
+// grid, int8 storage is innocent and the cooperative-matrix path is the problem.
+//
+// Grid: n bytes / 1024 per workgroup, local 256 threads, 4 bytes each.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf { int8_t A[]; };
+layout(set = 0, binding = 1) writeonly buffer Obuf { int  O[]; };
+
+layout(push_constant) uniform PC { uint n; uint pad0; uint pad1; uint pad2; } pc;
+
+void main() {
+    const uint base = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x * 4u;
+    int s = 0;
+    for (uint i = 0u; i < 4u; i++) {
+        const uint idx = base + i;
+        s += (idx < pc.n) ? int(A[idx]) : 0;
+    }
+    if (gl_LocalInvocationID.x == 0u) O[gl_WorkGroupID.x] = s;
+}

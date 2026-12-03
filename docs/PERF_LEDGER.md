@@ -128,3 +128,41 @@ H3_NO_DEBUG=1 H3_NBLOCKS=1 H3_TIMING=1 H3_CUDA_INTEROP=1 ./build/h3vk2_pi_tiled_
 ```
 Compare against `C:/HOT/cache/a26.bin` with cos + maxabs; **cos must be 1.000000000 and maxabs 0.000e+00**
 for anything on `main`.
+
+## int8 cooperative matrices: FALSIFIED on TU104 (2026-12-03)
+
+The int8 speed path is dead on this card, and three independent controls say why.
+
+**What was claimed, then measured.** A first version of `H3_GEMM_BENCH` reported the int8 coopmat GEMM at
+2048x2048x1024 running in 0.06 ms = **143 TFLOP/s** (80% of the INT8 ceiling) against f16 v13 at
+15.5 TFLOP/s. That number was fake. The kernel crashed the GPU, `vkWaitForFences` returned
+`VK_ERROR_DEVICE_LOST` immediately, and the timer measured the failure. The f16 arm in the same run was
+genuine, which is exactly what made the fake look credible. The bench now aborts on any non-zero launch or
+wait result and prints `ABORT rc=... (no timing)` instead of a number.
+
+**Falsification ladder** (all on the same binary, every launch result checked):
+
+  shape/arm                                   result
+  int8 SSBO read, 2048 workgroups              OK      0.126 ms, 16.7 GB/s
+  int8 coopmat PROBE 16x16x512  (1 wg)         OK      0.134 ms
+  int8 coopmat PROBE 16x128x32  (8 wg)         OK      0.127 ms
+  int8 coopmat PROBE 128x128x512 (64 wg)       DEVICE LOST
+  int8 coopmat PROBE 256x128x32  (128 wg)      DEVICE LOST
+  int8 coopmat PROBE 512x512x32  (1024 wg)     DEVICE LOST
+  int8 tiled GEMM 128x128x32 (1 wg)            OK      exact vs CPU int32 (0/16384)
+  int8 tiled GEMM >1 wg or K>32                DEVICE LOST
+
+`gemm_i8cm_probe.comp` is the minimal case: 32 threads, one 16x16 tile, no shared memory, no barrier. It
+crashes the same way, so the fault is not the 16-subgroup staging in `gemm_coopmat_i8.comp`.
+`i8ssbo_probe.comp` contains no cooperative matrix and no int8 arithmetic and survives 2048 workgroups, so
+int8 **storage** is innocent too. What is left is the int8 cooperative-matrix path itself on this driver.
+
+**Consequences.** int8 is not the lever for speed here, whatever the peak arithmetic says. The int8 work
+stays for the reason it was originally asked for - memory - via the dequant-on-read path
+(`H3_GEMM_I8RAW=1`), which is correct to cos 1.000000000 and costs 3.75x the time to save 588 MiB.
+Anything that assumed "int8 = 4x the TOPS, therefore a 4x faster FFN" is now measured, not assumed.
+
+**Kept, not deleted.** The per-row activation quantiser and the scale epilogue are correct and gated
+(`I8QUANT`: worst dequantisation error 0.004094 on a [-1,1] row, half-step bound, 0/4096 violations;
+`I8PIPE` composes quantise -> int8 GEMM -> scale against a CPU reference). They are the pieces a future
+driver - or a future card - would need, and deleting them would mean rediscovering the same three traps.

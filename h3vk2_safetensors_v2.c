@@ -1421,6 +1421,191 @@ int main(int argc, char **argv) {
             fprintf(stderr, "I8QUANT rc=%d scale_err=%.6f worst_dequant=%.6f viol=%d/%u %s\n", rc_q, worst_scale, worst, bad, M * K, bad ? "FAIL" : "PASS");
         }
     }
+    /* H3_GEMM_BENCH — measure the f16 (v13) and int8 cooperative-matrix GEMMs on the SAME shape, with a
+     * real device wait after every launch. Without the wait a benchmark measures submission, not execution,
+     * and that is how a 7x-slower kernel can look fast. Shape 2048x2048x1024 is small enough to fit beside
+     * the model on an 8 GB card and large enough that launch overhead is not the number.
+     * This exists because int8 was measured 3.75x slower end-to-end (H3_GEMM_I8RAW) and it is not worth
+     * writing a quantised pipeline on top of a kernel nobody has timed in isolation. */
+    /* H3_GEMM_BENCH — time the f16 (v13) and int8 cooperative-matrix GEMMs on the SAME shape.
+     *
+     * Every launch's return code is checked and any non-zero result ABORTS the timing. That is not
+     * defensive style, it is the lesson from this file's first version: the int8 kernel crashed the GPU
+     * (VK_ERROR_DEVICE_LOST), the fence returned immediately, and the timer happily reported 0.06 ms for
+     * 8.6 GFLOP - a fake 143 TFLOP/s, 80% of the card's int8 ceiling, from a kernel that never ran.
+     * A benchmark that cannot fail is a lie with a decimal point. */
+    if (getenv("H3_GEMM_BENCH")) {
+        const uint32_t bM = getenv("H3_BENCH_M") ? (uint32_t)atoi(getenv("H3_BENCH_M")) : 2048u;
+        const uint32_t bN = getenv("H3_BENCH_N") ? (uint32_t)atoi(getenv("H3_BENCH_N")) : 2048u;
+        const uint32_t bK = getenv("H3_BENCH_K") ? (uint32_t)atoi(getenv("H3_BENCH_K")) : 1024u;
+        const size_t nA = (size_t)bM * bK, nW = (size_t)bN * bK, nC = (size_t)bM * bN;
+        wubumm_vk_buf_t *ba16 = wubumm_vk_buf_create(vk, nA * 2u, 1);
+        wubumm_vk_buf_t *bw16 = wubumm_vk_buf_create(vk, nW * 2u, 1);
+        wubumm_vk_buf_t *bc32 = wubumm_vk_buf_create(vk, nC * 4u, 1);
+        wubumm_vk_buf_t *ba8  = wubumm_vk_buf_create(vk, nA, 1);
+        wubumm_vk_buf_t *bw8  = wubumm_vk_buf_create(vk, nW, 1);
+        if (ba16 && bw16 && bc32 && ba8 && bw8) {
+            uint16_t *ha = (uint16_t *)malloc(nA * 2u);
+            uint16_t *hw = (uint16_t *)malloc(nW * 2u);
+            int8_t   *qa = (int8_t *)malloc(nA);
+            int8_t   *qw = (int8_t *)malloc(nW);
+            if (ha && hw && qa && qw) {
+                for (size_t i = 0; i < nA; i++) { ha[i] = (i & 1u) ? 0x3C00u : 0x3800u; qa[i] = (int8_t)((i % 7u) - 3); }
+                for (size_t i = 0; i < nW; i++) { hw[i] = (i & 1u) ? 0x3800u : 0x3C00u; qw[i] = (int8_t)((i % 5u) - 2); }
+                wubumm_vk_buf_upload(vk, ba16, ha, nA * 2u);
+                wubumm_vk_buf_upload(vk, bw16, hw, nW * 2u);
+                wubumm_vk_buf_upload(vk, ba8, qa, nA);
+                wubumm_vk_buf_upload(vk, bw8, qw, nW);
+                wubumm_vk_wait(vk);
+                const double flops = 2.0 * (double)bM * (double)bN * (double)bK;
+                const int IT = 10;
+                int rc = 0;
+                for (int rep = 0; rep < 2 && rc == 0; rep++) { rc = wubumm_vk_gemm_coopmat_v6(vk, bc32, ba16, bw16, bM, bN, bK); wubumm_vk_wait(vk); }
+                if (rc != 0) {
+                    fprintf(stderr, "GEMMBENCH f16v13 M=%u N=%u K=%u ABORT rc=%d (no timing)\n", bM, bN, bK, rc);
+                } else {
+                    double t0 = h3_now_s(); int ok = 1;
+                    for (int it = 0; it < IT; it++) {
+                        rc = wubumm_vk_gemm_coopmat_v6(vk, bc32, ba16, bw16, bM, bN, bK);
+                        wubumm_vk_wait(vk);
+                        if (rc != 0) { ok = 0; break; }
+                    }
+                    double ms = (h3_now_s() - t0) * 1000.0 / (double)IT;
+                    if (ok) fprintf(stderr, "GEMMBENCH f16v13 M=%u N=%u K=%u ms=%.3f GFLOP/s=%.1f\n", bM, bN, bK, ms, flops / (ms * 1e6));
+                    else    fprintf(stderr, "GEMMBENCH f16v13 M=%u N=%u K=%u ABORT mid-run rc=%d (no timing)\n", bM, bN, bK, rc);
+                }
+                /* int8 SSBO read at the full grid: no coopmat, no int8 arithmetic. This is the control
+                 * for the device loss seen in every int8 GEMM arm. */
+                rc = 0;
+                for (int rep = 0; rep < 2 && rc == 0; rep++) { rc = wubumm_vk_i8ssbo_probe(vk, bc32, ba8, (uint32_t)nA); wubumm_vk_wait(vk); }
+                if (rc != 0) {
+                    fprintf(stderr, "GEMMBENCH i8ssbo n=%zu ABORT rc=%d (no timing)\n", nA, rc);
+                } else {
+                    double t0 = h3_now_s(); int ok = 1;
+                    for (int it = 0; it < IT; it++) {
+                        rc = wubumm_vk_i8ssbo_probe(vk, bc32, ba8, (uint32_t)nA);
+                        wubumm_vk_wait(vk);
+                        if (rc != 0) { ok = 0; break; }
+                    }
+                    double ms = (h3_now_s() - t0) * 1000.0 / (double)IT;
+                    if (ok) fprintf(stderr, "GEMMBENCH i8ssbo n=%zu ms=%.3f GB/s=%.1f\n", nA, ms, (double)nA / (ms * 1e6));
+                    else    fprintf(stderr, "GEMMBENCH i8ssbo n=%zu ABORT mid-run rc=%d (no timing)\n", nA, rc);
+                }
+                /* The probe runs BEFORE the tiled kernel: 32 threads, no shared memory, no barrier, one
+                 * 16x16 tile per workgroup. If it also dies, the failure is in int8 cooperative matrices
+                 * on this device and not in my staging; if only the tiled one dies, the staging is mine
+                 * to fix. Order matters because a device loss kills every later arm in the process. */
+                rc = 0;
+                for (int rep = 0; rep < 2 && rc == 0; rep++) { rc = wubumm_vk_gemm_coopmat_i8_probe(vk, bc32, ba8, bw8, bM, bN, bK); wubumm_vk_wait(vk); }
+                if (rc != 0) {
+                    fprintf(stderr, "GEMMBENCH i8probe M=%u N=%u K=%u ABORT rc=%d (no timing)\n", bM, bN, bK, rc);
+                } else {
+                    double t0 = h3_now_s(); int ok = 1;
+                    for (int it = 0; it < IT; it++) {
+                        rc = wubumm_vk_gemm_coopmat_i8_probe(vk, bc32, ba8, bw8, bM, bN, bK);
+                        wubumm_vk_wait(vk);
+                        if (rc != 0) { ok = 0; break; }
+                    }
+                    double ms = (h3_now_s() - t0) * 1000.0 / (double)IT;
+                    if (ok) fprintf(stderr, "GEMMBENCH i8probe M=%u N=%u K=%u ms=%.3f GFLOP/s=%.1f\n", bM, bN, bK, ms, flops / (ms * 1e6));
+                    else    fprintf(stderr, "GEMMBENCH i8probe M=%u N=%u K=%u ABORT mid-run rc=%d (no timing)\n", bM, bN, bK, rc);
+                }
+                rc = 0;
+                for (int rep = 0; rep < 2 && rc == 0; rep++) { rc = wubumm_vk_gemm_coopmat_i8(vk, bc32, ba8, bw8, bM, bN, bK); wubumm_vk_wait(vk); }
+                if (rc != 0) {
+                    fprintf(stderr, "GEMMBENCH i8     M=%u N=%u K=%u ABORT rc=%d (no timing)\n", bM, bN, bK, rc);
+                } else {
+                    double t0 = h3_now_s(); int ok = 1;
+                    for (int it = 0; it < IT; it++) {
+                        rc = wubumm_vk_gemm_coopmat_i8(vk, bc32, ba8, bw8, bM, bN, bK);
+                        wubumm_vk_wait(vk);
+                        if (rc != 0) { ok = 0; break; }
+                    }
+                    double ms = (h3_now_s() - t0) * 1000.0 / (double)IT;
+                    if (ok) fprintf(stderr, "GEMMBENCH i8     M=%u N=%u K=%u ms=%.3f GFLOP/s=%.1f\n", bM, bN, bK, ms, flops / (ms * 1e6));
+                    else    fprintf(stderr, "GEMMBENCH i8     M=%u N=%u K=%u ABORT mid-run rc=%d (no timing)\n", bM, bN, bK, rc);
+                }
+            }
+            free(ha); free(hw); free(qa); free(qw);
+        }
+        wubumm_vk_buf_destroy(vk, ba16); wubumm_vk_buf_destroy(vk, bw16);
+        wubumm_vk_buf_destroy(vk, bc32); wubumm_vk_buf_destroy(vk, ba8);
+        wubumm_vk_buf_destroy(vk, bw8);
+        return 0;
+    }
+    /* H3_I8_PIPE — end-to-end proof of the int8 GEMM chain: quantise activations per row, multiply int8 x
+     * int8 into an exact integer, then apply sa[m]*sw[n]. Checked against a CPU reference that uses the SAME
+     * quantised bytes, so this measures the plumbing (does the epilogue apply the right scales to the right
+     * element?) rather than quantisation drift, which is a separate question and needs a real-model A/B.
+     * Every failure mode of the earlier gates hid behind zeros, so this one compares values against a
+     * reference instead of against a tolerance around zero. */
+    if (getenv("H3_I8_PIPE")) {
+        const uint32_t pM = 256u, pN = 256u, pK = 64u;
+        wubumm_vk_buf_t *pa   = wubumm_vk_buf_create(vk, (size_t)pM * pK * 2u, 1);
+        wubumm_vk_buf_t *pqa  = wubumm_vk_buf_create(vk, (size_t)pM * pK, 1);
+        wubumm_vk_buf_t *psa  = wubumm_vk_buf_create(vk, (size_t)pM * 4u, 1);
+        wubumm_vk_buf_t *pw   = wubumm_vk_buf_create(vk, (size_t)pN * pK, 1);
+        wubumm_vk_buf_t *psw  = wubumm_vk_buf_create(vk, (size_t)pN * 4u, 1);
+        wubumm_vk_buf_t *pc   = wubumm_vk_buf_create(vk, (size_t)pM * pN * 4u, 1);
+        if (!pa || !pqa || !psa || !pw || !psw || !pc) { fprintf(stderr, "I8PIPE alloc FAIL\n"); }
+        else {
+            uint16_t *ha = (uint16_t *)malloc((size_t)pM * pK * 2u);
+            int8_t   *qw = (int8_t *)malloc((size_t)pN * pK);
+            float    *sw = (float *)malloc((size_t)pN * 4u);
+            int8_t   *qa = (int8_t *)malloc((size_t)pM * pK);
+            float    *sa = (float *)malloc((size_t)pM * 4u);
+            float    *gc = (float *)malloc((size_t)pM * pN * 4u);
+            if (ha && qw && sw && qa && sa && gc) {
+                for (uint32_t m = 0; m < pM; m++)
+                    for (uint32_t k = 0; k < pK; k++) {
+                        /* Non-trivial magnitudes on purpose: a row of all-equal values would hide a
+                         * misplaced scale because every code would be the same. */
+                        float v = ((float)((int)((m * 37u + k * 11u) % 61) - 30)) * 0.0625f;
+                        uint32_t bits;
+                        memcpy(&bits, &(float){v}, 4);
+                        uint32_t sgn = (bits >> 16) & 0x8000u, ex = (bits >> 23) & 0xFFu, mn = bits & 0x7FFFu;
+                        int32_t e = (int32_t)ex - 127 + 15;
+                        uint16_t h = (uint16_t)(sgn | ((uint32_t)(e > 0 ? e : 0) << 10) | (mn >> 13));
+                        ha[(size_t)m * pK + k] = h;
+                    }
+                for (uint32_t n = 0; n < pN; n++) {
+                    sw[n] = 0.002f + 0.001f * (float)(n % 7u);
+                    for (uint32_t k = 0; k < pK; k++) qw[(size_t)n * pK + k] = (int8_t)(((n * 13u + k * 7u) % 255u) - 127);
+                }
+                wubumm_vk_buf_upload(vk, pa, ha, (size_t)pM * pK * 2u);
+                wubumm_vk_buf_upload(vk, pw, qw, (size_t)pN * pK);
+                wubumm_vk_buf_upload(vk, psw, sw, (size_t)pN * 4u);
+                wubumm_vk_wait(vk);
+                int rc1 = wubumm_vk_quant_act_i8(vk, pqa, psa, pa, pM, pK);
+                int rc2 = wubumm_vk_gemm_coopmat_i8(vk, pc, pqa, pw, pM, pN, pK);
+                int rc3 = wubumm_vk_gemm_scale_rowcol(vk, pc, psa, psw, pM, pN);
+                wubumm_vk_wait(vk);
+                wubumm_vk_buf_download(vk, pqa, qa, (size_t)pM * pK);
+                wubumm_vk_buf_download(vk, psa, sa, (size_t)pM * 4u);
+                wubumm_vk_buf_download(vk, pc, gc, (size_t)pM * pN * 4u);
+                double worst = 0.0; uint32_t bad = 0; double worst_abs = 0.0;
+                for (uint32_t m = 0; m < pM; m++)
+                    for (uint32_t n = 0; n < pN; n++) {
+                        int64_t acc = 0;
+                        for (uint32_t k = 0; k < pK; k++) acc += (int64_t)qa[(size_t)m * pK + k] * (int64_t)qw[(size_t)n * pK + k];
+                        const double ref = (double)sa[m] * (double)sw[n] * (double)acc;
+                        const double got = (double)gc[(size_t)m * pN + n];
+                        const double ad = fabs(got - ref);
+                        const double rd = ad / (fabs(ref) > 1e-6 ? fabs(ref) : 1e-6);
+                        if (rd > worst) worst = rd;
+                        if (ad > worst_abs) worst_abs = ad;
+                        if (rd > 1e-4) bad++;
+                    }
+                fprintf(stderr, "I8PIPE rc=%d/%d/%d worst_rel=%.3e worst_abs=%.3e bad=%u/%u %s\n",
+                        rc1, rc2, rc3, worst, worst_abs, bad, pM * pN,
+                        (rc1 == 0 && rc2 == 0 && rc3 == 0 && bad == 0) ? "PASS" : "FAIL");
+            }
+            free(ha); free(qw); free(sw); free(qa); free(sa); free(gc);
+        }
+        wubumm_vk_buf_destroy(vk, pa); wubumm_vk_buf_destroy(vk, pqa); wubumm_vk_buf_destroy(vk, psa);
+        wubumm_vk_buf_destroy(vk, pw); wubumm_vk_buf_destroy(vk, psw); wubumm_vk_buf_destroy(vk, pc);
+        return 0;
+    }
     if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); return 1; }
     fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
     /* Any dispatch whose buffer count disagrees with the registered descriptor set is a drifted

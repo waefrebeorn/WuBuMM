@@ -1,0 +1,30 @@
+// gemm_scale_rowcol.comp - apply the per-row activation scale and per-row weight scale to an int8 GEMM
+// result, in place.
+//
+// An int8 GEMM can only produce sum_k qa[m,k]*qw[n,k] as an exact integer. The real product is
+// sa[m]*sw[n]*that integer, where sa is 127/amax of the activation row and sw is the weight row's stored
+// scale. Those two scalars are the ONLY thing standing between the integer result and a usable number, so
+// this is deliberately its own shader: one multiply pair per element, no reduction, no sync, no layout
+// knowledge. Keeping it separate means the GEMM kernel stays a pure integer machine and this stays a pure
+// elementwise map - either can be timed, tested and replaced without touching the other.
+//
+// In place on purpose: C is M*N floats (690 MB at 12032x14336) and a second buffer of that size is exactly
+// the VRAM this whole exercise is trying to save. Each thread reads and writes only its own element, so
+// in-place is race-free without atomics.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) buffer       Cbuf  { float C[]; };
+layout(set = 0, binding = 1) readonly buffer SRbuf { float SR[]; };   // per row of C
+layout(set = 0, binding = 2) readonly buffer SCbuf { float SC[]; };   // per column of C
+
+layout(push_constant) uniform PC { uint M; uint N; uint p0; uint p1; } pc;
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.M || col >= pc.N) return;
+    const uint i = row * pc.N + col;
+    C[i] = C[i] * SR[row] * SC[col];
+}

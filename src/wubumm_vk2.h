@@ -150,6 +150,13 @@ int  wubumm_vk_quant_act_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *q_i8, wubumm_
 int  wubumm_vk_gemm_coopmat_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
                                uint32_t M, uint32_t N, uint32_t K);
+/* per-row x per-column scale epilogue applied in place to an int8 GEMM result */
+/* diagnostic: int8 SSBO read at a large grid (no coopmat, no int8 arithmetic) */
+int  wubumm_vk_i8ssbo_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out_i32,
+                            wubumm_vk_buf_t *a_i8, uint32_t n);
+int  wubumm_vk_gemm_scale_rowcol(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                                 wubumm_vk_buf_t *sr_f32, wubumm_vk_buf_t *sc_f32,
+                                 uint32_t M, uint32_t N);
 int  wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                                uint32_t M, uint32_t N, uint32_t K);

@@ -96,6 +96,8 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v13_shader.h"
 #include "vulkan/gemm_coopmat_v15_shader.h"
 #include "vulkan/quant_act_i8_shader.h"
+#include "vulkan/gemm_scale_rowcol_shader.h"
+#include "vulkan/i8ssbo_probe_shader.h"
 #include "vulkan/gemm_coopmat_v14_shader.h"
 /* v14: v13 with a 64-wide K chunk (stride 72 halves, gcd 4). Halves the barrier count; the 54 KB of
  * shared is free because 1024 threads already pin residency to one workgroup/SM. */
@@ -105,7 +107,9 @@ static int s_gemm_v14_id = -1;
  * 40 halves gives gcd(20,32)=4. Values are untouched, only placement, so it must stay bit-identical. */
 static int s_gemm_v13_id = -1;
 static int s_gemm_v15_id = -1;
-static int s_quant_i8_id = -1;   /* per-row int8 activation quantiser */   /* v13 with PADW 56: same gcd 4, different bank rotation */
+static int s_quant_i8_id = -1;
+static int s_scale_rowcol_id = -1;
+static int s_i8ssbo_probe_id = -1;   /* diagnostic: int8 SSBO read at large grid */   /* per-row x per-col scale epilogue for the int8 GEMM */   /* per-row int8 activation quantiser */   /* v13 with PADW 56: same gcd 4, different bank rotation */
 /* v12: 256x256, 32 warps. Halves BOTH operand streams vs v11 (weight re-reads by the taller M tile,
  * activation re-reads by the wider N tile). 32 KB shared is free here because 1024 threads already
  * caps residency at one workgroup/SM. Opt-in until measured. */
@@ -2376,6 +2380,31 @@ int wubumm_vk_quant_act_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *q_i8, wubumm_v
     return rc;
 }
 
+/* Applies sa[row] * sw[col] to an int8 GEMM result in place. This is the whole difference between the
+ * integer kernel output and a usable product, and it lives here rather than inside the GEMM because the
+ * GEMM must stay a pure integer machine that can be tested against a CPU reference exactly. */
+int wubumm_vk_gemm_scale_rowcol(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                                wubumm_vk_buf_t *sr_f32, wubumm_vk_buf_t *sc_f32,
+                                uint32_t M, uint32_t N) {
+    if (!ctx || !c_f32 || !sr_f32 || !sc_f32) return -1;
+    if (s_scale_rowcol_id < 0) return -1;
+    uint32_t p[4] = { M, N, 0u, 0u };
+    wubumm_vk_buf_t *b[3] = { c_f32, sr_f32, sc_f32 };
+    const uint32_t gx = (N + 15u) / 16u, gy = (M + 15u) / 16u;
+    return wubumm_vk_dispatch(ctx, s_scale_rowcol_id, b, 3, p, 4, gx, gy, 1);
+}
+
+/* Diagnostic only: proves whether int8 SSBO reads survive a large grid. Contains no cooperative
+ * matrix and no int8 arithmetic, so it separates "int8 storage is broken here" from "int8 coopmat is
+ * broken here" - the two explanations for the same device loss. */
+int wubumm_vk_i8ssbo_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *out_i32, wubumm_vk_buf_t *a_i8, uint32_t n) {
+    if (!ctx || !out_i32 || !a_i8 || s_i8ssbo_probe_id < 0) return -1;
+    uint32_t p[4] = { n, 0u, 0u, 0u };
+    wubumm_vk_buf_t *b[2] = { a_i8, out_i32 };
+    const uint32_t gx = (n + 1023u) / 1024u;
+    return wubumm_vk_dispatch(ctx, s_i8ssbo_probe_id, b, 2, p, 4, gx, 1, 1);
+}
+
 int wubumm_vk_i8gemm_selftest(wubumm_vk_ctx_t *ctx) {
     const uint32_t M = 128u, N = 128u, K = 32u;
     int8_t *a = (int8_t *)malloc((size_t)M * K), *w = (int8_t *)malloc((size_t)N * K);
@@ -3993,6 +4022,10 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
      * shaders by index, so inserting anywhere earlier shifts every later id and the engine then
      * dispatches the wrong shader. Measured three times: default output cos 0.133 instead of 1.0. */
     s_quant_i8_id = register_shader(ctx, quant_act_i8_shader, quant_act_i8_shader_size, 3, 4);
+    /* Also last: ids are positional (see the note above). */
+    s_scale_rowcol_id = register_shader(ctx, gemm_scale_rowcol_shader,
+                                       gemm_scale_rowcol_shader_size, 3, 4);
+    s_i8ssbo_probe_id = register_shader(ctx, i8ssbo_probe_shader, i8ssbo_probe_shader_size, 2, 4);
 
     return ctx;
     
