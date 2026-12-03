@@ -1788,8 +1788,15 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
     wubumm_vk_buf_t *gpu_gate_p = NULL, *gpu_up_p = NULL, *gpu_o_p = NULL;
     if (h3_f16) {
+        /* Default is ONE hive slot, not two. Each f16 slot is 735 MB of an 8 GB card, and the card
+         * was measured at 7,691/8,192 MiB with two: every allocation that did not fit fell back to
+         * system RAM and ran at PCIe speed. Measured 2-block compute at T=13,190:
+         *   slots=2  1,245.9 ms/block   bcast 19.9 ms/dispatch  (6 of 6 modulation tensors in RAM)
+         *   slots=1  1,153.7 / 1,130.1  bcast 10.7 ms/dispatch  (3 of 6 now in VRAM)
+         * The lost load/compute overlap is smaller than the eviction it causes. H3_HIVE_SLOTS=2
+         * restores the old behaviour, =0 disables the hive entirely. */
         { const char *hs = getenv("H3_HIVE_SLOTS");
-          g_hive_slots = hs ? atoi(hs) : 0;
+          g_hive_slots = hs ? atoi(hs) : 1;
           wubu_hive_layout_t lay;
           if (g_hive_slots > 0 && wubu_hive_layout_h3(&lay, IH, H, FD) == 0
               && (g_hive = wubu_hive_create(g_hive_slots, &lay)) != NULL) {
