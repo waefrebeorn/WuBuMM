@@ -134,7 +134,10 @@ static int s_gemm_i8raw_id = -1;
 /* Shader table. It was 64 and the registry was already at exactly 64, so the next shader added by anyone was dropped
  * on the floor: register_shader() returned -1, every caller ignored it, and the only symptom was a dispatch helper
  * reporting "shader not registered" long after the edit. Keep headroom and make the overflow loud. */
-#define MAX_SHADERS 96
+/* 96 was exactly full once the per-row int8 quantiser was added, and a full table fails
+ * SILENTLY: register_shader returns -1, every caller just checks id<0, and the shader simply
+ * never runs. Headroom is cheap (a few pointers per slot); being at the ceiling is not. */
+#define MAX_SHADERS 128
 #define MAX_BUFFERS 8
 #define PUSH_CONST_SIZE 16  /* 16 uint32s = 64 bytes */
 
@@ -3917,6 +3920,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             gemm_coopmat_v15_shader_size, 5, 4);
             s_gemm_v14_id = register_shader(ctx, gemm_coopmat_v14_shader,
                                             gemm_coopmat_v14_shader_size, 5, 4);
+
+
+
             /* Say it out loud. register_shader returns a negative id on failure and every caller just
              * checks `id < 0`, so a failed registration used to be invisible until something was
              * dispatched - the "gate that cannot fail" failure mode. One line makes it a fact in the
@@ -3978,17 +3984,16 @@ wubumm_vk_mul_rows_id = register_shader(ctx, elementwise_mul_rows_shader,
                                         (size_t)elementwise_mul_rows_shader_size, 3, 4);
 wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                                         (size_t)elementwise_add_rows_shader_size, 3, 4);
-            /* Registered LAST on purpose: shader ids are assigned in registration order and some code
 
-             * resolves shaders by position, so inserting anywhere earlier shifts every later id and
 
-             * silently dispatches the wrong shader (measured: default output cos 0.133). */
 
-            s_quant_i8_id = register_shader(ctx, quant_act_i8_shader,
-
-            quant_act_i8_shader_size, 3, 4);
 
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
+    /* Registered at the very END of create(): shader ids are positional and code resolves some
+     * shaders by index, so inserting anywhere earlier shifts every later id and the engine then
+     * dispatches the wrong shader. Measured three times: default output cos 0.133 instead of 1.0. */
+    s_quant_i8_id = register_shader(ctx, quant_act_i8_shader, quant_act_i8_shader_size, 3, 4);
+
     return ctx;
     
 fail:
