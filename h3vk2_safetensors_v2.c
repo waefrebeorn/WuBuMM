@@ -577,6 +577,11 @@ static wubumm_vk_buf_t *g_bo16 = NULL;
  * allocation and only read afterwards. */
 
 int g_f16_weights_ready = 0;
+/* Set once an i8 checkpoint has been dequantised into the f16 staging that the coopmat GEMMs bind.
+ * On an i8 file every wubumm_st_get_raw(..., ST_DTYPE_F16) is NULL, so the guards that ask for
+ * bw->*_f16 can never fire and all GEMMs fall to the fp32 shader. This flag is the i8 route into
+ * the same tensor-core path. */
+int g_i8_f16_ready = 0;
 /* End-of-compute timestamp of the previous block, for the inter-block gap probe. */
 double g_t_prev_done = 0.0;
 /* End-of-body marker: separates "between iterations" from "inside the next block's head". */
@@ -712,6 +717,23 @@ if (gpu_dequant && bw->qkv_i8) {
      * i.e. the transposed shape. */
     convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_out, sc_out, bo, 0, 0,
                                            (uint32_t)IH, (uint32_t)H, (uint32_t)IH, 0, rot);
+    /* FFN weights: when the f16 tensor-core path is on, dequantise STRAIGHT INTO the f16 staging
+     * the coopmat GEMMs bind (fg16/f1_16/f2_16). Two things fall out of that:
+     *   1. half the write traffic of the f32 dequant (which measured 1,800 ms/block, 8.3%);
+     *   2. the FFN coopmat guards become reachable on an i8 checkpoint, where
+     *      wubumm_st_get_raw(..., ST_DTYPE_F16) is NULL and every FFN GEMM otherwise falls back
+     *      to fp32 shader 33 - 90.3% of device time at 2,163 ms per dispatch.
+     * The f32 buffers are only filled on the actual f32 path; filling both would pay twice. */
+    if (h3_f16 && fg16 && f1_16 && f2_16) {
+        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, fg16, 0, 0,
+                                               (uint32_t)H, (uint32_t)FD, (uint32_t)H, 0, rot);
+        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, f1_16, (uint32_t)(FD*H), 0,
+                                               (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
+        convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, f2_16, 0, 0,
+                                               (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
+        if (convrot_rc == 0) g_i8_f16_ready = 1;
+        else fprintf(stderr, "DEQ f16 rc=%d - FFN stays on the f32 path\n", convrot_rc);
+    } else {
     /* fc1 is [2*FD, H] on disk but the two halves live in two buffers: bfg holds the gate half and
      * bf1 the up half, FD rows each. Writing 2*FD rows into bfg (sized FD*H) overran into bf1. */
     convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_fc1, sc_fc1, bfg, 0, 0,
@@ -721,6 +743,7 @@ if (gpu_dequant && bw->qkv_i8) {
                                            (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
     convrot_rc |= wubumm_vk_convrot_i8_f32(vk, i8_fc2, sc_fc2, bf2, 0, 0,
                                            (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
+    }
     double t_wdeq = h3_now_s();
     if (getenv("H3_TIMING"))
         fprintf(stderr, "    WSTAT bl=%d upload=%.1fms dequant=%.1fms\n",
@@ -3815,7 +3838,7 @@ int main(int argc, char **argv) {
                 free(_h);
             }
             /* 7. FFN gate + up */
-            if (bw.fc1_f16 && h3_f16) {
+            if ((bw.fc1_f16 || g_i8_f16_ready) && h3_f16) {
                 /* tensor-core f16: one activation cast serves both gate and up.
                  * v6 zero-initialises the accumulator in-register, so no C clear is needed. */
                 wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
@@ -3883,7 +3906,7 @@ int main(int argc, char **argv) {
             }
 
             /* 9. FFN down */
-            if (bw.fc2_f16 && h3_f16) {
+            if ((bw.fc2_f16 || g_i8_f16_ready) && h3_f16) {
                 wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
                 gpu_o = gpu_o_p;
                 const double t2f0 = h3_now_s();
