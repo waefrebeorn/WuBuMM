@@ -94,6 +94,7 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v11_shader.h"
 #include "vulkan/gemm_coopmat_v12_shader.h"
 #include "vulkan/gemm_coopmat_v13_shader.h"
+#include "vulkan/gemm_coopmat_v15_shader.h"
 #include "vulkan/gemm_coopmat_v14_shader.h"
 /* v14: v13 with a 64-wide K chunk (stride 72 halves, gcd 4). Halves the barrier count; the 54 KB of
  * shared is free because 1024 threads already pin residency to one workgroup/SM. */
@@ -102,6 +103,7 @@ static int s_gemm_v14_id = -1;
  * dwords, so column-major B loads hit banks (16*i)%32 = only {0,16} -> a 16-way bank conflict.
  * 40 halves gives gcd(20,32)=4. Values are untouched, only placement, so it must stay bit-identical. */
 static int s_gemm_v13_id = -1;
+static int s_gemm_v15_id = -1;   /* v13 with PADW 56: same gcd 4, different bank rotation */
 /* v12: 256x256, 32 warps. Halves BOTH operand streams vs v11 (weight re-reads by the taller M tile,
  * activation re-reads by the wider N tile). 32 KB shared is free here because 1024 threads already
  * caps residency at one workgroup/SM. Opt-in until measured. */
@@ -2231,6 +2233,15 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
      *   v11 (stride 32): 927.14 / 927.27 / 933.22 / 941.51 / 945.33 ms
      *   v13 (stride 40): 773.98 / 777.31 / 784.09 / 791.34 / 791.83 ms
      * -154 ms/block = 16.4%, six noise floors wide, from ONE constant. H3_NO_CMAT_V13=1 restores v11. */
+    /* v15 = v13 with PADW 56. Both are gcd(stride,32)=4, so this tests whether the bank ROTATION
+     * matters at all, or whether only the gcd does. Opt-in (H3_CMAT_V15=1) until measured. */
+    static int use_v15 = -1;
+    if (use_v15 < 0) use_v15 = (getenv("H3_CMAT_V15") && getenv("H3_CMAT_V15")[0] != '0') ? 1 : 0;
+    if (use_v15 && s_gemm_v15_id >= 0 && !(M % 256u) && !(N % 128u) && !(K % 32u)) {
+        uint32_t p15[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b15[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v15_id, b15, 5, p15, 4, N / 128u, M / 256u, 1);
+    }
     if (use_v13 < 0) use_v13 = getenv("H3_NO_CMAT_V13") ? 0 : 1;
     if (use_v13 && s_gemm_v13_id >= 0 && !(M % 256u) && !(N % 128u) && !(K % 32u)) {
         uint32_t p13[4] = { M, N, K, 0 };
@@ -3832,6 +3843,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             gemm_coopmat_v12_shader_size, 5, 4);
             s_gemm_v13_id = register_shader(ctx, gemm_coopmat_v13_shader,
                                             gemm_coopmat_v13_shader_size, 5, 4);
+            s_gemm_v15_id = register_shader(ctx, gemm_coopmat_v15_shader,
+                                            gemm_coopmat_v15_shader_size, 5, 4);
             s_gemm_v14_id = register_shader(ctx, gemm_coopmat_v14_shader,
                                             gemm_coopmat_v14_shader_size, 5, 4);
             /* Say it out loud. register_shader returns a negative id on failure and every caller just
