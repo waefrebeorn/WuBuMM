@@ -1,0 +1,56 @@
+// quant_act_i8.comp - per-row int8 activation quantiser (one invocation per row).
+//
+// DESIGN NOTE, measured: the "natural" version (128 threads per row, shared-memory tree reduction, two
+// barrier'd passes) makes vkCreateComputePipelines fail on this driver with VK_ERROR_UNKNOWN (-13) while
+// every other shader in the engine registers fine and spirv-val reports the SPIR-V as valid for
+// vulkan1.1. Rather than fight the driver, this version removes the failure's ingredients entirely: ONE
+// invocation owns one whole row, so there is no shared memory, no barrier, no reduction and no cross-thread
+// communication at all. Rows are independent, so parallelism comes from the grid, not from the workgroup.
+// Cost is bounded by bandwidth, and the row is read twice (amax, then quantise) - the second read is L2-hot
+// because the whole row is only K*2 bytes.
+//
+// CODES ARE PACKED 4-PER-uint32 (little-endian) rather than declared as int8_t, so no 8-bit storage
+// capability is required; the buffer is byte-identical to a plain int8 array for any consumer.
+//
+// Contract: in f16 activations [M][K]; out packed int8 codes [M][K/4] uints; scale f32 per row = 127/amax.
+// Rounding is roundEven (half-to-even), never a truncating cast.
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer InBuf  { float16_t X[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint      Q[]; };
+layout(set = 0, binding = 2) writeonly buffer ScBuf  { float     S[]; };
+
+layout(push_constant) uniform PC { uint M; uint K; uint pad0; uint pad1; } pc;
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.M) return;
+    const uint base = row * pc.K;
+    const uint words = pc.K >> 2;
+    const uint wbase = row * words;
+
+    float amax = 0.0;
+    for (uint k = 0u; k < pc.K; k++) {
+        const float a = abs(float(X[base + k]));
+        if (a > amax) amax = a;
+    }
+    const float scale = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    S[row] = scale;
+
+    if (scale == 0.0) {
+        for (uint w = 0u; w < words; w++) Q[wbase + w] = 0u;
+    } else {
+        for (uint w = 0u; w < words; w++) {
+            const uint k0 = w << 2;
+            uint packed = 0u;
+            for (uint j = 0u; j < 4u; j++) {
+                const float v = clamp(float(X[base + k0 + j]) * scale, -127.0, 127.0);
+                packed |= (uint(int(roundEven(v))) & 0xFFu) << (8u * j);
+            }
+            Q[wbase + w] = packed;
+        }
+    }
+}

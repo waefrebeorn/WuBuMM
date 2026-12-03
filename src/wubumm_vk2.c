@@ -95,6 +95,7 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v12_shader.h"
 #include "vulkan/gemm_coopmat_v13_shader.h"
 #include "vulkan/gemm_coopmat_v15_shader.h"
+#include "vulkan/quant_act_i8_shader.h"
 #include "vulkan/gemm_coopmat_v14_shader.h"
 /* v14: v13 with a 64-wide K chunk (stride 72 halves, gcd 4). Halves the barrier count; the 54 KB of
  * shared is free because 1024 threads already pin residency to one workgroup/SM. */
@@ -103,7 +104,8 @@ static int s_gemm_v14_id = -1;
  * dwords, so column-major B loads hit banks (16*i)%32 = only {0,16} -> a 16-way bank conflict.
  * 40 halves gives gcd(20,32)=4. Values are untouched, only placement, so it must stay bit-identical. */
 static int s_gemm_v13_id = -1;
-static int s_gemm_v15_id = -1;   /* v13 with PADW 56: same gcd 4, different bank rotation */
+static int s_gemm_v15_id = -1;
+static int s_quant_i8_id = -1;   /* per-row int8 activation quantiser */   /* v13 with PADW 56: same gcd 4, different bank rotation */
 /* v12: 256x256, 32 warps. Halves BOTH operand streams vs v11 (weight re-reads by the taller M tile,
  * activation re-reads by the wider N tile). 32 KB shared is free here because 1024 threads already
  * caps residency at one workgroup/SM. Opt-in until measured. */
@@ -2357,6 +2359,20 @@ int wubumm_vk_gemm_coopmat_i8_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_i32
 /* Self-test for the int8 cooperative-matrix GEMM: synthetic int8 operands checked against a CPU
  * integer reference, so "does the int8 path compute the right integers" is answered before anyone builds
  * a quantisation pipeline on top of it. 128x128x32 satisfies the kernel's M%128 / N%128 / K%32 guards. */
+int wubumm_vk_quant_act_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *q_i8, wubumm_vk_buf_t *s_f32,
+                           wubumm_vk_buf_t *x_f16, uint32_t M, uint32_t K) {
+    if (getenv("H3_I8_SELFTEST"))
+    if (s_quant_i8_id < 0) return -1;
+    uint32_t p[4] = { M, K, 0u, 0u };
+    wubumm_vk_buf_t *b[3] = { x_f16, q_i8, s_f32 };
+    /* The shader is one-invocation-per-row with local_size_x=64, so the grid must cover M threads:
+     * dispatching M *workgroups* would launch 64x the rows and most would early-out. */
+    const uint32_t gx = (M + 63u) / 64u;
+    const int rc = wubumm_vk_dispatch(ctx, s_quant_i8_id, b, 3, p, 4, gx, 1, 1);
+    if (getenv("H3_I8_SELFTEST"))
+    return rc;
+}
+
 int wubumm_vk_i8gemm_selftest(wubumm_vk_ctx_t *ctx) {
     const uint32_t M = 128u, N = 128u, K = 32u;
     int8_t *a = (int8_t *)malloc((size_t)M * K), *w = (int8_t *)malloc((size_t)N * K);
@@ -3519,14 +3535,18 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     VkPhysicalDevice16BitStorageFeatures st16 = {0};
     st16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    /* 8-bit storage: the int8 GEMM and the per-row activation quantiser declare int8_t SSBOs.
+     * Without these flags such shaders cannot be created at all - which is why the quantiser
+     * dispatch returned rc=-1 while the int8 coopmat GEMM (int8 read as raw dwords) worked. */
     {
         VkPhysicalDeviceFeatures2 f2 = {0};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         v12.pNext = &st16;
         f2.pNext = &v12;
         vkGetPhysicalDeviceFeatures2(ctx->physical, &f2);
-        fprintf(stderr, "VK: shaderFloat16=%d storageBuffer16Bit=%d uniformStorage16Bit=%d\n",
-                v12.shaderFloat16, st16.storageBuffer16BitAccess, st16.uniformAndStorageBuffer16BitAccess);
+        fprintf(stderr, "VK: shaderFloat16=%d storageBuffer16Bit=%d uniformStorage16Bit=%d shaderInt8=%d storage8Bit=%d\n",
+                v12.shaderFloat16, st16.storageBuffer16BitAccess, st16.uniformAndStorageBuffer16BitAccess,
+                (int)v12.shaderInt8, (int)v12.storageBuffer8BitAccess);
     }
     /* Validation proved this gate is wrong: shaders declare 16-bit StorageBuffer and Uniform
      * variables whether or not the cooperative-matrix path is taken, so gating the features on coopmat
@@ -3549,6 +3569,15 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
              * query printed 1 for every one of the three flags. */
             head = &v12;
             tail = &st16;
+            /* The 8-bit flags MUST live on VkPhysicalDeviceVulkan12Features, not on a separate
+             * VkPhysicalDevice8BitStorageFeatures: aliased structs alongside v12 violate
+             * VUID-VkDeviceCreateInfo-pNext-02830 and the driver then fails pipeline creation for any
+             * shader needing StorageBuffer8BitAccess (measured: VK_ERROR_UNKNOWN, -13). */
+            if (0 && v12.storageBuffer8BitAccess && v12.shaderInt8) {   /* BISECT: temporarily off */
+                v12.shaderInt8 = VK_TRUE;
+                v12.storageBuffer8BitAccess = VK_TRUE;
+                v12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+            }
         }
         if (s_has_coopmat) {
             cm_feat.cooperativeMatrix = VK_TRUE;
@@ -3949,6 +3978,16 @@ wubumm_vk_mul_rows_id = register_shader(ctx, elementwise_mul_rows_shader,
                                         (size_t)elementwise_mul_rows_shader_size, 3, 4);
 wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                                         (size_t)elementwise_add_rows_shader_size, 3, 4);
+            /* Registered LAST on purpose: shader ids are assigned in registration order and some code
+
+             * resolves shaders by position, so inserting anywhere earlier shifts every later id and
+
+             * silently dispatches the wrong shader (measured: default output cos 0.133). */
+
+            s_quant_i8_id = register_shader(ctx, quant_act_i8_shader,
+
+            quant_act_i8_shader_size, 3, 4);
+
     fprintf(stderr, "VK: %d shaders registered\n", ctx->num_shaders);
     return ctx;
     

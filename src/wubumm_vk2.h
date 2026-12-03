@@ -145,6 +145,8 @@ int  wubumm_vk_gemm_coopmat_i8_probe(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_i3
                                      wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
                                      uint32_t M, uint32_t N, uint32_t K);
 int  wubumm_vk_i8gemm_selftest(wubumm_vk_ctx_t *ctx);
+int  wubumm_vk_quant_act_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *q_i8, wubumm_vk_buf_t *s_f32,
+                              wubumm_vk_buf_t *x_f16, uint32_t M, uint32_t K);
 int  wubumm_vk_gemm_coopmat_i8(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                wubumm_vk_buf_t *a_i8, wubumm_vk_buf_t *w_i8,
                                uint32_t M, uint32_t N, uint32_t K);

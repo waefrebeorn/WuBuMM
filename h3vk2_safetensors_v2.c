@@ -1372,7 +1372,55 @@ int main(int argc, char **argv) {
 
     /* Create Vulkan context */
     wubumm_vk_ctx_t *vk = wubumm_vk2_create();
-    if (getenv("H3_I8_SELFTEST")) { const int rc = wubumm_vk_i8gemm_selftest(vk); (void)rc; }
+    if (getenv("H3_I8_SELFTEST")) {
+        const int rc_gemm = wubumm_vk_i8gemm_selftest(vk);
+        /* Quantiser gate: every code must dequantise to within half an int8 step of its input, and the
+         * per-row scale must equal 127/amax. Anything worse means the pipeline would lose accuracy before
+         * the GEMM even runs. */
+        {
+            const uint32_t M = 64u, K = 64u;
+            uint16_t *xh = (uint16_t *)malloc((size_t)M * K * 2);
+            float    *xr = (float *)malloc((size_t)M * K * sizeof(float));
+            int8_t   *qh = (int8_t *)malloc((size_t)M * K);
+            float    *sh = (float *)malloc((size_t)M * sizeof(float));
+            int bad = 0; float worst = 0.f, worst_scale = 0.f;
+            for (uint32_t i = 0; i < M; i++)
+                for (uint32_t k = 0; k < K; k++) {
+                    const float v = ((float)((int)((i * 13u + k * 7u) % 101u) - 50)) / 50.0f;
+                    xr[(size_t)i * K + k] = v;
+                    xh[(size_t)i * K + k] = f2h(v);
+                }
+            wubumm_vk_buf_t *bx = wubumm_vk_buf_create(vk, (size_t)M * K * 2, 1);
+            wubumm_vk_buf_t *bq = wubumm_vk_buf_create(vk, (size_t)M * K, 1);
+            wubumm_vk_buf_t *bs = wubumm_vk_buf_create(vk, (size_t)M * sizeof(float), 1);
+            wubumm_vk_buf_upload(vk, bx, xh, (size_t)M * K * 2);
+            wubumm_vk_buf_zero(vk, bq, (size_t)M * K);
+            wubumm_vk_buf_zero(vk, bs, (size_t)M * sizeof(float));
+            const int rc_q = wubumm_vk_quant_act_i8(vk, bq, bs, bx, M, K);
+            wubumm_vk_buf_download(vk, bq, qh, (size_t)M * K);
+            wubumm_vk_buf_download(vk, bs, sh, (size_t)M * sizeof(float));
+            for (uint32_t i = 0; i < M; i++) {
+                float am = 0.f;
+                for (uint32_t k = 0; k < K; k++) am = fmaxf(am, fabsf(xr[(size_t)i * K + k]));
+                const float sr = (am > 0.f) ? 127.0f / am : 0.f;
+                worst_scale = fmaxf(worst_scale, fabsf(sh[i] - sr));
+                for (uint32_t k = 0; k < K; k++) {
+                    /* scale = 127/amax, so codes are value*scale and DEQUANT IS code/scale. The first
+                     * version multiplied here and "measured" 16,457 error - the test was wrong, not
+                     * the shader. */
+                    const float deq = (sh[i] > 0.f) ? ((float)qh[(size_t)i * K + k] / sh[i]) : 0.f;
+                    const float err = fabsf(deq - xr[(size_t)i * K + k]);
+                    worst = fmaxf(worst, err);
+                    /* 0.5/sh = half an int8 step; +2e-3 absorbs f16 representation of the input. */
+                    if (sh[i] > 0.f && err > 0.5f / sh[i] + 2e-3f) bad++;
+                }
+            }
+            /* A failed dispatch leaves the buffers zero, and zeros satisfy every tolerance - the first
+             * version of this test printed PASS with rc=-1. A gate that cannot fail is not a gate. */
+            if (rc_q != 0 || worst_scale > 1e-2f || worst == 0.f)   /* f16 amax explains ~3e-3 */ bad = bad ? bad : 1;
+            fprintf(stderr, "I8QUANT rc=%d scale_err=%.6f worst_dequant=%.6f viol=%d/%u %s\n", rc_q, worst_scale, worst, bad, M * K, bad ? "FAIL" : "PASS");
+        }
+    }
     if (!vk) { fprintf(stderr, "FAIL: no Vulkan\n"); return 1; }
     fprintf(stderr, "VK device: %s\n", wubumm_vk_device_name(vk));
     /* Any dispatch whose buffer count disagrees with the registered descriptor set is a drifted
