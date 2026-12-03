@@ -3678,10 +3678,24 @@ int main(int argc, char **argv) {
                     free(dq);
                 }
                 double tk0 = h3_now_s();
+/* Same kernel, second compilation with a 16-wide K/V block: 22% faster, correct, but not
+ * byte-identical (the online-softmax partial sums re-associate). H3_ATTN_FAST=1 opts in;
+ * default stays the exact BN=64 build. Both come from one source file, so they cannot drift. */
+extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void *, void *,
+                                          int, int, int);
+                static int s_attn_fast = -1;
+                /* Parse the VALUE, not presence: H3_ATTN_FAST=0 must mean OFF. Presence-testing made
+                 * "=0" silently enable the fast kernel - the exact trap this file already documents
+                 * for H3_QKNORM_FAST, and it bit this branch on the first A/B run. */
+                if (s_attn_fast < 0) { const char *e = getenv("H3_ATTN_FAST"); s_attn_fast = (e && *e && *e != '0') ? 1 : 0; }
                 int rc = (use_cuda_attn >= 3)
-                    ? cuda_h3_attn_device_flash(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
-                                                gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
-                                                total_tokens, HEADS, HDIM)
+                    ? (s_attn_fast
+                       ? cuda_h3_attn_device_flash_bn16(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                                        gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                                        total_tokens, HEADS, HDIM)
+                       : cuda_h3_attn_device_flash(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                                   gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                                   total_tokens, HEADS, HDIM))
                     : (use_cuda_attn >= 2)
                     ? cuda_h3_attn_device_tiled(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                                 gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,

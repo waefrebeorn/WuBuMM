@@ -18,6 +18,7 @@ CCBIN="$MSVC/bin/Hostx64/x64"
 nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -fmad=false -c -o build/cuda_h3_attn.obj cuda_h3_attn.cu || exit 1
 nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -DH3T_NO_MAIN -c -o build/cuda_h3_attn_tiled.obj cuda_h3_attn_tiled.cu || exit 1
 nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -c -o build/cuda_h3_attn_flash.obj cuda_h3_attn_flash.cu || exit 1
+nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -c -o build/cuda_h3_attn_flash_bn16.obj cuda_h3_attn_flash_bn16.cu || exit 1
 
 echo "BUILD GEOMETRY: LATENT_T=$T LATENT_H=$TH LATENT_W=$TW -> $SUF"
 CL="$MSVC/bin/Hostx64/x64/cl.exe"
@@ -29,6 +30,7 @@ CL="$MSVC/bin/Hostx64/x64/cl.exe"
    src/wubumm_vk_arena.c src/wubumm_vk2.c src/wubumm_safetensors.c src/wubumm_convrot.c \
    src/wubumm_h3_text.c src/wubu_sha256.c src/h3_text_cache.c src/h3_linear.c \
    build/cuda_h3_attn.obj build/cuda_h3_attn_tiled.obj build/cuda_h3_attn_flash.obj \
+   build/cuda_h3_attn_flash_bn16.obj \
    /I src /I src/vulkan /I include \
    /link vulkan-1.lib cudart.lib cublas.lib
 rc=$?
