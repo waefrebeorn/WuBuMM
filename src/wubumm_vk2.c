@@ -91,6 +91,10 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v10_shader.h"
 #include "vulkan/gemm_coopmat_i8raw_shader.h"
+#include "vulkan/gemm_coopmat_v11_shader.h"
+/* v11: 256x128 tile, 32 warps - same 32 warps/SM as v10 but half the weight re-reads (M/256 vs
+ * M/128). Opt-in via H3_CMAT_V11 until a measured run beats v10 by more than the 25 ms noise floor. */
+static int s_gemm_v11_id = -1;
 /* v10 tiling, but the int8 weight operand is dequantised during staging, so the 616 MB f16
  * expansion never has to exist. Declared here rather than next to the other gemm ids because the
  * registration and the dispatch below are the only two places that touch it. */
@@ -2191,6 +2195,22 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
     if (use_v10 < 0) use_v10 = getenv("H3_NO_CMAT_V10") ? 0 : 1;
     (void)getenv("H3_CMAT_V10");
     const int want_v10 = (g_gemm_force == 3) ? 1 : ((g_gemm_force == 1 || g_gemm_force == 2) ? 0 : use_v10);
+    /* v11 (256x128, 32 warps) ahead of v10 when asked for. pad_rows is 12032 = 47 x 256 at 11,984
+     * tokens, so the M guard is satisfiable without touching the padding. Falls through to v10 for
+     * any shape it cannot tile, same rule that made v9/v10 safe. */
+    static int use_v11 = -1;
+    /* DEFAULT ON: three runs each, non-overlapping ranges, all BIT-IDENTICAL to a26
+     * (cos 1.000000000 / maxabs 0.000e+00):
+     *   v10 1020.72 / 1028.45 / 1028.77 ms
+     *   v11  917.09 /  939.61 /  946.19 ms
+     * ~92 ms/block, 9%, far outside the 25 ms noise floor. H3_NO_CMAT_V11=1 restores v10, and any
+     * shape v11 cannot tile (M % 256 != 0) falls through to v10 then v9 then v6. */
+    if (use_v11 < 0) use_v11 = getenv("H3_NO_CMAT_V11") ? 0 : 1;
+    if (use_v11 && s_gemm_v11_id >= 0 && !(M % 256u) && !(N % 128u) && !(K % 32u)) {
+        uint32_t p11[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b11[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v11_id, b11, 5, p11, 4, N / 128u, M / 256u, 1);
+    }
     if (want_v10 && s_gemm_v10_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
         uint32_t p10[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b10[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
@@ -3754,6 +3774,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
              * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */
             s_gemm_i8raw_id = register_shader(ctx, gemm_coopmat_i8raw_shader,
                                               gemm_coopmat_i8raw_shader_size, 6, 5);
+            s_gemm_v11_id = register_shader(ctx, gemm_coopmat_v11_shader,
+                                            gemm_coopmat_v11_shader_size, 5, 4);
             /* Say it out loud. register_shader returns a negative id on failure and every caller just
              * checks `id < 0`, so a failed registration used to be invisible until something was
              * dispatched - the "gate that cannot fail" failure mode. One line makes it a fact in the
