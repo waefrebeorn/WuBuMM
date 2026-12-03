@@ -3754,6 +3754,12 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
              * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */
             s_gemm_i8raw_id = register_shader(ctx, gemm_coopmat_i8raw_shader,
                                               gemm_coopmat_i8raw_shader_size, 6, 5);
+            /* Say it out loud. register_shader returns a negative id on failure and every caller just
+             * checks `id < 0`, so a failed registration used to be invisible until something was
+             * dispatched - the "gate that cannot fail" failure mode. One line makes it a fact in the
+             * log instead of an assumption. */
+            fprintf(stderr, "I8RAW: shader id=%d (6 bindings, 5-word push) %s\n",
+                    s_gemm_i8raw_id, s_gemm_i8raw_id >= 0 ? "registered" : "FAILED");
             /* int8 path: A and W are int8 tiles, C is f32, one 128x128 tile over 16 subgroups. */
             s_gemm_i8cm_id = register_shader(ctx, gemm_i8cm_shader, gemm_i8cm_shader_size, 3, 4);
             s_gemm_i8cm_probe_id = register_shader(ctx, gemm_i8cm_probe_shader,
