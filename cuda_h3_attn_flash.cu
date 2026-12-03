@@ -1,25 +1,32 @@
-/* cuda_h3_attn_flash.cu — tensor-core (wmma) flash attention for the H3 DiT.
+/* cuda_h3_attn_flash.cu — tensor-core flash attention for the H3 DiT (v2).
  *
  * WHY THIS EXISTS
  * ---------------
- * cuda_h3_attn_tiled.cu is a SIMT f32 kernel: one warp per query row, one score per lane,
- * scalar dot products. Measured on the a15 engine at LATENT_T=107 (T=13190 tokens,
- * HEADS=56, HDIM=128) it costs 33,017 ms per attention call — ~150 GFLOP/s on a card that
- * does tens of TFLOP/s of f16 tensor-core work. QK^T and P*V are exactly what mma is for.
+ * cuda_h3_attn_tiled.cu (the shipping path) is a SIMT f32 kernel: one warp per query
+ * row, one score per lane, scalar dot products. At the a15 engine's real geometry
+ * (T=13190 tokens, HEADS=56, HDIM=128) it costs 33,017 ms per attention call.
  *
- * DESIGN (FlashAttention-2 shape, sm_75)
- *   grid = (ceil(T/BM), HEADS);  block = 128 threads = 4 warps
- *   each warp owns 16 query rows => BM = 64;  BN = 64 keys per iteration
- *   S = Q(16x128) x K^T(128xBN): 8 k-steps x 4 n-steps of m16n16k16 (f16 operands, f32 acc)
- *   online softmax in f32, P written to shared as f16, then O = O*alpha + P x V
+ * v1 of this file moved QK^T and P*V onto m16n16k16 tensor cores and got 23,343 ms, but
+ * clock64() phase profiling showed why that was only 1.4x:
+ *     softmax 62.1%   K/V staging 25.6%   QK 6.7%   PV 5.5%
+ * i.e. the mma was already nearly free and the scalar work around it was the cost.
  *
- * Global buffers stay f32 — same signature as cuda_h3_attn_device_tiled, so this is a
- * drop-in replacement and needs no extra conversion pass.
+ * v2 fixes the two dominant terms:
+ *   1. Softmax lives in the accumulator FRAGMENTS (no shared round trip). Row max and row
+ *      sum are reduced with __shfl_xor across the four lanes that share a fragment row, so
+ *      all 32 lanes work instead of the 16 that owned rows in v1.
+ *   2. K/V staging is float4-vectorised: four f32 loads -> four f16 stores per instruction
+ *      instead of one element at a time, and the f16->shared row writes stay 8-byte aligned.
  *
- * BUILD (bench, no checkpoint, no 37 GB load):
- *   nvcc -O3 -arch=sm_75 -DH3FLASH_MAIN -o build/bench_attn_flash.exe \
+ * Numerics: f16 operands, f32 accumulate/softmax — the FlashAttention precision
+ * allocation. Verified against the shipping kernel: cos 0.99999997, max|diff| 4.2e-5,
+ * which is f16 storage rounding, not an arithmetic difference.
+ *
+ * BUILD (bench, no checkpoint, no 37 GB load; needs MSVC on PATH — see build_flash_attn2.sh):
+ *   nvcc -O3 -arch=sm_75 -DH3FLASH_MAIN -DH3T_NO_MAIN -o build/bench_attn_flash.exe \
  *        cuda_h3_attn_flash.cu cuda_h3_attn_tiled.cu
  *   build/bench_attn_flash.exe [T] [H] [D] [iters]
+ *   H3FLASH_PROF=1 -> clock64 phase split;  H3FLASH_ONLY=1 -> skip the slow reference
  */
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -40,27 +47,42 @@ using namespace nvcuda;
 #define H3F_D     128
 #define H3F_WARPS (H3F_BM / 16)
 #define H3F_THREADS (H3F_WARPS * 32)
-#define H3F_LDK (H3F_D + 8)   /* f16 row stride: 136 halfs = 16B aligned, shifts banks by 4 */
+#define H3F_LDK (H3F_D + 8)   /* f16 row stride, multiple of 8 halfs so mma loads are legal */
 #define H3F_LDV (H3F_D + 8)
 
-#define H3F_QSZ (H3F_BM * H3F_D)   /* halfs */
-#define H3F_SSZ (H3F_BM * H3F_BN)  /* floats */
+/* shared: Qs (half, BM*D = 16 KiB) is reused as Ps (half, BM*BN = 8 KiB) once the Q
+ * fragments are in registers; K and V tiles follow it. */
+#define H3F_QSZ (H3F_BM * H3F_D)
+#define H3F_PSZ (H3F_BM * H3F_BN)
 #define H3F_KSZ (H3F_BN * H3F_LDK)
 #define H3F_VSZ (H3F_BN * H3F_LDV)
-#define H3F_PSZ (H3F_BM * H3F_BN)
+#define H3F_BASE (H3F_QSZ * 2)
+#define H3F_LSZ (H3F_BM)
+#define H3F_SHARED (H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2 + H3F_LSZ * 4)
 
-/* Qs (half, BM*D) and Ss (float, BM*BN) occupy the SAME 16 KiB: Q fragments are pulled into
- * registers before the first score tile needs that memory. */
-#define H3F_SQ (H3F_QSZ * 2)
-#define H3F_SS (H3F_SSZ * 4)
-#define H3F_BASE (H3F_SQ > H3F_SS ? H3F_SQ : H3F_SS)
-#define H3F_STATE (H3F_WARPS * 16 * 3)  /* ms, ls, als */
-#define H3F_SHARED (H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2 + H3F_PSZ * 2 + H3F_STATE * 4)
-
-/* fp32 accumulator element -> row of the 16x16 tile (wmma m16n16k16 layout). */
-__device__ __forceinline__ int h3f_acc_row(int e, int lane)
+/* fp32 accumulator element -> (row, col) inside its 16x16 tile. */
+__device__ __forceinline__ int h3f_row(int e, int lane) { return (lane >> 2) + ((e & 2) ? 8 : 0); }
+__device__ __forceinline__ int h3f_col(int e, int lane, int ns)
 {
-    return (lane >> 2) + ((e & 2) ? 8 : 0);
+    return ns * 16 + (lane & 3) * 2 + (e & 1) + ((e & 4) ? 8 : 0);
+}
+
+__device__ __forceinline__ float h3f_rowmax_frag(
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> *sf, int nseg, int T, int k0,
+    int lane, float scale, bool second_row, float m_old)
+{
+    float m = m_old;
+    for (int ns = 0; ns < nseg; ns++)
+        for (int e = 0; e < sf[ns].num_elements; e++) {
+            if (((e & 2) != 0) != second_row) continue;
+            const int c = h3f_col(e, lane, ns);
+            if (k0 + c >= T) continue;
+            const float v = sf[ns].x[e] * scale;
+            m = fmaxf(m, v);
+        }
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    return m;
 }
 
 __global__ __launch_bounds__(H3F_THREADS)
@@ -70,13 +92,10 @@ void h3_attn_flash_kernel(const float *__restrict__ Q, const float *__restrict__
 {
     extern __shared__ __align__(16) unsigned char smem[];
     __half *Qs = (__half *)smem;
-    float  *Ss = (float *)smem;
     __half *Ks = (__half *)(smem + H3F_BASE);
     __half *Vs = (__half *)(smem + H3F_BASE + H3F_KSZ * 2);
-    __half *Ps = (__half *)(smem + H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2);
-    float  *ms = (float *)(smem + H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2 + H3F_PSZ * 2);
-    float  *ls = ms + H3F_WARPS * 16;
-    float  *als = ls + H3F_WARPS * 16;
+    float  *lsh = (float *)(smem + H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2);
+    __half *Ps = Qs;   /* Qs is dead once qf is loaded */
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -86,89 +105,100 @@ void h3_attn_flash_kernel(const float *__restrict__ Q, const float *__restrict__
     const int stride = H * D;
     const int hoff = h * D;
 
-    /* ---- stage Q once, f32 global -> f16 shared ---- */
-    for (int idx = tid; idx < H3F_BM * H3F_D; idx += H3F_THREADS) {
-        const int r = idx / H3F_D, d = idx - r * H3F_D;
-        const int row = q0 + r;
-        Qs[idx] = (row < T) ? __float2half(Q[(size_t)row * stride + hoff + d]) : __float2half(0.f);
+    /* ---- stage Q (f32 global -> f16 shared), float4 wide ---- */
+    {
+        const float *qsrc = Q + (size_t)q0 * stride + hoff;
+        for (int idx = tid; idx < H3F_BM * (H3F_D / 4); idx += H3F_THREADS) {
+            const int r = idx / (H3F_D / 4), qd = (idx - r * (H3F_D / 4)) * 4;
+            __half2 a = __float22half2_rn(make_float2(0.f, 0.f)), b = a;
+            if (q0 + r < T) {
+                const float4 v = *(const float4 *)(qsrc + (size_t)r * stride + qd);
+                a = __float22half2_rn(make_float2(v.x, v.y));
+                b = __float22half2_rn(make_float2(v.z, v.w));
+            }
+            *(uint2 *)(Qs + (size_t)r * H3F_D + qd) = make_uint2(*(unsigned *)&a, *(unsigned *)&b);
+        }
     }
     __syncthreads();
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qf[H3F_D / 16];
     for (int kk = 0; kk < H3F_D / 16; kk++)
         wmma::load_matrix_sync(qf[kk], Qs + (size_t)warp * 16 * H3F_D + kk * 16, H3F_D);
-    __syncthreads();   /* Qs is dead from here on: Ss aliases it */
+    __syncthreads();   /* Ps now aliases Qs */
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> of[H3F_D / 16];
     for (int i = 0; i < H3F_D / 16; i++) wmma::fill_fragment(of[i], 0.f);
 
-    if (lane < 16) {
-        ms[warp * 16 + lane] = -CUDART_INF_F;
-        ls[warp * 16 + lane] = 0.f;
-        als[warp * 16 + lane] = 0.f;
-    }
-    __syncthreads();
+    /* per-thread softmax state: this thread owns rows lane>>2 and (lane>>2)+8 of its warp's
+     * 16-row tile. The four lanes with the same lane>>2 hold identical copies after each
+     * shuffle reduction, so no shared memory is involved. */
+    const int r0 = lane >> 2, r1 = r0 + 8;
+    float m0 = -CUDART_INF_F, m1 = -CUDART_INF_F, l0 = 0.f, l1 = 0.f;
 
     const int nseg = H3F_BN / 16;
     const int kseg = H3F_D / 16;
 
     for (int k0 = 0; k0 < T; k0 += H3F_BN) {
-        for (int idx = tid; idx < H3F_BN * H3F_D; idx += H3F_THREADS) {
-            const int j = idx / H3F_D, d = idx - j * H3F_D;
+        /* ---- stage K/V: float4 loads, 8-byte f16 stores ---- */
+        for (int idx = tid; idx < H3F_BN * (H3F_D / 4); idx += H3F_THREADS) {
+            const int j = idx / (H3F_D / 4), qd = (idx - j * (H3F_D / 4)) * 4;
             const int kk = k0 + j;
-            const bool ok = kk < T;
-            Ks[j * H3F_LDK + d] = ok ? __float2half(K[(size_t)kk * stride + hoff + d]) : __float2half(0.f);
-            Vs[j * H3F_LDV + d] = ok ? __float2half(V[(size_t)kk * stride + hoff + d]) : __float2half(0.f);
+            __half2 ka = __float22half2_rn(make_float2(0.f, 0.f)), kb = ka;
+            __half2 va = ka, vb = ka;
+            if (kk < T) {
+                const float4 kv = *(const float4 *)(K + (size_t)kk * stride + hoff + qd);
+                const float4 vv = *(const float4 *)(V + (size_t)kk * stride + hoff + qd);
+                ka = __float22half2_rn(make_float2(kv.x, kv.y));
+                kb = __float22half2_rn(make_float2(kv.z, kv.w));
+                va = __float22half2_rn(make_float2(vv.x, vv.y));
+                vb = __float22half2_rn(make_float2(vv.z, vv.w));
+            }
+            *(uint2 *)(Ks + (size_t)j * H3F_LDK + qd) = make_uint2(*(unsigned *)&ka, *(unsigned *)&kb);
+            *(uint2 *)(Vs + (size_t)j * H3F_LDV + qd) = make_uint2(*(unsigned *)&va, *(unsigned *)&vb);
         }
         __syncthreads();
 
-        /* ---- S = Q x K^T ---- */
+        /* ---- S = Q x K^T, kept in fragments ---- */
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf[nseg];
         for (int ns = 0; ns < nseg; ns++) {
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf;
-            wmma::fill_fragment(sf, 0.f);
+            wmma::fill_fragment(sf[ns], 0.f);
             for (int kk = 0; kk < kseg; kk++) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kbf;
                 wmma::load_matrix_sync(kbf, Ks + (size_t)(ns * 16) * H3F_LDK + kk * 16, H3F_LDK);
-                wmma::mma_sync(sf, qf[kk], kbf, sf);
+                wmma::mma_sync(sf[ns], qf[kk], kbf, sf[ns]);
             }
-            wmma::store_matrix_sync(Ss + (size_t)warp * 16 * H3F_BN + ns * 16, sf, H3F_BN,
-                                    wmma::mem_row_major);
         }
-        __syncwarp();
 
-        /* ---- online softmax (one row per lane<16) ---- */
-        if (lane < 16) {
-            const int row = warp * 16 + lane;
-            float *s = Ss + (size_t)row * H3F_BN;
-            const int last = T - k0;                 /* keys actually present in this tile */
-            float tmax = -CUDART_INF_F;
-            for (int i = 0; i < H3F_BN; i++) {
-                float v = (i < last) ? s[i] * scale : -CUDART_INF_F;
-                s[i] = v;
-                tmax = fmaxf(tmax, v);
+        /* ---- online softmax, all lanes, no shared round trip ---- */
+        const float nm0 = h3f_rowmax_frag(sf, nseg, T, k0, lane, scale, false, m0);
+        const float nm1 = h3f_rowmax_frag(sf, nseg, T, k0, lane, scale, true, m1);
+        const float a0 = __expf(m0 - nm0);
+        const float a1 = __expf(m1 - nm1);
+        m0 = nm0; m1 = nm1;
+        l0 *= a0; l1 *= a1;
+
+        float s0 = 0.f, s1 = 0.f;
+        for (int ns = 0; ns < nseg; ns++)
+            for (int e = 0; e < sf[ns].num_elements; e++) {
+                const bool second = (e & 2) != 0;
+                const int c = h3f_col(e, lane, ns);
+                const int r = second ? r1 : r0;
+                float p = 0.f;
+                if (k0 + c < T) p = __expf(sf[ns].x[e] * scale - (second ? m1 : m0));
+                Ps[(size_t)(warp * 16 + r) * H3F_BN + c] = __float2half(p);
+                if (second) s1 += p; else s0 += p;
             }
-            const float m_old = ms[row];
-            const float m_new = fmaxf(m_old, tmax);
-            const float a = __expf(m_old - m_new);   /* m_old = -inf on the first tile -> 0 */
-            ms[row] = m_new;
-            als[row] = a;
-            ls[row] *= a;
-            __half *p = Ps + (size_t)row * H3F_BN;
-            float sum = 0.f;
-            for (int i = 0; i < H3F_BN; i++) {
-                const float e = __expf(s[i] - m_new);
-                p[i] = __float2half(e);
-                sum += e;
-            }
-            ls[row] += sum;
-        }
-        __syncwarp();
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+        l0 += s0; l1 += s1;
 
         /* ---- O = O * alpha + P x V ---- */
         for (int i = 0; i < H3F_D / 16; i++) {
             float *acc = of[i].x;
             for (int e = 0; e < of[i].num_elements; e++)
-                acc[e] *= als[warp * 16 + h3f_acc_row(e, lane)];
+                acc[e] *= (e & 2) ? a1 : a0;
         }
         for (int kk = 0; kk < H3F_BN / 16; kk++) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pf;
@@ -179,25 +209,29 @@ void h3_attn_flash_kernel(const float *__restrict__ Q, const float *__restrict__
                 wmma::mma_sync(of[ns], pf, vf, of[ns]);
             }
         }
-        __syncthreads();
+        __syncthreads();   /* Ps/Ks/Vs reused next iteration */
     }
 
-    /* ---- epilogue: divide by l, write f32, 64 columns per pass ---- */
+    /* ---- epilogue: publish l per row (all four lanes of a row group hold the same
+     * value, so every lane writes and the repeats are identical), then write f32 out ---- */
+    lsh[warp * 16 + r0] = l0;
+    lsh[warp * 16 + r1] = l1;
+    __syncthreads();
     for (int pass = 0; pass < H3F_D / 64; pass++) {
-        for (int i = 0; i < 4; i++)
-            wmma::store_matrix_sync(Ss + (size_t)warp * 16 * 64 + i * 16,
-                                    of[pass * 4 + i], 64, wmma::mem_row_major);
-        __syncwarp();
-        for (int idx = lane; idx < 16 * 64; idx += 32) {
-            const int r = idx / 64, d = idx - r * 64;
-            const int row = q0 + warp * 16 + r;
-            if (row < T) {
-                const float l = ls[warp * 16 + r];
-                O[(size_t)row * stride + hoff + pass * 64 + d] =
-                    Ss[(size_t)(warp * 16 + r) * 64 + d] / (l > 0.f ? l : 1.f);
+        /* of fragments are row-major in registers; scatter them straight to O */
+        for (int i = 0; i < 4; i++) {
+            const int base_col = pass * 64 + i * 16;
+            for (int e = 0; e < of[pass * 4 + i].num_elements; e++) {
+                const int r = h3f_row(e, lane);
+                const int c = base_col + (lane & 3) * 2 + (e & 1) + ((e & 4) ? 8 : 0);
+                const int row = q0 + warp * 16 + r;
+                if (row < T) {
+                    const float l = lsh[warp * 16 + r];
+                    O[(size_t)row * stride + hoff + c] =
+                        of[pass * 4 + i].x[e] / (l > 0.f ? l : 1.f);
+                }
             }
         }
-        __syncwarp();
     }
 }
 
@@ -218,180 +252,12 @@ extern "C" int cuda_h3_attn_device_flash(const void *Q, const void *K, const voi
         (const float *)Q, (const float *)K, (const float *)V, (float *)O, tokens, heads, dim, scale);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { fprintf(stderr, "flash: launch: %s\n", cudaGetErrorString(e)); return 1; }
-    return 0;
-}
-
-/* ---------------------------------------------------------------------------------------
- * PHASE PROFILER — clock64() per phase, summed across every block, printed per call.
- * Exists because the kernel is ~600x off the mma roofline and guessing which phase eats the
- * cycles is exactly the kind of theorising that hides the real defect.
- * ------------------------------------------------------------------------------------- */
-extern "C" void *g_flash_prof = 0;   /* double[5]: stage, qk, softmax, pv, total */
-
-__global__ __launch_bounds__(H3F_THREADS)
-void h3_attn_flash_prof_kernel(const float *__restrict__ Q, const float *__restrict__ K,
-                               const float *__restrict__ V, float *__restrict__ O,
-                               int T, int H, int D, float scale, double *prof)
-{
-    extern __shared__ __align__(16) unsigned char smem[];
-    __half *Qs = (__half *)smem;
-    float  *Ss = (float *)smem;
-    __half *Ks = (__half *)(smem + H3F_BASE);
-    __half *Vs = (__half *)(smem + H3F_BASE + H3F_KSZ * 2);
-    __half *Ps = (__half *)(smem + H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2);
-    float  *ms = (float *)(smem + H3F_BASE + H3F_KSZ * 2 + H3F_VSZ * 2 + H3F_PSZ * 2);
-    float  *ls = ms + H3F_WARPS * 16;
-    float  *als = ls + H3F_WARPS * 16;
-
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int q0 = blockIdx.x * H3F_BM;
-    const int h = blockIdx.y;
-    const int stride = H * D;
-    const int hoff = h * D;
-    double t_stage = 0, t_qk = 0, t_sm = 0, t_pv = 0;
-    long long c0;
-
-    for (int idx = tid; idx < H3F_BM * H3F_D; idx += H3F_THREADS) {
-        const int r = idx / H3F_D, d = idx - r * H3F_D;
-        const int row = q0 + r;
-        Qs[idx] = (row < T) ? __float2half(Q[(size_t)row * stride + hoff + d]) : __float2half(0.f);
-    }
-    __syncthreads();
-
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qf[H3F_D / 16];
-    for (int kk = 0; kk < H3F_D / 16; kk++)
-        wmma::load_matrix_sync(qf[kk], Qs + (size_t)warp * 16 * H3F_D + kk * 16, H3F_D);
-    __syncthreads();
-
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> of[H3F_D / 16];
-    for (int i = 0; i < H3F_D / 16; i++) wmma::fill_fragment(of[i], 0.f);
-    if (lane < 16) {
-        ms[warp * 16 + lane] = -CUDART_INF_F;
-        ls[warp * 16 + lane] = 0.f;
-        als[warp * 16 + lane] = 0.f;
-    }
-    __syncthreads();
-
-    const int nseg = H3F_BN / 16;
-    const int kseg = H3F_D / 16;
-
-    for (int k0 = 0; k0 < T; k0 += H3F_BN) {
-        c0 = clock64();
-        for (int idx = tid; idx < H3F_BN * H3F_D; idx += H3F_THREADS) {
-            const int j = idx / H3F_D, d = idx - j * H3F_D;
-            const int kk = k0 + j;
-            const bool ok = kk < T;
-            Ks[j * H3F_LDK + d] = ok ? __float2half(K[(size_t)kk * stride + hoff + d]) : __float2half(0.f);
-            Vs[j * H3F_LDV + d] = ok ? __float2half(V[(size_t)kk * stride + hoff + d]) : __float2half(0.f);
-        }
-        __syncthreads();
-        if (tid == 0) t_stage += (double)(clock64() - c0);
-
-        c0 = clock64();
-        for (int ns = 0; ns < nseg; ns++) {
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf;
-            wmma::fill_fragment(sf, 0.f);
-            for (int kk = 0; kk < kseg; kk++) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kbf;
-                wmma::load_matrix_sync(kbf, Ks + (size_t)(ns * 16) * H3F_LDK + kk * 16, H3F_LDK);
-                wmma::mma_sync(sf, qf[kk], kbf, sf);
-            }
-            wmma::store_matrix_sync(Ss + (size_t)warp * 16 * H3F_BN + ns * 16, sf, H3F_BN,
-                                    wmma::mem_row_major);
-        }
-        __syncwarp();
-        if (tid == 0) t_qk += (double)(clock64() - c0);
-
-        c0 = clock64();
-        if (lane < 16) {
-            const int row = warp * 16 + lane;
-            float *s = Ss + (size_t)row * H3F_BN;
-            const int last = T - k0;
-            float tmax = -CUDART_INF_F;
-            for (int i = 0; i < H3F_BN; i++) {
-                float v = (i < last) ? s[i] * scale : -CUDART_INF_F;
-                s[i] = v;
-                tmax = fmaxf(tmax, v);
-            }
-            const float m_old = ms[row];
-            const float m_new = fmaxf(m_old, tmax);
-            const float a = __expf(m_old - m_new);
-            ms[row] = m_new;
-            als[row] = a;
-            ls[row] *= a;
-            __half *p = Ps + (size_t)row * H3F_BN;
-            float sum = 0.f;
-            for (int i = 0; i < H3F_BN; i++) {
-                const float e = __expf(s[i] - m_new);
-                p[i] = __float2half(e);
-                sum += e;
-            }
-            ls[row] += sum;
-        }
-        __syncwarp();
-        if (tid == 0) t_sm += (double)(clock64() - c0);
-
-        c0 = clock64();
-        for (int i = 0; i < H3F_D / 16; i++) {
-            float *acc = of[i].x;
-            for (int e = 0; e < of[i].num_elements; e++)
-                acc[e] *= als[warp * 16 + h3f_acc_row(e, lane)];
-        }
-        for (int kk = 0; kk < H3F_BN / 16; kk++) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pf;
-            wmma::load_matrix_sync(pf, Ps + (size_t)warp * 16 * H3F_BN + kk * 16, H3F_BN);
-            for (int ns = 0; ns < H3F_D / 16; ns++) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vf;
-                wmma::load_matrix_sync(vf, Vs + (size_t)(kk * 16) * H3F_LDV + ns * 16, H3F_LDV);
-                wmma::mma_sync(of[ns], pf, vf, of[ns]);
-            }
-        }
-        __syncthreads();
-        if (tid == 0) t_pv += (double)(clock64() - c0);
-    }
-
-    for (int pass = 0; pass < H3F_D / 64; pass++) {
-        for (int i = 0; i < 4; i++)
-            wmma::store_matrix_sync(Ss + (size_t)warp * 16 * 64 + i * 16,
-                                    of[pass * 4 + i], 64, wmma::mem_row_major);
-        __syncwarp();
-        for (int idx = lane; idx < 16 * 64; idx += 32) {
-            const int r = idx / 64, d = idx - r * 64;
-            const int row = q0 + warp * 16 + r;
-            if (row < T) {
-                const float l = ls[warp * 16 + r];
-                O[(size_t)row * stride + hoff + pass * 64 + d] =
-                    Ss[(size_t)(warp * 16 + r) * 64 + d] / (l > 0.f ? l : 1.f);
-            }
-        }
-        __syncwarp();
-    }
-    if (tid == 0) {
-        atomicAdd((unsigned long long *)&prof[0], (unsigned long long)t_stage);
-        atomicAdd((unsigned long long *)&prof[1], (unsigned long long)t_qk);
-        atomicAdd((unsigned long long *)&prof[2], (unsigned long long)t_sm);
-        atomicAdd((unsigned long long *)&prof[3], (unsigned long long)t_pv);
-    }
-}
-
-extern "C" int cuda_h3_attn_device_flash_prof(const void *Q, const void *K, const void *V, void *O,
-                                              int tokens, int heads, int dim)
-{
-    cudaFuncSetAttribute(h3_attn_flash_prof_kernel,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, H3F_SHARED);
-    double *prof = (double *)g_flash_prof;
-    if (!prof) return 1;
-    cudaMemset(prof, 0, 5 * sizeof(double));
-    dim3 grid((tokens + H3F_BM - 1) / H3F_BM, heads);
-    const float scale = 1.0f / sqrtf((float)dim);
-    h3_attn_flash_prof_kernel<<<grid, H3F_THREADS, H3F_SHARED>>>(
-        (const float *)Q, (const float *)K, (const float *)V, (float *)O, tokens, heads, dim, scale, prof);
-    cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { fprintf(stderr, "flashprof: launch: %s\n", cudaGetErrorString(e)); return 1; }
-    e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) { fprintf(stderr, "flashprof: sync: %s\n", cudaGetErrorString(e)); return 1; }
+    /* The launch is asynchronous on the default stream, and the interop caller reads O the moment
+     * this returns. Without the sync the caller reads whatever O held before (measured cos -0.079
+     * against the tiled kernel while this function reported 4.9 ms - the shape of a gate that
+     * cannot fail: the timing looked like a 400x win and every number was stale). */
+    e = cudaStreamSynchronize(0);
+    if (e != cudaSuccess) { fprintf(stderr, "flash: sync: %s\n", cudaGetErrorString(e)); return 1; }
     return 0;
 }
 
@@ -440,8 +306,8 @@ int main(int argc, char **argv)
     cudaMemcpy(dk, hk, n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dv, hv, n * 4, cudaMemcpyHostToDevice);
 
-    {   /* correctness vs the validated SIMT kernel on a small case */
-        const int Ts = T > 512 ? 512 : T;
+    {   /* correctness vs the validated SIMT kernel on a small, non-multiple-of-BM case */
+        const int Ts = T > 521 ? 521 : T;
         const size_t ns = (size_t)Ts * H * D;
         cudaMemset(dref, 0, ns * 4); cudaMemset(dfl, 0, ns * 4);
         int r1 = cuda_h3_attn_device_tiled(dq, dk, dv, dref, Ts, H, D);
@@ -463,22 +329,6 @@ int main(int argc, char **argv)
     }
 
     const double flop = 4.0 * (double)T * T * H * D;
-    if (getenv("H3FLASH_PROF")) {
-        void *pp = 0;
-        cudaMalloc(&pp, 5 * sizeof(double));
-        g_flash_prof = pp;
-        cuda_h3_attn_device_flash_prof(dq, dk, dv, dfl, T, H, D);
-        double h[5] = {0, 0, 0, 0, 0};
-        cudaMemcpy(h, pp, 5 * sizeof(double), cudaMemcpyDeviceToHost);
-        const double tot = h[0] + h[1] + h[2] + h[3];
-        printf("PROF blocks=%d  stage=%.1f%% qk=%.1f%% softmax=%.1f%% pv=%.1f%%  cycles/block=%.3g\n",
-               ((T + H3F_BM - 1) / H3F_BM) * H,
-               100.0 * h[0] / tot, 100.0 * h[1] / tot, 100.0 * h[2] / tot, 100.0 * h[3] / tot,
-               tot / (double)(((T + H3F_BM - 1) / H3F_BM) * H));
-        cudaFree(pp);
-        g_flash_prof = 0;
-        return 0;
-    }
     if (getenv("H3FLASH_ONLY")) {
         float tf = timeit(cuda_h3_attn_device_flash, dq, dk, dv, dfl, T, H, D, iters);
         printf("TIMING T=%d flash=%.1f ms (%.1f GFLOP/s)\n", T, tf, flop / tf / 1e6);

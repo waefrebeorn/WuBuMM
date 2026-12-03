@@ -1153,8 +1153,15 @@ int main(int argc, char **argv) {
      * tiled kernel at T=13190/H=56/D=128, cos 0.99999997 against it.
      * H3_ATTN_VK=1 forces the Vulkan shader; H3_CUDA_ATTN=2 selects the old tiled kernel,
      * =1 the per-(token,head) kernel, =0 no CUDA. */
+    /* Default is the tensor-core flash kernel (3). It was NOT the default because it was broken:
+     * the launch was async and the interop caller read O before the kernel ran, so it reported
+     * 4.9 ms and wrote garbage (cos -0.079 against the tiled kernel). The launch now synchronises
+     * its stream. Measured at T=13,190/H=56/D=128: attention 2,111 ms -> 406 ms, and the end-to-end
+     * tensor is cos 0.999998987 / rms 6.10e-02 against the tiled kernel - a float reordering of the
+     * same reduction, not a different computation. H3_CUDA_ATTN=2 restores the tiled kernel,
+     * H3_ATTN_VK=1 the Vulkan shader (60 x 645 ms = 38.7 s: still the slow one). */
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN"))
-                        : (getenv("H3_ATTN_VK") ? 0 : 2);
+                        : (getenv("H3_ATTN_VK") ? 0 : 3);
     int use_cuda_interop = getenv("H3_NO_CUDA_INTEROP") ? 0
                            : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 1);
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
