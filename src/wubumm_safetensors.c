@@ -194,12 +194,69 @@ static int mmap_file_win32(wubumm_st_t *st, const char *path) {
             SetFilePointerEx(st->h_file, zero, NULL, FILE_BEGIN);
             size_t off = 0; int ok = 1;
             const double t0 = (double)GetTickCount64() / 1000.0;
+            /* H3_RESIDENT_SELECT=<n> (with H3_NBLOCKS=n): read only the header plus the tensors of
+             * blocks 0..n-1 and every non-block tensor. An N-block run touches 387.5 MB per block of
+             * a 20.98 GB checkpoint, so a full image is ~10x the bytes actually needed; measured cold
+             * the whole-image read is 9,120-10,148 ms at 2.09 GB/s. Spans not read stay zero-filled
+             * and MUST NOT be executed -- the caller sets max_block from the same H3_NBLOCKS value the
+             * block loop uses, and any access to a skipped block is a bug, not a slow path. */
+            const char *sel = getenv("H3_RESIDENT_SELECT");
+            const char *nb  = getenv("H3_NBLOCKS");
+            int max_block = (sel && nb && atoi(nb) > 0) ? atoi(nb) : (1 << 30);
+            if (max_block < (1 << 20)) {
+                const char *js = NULL; uint64_t hlen = 0;
+                size_t rd = 0;
+                if (ReadFile(st->h_file, &hlen, 8, (DWORD *)&rd, NULL) && rd == 8 && hlen < (1u << 22)) {
+                    memcpy((char *)img, &hlen, 8);   /* the parser re-reads the header from the image */
+                    DWORD got2 = 0;
+                    if (ReadFile(st->h_file, (char *)img + 8, (DWORD)hlen, &got2, NULL) && got2 == hlen) {
+                        js = (const char *)((char *)img + 8);
+                        const uint64_t data_base = 8 + hlen;
+                        uint64_t kept = 0, skipped = 0; long nk = 0;
+                        const char *p = js;
+                        while ((p = strstr(p, "\":{")) != NULL) {
+                            /* the key is the quoted string immediately before p */
+                            const char *name_end = p, *name_beg = name_end;
+                            while (name_beg > js && name_beg[-1] != '"') name_beg--;
+                            const char *v = strstr(name_end, "\"data_offsets\":");
+                            if (!v) { p = name_end + 3; continue; }
+                            const char *lb = strchr(v, '[');
+                            if (!lb) break;
+                            unsigned long long a = 0, b = 0;
+                            if (sscanf(lb + 1, "%llu , %llu", &a, &b) != 2 &&
+                                sscanf(lb + 1, "%llu,%llu", &a, &b) != 2) { p = name_end + 3; continue; }
+                            int blk = -1;
+                            if (strncmp(name_beg, "blocks.", 7) == 0) blk = atoi(name_beg + 7);
+                            const int keep = (blk < 0) || (blk < max_block);
+                            if (keep) {
+                                if (b > a && data_base + b <= (uint64_t)st->file_size) {
+                                    LARGE_INTEGER li; li.QuadPart = (LONGLONG)(data_base + a);
+                                    SetFilePointerEx(st->h_file, li, NULL, FILE_BEGIN);
+                                    DWORD g3 = 0;
+                                    if (!ReadFile(st->h_file, (char *)img + data_base + a,
+                                                  (DWORD)(b - a), &g3, NULL) || g3 != (DWORD)(b - a)) { ok = 0; break; }
+                                    kept += (b - a); nk++;
+                                }
+                            } else skipped += (b - a);
+                            p = lb;
+                        }
+                        if (ok) {
+                            off = (size_t)(kept + data_base);
+                            fprintf(stderr, "RESIDENT-IMAGE-SELECT: blocks< %d, kept %.2f GB of %.2f GB "
+                                            "(%ld tensors, %.2f GB skipped)\r\n",
+                                    max_block, kept / 1e9, (double)st->file_size / 1e9, nk, skipped / 1e9);
+                        }
+                    }
+                }
+                if (!js) { ok = 0; }
+            } else {
             while (off < (size_t)st->file_size) {
                 DWORD w = (DWORD)(((size_t)st->file_size - off) > (64u << 20)
                                   ? (64u << 20) : ((size_t)st->file_size - off));
                 DWORD got = 0;
                 if (!ReadFile(st->h_file, (char *)img + off, w, &got, NULL) || got == 0) { ok = 0; break; }
                 off += got;
+            }
             }
             const double dt = (double)GetTickCount64() / 1000.0 - t0;
             if (ok) {
