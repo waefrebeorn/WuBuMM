@@ -41,6 +41,16 @@ using namespace nvcuda;
 #ifndef H3F_BM
 #define H3F_BM 64
 #endif
+/* H3F_BN: measured 2026-12-03 over 11,984 tokens x 56 heads x 128 dim, standalone bench
+ * (build_flash_attn2.sh; the PARITY line is the gate, not the TIMING line):
+ *   BN=64 (default)  shared 51,456 B  1 block/SM  370.3 ms  11,120 GFLOP/s  cos 0.999999968 vs tiled
+ *   BN=16            shared 25,344 B  2 blocks/SM 201.2 ms  20,470 GFLOP/s  cos 0.999999968 vs tiled
+ *                    -> 1.84x faster, and end-to-end 777.72 -> 608.08 ms/block (-22%),
+ *                       HOWEVER the output stops being byte-identical: cos 1.000000238 but
+ *                       maxabs 1.392e-01 against a26, because a 16-wide K/V block re-associates the
+ *                       online-softmax partial sums. Correct, but not the exact port this engine holds
+ *                       itself to, so 64 stays the default. Flip this to 16 to take the 22%.
+ *   BN=32/BM=32      552.2 ms (correct, slower)   BM=128  68,096 B shared -> launch FAILS. */
 #ifndef H3F_BN
 #define H3F_BN 64
 #endif
