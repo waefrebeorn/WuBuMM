@@ -5,12 +5,17 @@ omni-modal generators on this rig (RTX 2080 SUPER sm_75, Ryzen 5 3600 AVX2,
 64 GB, Vulkan) as fast as we can make them, reusing the C11 kernel work from
 wubuwizard and the Vulkan compute accelerator from wuburvc.
 
+> **Read `AGENTS.md` first, then `docs/ENGINE_LAYOUT.md`.** This project is
+> **C11 + Vulkan**; the CUDA files at the repo root are an optional accelerator,
+> not the engine. Timing runs require `H3_NO_DEBUG=1` or you are measuring the
+> debugger.
+
 Two models:
 
 | Model | What it does | Runtime | Weights |
 |-------|-------------|---------|---------|
 | **MiniMax-Music3** | Text+lyrics → 32 kHz stereo song, up to 5 min | diffusers `ModularPipeline` (low-VRAM offload) **+ our C11 engine** | `D:\1aivoice\WuBuMM\models\MiniMax-Music3` |
-| **MiniMax-H3** | Text → video + native stereo audio, 24 fps | stable-diffusion.cpp `sd-cli` (GGUF, Vulkan/CPU) | `D:\1aivoice\WuBuMM\models\MiniMax-H3` |
+| **MiniMax-H3** | Text/reference image → video + native stereo audio, 24 fps | **our C11 Vulkan engine** (`h3vk2_pi_tiled*.exe`) + C11 VAE | `C:\HOT\models\h3\minimax_h3_pi2step_i8.safetensors` |
 
 > **~WuBu~ AGI** — one system, many repositories. This is the **WuBuDesk media engine**. The Body is [WuBuOS](https://github.com/waefrebeorn/WuBuOS), the Brain wubuwizard, the Compiler WuBuNOS.
 

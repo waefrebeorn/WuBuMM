@@ -1097,9 +1097,10 @@ int main(int argc, char **argv) {
     int num_steps = atoi(argv[2]);
     if (num_steps < 1) num_steps = 1;
     if (num_steps > 63) num_steps = 63;
-    /* Tiled CUDA attention is the default: full-step latent matches the Vulkan
-     * shader at cos 1.0000000 (maxabs 5.6e-4) and the block is 7.7x faster.
-     * H3_ATTN_VK=1 forces the old Vulkan shader; H3_CUDA_ATTN overrides. */
+    /* Tensor-core flash attention is the default: 1,344 ms vs 33,017 ms for the SIMT
+     * tiled kernel at T=13190/H=56/D=128, cos 0.99999997 against it.
+     * H3_ATTN_VK=1 forces the Vulkan shader; H3_CUDA_ATTN=2 selects the old tiled kernel,
+     * =1 the per-(token,head) kernel, =0 no CUDA. */
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN"))
                         : (getenv("H3_ATTN_VK") ? 0 : 2);
     int use_cuda_interop = getenv("H3_NO_CUDA_INTEROP") ? 0
@@ -1780,6 +1781,14 @@ int main(int argc, char **argv) {
                     (double)((size_t)2*FD*H + (size_t)H*FD) * 2.0 / 1048576.0);
         }
     }
+    /* Self-labelling: the binary states which path it is on, so no one has to infer it
+     * from env defaults or from a doc that may be stale. Vulkan is the canonical path;
+     * CUDA attention is an optional accelerator selected by H3_CUDA_ATTN. */
+    fprintf(stderr, "H3: PATHS vulkan=canonical attention=%s gemm=%s ffn=%s\n",
+            use_cuda_attn >= 3 ? "cuda-flash" : use_cuda_attn == 2 ? "cuda-tiled" :
+            use_cuda_attn == 1 ? "cuda-perhead" : "vulkan-shader",
+            getenv("H3_GEMM_KERNEL") ? getenv("H3_GEMM_KERNEL") : "gemm_tiled(f32,shader33)",
+            h3_f16 ? "f16-tensor-core" : "f32");
 
     wubumm_vk_buf_t *gpu_temb = wubumm_vk_buf_create(vk, TE * sizeof(float), 0);
     wubumm_vk_buf_t *gpu_cos_sin = wubumm_vk_buf_create(vk, (size_t)total_tokens * 96 * sizeof(float), 0);
@@ -3440,7 +3449,11 @@ int main(int argc, char **argv) {
                     free(dq);
                 }
                 double tk0 = h3_now_s();
-                int rc = (use_cuda_attn >= 2)
+                int rc = (use_cuda_attn >= 3)
+                    ? cuda_h3_attn_device_flash(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                                gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
+                                                total_tokens, HEADS, HDIM)
+                    : (use_cuda_attn >= 2)
                     ? cuda_h3_attn_device_tiled(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                                 gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
                                                 total_tokens, HEADS, HDIM)

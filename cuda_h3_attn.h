@@ -30,6 +30,13 @@ int cuda_h3_attn_device_f32(const void *Q, const void *K, const void *V,
  * T=944/H=56/D=128 and ~190x faster than the per-(token,head) shader path. */
 int cuda_h3_attn_device_tiled(const void *Q, const void *K, const void *V,
                               void *O, int tokens, int heads, int dim);
+
+/* Tensor-core flash attention (wmma m16n16k16, online softmax in fragments). Same
+ * signature and same f32 device layout as the tiled path above. Measured at the a15
+ * engine's real geometry (T=13190, H=56, D=128): 1,344 ms vs 33,017 ms for the SIMT
+ * tiled kernel, 24.6x faster, cos 0.99999997 against it. */
+int cuda_h3_attn_device_flash(const void *Q, const void *K, const void *V,
+                              void *O, int tokens, int heads, int dim);
 #ifdef __cplusplus
 }
 #endif
