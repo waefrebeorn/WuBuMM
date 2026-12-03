@@ -166,3 +166,21 @@ Anything that assumed "int8 = 4x the TOPS, therefore a 4x faster FFN" is now mea
 (`I8QUANT`: worst dequantisation error 0.004094 on a [-1,1] row, half-step bound, 0/4096 violations;
 `I8PIPE` composes quantise -> int8 GEMM -> scale against a CPU reference). They are the pieces a future
 driver - or a future card - would need, and deleting them would mean rediscovering the same three traps.
+
+## VRAM measured, not assumed (2026-12-03)
+
+`nvidia-smi` polled every 0.3 s during a one-block run of the default path:
+
+    idle floor      624 MiB / 8192 MiB
+    peak on the run 7633 MiB / 8192 MiB      -> 559 MiB headroom
+
+Engine-side census from the same build:
+
+    HIVE slots  2 x 735.0 MB = 1470.0 MB (f16)      -> 735.0 MB if stored as i8
+    FFN weights 441 MB f16 resident                 -> ~220 MB if stored as i8
+
+So the low-VRAM prize is ~950 MB, and it is the whole prize: the card is at 93% occupancy on a one-block
+run, which is why "just add another buffer" has never been an option in this engine. Storing the slots as
+i8 is only worth it together with a GEMM that consumes i8 without a dequantise round trip - and the int8
+coopmat route is falsified above, so today that means the `H3_GEMM_I8RAW` dequant-on-read path at 3.75x
+the time. Measured trade, not a preference.
