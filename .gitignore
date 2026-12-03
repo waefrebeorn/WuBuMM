@@ -52,3 +52,4 @@ _g16
 _a[0-9]*
 _d[0-9]*
 build/h3vk2_pi_tiled_*
+src/vulkan/*.spv
