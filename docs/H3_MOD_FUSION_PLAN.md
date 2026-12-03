@@ -58,8 +58,23 @@ Implementation, in the order that keeps every step verifiable:
    (`src/wubumm_vk2.c` referenced it and the first build without it failed C2065).
 
 3. **Register** next to `src/wubumm_vk2.c:3509` (`register_shader(ctx, elementwise_mul_shader,
-   elementwise_mul_shader_size, 3, <id>)` uses 3 storage buffers; pick the next free shader id and add
+   elementwise_mul_shader_size, 3, 4)` uses 3 storage buffers; pick the next free shader id and add
    it to the id->name table used by the `VKPROF` printout).
+
+   **Shader ids are POSITIONAL, not declared.** `register_shader` at `src/wubumm_vk2.c:3006` does
+   `int id = ctx->num_shaders++;` and returns it — the last two arguments are `num_buffers` and
+   `push_size`, NOT a chosen id. Every `#define SHADER_*` in `h3vk2_safetensors_v2.c` (e.g.
+   `SHADER_ELEMWISE_MUL 8`, `SHADER_ELEMWISE_ADD 9`, and 33/74/86 further down) is a hardcoded
+   ordinal that is only correct because of the current registration order. Inserting a shader in the
+   middle of the list renumbers everything after it and silently breaks every later dispatch — the
+   kind of failure that produces a plausible-looking wrong tensor rather than a crash.
+   Therefore: **append at the end of the list**, and expose the returned id through a global
+   (`int wubumm_vk_mul_rows_id = -1;` set at registration, `extern` in the host) instead of
+   hardcoding a new number.
+
+   Also note the push-constant size is already 4 uints at the existing elementwise sites
+   (`p[] = {total*H, 0, 0, 0}` dispatched with size 4), so the row-mode params fit the same 16 bytes —
+   no dispatch-shape change is needed, only different values.
 
 4. **Stage the six 3-row tables once per block** into one small device-local buffer
    (`g_mod_rows`, 6 * 3 * H floats = 387 KB), from `params`, using the same `off` and `add` values the
