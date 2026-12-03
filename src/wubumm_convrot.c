@@ -10,6 +10,9 @@
  * strides (64,16,4,1).
  */
 #include "wubumm_convrot.h"
+#include <immintrin.h>   /* __m128 / _mm_loadu_ps used in the AVX2 path below; MSVC only
+                          * accepted this file because another translation unit's headers
+                          * happened to pull it in first. A module includes what it uses. */
 
 #include <math.h>
 #include <stdio.h>

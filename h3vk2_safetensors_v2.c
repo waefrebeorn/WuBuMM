@@ -1729,7 +1729,20 @@ int main(int argc, char **argv) {
               g_hive_slot_elems = lay.slot_elems;
               g_hive_off_qkv = lay.qkv; g_hive_off_fc1g = lay.fc1_gate;
               g_hive_off_fc1u = lay.fc1_up; g_hive_off_fc2 = lay.fc2;
-              const size_t hb_bytes = wubu_hive_total_elems(g_hive) * sizeof(uint16_t);
+              const size_t hb_bytes = wubu_hive_bytes(g_hive, WUBU_PACK_F16);
+              /* Hive census: the packing table is the memory budget. Same slot layout costs
+               * 2x at i8 and 4x less at i4, so the question "how many blocks can be resident"
+               * is answered before a single VkBuffer exists. */
+              {
+                  const size_t per_i8 = wubu_pack_bytes(lay.slot_elems, WUBU_PACK_I8);
+                  const size_t per_i4 = wubu_pack_bytes(lay.slot_elems, WUBU_PACK_I4);
+                  fprintf(stderr, "HIVE CENSUS slots=%d elems/slot=%zu | f16 %.1f MB (%.1f MB/slot) "
+                                  "| i8 %.1f MB (%.1f) | i4 %.1f MB (%.1f)\n",
+                          g_hive_slots, lay.slot_elems,
+                          (double)hb_bytes / 1048576.0, (double)(hb_bytes / (size_t)g_hive_slots) / 1048576.0,
+                          (double)(per_i8 * (size_t)g_hive_slots) / 1048576.0, (double)per_i8 / 1048576.0,
+                          (double)(per_i4 * (size_t)g_hive_slots) / 1048576.0, (double)per_i4 / 1048576.0);
+              }
               wubumm_vk_buf_t *hb = wubumm_vk_buf_create(vk, hb_bytes, 0);
               if (!hb) { fprintf(stderr, "HIVE: alloc failed, using separate buffers\n"); g_hive_slots = 0; g_hive = NULL; }
               else {

@@ -3,6 +3,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 #define HIVE_FREE (~0ULL)
 
@@ -11,6 +12,36 @@ struct wubu_hive {
     wubu_hive_layout_t   lay;
     unsigned long long  *occupant;   /* block instance currently in each slot, or HIVE_FREE */
 };
+
+/* ---- register packing: the size table the hive budgets memory with ------------------ */
+size_t wubu_pack_elems_per_word(wubu_pack_t fmt) {
+    switch (fmt) {
+        case WUBU_PACK_F32: return 1;
+        case WUBU_PACK_F16: return 2;
+        case WUBU_PACK_I8:  return 4;
+        case WUBU_PACK_I4:  return 8;
+    }
+    return 1;
+}
+
+size_t wubu_pack_bytes(size_t elems, wubu_pack_t fmt) {
+    const size_t epw = wubu_pack_elems_per_word(fmt);
+    const size_t words = (elems + epw - 1) / epw;   /* a partial word is still a word */
+    return words * sizeof(uint32_t);
+}
+
+size_t wubu_hive_bytes(const wubu_hive_t *h, wubu_pack_t fmt) {
+    if (!h) return 0;
+    return wubu_pack_bytes(wubu_hive_total_elems(h), fmt);
+}
+
+int wubu_hive_slots_that_fit(size_t budget_bytes, const wubu_hive_layout_t *lay, wubu_pack_t fmt) {
+    if (!lay || !lay->slot_elems) return 0;
+    const size_t per_slot = wubu_pack_bytes(lay->slot_elems, fmt);
+    if (!per_slot) return 0;
+    const size_t n = budget_bytes / per_slot;
+    return n > 0x7fffffffUL ? 0x7fffffff : (int)n;
+}
 
 int wubu_hive_layout_h3(wubu_hive_layout_t *out, size_t IH, size_t H, size_t FD) {
     if (!out || !IH || !H || !FD) return -1;

@@ -25,6 +25,25 @@ typedef struct {
     size_t slot_elems;
 } wubu_hive_layout_t;
 
+/* Register packing: the element width IS the memory accounting. A 32-bit word holds
+ * 32/bits elements, so the same logical tensor occupies 1/2/4/8 words per element for
+ * f32/f16/i8/i4 — that is how the hive knows, before allocating, whether a slot set fits.
+ * Counts per word: f32 = 1, f16 = 2, i8 = 4, i4 = 8. Never round an element count down:
+ * a partial word is still a word. */
+typedef enum {
+    WUBU_PACK_F32 = 32,
+    WUBU_PACK_F16 = 16,
+    WUBU_PACK_I8  = 8,
+    WUBU_PACK_I4  = 4
+} wubu_pack_t;
+
+size_t wubu_pack_elems_per_word(wubu_pack_t fmt);            /* 1 / 2 / 4 / 8 */
+size_t wubu_pack_bytes(size_t elems, wubu_pack_t fmt);       /* word-rounded bytes */
+size_t wubu_hive_bytes(const wubu_hive_t *h, wubu_pack_t fmt);/* slots * slot_elems, packed */
+/* Largest slot count that fits in `budget_bytes` at that format (0 if not even one fits). */
+int    wubu_hive_slots_that_fit(size_t budget_bytes, const wubu_hive_layout_t *lay,
+                                wubu_pack_t fmt);
+
 /* Build the intra-slot layout for the H3 geometry. Returns 0 on success.
  * All values are in ELEMENTS of the element type the caller stores (uint16_t for f16 weights). */
 int wubu_hive_layout_h3(wubu_hive_layout_t *out,
