@@ -1,35 +1,38 @@
-# Kernel coverage — what has a Vulkan shader and what does not
+# Kernel coverage — corrected
 
-Scope: every op the block loop calls. Source of the cost column is the measured
-`H3_HOSTGAP` attribution (19.04 s of host time per 50-block run).
+**Retraction:** the first version of this file claimed `convrot_i8_f16`, `elementwise_mul_rows` and
+`swiglu` had "no shader at all" and totalled 9.81 s of unkerneled host time. **That was wrong.**
+It was produced by listing `shaders/*.comp`, which is not the source of truth in this tree.
 
-## Ops with no shader (CPU only)
+The truth:
 
-| op | host cost / run | notes |
-|---|---|---|
-| `convrot_i8_f16` | **4.93 s** | the single largest host path; i8 -> f16 expansion into the hive |
-| `elementwise_mul_rows` | **2.55 s** | affine/scale per row |
-| `swiglu` | **2.33 s** | FFN activation |
+- **113 embedded shader headers** live in `src/vulkan/*_shader.h`; `src/wubumm_vk2.c` makes
+  **90 `register_shader` calls**. Only 33 `.comp` sources exist, so most kernels have no `.comp`
+  in the tree at all.
+- `convrot_i8_f16` -> `wubumm_vk_convrot_i8_f16` (`src/wubumm_vk2.c:3187`), header
+  `convrot_i8_f16_shader.h`. **Already on the GPU.**
+- `swiglu` -> `swiglu_shader`, registered `:3796`.
+- `elementwise_mul_rows` -> `elementwise_mul_rows_shader`, registered `:4041` as
+  `wubumm_vk_mul_rows_id`.
 
-Total **9.81 s per run** of work with no kernel. These are the next three shaders.
+## What this means for "everything gets GPU"
 
-## Ops that already have a shader
+Every op named in the `H3_HOSTGAP` ledger already has a kernel. So the ~19 s host gap is **not
+missing kernels** — a "write three more .comp files" plan would have been three wasted kernels.
 
-| op | shader | host cost still observed |
-|---|---|---|
-| `f32_to_f16` | `f32_to_f16.comp` (id 62), `h3_pack_f16.comp` (id 103) | 2.63 s — a host-side conversion path survives **in addition** to the kernel; find the caller, do not assume the kernel is used |
-| `qknorm_rope` | `qknorm_rope_v1.comp` (id 100) | 1.96 s — same suspicion: the shader exists but a host path is still taken |
-| attention | `flash_attn_cm1/cm2/cm3` | 1.14 s — this is host-side bookkeeping, not compute |
+The gap has to be re-explained. Candidates, each needing measurement rather than a guess:
 
-## Rule
+1. Host-side staging: packing i8/f16 into a staging buffer and `vkCmdUpdateBuffer`/map+copy before
+   the dispatch — the dispatch is cheap, the upload is not.
+2. Waiting: `vkQueueWaitIdle` / fence waits inside the block loop, so GPU time is billed to the host
+   ledger by construction.
+3. An op that genuinely runs on the CPU under a *different* name than the ledger label — the label is
+   an attribution string, not a symbol.
 
-A shader existing is not coverage. `f32_to_f16` and `qknorm_rope` both have kernels *and* still
-show host time, so the conversion task is two-part:
+## Rules this leaves behind
 
-1. Write the three missing kernels (`convrot_i8_f16`, `elementwise_mul_rows`, `swiglu`).
-2. Then re-run `H3_HOSTGAP=1` and drive the remaining host time to zero — including for ops whose
-   kernel already exists but is bypassed.
-
-The ledger that proves it is the same one that found it: `H3_HOSTGAP=1`, which itemises host time
-per op. Do not declare "everything on GPU" on the basis of a shader inventory; declare it when
-`H3_HOSTGAP=1` has no rows left.
+- **Shader inventory = `src/vulkan/*_shader.h` + `register_shader` calls.** Never `shaders/*.comp`.
+- **A ledger label is not a symbol.** `convrot_i8_f16` in the timing output had to be traced to
+  `wubumm_vk_convrot_i8_f16` before any claim about it was admissible.
+- The gate is unchanged and still right: `H3_HOSTGAP=1` with no rows left. The next move is to
+  instrument *inside* one of those rows to find upload vs wait vs compute.
