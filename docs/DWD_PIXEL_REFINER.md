@@ -207,3 +207,40 @@ This module is what lets pi-H3 1.5 skip the video VAE decoder (DWD = Decoding Wi
 DWD frames vs VAE-decoded frames from identical latents: this is a *different* decoder, so
 byte equality is NOT the gate. Use PSNR/SSIM against the reference decoder plus a visual check,
 and state the metric explicitly - do not claim cos-sim here, it is meaningless across decoders.
+
+## Architecture (from the paper and the adapter README, not inferred)
+
+Sources: arXiv:2611.22287 (DWD) and Lakonik/pi-H3 README.
+
+- DiT hidden width **5376** (single-stream: weights shared across text, visual and audio tokens).
+- `feature_expand`: **5376 -> 8192**.
+- **8** refiner blocks at width **2048**: `attn.to_qkv`, `attn.to_out`, `ff.w1/w2`, `scale1/scale2`.
+- **4 `register_tokens`**.
+- `proj_out`: **2048 -> 3072**. `first_frame_proj_out`: **2048 -> 768** (separate head).
+- Then a small **`color_encoder.decode`** to RGB.
+
+Why a refiner at all: MiniMax-H3's autoencoder is so compressed that one token covers a 32x32
+spatial patch over up to 4 frames, i.e. up to 4*32*32*3 = **12288** pixel dims - more than twice the
+5376 hidden width. A pure linear head has almost no capacity there, so the paper's DWD-conv head
+(lightweight residual refiner) is the useful form. The paper states the optimal refiner architecture
+is *not* settled; treat the shipped one as the reference.
+
+### The porting consequence people miss
+
+The reference pipeline runs the **DiT dense** and the **pixel refiner with variable-length windowed
+attention**:
+
+```python
+set_attention_backends(pipe.transformer, backend=default_attention_backend('dense'),
+    overrides={'self.dwd_pixel_refiner': default_attention_backend('varlen')})
+```
+
+So `flash_attn_cm3` (dense, BR=64) is *not* automatically correct for the refiner. Either port a
+varlen/masked attention kernel, or prove a padded dense equivalent with an explicit mask - and say
+which one was done. Do not silently reuse the dense kernel.
+
+### Also load-bearing
+
+With DWD the video **VAE is still used for encoding keyframes**; only the *decode* side is skipped.
+`first_frame_proj_out` and `color_encoder.decode` exist because the first frame needs special
+treatment. A port that drops the VAE entirely will break image-to-video conditioning.
