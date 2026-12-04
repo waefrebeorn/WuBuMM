@@ -23,19 +23,66 @@ So on TU104:
 Rule of thumb: **f16 is the narrowest exact width here.** fp8/fp4 are lossy by construction, so they
 belong behind a measured parity gate, never in a "free win" claim.
 
-## Why the first attempt at f16 K/V failed
+## Measured: what each width actually costs the answer
+
+Real engine tensors (`build/c_cuda_{q,k,v}.bin`, T=11984, H=56, HD=128), attention computed for 32
+query rows per head and compared against the f32 reference. Gate is cos >= 0.999.
+
+```
+width                          h0            h1            h2          K+V bytes
+f16                            0.999999999   0.999999982   0.999999990   327 MB   PASS
+fp8 e4m3, 1 scale/tensor       0.999984549   0.999844869   0.999877391   163 MB   FAIL
+fp8 e4m3, 1 scale/key vector   0.999988902   0.999906180   0.999847543   163 MB   FAIL
+fp8 e4m3, microscale 1/32      0.999992754   0.999925754   0.999934763   163 MB   FAIL
+fp8 e4m3, microscale 1/16      0.999993665   0.999930366   0.999946790   163 MB   FAIL
+fp8 e4m3, microscale 1/8       0.999994251   0.999934522   0.999944217   163 MB   FAIL
+K f16 + V fp8 (1/32)           0.999998157   0.999990904   0.999977347   245 MB   FAIL (h2)
+fp4 e2m1, 1 scale/key vector   0.999795570   0.994820146   0.998560698    81 MB   FAIL
+```
+
+Microscaling was tried because that is what fp8 is for, and it does help (0.999845 -> 0.999993 on
+h0) — it just does not get to 0.999 on every head, and the engine gate is end-to-end across 50
+blocks, where per-block error compounds. So:
+
+- **K/V: f16 only.** Exact enough to be indistinguishable, and the 4x byte reduction of fp4 buys a
+  cos of 0.9948 — that is an audible artifact, not an optimisation.
+- **fp8/fp4: weights, not K/V.** Weights already run int8 with per-row scales (same 1 byte as fp8,
+  so fp8 buys nothing there); fp4 would be a real 2x over int8 and needs per-group scales plus a
+  nibble unpack per load, on a part with no nvfp4 tensor cores.
+- Anything proposed at fp8/fp4 must state the cos it produced, because "it fits" is not "it works".
+
+## Why the first attempt at f16 K/V failed — root-caused, and it was the pack pass
 
 The probe packed K and V into **new** buffers (`H3_ATTN_KVHALF`) and dispatched the f16 kernel.
-Result: attention 4,418 ms vs 528 ms, block compute 4,800 ms vs 905 ms — an 8x regression.
+Result: attention 4,418 ms vs 528 ms, block compute 4,800 ms vs 905 ms — an 8x regression. That
+number was then wrongly read as "f16 K/V is a hard FAIL". The device-side ledger of a full
+50/50-block run (`build/vk_cm3h.log`, 215.05 s wall) says what actually happened:
 
-That is **not** the kernel's fault, and the isolated harness proves it: fed packed input, the same
-kernel is the *faster* one (531.43 ms vs 604.55 ms) at `cos 1.000000` against the fp32 reference. So
-the engine-side regression is about buffers, not bytes — the probe allocated a second copy (+344 MB)
-on a box whose idle VRAM is only ~600 MiB but whose engine runs already sit near the limit, and the
-allocation happened inside the per-block path. Two separate facts, recorded separately:
+```
+id   shader                     count   gpu_ms      avg_ms    %gpu
+105  flash_attn_cm3h_shader        50   35026.6     700.53    16.3
+103  h3_pack_f16_shader           100  158629.6    1586.30    73.8
+KVHALF pack: 3102.79 ms for 1030.8 MB moved -> 332 MB/s
+```
 
-- ✅ packed f16 K/V: numerically identical, 12% faster in isolation.
-- 🔴 `H3_ATTN_KVHALF` as written: unusable — investigate the per-block allocation before blaming width.
+The pack ran at **332 MB/s on a ~400 GB/s card** — three orders of magnitude off — twice per block,
+and it accounted for 73.8% of all GPU time. The attention kernel next to it was 700.53 ms, the same
+order as the f32 kernel's 629.32 ms. Cause of the pack rate: `x[p*2u]` with `p = tid*4` issues one
+float per instruction at a 32-byte stride across the warp, so 32 sectors of 32 B are touched to
+deliver 128 B of useful data; the "4 pairs per thread" loop was a 300x pessimisation, not an
+optimisation. Rewritten as one contiguous `vec4` read and one `uvec2` write per thread (v2 in
+`shaders/h3_pack_f16.comp`).
+
+So, corrected:
+
+- ✅ The width is a dial. fp4/fp8/f16 are all packable; `packHalf2x16` is exact for f16 and any
+  narrower format only changes storage bytes, never FLOPs.
+- ✅ The f16 attention kernel is not the problem: same order as f32 (700.53 vs 629.32 ms in-engine,
+  531.43 vs 604.55 ms in the isolated replay).
+- 🔴 The pack pass was the regression: 332 MB/s, 158.6 s of a 215 s run. Fixed by coalescing.
+- 📉 On TU104 a narrower width still does not make attention *faster*: there is no fp8/fp4 tensor-core
+  path on SM75, and the kernel is compute-bound, so f16 K/V is a footprint/DMA feature. Say so, and
+  never sell it as speed.
 
 ## The correct shape of the change
 

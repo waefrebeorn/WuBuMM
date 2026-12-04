@@ -24,6 +24,20 @@
 #include "h3vk2_pi3.h"     /* pi3 adapter key mapping + LoRA application */
 #include "h3_geom.h"       /* model geometry read from the checkpoint, not assumed */
 #include "h3vk2_wload.h"    /* weight-store access: dtype checks, typed loads, dequant */
+
+/* ---- VULKAN ONLY ----------------------------------------------------------------
+ * Built with -DH3_VULKAN_ONLY, the CUDA objects and cudart/cublas never enter the link;
+ * src/cuda_h3_stubs.c supplies the entry points the header declares, all returning -1.
+ * They are unreachable by construction rather than by luck: every switch that could reach
+ * one of them is forced to its Vulkan value in the same build (see H3_VULKAN_ONLY at the
+ * env parsing below), so a stub can only ever be hit by a bug.
+ *
+ * Why bother: the CUDA path is not merely redundant here, it was actively harmful. Its
+ * buffers are EXPORTED (host-visible) so CUDA can map them, which puts Q/K/V/attention in
+ * system RAM and makes the attention kernel read 343 MB tensors over PCIe; and its qknorm
+ * call allocates workspace on a device whose device-local heap the weight residency has
+ * already filled, which is where 0xC0000409 came from.
+ * ------------------------------------------------------------------------------- */
 #include "h3vk2_blockw.h"    /* BlockWeights record + per-block loader */
 #include "h3vk2_ubatch.h"    /* chunked weight-upload batching */
 
@@ -33,8 +47,25 @@
 #endif
 
 #include "wubumm_vk2.h"
+
+/* ---- allocation provenance ---------------------------------------------------------------
+ * VRAM questions in this file keep getting answered by decoding sizes by eye, which is how a
+ * 245 MB entry became "five copies of a tensor" and how a sort artefact became a phantom
+ * 1.4 GB buffer. Tag the call site instead: H3_ALLOC_SITE=1 prints the line that asked for each
+ * buffer, so the census names itself. Off by default; the cost is one load of a cached flag. */
+static wubumm_vk_buf_t *h3_buf_at(wubumm_vk_ctx_t *vk, size_t sz, int flags, int line) {
+    static int h3_alloc_site = -1;
+    if (h3_alloc_site < 0) h3_alloc_site = (getenv("H3_ALLOC_SITE") != NULL);
+    wubumm_vk_buf_t *b = wubumm_vk_buf_create(vk, sz, flags);
+    if (h3_alloc_site)
+        fprintf(stderr, "ALLOC-SITE line=%d size=%llu ok=%d type=%d\n", line,
+                (unsigned long long)sz, b != NULL, flags);
+    return b;
+}
+#define wubumm_vk_buf_create(vk, sz, flags) h3_buf_at(vk, sz, flags, __LINE__)
 #include "wubu_hive.h"
 #include "wubu_sha256.h"
+#include "wubu_crt_guard.h"
 #include "wubumm_safetensors.h"
 #include "wubumm_convrot.h"
 /* Upload batching (ub_begin/ub_add/ub_add_off/ub_end) moved to src/h3vk2_ubatch.c
@@ -1277,17 +1308,18 @@ static int dispatch_pack_f16(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *src, wubumm_v
 {
     const int id = wubumm_vk_shader_id(vk, "h3_pack_f16_shader");
     if (id < 0) return -1;
-    if (n_elems & 1u) return -2;              /* the kernel pairs halves: odd counts are a caller bug */
+    if (n_elems & 3u) return -3;              /* vec4 groups: refuse to truncate a tail */
     uint32_t p[2];
-    p[0] = (uint32_t)(n_elems / 2u);
+    p[0] = (uint32_t)(n_elems / 4u);          /* vec4 groups; each group is 4 halves = 2 f16 pairs */
     p[1] = 0;
     wubumm_vk_buf_t *b[2] = { src, dst };
-    const uint32_t per_wg = 4u * 128u;        /* 4 pairs per thread, 128 threads */
-    const uint32_t pairs = (uint32_t)(n_elems / 2u);
-    return wubumm_vk_dispatch(vk, id, b, 2, p, 2, (pairs + per_wg - 1u) / per_wg, 1, 1);
+    const uint32_t per_wg = 128u;             /* one vec4 group per thread, 128 threads */
+    const uint32_t groups = (uint32_t)(n_elems / 4u);
+    return wubumm_vk_dispatch(vk, id, b, 2, p, 2, (groups + per_wg - 1u) / per_wg, 1, 1);
 }
 
 int main(int argc, char **argv) {
+    wubu_crt_guard_install();  /* must be first: a silent CRT fastfail is unreadable from outside */
     phase_mark("start");   /* so text/weights show a split instead of the first mark reading 0.0 */
     /* Geometry banner. A geometry experiment must be identifiable from the run's own output,
      * not from which .bat was typed -- the T=13 rejection lived only in a doc comment and cost
@@ -1342,9 +1374,21 @@ int main(int argc, char **argv) {
      * T=128), not by agreement with the CUDA kernel it replaces.
      * H3_QKNORM_VK=1: qknorm+rope on Vulkan (qknorm_rope_v1), a faithful port of the CUDA reduction
      * order so it can be bit-identical. Both are VALUE-parsed: =0 means off. */
-    int use_vk_attn_cm = getenv("H3_ATTN_VK") ? atoi(getenv("H3_ATTN_VK")) : 0;
+    int use_vk_attn_cm = getenv("H3_ATTN_VK") ? atoi(getenv("H3_ATTN_VK")) : 2;   /* Vulkan by default */
     if (use_vk_attn_cm == 1) use_vk_attn_cm = 0;   /* 1 was the retired h3_attn_v6: still refused */
-    int use_vk_qknorm = getenv("H3_QKNORM_VK") ? atoi(getenv("H3_QKNORM_VK")) : 0;
+    int use_vk_qknorm = getenv("H3_QKNORM_VK") ? atoi(getenv("H3_QKNORM_VK")) : 1;  /* Vulkan by default */
+#ifdef H3_VULKAN_ONLY
+    /* CUDA is not in this binary. Say so loudly rather than ignoring the env: a reader who
+     * sets H3_ATTN_VK=0 expecting the CUDA kernel must learn it is gone, not wonder why the
+     * numbers did not change. (use_cuda_interop is declared a few lines below; it is forced
+     * to 0 right after its initialiser.) */
+    if (getenv("H3_CUDA_INTEROP") || getenv("H3_ATTN_VK") || getenv("H3_QKNORM_VK")) {
+        fprintf(stderr, "VULKAN-ONLY build: CUDA path not linked; forcing attn=cm2 coopmat, "
+                        "qknorm=Vulkan, activation buffers device-local\n");
+    }
+    use_vk_attn_cm = 2;
+    use_vk_qknorm = 1;
+#endif
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN"))
                         : use_vk_attn_cm
                         ? 3      /* keep the mode number: the branch structure and logs still work */
@@ -1355,8 +1399,22 @@ int main(int argc, char **argv) {
                         : (getenv("H3_ATTN_VK") && fprintf(stderr,
                               "WARN H3_ATTN_VK ignored: the Vulkan attention shader is 38.7 s/block "
                               "and cos 0.9857 (wrong). Using CUDA flash (mode 3).\n"), 3);
+    /* Vulkan is the engine's default path, not an opt-in one. CUDA is the fallback:
+     * interop exists to share buffers with the legacy CUDA attention kernels, so it stays OFF
+     * unless asked for -- with interop on, q/k/v/attn are allocated as EXPORTED (host-visible)
+     * buffers, and attention then reads them over PCIe instead of from VRAM. That is a
+     * correctness-neutral, bandwidth-hostile default and it was the reason the packed path
+     * looked 8x slower than its own kernel.
+     *   H3_CUDA_INTEROP=1  opt back in to CUDA-shared buffers
+     *   H3_NO_CUDA_INTEROP=1  explicit off (same as the default now)
+     *   H3_ATTN_VK          default 2 = coopmat cm2 (f16 tiles), 1 = cm1, 0 = CUDA
+     *   H3_QKNORM_VK        default 1 = qknorm+rope on Vulkan, 0 = CUDA
+     */
     int use_cuda_interop = getenv("H3_NO_CUDA_INTEROP") ? 0
-                           : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 1);
+                           : (getenv("H3_CUDA_INTEROP") ? atoi(getenv("H3_CUDA_INTEROP")) : 0);
+#ifdef H3_VULKAN_ONLY
+    use_cuda_interop = 0;   /* there is no CUDA runtime in this binary to interop with */
+#endif
     int use_cuda_fp32 = getenv("H3_CUDA_FP32") ? atoi(getenv("H3_CUDA_FP32")) : 0;
     int use_cuda_exact = getenv("H3_CUDA_EXACT") ? atoi(getenv("H3_CUDA_EXACT")) : 0;
     int use_prefetch = getenv("H3_NO_PREFETCH") ? 0 : 1;
@@ -3983,7 +4041,7 @@ int main(int argc, char **argv) {
             }
 
             /* 2b. QK norm + RoPE. CUDA interop runs this on-GPU; otherwise CPU spec path. */
-            if (!use_cuda_interop) {
+            if (!use_cuda_interop && !use_vk_qknorm) {
                 size_t qk_bytes = (size_t)total_tokens * IH * sizeof(float);
                 float *hq = (float*)malloc(qk_bytes), *hk = (float*)malloc(qk_bytes);
                 wubumm_vk_buf_download(vk, gpu_q, hq, qk_bytes);
@@ -4061,7 +4119,12 @@ int main(int argc, char **argv) {
                                              total_tokens, HEADS, HDIM, 48);
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm-only failed rc=%d\n", nr);
             }
-            if (use_cuda_interop && use_cuda_attn) {
+            /* Attention runs on whichever backend was selected. It used to live entirely inside
+             * `use_cuda_interop && use_cuda_attn`, which meant a Vulkan build (interop off) took
+             * the else-chain below and never executed the coopmat kernel at all -- and the
+             * else-chain's first arm is a CUDA host-f32 call. Silent-wrong is worse than slow:
+             * the block still "succeeded", it just had no attention in it. */
+            if (use_vk_attn_cm || (use_cuda_interop && use_cuda_attn)) {
                 double tc0 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
                 double t_wait1 = h3_now_s();
@@ -4076,8 +4139,12 @@ int main(int argc, char **argv) {
                     }
                     wubumm_vk_buf_upload(vk, g_nq, bw.norm_q, (size_t)HDIM * sizeof(float));
                     wubumm_vk_buf_upload(vk, g_nk, bw.norm_k, (size_t)HDIM * sizeof(float));
-                    nr = dispatch_qknorm_rope_vk(vk, gpu_q, gpu_k, g_nq, g_nk, gpu_cos_sin,
-                                                 total_tokens, HEADS, HDIM, 48);
+                    if (getenv("H3_SKIP_QKNORM_VK")) {
+                        nr = 0; fprintf(stderr, "DBG: qknorm_vk dispatch SKIPPED\n");
+                    } else {
+                        nr = dispatch_qknorm_rope_vk(vk, gpu_q, gpu_k, g_nq, g_nk, gpu_cos_sin,
+                                                     total_tokens, HEADS, HDIM, 48);
+                    }
                     if (nr) fprintf(stderr, "VK_QKNORM: failed rc=%d (shader registered?)\n", nr);
                 } else {
                     nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
@@ -4117,11 +4184,13 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                  * With CUDA attention that was harmless (same stream, ordered). With Vulkan attention
                  * the dispatch raced the normalisation and read pre-qknorm Q/K: cos 0.743 end to end,
                  * every row tile wrong, plausible magnitudes. Fence it explicitly. */
-                if (use_vk_attn_cm && !use_vk_qknorm) {
+                fprintf(stderr, "MARK: pre-attn-fence\n");
+                if (use_vk_attn_cm && use_cuda_interop && !use_vk_qknorm) {
                     extern int cuda_h3_sync(void);
                     int sr = cuda_h3_sync();
                     if (sr) fprintf(stderr, "ATTN-VK: pre-attention cuda fence failed rc=%d\n", sr);
                 }
+                fprintf(stderr, "MARK: post-attn-fence\n");
                 /* Half-precision K/V staging. MEASURED 2026-12-03: flash_attn_cm2 sustains 506 GB/s
                  * against this card's 496 GB/s peak, i.e. it is purely bandwidth-bound, and the whole
                  * of that traffic is re-reading fp32 K/V once per 32-row tile (258 GB per block at
@@ -4145,14 +4214,27 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                         if (!g_kv16_cap) { fprintf(stderr, "ATTN-KVHALF: buffer alloc failed, using f32 K/V\n"); }
                     }
                     if (gpu_k16 && gpu_v16) {
+                        const double tp0 = h3_now_s();
                         int rk = dispatch_pack_f16(vk, gpu_k, gpu_k16, n_kv_elems);
                         int rv = dispatch_pack_f16(vk, gpu_v, gpu_v16, n_kv_elems);
+                        const double dtp = h3_now_s() - tp0;
+                        if (bl_logical < 3 || getenv("H3_PACK_TIMING"))
+                            fprintf(stderr, "KVHALF pack: %.2f ms for 1030.8 MB moved -> %.0f MB/s (rk=%d rv=%d)\n",
+                                    dtp * 1000.0, 1030.8 / (dtp > 1e-9 ? dtp : 1e-9), rk, rv);
                         if (rk || rv) fprintf(stderr, "ATTN-KVHALF: pack failed rk=%d rv=%d\n", rk, rv);
                         else kv_half_ok = 1;
                     }
                 }
+                /* Which f16-K/V kernel and in what row-tile size is a benchmark dial, not a constant:
+                 * cm2h (BR=32) and cm3h (BR=64) share the same maths and the same kv_fetch(), so
+                 * only the traffic differs. Default stays cm2h/32. */
+                const char *cmh_name = getenv("H3_ATTN_CMH_NAME");
+                if (!cmh_name || !*cmh_name) cmh_name = "flash_attn_cm2h_shader";
+                const int cmh_br = getenv("H3_ATTN_CMH_BR") ? atoi(getenv("H3_ATTN_CMH_BR")) : 32;
+                if (use_vk_attn_cm && kv_half_ok)
+                    fprintf(stderr, "MARK: dispatch %s (BR=%d)\n", cmh_name, cmh_br);
                 int rc = (use_vk_attn_cm && kv_half_ok)
-                    ? dispatch_attn_cm_vk_named(vk, "flash_attn_cm2h_shader", 32,
+                    ? dispatch_attn_cm_vk_named(vk, cmh_name, cmh_br,
                                                 gpu_q, gpu_k16, gpu_v16, gpu_attn_buf,
                                                 total_tokens, HEADS, HDIM, IH)
                     : use_vk_attn_cm

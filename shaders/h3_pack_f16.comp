@@ -1,33 +1,42 @@
 #version 450
 // h3_pack_f16.comp - f32 -> packed float16 pairs (2 halves per dword).
 //
-// Exists so the attention kernel can read K/V at half the bytes. The kernel converts every K/V
-// element to f16 before staging it in shared memory anyway, so packing on the way in changes nothing
-// numerically (f16 -> f32 -> f16 is exact; packHalf2x16 rounds ties-to-even like the hardware
-// conversion) and halves the bandwidth of a loop measured at 506 GB/s against a 496 GB/s peak.
+// MEASURED HISTORY. This file's predecessor shipped a ~300x regression that was then blamed on the
+// WIDTH instead of on the access pattern, which is exactly the wrong lesson:
+//   * v1 read 8 floats per thread as `x[p*2u]` with p = tid*4, i.e. one float per instruction at a
+//     32-byte stride across the warp: 32 sectors of 32 B touched to deliver 128 B of useful data.
+//     Measured 332 MB/s, 1586 ms per call, 2 calls per block = 158.6 s of a 215 s run (73.8% of all
+//     GPU time). That is what made f16 K/V look like an "8x slower FAIL".
+//   * v2 does what an elementwise converter has to do: each thread reads ONE contiguous vec4 (16 B)
+//     and writes ONE uvec2 (8 B), so consecutive threads touch consecutive 16-byte blocks and a warp
+//     covers 512 contiguous bytes per instruction. No stride, no amplification, 4 halves per thread.
 //
-// Cost: one pass over K and V per block (344 MB read + 172 MB written at T=11984/H=56) = ~2 ms at
-// peak, bought against ~250 ms saved in attention.
+// The width is a dial, not a capability: fp4/fp8/f16 are all packable, and packing along that dial
+// changes storage bytes, never FLOPs. On this target (TU104 / SM75) there is no fp8 or fp4
+// tensor-core path at all, and INT8 tensor cores exist but int8 coopmat measurably dies with
+// VK_ERROR_DEVICE_LOST here. So a narrower width buys footprint and DMA on this card, and the
+// attention kernel has to stay fast on f16 operands. That is why this pass must be exact
+// (f16 -> f32 -> f16 is bit-exact) and why the pack is timed separately from the kernel consuming it.
 
 layout(local_size_x = 128) in;
 
-layout(set = 0, binding = 0) readonly buffer Src { float x[]; };
-layout(set = 0, binding = 1) writeonly buffer Dst { uint y[]; };
+layout(set = 0, binding = 0) readonly  buffer Src { vec4  x[]; };   // 4 f32 elements per slot
+layout(set = 0, binding = 1) writeonly buffer Dst { uvec2 y[]; };   // 4 halves = 2 f16 pairs
 
 layout(push_constant) uniform PC {
-    uint pairs;     // total number of f16 pairs = element_count / 2
+    uint groups;    // number of vec4 groups = element_count / 4
     uint pad0;
 } pc;
 
 void main() {
-    // 4 pairs (8 floats in, 16 bytes out) per invocation: 32 B reads and 16 B writes per thread,
-    // which is where a simple elementwise pass saturates DRAM on this class of card.
-    uint i = gl_GlobalInvocationID.x * 4u;
-    if (i >= pc.pairs) return;
-    uint m = pc.pairs - i;
-    if (m > 4u) m = 4u;
-    for (uint j = 0u; j < m; ++j) {
-        uint p = i + j;
-        y[p] = packHalf2x16(vec2(x[p * 2u], x[p * 2u + 1u]));
+    /* Grid-stride rather than one-invocation-per-group: the tail stays correct at any size and the
+     * loop costs nothing when the grid already covers the buffer, which is the usual case. */
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint g = gl_GlobalInvocationID.x; g < pc.groups; g += stride) {
+        vec4  v = x[g];
+        uvec2 o;
+        o.x = packHalf2x16(v.xy);
+        o.y = packHalf2x16(v.zw);
+        y[g] = o;
     }
 }
