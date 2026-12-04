@@ -1,0 +1,33 @@
+#version 450
+// h3_pack_f16.comp - f32 -> packed float16 pairs (2 halves per dword).
+//
+// Exists so the attention kernel can read K/V at half the bytes. The kernel converts every K/V
+// element to f16 before staging it in shared memory anyway, so packing on the way in changes nothing
+// numerically (f16 -> f32 -> f16 is exact; packHalf2x16 rounds ties-to-even like the hardware
+// conversion) and halves the bandwidth of a loop measured at 506 GB/s against a 496 GB/s peak.
+//
+// Cost: one pass over K and V per block (344 MB read + 172 MB written at T=11984/H=56) = ~2 ms at
+// peak, bought against ~250 ms saved in attention.
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { uint y[]; };
+
+layout(push_constant) uniform PC {
+    uint pairs;     // total number of f16 pairs = element_count / 2
+    uint pad0;
+} pc;
+
+void main() {
+    // 4 pairs (8 floats in, 16 bytes out) per invocation: 32 B reads and 16 B writes per thread,
+    // which is where a simple elementwise pass saturates DRAM on this class of card.
+    uint i = gl_GlobalInvocationID.x * 4u;
+    if (i >= pc.pairs) return;
+    uint m = pc.pairs - i;
+    if (m > 4u) m = 4u;
+    for (uint j = 0u; j < m; ++j) {
+        uint p = i + j;
+        y[p] = packHalf2x16(vec2(x[p * 2u], x[p * 2u + 1u]));
+    }
+}

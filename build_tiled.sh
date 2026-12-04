@@ -15,6 +15,13 @@ export LIB="$MSVC/lib/x64;$KITS/Lib/$KVER/ucrt/x64;$KITS/Lib/$KVER/um/x64;$VK/Li
 cd "D:/WuBu/WuBuMM" || exit 1
 CCBIN="$MSVC/bin/Hostx64/x64"
 
+# Shader header gate. The embedded *_shader.h is the build input, not the .comp, so a shader edit
+# that never got recompiled produces a binary that runs code no longer in the tree -- silently:
+# everything builds, kernels launch, results are merely wrong. Measured once already: a stale
+# flash_attn_cm2 header returned tile-0-only attention (cos 1.000000 at T=16, 0.126 at T=2048).
+# Deliberate override for archaeology: H3_ALLOW_STALE_SHADERS=1 bash build_tiled.sh ...
+python tools/check_shaders.py || exit 1
+
 nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -fmad=false -c -o build/cuda_h3_attn.obj cuda_h3_attn.cu || exit 1
 nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -DH3T_NO_MAIN -c -o build/cuda_h3_attn_tiled.obj cuda_h3_attn_tiled.cu || exit 1
 nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -c -o build/cuda_h3_attn_flash.obj cuda_h3_attn_flash.cu || exit 1
@@ -22,7 +29,7 @@ nvcc -O3 -arch=sm_75 -ccbin "$CCBIN" -c -o build/cuda_h3_attn_flash_bn16.obj cud
 
 echo "BUILD GEOMETRY: LATENT_T=$T LATENT_H=$TH LATENT_W=$TW -> $SUF"
 CL="$MSVC/bin/Hostx64/x64/cl.exe"
-"$CL" /nologo /O2 /std:c11 /W0 /openmp /arch:AVX2 /DLATENT_T="$T" /DLATENT_H="$TH" /DLATENT_W="$TW" \
+"$CL" /nologo /O2 /std:c11 /W0 /openmp /arch:AVX2 /DLATENT_T="$T" /DLATENT_H="$TH" /DLATENT_W="$TW" $EXTRA_DEFS \
    "/Fe:build/h3vk2_pi_tiled${SUF}.exe" \
    h3vk2_safetensors_v2.c \
    src/h3vk2_phase.c src/h3vk2_rng.c src/h3vk2_f16.c src/h3vk2_pi3.c src/h3_geom.c \

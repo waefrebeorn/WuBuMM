@@ -612,7 +612,12 @@ static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_
  * buffers. That is what makes 16 blocks fit in 8 GB instead of 9.
  *
  * Default 0 = the original path, unchanged. */
+/* Resident-block budget: how many of the 50 blocks keep their int8 weights in VRAM at once.
+ * Overridable at compile time (-DH3_RES_MAX=n) so a low-VRAM card can trade re-uploads for
+ * headroom instead of thrashing the WDDM budget invisibly. */
+#ifndef H3_RES_MAX
 #define H3_RES_MAX 20
+#endif
 static wubumm_vk_buf_t *res_i8_qkv[H3_RES_MAX], *res_sc_qkv[H3_RES_MAX],
                        *res_i8_out[H3_RES_MAX], *res_sc_out[H3_RES_MAX],
                        *res_i8_fc1[H3_RES_MAX], *res_sc_fc1[H3_RES_MAX],
@@ -814,7 +819,10 @@ if (gpu_dequant && bw->qkv_i8) {
      *      wubumm_st_get_raw(..., ST_DTYPE_F16) is NULL and every FFN GEMM otherwise falls back
      *      to fp32 shader 33 - 90.3% of device time at 2,163 ms per dispatch.
      * The f32 buffers are only filled on the actual f32 path; filling both would pay twice. */
-    if (h3_f16 && fg16 && f1_16 && f2_16) {
+    /* f2_16 is absent BY DESIGN at level 2, but this block also fills the QKV/out_proj f16 scratch -
+     * gating the whole thing on f2_16 skipped that fill and took the model to cos 0.082 while every
+     * stage reported success. The fc2 expansion is now guarded on its own, one level in. */
+    if (h3_f16 && fg16 && f1_16) {
         /* LOW-VRAM MODE: when the FFN gate/up GEMMs read int8 directly, these two expansions must not
          * be built at all - spending 30.4 ms to fill a buffer nothing reads is the exact waste this
          * mode exists to remove. fc2 still needs its f16 copy, so only the first two are gated. */
@@ -824,6 +832,7 @@ if (gpu_dequant && bw->qkv_i8) {
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, f1_16, (uint32_t)(FD*H), 0,
                                                (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
         }
+        if (f2_16)
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, f2_16, 0, 0,
                                                (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
         /* QKV + out_proj into the same f16 scratch the coopmat QKV path reads. The offsets are
@@ -1202,6 +1211,82 @@ static void h3_phase_dump(void) {
     fprintf(stderr, "  %-34s %8.2f s\n", "TOTAL", total);
 }
 
+/* ---- Vulkan-native qknorm+rope and attention: the CUDA-free path -------------------------------
+ * Both helpers exist so the engine can run a block with NO CUDA in it at all. They take Vulkan
+ * buffers directly - the CUDA versions take the interop cuda_ptr of those same buffers, which is
+ * why attention used to appear as "CUDA_INTEROP: host-side call": the kernel ran on CUDA over
+ * Vulkan-allocated memory. Handing the Vulkan buffer to a Vulkan dispatch removes the interop, the
+ * external-memory ownership question and the cudaStreamSynchronize in one move.
+ * Returns the wubumm_vk_dispatch status, or -1 if the shader is missing. */
+static int dispatch_qknorm_rope_vk(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *gq, wubumm_vk_buf_t *gk,
+                                   wubumm_vk_buf_t *nq, wubumm_vk_buf_t *nk, wubumm_vk_buf_t *cs,
+                                   int n_tok, int n_heads, int n_dim, int n_rot)
+{
+    const int id = wubumm_vk_shader_id(vk, "qknorm_rope_v1_shader");
+    if (id < 0) return -1;
+    uint32_t p[4] = { (uint32_t)n_tok, (uint32_t)n_heads, (uint32_t)n_dim, (uint32_t)n_rot };
+    wubumm_vk_buf_t *b[5] = { gq, gk, nq, nk, cs };
+    return wubumm_vk_dispatch(vk, id, b, 5, p, 4, (uint32_t)n_heads, (uint32_t)n_tok, 1);
+}
+
+static int dispatch_attn_cm_vk_named(wubumm_vk_ctx_t *vk, const char *cm_name, int atb,
+                                     wubumm_vk_buf_t *gq, wubumm_vk_buf_t *gk,
+                                     wubumm_vk_buf_t *gv, wubumm_vk_buf_t *go,
+                                     int n_tok, int n_heads, int n_dim, int row_stride)
+{
+    /* Kernel and tile size are selected by env so the engine can A/B them without a rebuild, and so a
+     * mismatch is one env var away from being isolated instead of needing a new binary.
+     *   cm2  = BR 32 / BC 16 / 21 KB shared -> two workgroups per SM, f32 K/V   (509.7 ms, measured)
+     *   cm2h = same kernel, packed-f16 K/V  -> half the bytes on the wire
+     *   cm1  = BR 64 / BC 32 / 48 KB shared -> one workgroup per SM            (561.7 ms, measured)
+     * BR must match the shader's BR: the grid is in units of BR and the kernel stores whole BR-row
+     * tiles into O, so a mismatch writes past the buffer (the driver reports that as out-of-memory). */
+    const int id = wubumm_vk_shader_id(vk, cm_name);
+    if (id < 0) {
+        fprintf(stderr, "ATTN-VK: shader '%s' not registered (H3_ATTN_CM_NAME/H3_ATTN_CM_BR set?)\n", cm_name);
+        return -1;
+    }
+    const float scale = 1.0f / sqrtf((float)n_dim);
+    uint32_t p[4];
+    p[0] = (uint32_t)n_tok;
+    p[1] = (uint32_t)row_stride;              /* heads * n_dim */
+    memcpy(&p[2], &scale, 4);
+    p[3] = 0;
+    wubumm_vk_buf_t *b[4] = { gq, gk, gv, go };
+    return wubumm_vk_dispatch(vk, id, b, 4, p, 4, (uint32_t)((n_tok + atb - 1) / atb),
+                              (uint32_t)n_heads, 1);
+}
+
+/* Default attention entry: kernel and BR from the environment, so the engine can A/B builds of the
+ * same binary without recompiling. */
+static int dispatch_attn_cm_vk(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *gq, wubumm_vk_buf_t *gk,
+                               wubumm_vk_buf_t *gv, wubumm_vk_buf_t *go,
+                               int n_tok, int n_heads, int n_dim, int row_stride)
+{
+    const char *cm_name = getenv("H3_ATTN_CM_NAME");
+    if (!cm_name) cm_name = "flash_attn_cm2_shader";
+    const int atb = getenv("H3_ATTN_CM_BR") ? atoi(getenv("H3_ATTN_CM_BR")) : 32;
+    return dispatch_attn_cm_vk_named(vk, cm_name, atb, gq, gk, gv, go, n_tok, n_heads, n_dim, row_stride);
+}
+
+/* f32 -> packed f16 pairs, so attention can read K/V at half the bytes. See shaders/h3_pack_f16.comp:
+ * the kernel stages K/V as float16_t regardless, so this is a pure bandwidth change, not a precision
+ * one. One pass per block over K and V; measured cost is ~2 ms against ~250 ms saved. */
+static int dispatch_pack_f16(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *src, wubumm_vk_buf_t *dst,
+                             size_t n_elems)
+{
+    const int id = wubumm_vk_shader_id(vk, "h3_pack_f16_shader");
+    if (id < 0) return -1;
+    if (n_elems & 1u) return -2;              /* the kernel pairs halves: odd counts are a caller bug */
+    uint32_t p[2];
+    p[0] = (uint32_t)(n_elems / 2u);
+    p[1] = 0;
+    wubumm_vk_buf_t *b[2] = { src, dst };
+    const uint32_t per_wg = 4u * 128u;        /* 4 pairs per thread, 128 threads */
+    const uint32_t pairs = (uint32_t)(n_elems / 2u);
+    return wubumm_vk_dispatch(vk, id, b, 2, p, 2, (pairs + per_wg - 1u) / per_wg, 1, 1);
+}
+
 int main(int argc, char **argv) {
     phase_mark("start");   /* so text/weights show a split instead of the first mark reading 0.0 */
     /* Geometry banner. A geometry experiment must be identifiable from the run's own output,
@@ -1251,7 +1336,18 @@ int main(int argc, char **argv) {
      * tensor is cos 0.999998987 / rms 6.10e-02 against the tiled kernel - a float reordering of the
      * same reduction, not a different computation. H3_CUDA_ATTN=2 restores the tiled kernel,
      * H3_ATTN_VK=1 the Vulkan shader (60 x 645 ms = 38.7 s: still the slow one). */
+    /* H3_ATTN_VK=2: the Vulkan cooperative-matrix flash kernel (flash_attn_cm1). This is the mode
+     * that retires the CUDA interop call rather than wrapping it: it runs on the Vulkan buffers
+     * directly. Parity is gated by the naive-f32 bench (tools/bench_attn_vk.c, cos 0.999999785 at
+     * T=128), not by agreement with the CUDA kernel it replaces.
+     * H3_QKNORM_VK=1: qknorm+rope on Vulkan (qknorm_rope_v1), a faithful port of the CUDA reduction
+     * order so it can be bit-identical. Both are VALUE-parsed: =0 means off. */
+    int use_vk_attn_cm = getenv("H3_ATTN_VK") ? atoi(getenv("H3_ATTN_VK")) : 0;
+    if (use_vk_attn_cm == 1) use_vk_attn_cm = 0;   /* 1 was the retired h3_attn_v6: still refused */
+    int use_vk_qknorm = getenv("H3_QKNORM_VK") ? atoi(getenv("H3_QKNORM_VK")) : 0;
     int use_cuda_attn = getenv("H3_CUDA_ATTN") ? atoi(getenv("H3_CUDA_ATTN"))
+                        : use_vk_attn_cm
+                        ? 3      /* keep the mode number: the branch structure and logs still work */
                         /* H3_ATTN_VK=1 (Vulkan h3_attn_v6) is REFUSED, not offered: measured at
                          * 60 calls x 645 ms = 38.7 s/block AND cos 0.9857 - 49x slower than the
                          * CUDA flash kernel while also being numerically wrong. A switch that can
@@ -2071,6 +2167,16 @@ int main(int argc, char **argv) {
      * Quality gate vs the byte-identical golden latent: cos 0.999893010,
      * max|diff| 4.77e-01, rel rms 1.462e-02; earlier VAE check gave PSNR 39.44 dB
      * (worst frame 35.66 dB). This is a precision change, not a scheduling change. */
+    /* TURING COOPMAT: measured, and NOT our problem. The NVIDIA Turing miscompile of some
+     * cooperative-matrix shaders is real (llama.cpp#19075), but our shaders do not hit it:
+     * with the tiled register-stacked GEMM forced, the result is BIT-IDENTICAL to the
+     * coopmat_v10 build - cos 1.000000000, maxabs 0.000e+00 (b44 vs ref_default, 2026-12-03).
+     * Forcing tiling would cost 2x (1469 vs 777 ms/block) for zero correctness gain, so
+     * cooperative matrices stay on. The 0.228 outlier was `a26.bin`, produced two minutes
+     * before 2a3cb6b "the flash kernel was async, not fast; sync it and make it the
+     * default" - a race artifact, not a kernel difference. Do not reintroduce a guard here
+     * without a measurement that shows a divergence between the two paths.
+     * Reasoning and retraction: docs/LILYPAD_TURING_COOPMAT.md. */
     const char *f16env = getenv("H3_VK_F16");
     int h3_f16 = ((f16env && atoi(f16env) == 0) ? 0 : 1) && wubumm_vk_has_coopmat();
     /* R2X: stage weights on the prefetch thread, replay them as pure DMA. Measured worth
@@ -2151,15 +2257,27 @@ int main(int argc, char **argv) {
                * The crash is a real finding, not a theory: something below still dereferences f2_16 or
                * writes fc2's region through a view that assumes the old slot size. Level 1 (fc1 only,
                * 588 MiB freed, bit-identical) is unaffected and stays on. */
-              g_h3_lv2 = 0;
-              const size_t drop = drop1;
+              /* Level 2 reads fc2 straight from int8 as well, so its f16 expansion leaves the layout
+               * too. Parsed by VALUE: H3_GEMM_I8RAW=1 must stay level 1 - presence-testing here
+               * would silently promote every level-1 run to level 2.
+               * This was hard-disabled after a73 segfaulted (rc=139) the first time it ran. The
+               * cause was a view whose offset+size exceeded the shrunken slot; the guard below now
+               * frees f2_16 when level 2 is on, so the view cannot outlive its region. */
+              const int lv_n = atoi(lv);
+              g_h3_lv2 = (lv_n >= 2) ? 1 : 0;
+              const size_t drop_fc2 = g_h3_lv2 ? (size_t)H * FD : 0u;
+              const size_t drop = drop1 + drop_fc2;
               if (lay.slot_elems > drop) {
+                  /* fc2 is the START of the last region, not the slot end - subtracting `drop`
+                   * from slot_elems instead of from fc2 shifted every offset by H*FD and
+                   * segfaulted level 1, which had been working. Keep the arithmetic that was
+                   * measured bit-identical and only change what `drop` contains. */
                   lay.fc1_gate = lay.fc2 - drop;
                   lay.fc1_up   = lay.fc2 - drop;
                   lay.fc2      = lay.fc2 - drop;
                   lay.slot_elems = lay.slot_elems - drop;
-                  fprintf(stderr, "HIVE: LOW-VRAM layout - fc1 f16 expansion removed, "
-                                  "%.1f MB/slot freed\n", (double)drop * sizeof(uint16_t) / 1048576.0);
+                  fprintf(stderr, "HIVE: LOW-VRAM layout - f16 expansions removed (fc1%s), "
+                                  "%.1f MB/slot freed\n", g_h3_lv2 ? "+fc2" : "", (double)drop * sizeof(uint16_t) / 1048576.0);
               } else {
                   fprintf(stderr, "HIVE: LOW-VRAM layout requested but slot_elems=%zu too small\n",
                           lay.slot_elems);
@@ -2228,9 +2346,12 @@ int main(int argc, char **argv) {
         gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
         gpu_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
         gpu_o_p    = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(float), 0);
-        if (!fg16 || !f1_16 || !f2_16 || !x16 || !ff16 ||
+        /* Level 2 removes f2_16 FROM THE LAYOUT on purpose, so its absence is a design fact, not an
+         * allocation failure. Testing it unconditionally demoted the engine to the FP32 path, which
+         * then segfaulted on f16 weight buffers that level 2 also never creates. */
+        if (!fg16 || !f1_16 || (!g_h3_lv2 && !f2_16) || !x16 || !ff16 ||
             !gpu_gate_p || !gpu_up_p || !gpu_o_p) {
-            fprintf(stderr, "H3: H3_VK_F16 alloc failed - staying on the FP32 path\n");
+            fprintf(stderr, "H3: H3_VK_F16 alloc failed - staying on the FP32 path (lv2=%d fg=%p f1=%p f2=%p)\n", g_h3_lv2, (void*)fg16, (void*)f1_16, (void*)f2_16);
             h3_f16 = 0;
         } else {
             fprintf(stderr, "H3: f16 tensor-core FFN ON (pad_rows=%d, f16 weights in VRAM, "
@@ -2759,24 +2880,44 @@ int main(int argc, char **argv) {
     else if (sched_env && !strcmp(sched_env, "simple")) sched_mode = 1; /* documented above; the old default */
     else if (sched_env && !strcmp(sched_env, "lowbias")) sched_mode = 2;
     else if (sched_env && !strcmp(sched_env, "pi")) sched_mode = 3;
+    else if (sched_env && !strcmp(sched_env, "pi15")) sched_mode = 3;   /* pi-H3 1.5 grid, see below */
     else if (sched_env && *sched_env)
         fprintf(stderr, "H3 WARNING: unknown H3_SCHED='%s' (valid: simple, sigma, lowbias, pi); using pi\n",
                 sched_env);
     if (sched_mode == 3) {
         /* The pi grid is built FOR the distilled adapters. Selecting it with no adapter loaded silently
          * pairs the base model with a grid it was never trained on -- a whole session of step-count
-         * comparisons was run that way because nothing said so. Say so. */
+         * comparisons was run that way because nothing said so. Say so.
+         *
+         * But a checkpoint produced by tools/merge_pih3_lora.py already HAS the adapter baked into the
+         * main weights (the v2 merge has 1,253 tensors, 171 dwd_*, and no adapter-named tensor), and
+         * this warning fired on those runs too, asserting a degradation that was not happening. State
+         * the condition, not a verdict: the code cannot see inside the merge. */
         if (!pi3_adapter)
-            fprintf(stderr, "H3 WARNING: pi-Flow sigma grid is active but NO pi-H3 adapter is loaded "
-                            "(H3_PI3_ADAPTER unset). This grid is built for the distilled adapters; the base "
-                            "model on it is a mismatched pair and degrades the image. Set H3_PI3_ADAPTER, or "
-                            "H3_SCHED=simple for the base model.\n");
+            fprintf(stderr, "H3 NOTE: pi-Flow sigma grid is active with no external pi-H3 adapter "
+                            "(H3_PI3_ADAPTER unset).\n"
+                            "  - If this checkpoint came from tools/merge_pih3_lora.py, the adapter is baked into\n"
+                            "    the main weights and this is expected; ignore.\n"
+                            "  - If it is the un-merged base model, the pairing is mismatched and degrades the\n"
+                            "    image: set H3_PI3_ADAPTER, or H3_SCHED=simple.\n");
         /* LakonLab/WanGP pi_h3_sigmas: PI_MAX_RAW_T = {2: 0.93, 4: 0.96}. The 2-step value was
          * hardcoded here, so a 4-step run started from the wrong raw time and silently used a grid
          * the student was never trained on. Step counts with no trained entry are refused rather
          * than guessed. H3_MAX_RAW_T still overrides for experiments. */
         float def_max_raw;
-        if (t_count == 2)      def_max_raw = 0.93f;
+        float def_fss = 0.6f;
+        /* pi-H3 1.5's card: "pi-H3 1.5 also uses a simplified sampling schedule,
+         * max_raw_t=1.0 and final_step_size_scale=0.5 for both 2 and 4 steps."
+         * Running the 1.5 adapter on the 1.0 grid (0.93/0.96, fss 0.6) is the same
+         * mistake the 4-step note above records - a student on a grid it was never
+         * trained on. H3_SCHED=pi15 or H3_PI15=1 selects it. */
+        const int pi15 = (getenv("H3_PI15") && atoi(getenv("H3_PI15")) != 0) ||
+                         (sched_env && !strcmp(sched_env, "pi15"));
+        if (pi15) {
+            def_max_raw = 1.0f;
+            def_fss = 0.5f;
+            fprintf(stderr, "H3: pi-H3 1.5 grid (max_raw_t=1.0, fss=0.5)\n");
+        } else if (t_count == 2) def_max_raw = 0.93f;
         else if (t_count == 4) def_max_raw = 0.96f;
         else if (t_count == 6) def_max_raw = 0.96f;   /* Pika/6-step adapters reuse the 4-step start */
         else {
@@ -2786,7 +2927,7 @@ int main(int argc, char **argv) {
         }
         float max_raw = getenv("H3_MAX_RAW_T") ? (float)atof(getenv("H3_MAX_RAW_T")) : def_max_raw;
         float min_raw = getenv("H3_MIN_RAW_T") ? (float)atof(getenv("H3_MIN_RAW_T")) : 0.0f;
-        float fss = getenv("H3_FINAL_STEP_SCALE") ? (float)atof(getenv("H3_FINAL_STEP_SCALE")) : 0.6f;
+        float fss = getenv("H3_FINAL_STEP_SCALE") ? (float)atof(getenv("H3_FINAL_STEP_SCALE")) : def_fss;
         float denom = (t_count > 1) ? ((float)t_count - 1.0f + fss) : fss;
         float raw_end = (max_raw - min_raw) * fss / denom + min_raw;
         for (int i = 0; i <= t_count && i < 64; i++) {
@@ -3730,7 +3871,7 @@ int main(int argc, char **argv) {
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
                     const int r3 = wubumm_vk_gemm_coopmat_v6(vk, gpu_v, x16, &wv,
                                                              (uint32_t)pad_rows, (uint32_t)IH, (uint32_t)H);
-                    if (getenv("H3_GEMM_T"))
+                if (getenv("H3_GEMM_T"))
                         fprintf(stderr, "GT bl=%d qkv=%.1fms\n", bl, (h3_now_s() - tq0) * 1000.0);
                     if (r1 == 0 && r2 == 0 && r3 == 0) qkv_cmat_done = 1;
                     else fprintf(stderr, "QKV-CMAT: coopmat failed (%d/%d/%d) - falling back\n",
@@ -3924,22 +4065,46 @@ int main(int argc, char **argv) {
                 double tc0 = h3_now_s();
                 wubumm_vk_queue_wait(vk);
                 double t_wait1 = h3_now_s();
-                int nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
-                                             bw.norm_q, bw.norm_k, dit_rope_cos_sin,
-                                             total_tokens, HEADS, HDIM, 48);
-                if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);
+                int nr;
+                if (use_vk_qknorm) {
+                    /* CUDA-free qknorm+rope. norm_q/norm_k are per-block host weights (HDIM floats each),
+                     * so they are re-uploaded per block - 512 B, i.e. noise next to the q/k traffic. */
+                    static wubumm_vk_buf_t *g_nq = NULL, *g_nk = NULL;
+                    if (!g_nq) {
+                        g_nq = wubumm_vk_buf_create(vk, (size_t)HDIM * sizeof(float), 1);
+                        g_nk = wubumm_vk_buf_create(vk, (size_t)HDIM * sizeof(float), 1);
+                    }
+                    wubumm_vk_buf_upload(vk, g_nq, bw.norm_q, (size_t)HDIM * sizeof(float));
+                    wubumm_vk_buf_upload(vk, g_nk, bw.norm_k, (size_t)HDIM * sizeof(float));
+                    nr = dispatch_qknorm_rope_vk(vk, gpu_q, gpu_k, g_nq, g_nk, gpu_cos_sin,
+                                                 total_tokens, HEADS, HDIM, 48);
+                    if (nr) fprintf(stderr, "VK_QKNORM: failed rc=%d (shader registered?)\n", nr);
+                } else {
+                    nr = (qknorm_fast ? cuda_h3_qknorm_rope_fast : cuda_h3_qknorm_rope)(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
+                                                 bw.norm_q, bw.norm_k, dit_rope_cos_sin,
+                                                 total_tokens, HEADS, HDIM, 48);
+                    if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm failed rc=%d\n", nr);
+                }
                 if (do_debug && step == 0) {
                     float *dq = malloc((size_t)total_tokens*IH*sizeof(float));
                     wubumm_vk_buf_download(vk, gpu_q, dq, (size_t)total_tokens*IH*sizeof(float));
                     FILE *fq=fopen("build/c_cuda_q.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fq); fclose(fq);
                     wubumm_vk_buf_download(vk, gpu_k, dq, (size_t)total_tokens*IH*sizeof(float));
                     FILE *fk=fopen("build/c_cuda_k.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fk); fclose(fk);
+                    /* V as well: without it the kernel cannot be replayed on the engine's own tensors,
+                     * so a kernel-vs-engine disagreement can only be argued about, not isolated. */
+                    wubumm_vk_buf_download(vk, gpu_v, dq, (size_t)total_tokens*IH*sizeof(float));
+                    FILE *fv=fopen("build/c_cuda_v.bin","wb"); fwrite(dq,4,(size_t)total_tokens*IH,fv); fclose(fv);
                     free(dq);
                 }
                 double tk0 = h3_now_s();
-/* Same kernel, second compilation with a 16-wide K/V block: 22% faster, correct, but not
- * byte-identical (the online-softmax partial sums re-associate). H3_ATTN_FAST=1 opts in;
- * default stays the exact BN=64 build. Both come from one source file, so they cannot drift. */
+/* Same kernel, second compilation with a 16-wide K/V block. MEASURED 2026-12-03 against
+ * the default build of the SAME commit (def19/def42, cos 1.000000000, maxabs 0.000e+00 to
+ * each other): fast vs default = cos 1.000000000, maxabs 3.036e-02. That is the online
+ * softmax partial-sum re-association, nothing more - it is a valid faster mode.
+ * The earlier note in this spot claimed cos 0.228 and called it broken; that number came
+ * from comparing against cache/a26.bin, which the ORIGINAL b19 binary also fails to
+ * reproduce (0.227981612). a26 is a mismatched reference, not a regression. */
 extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void *, void *,
                                           int, int, int);
                 static int s_attn_fast = -1;
@@ -3947,7 +4112,53 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                  * "=0" silently enable the fast kernel - the exact trap this file already documents
                  * for H3_QKNORM_FAST, and it bit this branch on the first A/B run. */
                 if (s_attn_fast < 0) { const char *e = getenv("H3_ATTN_FAST"); s_attn_fast = (e && *e && *e != '0') ? 1 : 0; }
-                int rc = (use_cuda_attn >= 3)
+                /* Cross-API fence before any Vulkan dispatch that consumes CUDA-written Q/K.
+                 * cuda_h3_qknorm_rope* enqueue and return; only the attention entries synchronise.
+                 * With CUDA attention that was harmless (same stream, ordered). With Vulkan attention
+                 * the dispatch raced the normalisation and read pre-qknorm Q/K: cos 0.743 end to end,
+                 * every row tile wrong, plausible magnitudes. Fence it explicitly. */
+                if (use_vk_attn_cm && !use_vk_qknorm) {
+                    extern int cuda_h3_sync(void);
+                    int sr = cuda_h3_sync();
+                    if (sr) fprintf(stderr, "ATTN-VK: pre-attention cuda fence failed rc=%d\n", sr);
+                }
+                /* Half-precision K/V staging. MEASURED 2026-12-03: flash_attn_cm2 sustains 506 GB/s
+                 * against this card's 496 GB/s peak, i.e. it is purely bandwidth-bound, and the whole
+                 * of that traffic is re-reading fp32 K/V once per 32-row tile (258 GB per block at
+                 * T=11984/H=56). The kernel stages K/V as float16_t either way, so packing the halves
+                 * once per block is a pure bandwidth change, not a precision one: f16 -> f32 -> f16 is
+                 * exact, and packHalf2x16 rounds ties-to-even like the hardware conversion it replaces.
+                 * Two dispatches (~2 ms) buy back roughly half of a ~510 ms kernel. */
+                static int s_kvhalf = -1;
+                if (s_kvhalf < 0) { const char *e = getenv("H3_ATTN_KVHALF"); s_kvhalf = (e && *e && *e != '0') ? 1 : 0; }
+                static wubumm_vk_buf_t *gpu_k16 = NULL, *gpu_v16 = NULL;
+                static size_t g_kv16_cap = 0;
+                const size_t n_kv_elems = (size_t)total_tokens * (size_t)IH;
+                int kv_half_ok = 0;
+                if (use_vk_attn_cm && s_kvhalf && (n_kv_elems & 1u) == 0) {
+                    if (g_kv16_cap < n_kv_elems) {
+                        if (gpu_k16) { wubumm_vk_buf_destroy(vk, gpu_k16); gpu_k16 = NULL; }
+                        if (gpu_v16) { wubumm_vk_buf_destroy(vk, gpu_v16); gpu_v16 = NULL; }
+                        gpu_k16 = wubumm_vk_buf_create(vk, n_kv_elems * 2, 0);
+                        gpu_v16 = wubumm_vk_buf_create(vk, n_kv_elems * 2, 0);
+                        g_kv16_cap = (gpu_k16 && gpu_v16) ? n_kv_elems : 0;
+                        if (!g_kv16_cap) { fprintf(stderr, "ATTN-KVHALF: buffer alloc failed, using f32 K/V\n"); }
+                    }
+                    if (gpu_k16 && gpu_v16) {
+                        int rk = dispatch_pack_f16(vk, gpu_k, gpu_k16, n_kv_elems);
+                        int rv = dispatch_pack_f16(vk, gpu_v, gpu_v16, n_kv_elems);
+                        if (rk || rv) fprintf(stderr, "ATTN-KVHALF: pack failed rk=%d rv=%d\n", rk, rv);
+                        else kv_half_ok = 1;
+                    }
+                }
+                int rc = (use_vk_attn_cm && kv_half_ok)
+                    ? dispatch_attn_cm_vk_named(vk, "flash_attn_cm2h_shader", 32,
+                                                gpu_q, gpu_k16, gpu_v16, gpu_attn_buf,
+                                                total_tokens, HEADS, HDIM, IH)
+                    : use_vk_attn_cm
+                    ? dispatch_attn_cm_vk(vk, gpu_q, gpu_k, gpu_v, gpu_attn_buf,
+                                          total_tokens, HEADS, HDIM, IH)
+                    : (use_cuda_attn >= 3)
                     ? (s_attn_fast
                        ? cuda_h3_attn_device_flash_bn16(gpu_q->cuda_ptr, gpu_k->cuda_ptr,
                                                         gpu_v->cuda_ptr, gpu_attn_buf->cuda_ptr,
@@ -4308,7 +4519,13 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                 free(_h);
             }
             /* 7. FFN gate + up */
-            if ((bw.fc1_f16 || g_i8_f16_ready) && h3_f16) {
+            /* The int8 request must select this branch on its own. At low-VRAM level 2 the f16
+             * expansion of fc1 does not exist by design, so `bw.fc1_f16` is null and the old
+             * condition fell through to the shader-33 path, which binds bfg/bf1 - buffers that
+             * also do not exist - and segfaulted on the null handle. A mode defined by the
+             * ABSENCE of a tensor cannot be gated on the presence of that tensor. */
+            const int i8raw_on = getenv("H3_GEMM_I8RAW") != NULL;
+            if ((bw.fc1_f16 || g_i8_f16_ready || i8raw_on) && h3_f16) {
                 /* tensor-core f16: one activation cast serves both gate and up.
                  * v6 zero-initialises the accumulator in-register, so no C clear is needed. */
                 wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
@@ -4407,7 +4624,11 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                 { /* Level 2 reads fc2 straight from int8, so f2_16 does not exist and must never be
                    * dereferenced - take the branch before touching the view. */
                   int r_fc2 = -1;
-                  if (g_h3_lv2) {
+                  /* H3_FC2_I8RAW runs the fc2-from-int8 GEMM at level 1 too, where f2_16 DOES
+                   * exist and the coopmat_v6 result is the known-good answer. If level 1 with
+                   * this flag still matches a26, the kernel is fine at N=H/K=FD and level 2's
+                   * divergence is elsewhere; if it breaks, the bug is in this call. */
+                  if (g_h3_lv2 || getenv("H3_FC2_I8RAW")) {
                       r_fc2 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_o, ff16, i8_fc2, sc_fc2,
                                                         (uint32_t)pad_rows, H, FD, 0u);
                   } else {

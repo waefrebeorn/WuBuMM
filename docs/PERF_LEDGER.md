@@ -167,6 +167,48 @@ Anything that assumed "int8 = 4x the TOPS, therefore a 4x faster FFN" is now mea
 `I8PIPE` composes quantise -> int8 GEMM -> scale against a CPU reference). They are the pieces a future
 driver - or a future card - would need, and deleting them would mean rediscovering the same three traps.
 
+## The reference was stale — every parity verdict is re-derived (2026-12-03)
+
+`C:/HOT/cache/a26.bin` was the gate for weeks. It is wrong. Re-running the *original* producing
+binary (`_b19`) with its original arguments scores **cos 0.227981612 / maxabs 8.180e+02**
+against a26, and so does every later build. A reference the producer cannot reproduce is not a
+reference.
+
+Measured matrix over the f32 latents (pairwise cosine, 4,601,864 B each):
+
+    def19  def42  lv1_ctl  ->  1.000000000 (maxabs 0.000e+00, bit-identical)
+    fast   (H3_ATTN_FAST=1) ->  1.000000000 vs default, maxabs 3.036e-02
+    lv2d   (hive level 2)   ->  0.615875542 vs default, maxabs 1.626e+01
+    *  vs a26                 ->  0.227981612 for ALL of the above
+
+Two earlier verdicts died with a26:
+
+- `H3_ATTN_FAST` is **not broken**. 591.73 ms/block against 775.99/777.53 for the exact build
+  (23-24% faster), cos 1.000000000, maxabs 3.0e-02 — the online-softmax partial sums
+  re-associating, exactly as the original comment said. The "cos 0.228, falsified" note was an
+  artefact of the stale gate.
+- Level 2 is **still wrong**, but by 0.6159, not 0.102 (that 0.102 was lv2 *against the stale
+  reference*, a number with no meaning).
+
+New gate file: `C:/HOT/cache/ref_default.bin` (== def42 == def19). Rule going forward: before
+reporting any parity, require the producing binary to reproduce its own reference at cos
+1.000000000 / maxabs 0.
+
+## Hive levels, measured (2026-12-03)
+
+    default / f16      2 x 735.0 MB = 1470.0 MB   bit-identical to reference
+    level 1            2 x 441.0 MB =  882.0 MB   bit-identical (drops the fc1 f16 expansion)
+    level 2            2 x 294.0 MB =  588.0 MB   runs, WRONG (cos 0.6159) - under bisect
+
+Level 2 reads fc2 straight from int8 through `wubumm_vk_gemm_cmat_i8raw`, a call that never
+existed before because level 1 always used the f16 `coopmat_v6` path. Enabling it by value
+(`atoi(H3_GEMM_I8RAW) >= 2`) exposed four separate bugs, all fixed: a `printf` argument-order
+segfault, an allocation guard that demoted the engine to FP32 because a *deliberately* absent
+tensor looked like a failure, a guard that silently skipped the QKV/out_proj f16 widen (this one
+alone produced cos 0.082 while every stage printed OK), and a branch selected on a tensor the
+mode deletes. What remains is numerical, not structural.
+
+
 ## VRAM measured, not assumed (2026-12-03)
 
 `nvidia-smi` polled every 0.3 s during a one-block run of the default path:
@@ -184,3 +226,39 @@ run, which is why "just add another buffer" has never been an option in this eng
 i8 is only worth it together with a GEMM that consumes i8 without a dequantise round trip - and the int8
 coopmat route is falsified above, so today that means the `H3_GEMM_I8RAW` dequant-on-read path at 3.75x
 the time. Measured trade, not a preference.
+
+## Attention is at DRAM roofline; the waste is fp32 K/V (2026-12-03)
+
+T-sweep of `flash_attn_cm2_shader` through `attn_replay.exe`, one binary, real engine tensors:
+
+    T=2048   19.59 ms   7.5 GB   383 GB/s
+    T=5992  141.34 ms  64.0 GB   454 GB/s
+    T=11984 509.67 ms 258.0 GB   506 GB/s     <- 496 GB/s peak on TU104
+
+K/V bytes = ceil(T/BR) x HEADS workgroups x T x HDIM x 4 B x 2 streams. That arithmetic made the
+kernel look bandwidth-bound (506 GB/s "against" a 496 GB/s peak — note that it exceeded the peak,
+which should have been the tell). **Measured directly on 2026-12-03 with packed input, it is not
+bandwidth-bound:** same tensors, same geometry, same harness, halving the bytes on the wire
+
+    flash_attn_cm2_shader   f32 K/V, 344 MB/tensor   604.55 ms
+    flash_attn_cm2h_shader  f16 K/V, 172 MB/tensor   531.43 ms     (-12%)
+
+and both give `gpu_vs_ref = 1.000000` on every sampled head, i.e. **packed f16 is numerically
+identical to the fp32 path** (the tiles were already f16). 12% for half the bytes means the kernel at
+2 workgroups/SM is issue/latency-limited, not DRAM-limited; the earlier "102% of peak" conclusion is
+withdrawn. Do not re-derive it from the traffic table — measure the two widths.
+
+`flash_attn_cm1` (BR 64) halves that traffic and *loses*: 48,128 B shared -> 1 workgroup/SM -> 128
+threads = 12.5% occupancy, measured 591.45 ms vs cm2's 509.67 ms. Parity is unaffected (cos 1.000000 vs
+CUDA, 4/4 heads). Byte reduction only pays below 24 KB shared, where two workgroups still fit.
+
+The lever that does not disturb occupancy is the storage width: the staging tiles are `float16_t`
+either way, so fp32 in global is pure overhead. `shaders/attn_kv_decl.glsl` now serves the bindings and
+`kv_fetch()` for both widths (`-DKV_HALF=1` reads packed halves, 8 B per 4-element fetch instead of
+16 B), and `shaders/h3_pack_f16.comp` fills them once per block for ~2 ms. Bit-exact: f16 -> f32 -> f16
+is identity and `packHalf2x16` rounds ties-to-even like the conversion it replaces.
+
+Cost of the first implementation: two extra buffers, 2 x T x IH x 2 B = **344 MB against 559 MiB of
+headroom**, i.e. it fits a one-block run and leaves 215 MiB. That is too thin to default on for an 8 GB
+card. The proper fix is to have `qknorm_rope_v1` emit K and V as f16 directly (a second entry point,
+f32 Q + f16 K/V), which removes the f32 K/V buffers instead of duplicating them: net -172 MB, not +344.

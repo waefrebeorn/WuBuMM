@@ -1,0 +1,97 @@
+#version 450
+// qknorm_rope_v1.comp — RMS-norm + rotary embedding on Vulkan, replacing cuda_h3_qknorm_rope_fast.
+//
+// This is a faithful port, not a reimplementation: it performs the same operations in the same order as
+// h3_qknorm_rope_fast (cuda_h3_attn.cu:205), so it can be BIT-IDENTICAL, not merely close.
+//  - reduction: shfl_down by 16,8,4,2,1 within a warp, one partial per warp into shared, then warp 0
+//    reduces the (D+31)/32 partials. Same tree, same add order, therefore the same f32 result.
+//  - normaliser: 1.0/sqrt(x/D + 1e-5), written as a real divide and sqrt (NOT inversesqrt, which is a
+//    different instruction with a different last bit).
+//  - rope: pair (d, d+rot) with cs[t*2*rot + d] and cs[t*2*rot + rot + d].
+// Numerics are the reason for the fidelity: this kernel runs on every block, so a "close enough"
+// rounding difference here becomes an unexplained cosine drift in every later comparison.
+//
+// One workgroup per (head, token), D threads. Writes are in place, so Q and K must be read-write buffers.
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128) in;   // == D; a larger D would need a loop, and D is 128 in every checkpoint
+
+layout(set = 0, binding = 0) buffer Qb { float q[]; };
+layout(set = 0, binding = 1) buffer Kb { float k[]; };
+layout(set = 0, binding = 2) readonly buffer NQ { float nq[]; };
+layout(set = 0, binding = 3) readonly buffer NK { float nk[]; };
+layout(set = 0, binding = 4) readonly buffer CS { float cs[]; };
+
+layout(push_constant) uniform PC {
+    uint T;     // tokens (grid y)
+    uint H;     // heads (grid x)
+    uint D;     // head dim
+    uint rot;   // rotary dims (48 in this checkpoint)
+} pc;
+
+shared float rq[32];
+shared float rk[32];
+
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+    if (d >= pc.D) return;
+
+    const uint h = gl_WorkGroupID.x;      // head
+    const uint t = gl_WorkGroupID.y;      // token
+    const uint base = (t * pc.H + h) * pc.D;
+
+    const float qv = q[base + d];
+    const float kv = k[base + d];
+    float sq = qv * qv;
+    float sk = kv * kv;
+
+    // warp-level tree
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        sq += subgroupShuffleDown(sq, o);
+        sk += subgroupShuffleDown(sk, o);
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        rq[gl_SubgroupID] = sq;
+        rk[gl_SubgroupID] = sk;
+    }
+    barrier();
+    memoryBarrierShared();
+
+    const uint nwarp = (pc.D + 31u) / 32u;
+    sq = (d < nwarp) ? rq[d] : 0.0;
+    sk = (d < nwarp) ? rk[d] : 0.0;
+    if (gl_SubgroupID == 0u) {
+        for (uint o = 16u; o > 0u; o >>= 1u) {
+            sq += subgroupShuffleDown(sq, o);
+            sk += subgroupShuffleDown(sk, o);
+        }
+        if (gl_SubgroupInvocationID == 0u) { rq[0] = sq; rk[0] = sk; }
+    }
+    barrier();
+    memoryBarrierShared();
+
+    const float nqf = 1.0 / sqrt(rq[0] / float(pc.D) + 1e-5);
+    const float nkf = 1.0 / sqrt(rk[0] / float(pc.D) + 1e-5);
+
+    q[base + d] = qv * nqf * nq[d];
+    k[base + d] = kv * nkf * nk[d];
+    // rope reads q[d + rot], which another thread in THIS workgroup just wrote.
+    memoryBarrierBuffer();
+    barrier();
+
+    if (d < pc.rot) {
+        const uint cbase = t * 2u * pc.rot;
+        const float c  = cs[cbase + d];
+        const float sn = cs[cbase + pc.rot + d];
+        const float q0 = q[base + d],          q1 = q[base + d + pc.rot];
+        const float k0 = k[base + d],          k1 = k[base + d + pc.rot];
+        q[base + d]          = q0 * c - q1 * sn;
+        q[base + d + pc.rot] = q1 * c + q0 * sn;
+        k[base + d]          = k0 * c - k1 * sn;
+        k[base + d + pc.rot] = k1 * c + k0 * sn;
+    }
+}

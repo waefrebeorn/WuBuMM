@@ -96,6 +96,11 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v13_shader.h"
 #include "vulkan/gemm_coopmat_v15_shader.h"
 #include "vulkan/quant_act_i8_shader.h"
+#include "vulkan/flash_attn_cm1_shader.h"
+#include "vulkan/qknorm_rope_v1_shader.h"
+#include "vulkan/flash_attn_cm2_shader.h"
+#include "vulkan/flash_attn_cm2h_shader.h"
+#include "vulkan/h3_pack_f16_shader.h"
 #include "vulkan/gemm_scale_rowcol_shader.h"
 #include "vulkan/i8ssbo_probe_shader.h"
 #include "vulkan/gemm_coopmat_v14_shader.h"
@@ -110,6 +115,13 @@ static int s_gemm_v15_id = -1;
 static int s_quant_i8_id = -1;
 static int s_scale_rowcol_id = -1;
 static int s_i8ssbo_probe_id = -1;   /* diagnostic: int8 SSBO read at large grid */   /* per-row x per-col scale epilogue for the int8 GEMM */   /* per-row int8 activation quantiser */   /* v13 with PADW 56: same gcd 4, different bank rotation */
+/* Vulkan cooperative-matrix flash attention: the portable replacement for the CUDA attention kernel.
+ * Registered last (ids are positional); resolve it by name, never by number. */
+static int s_flash_attn_cm1_id = -1;
+static int s_qknorm_rope_v1_id = -1;
+static int s_flash_attn_cm2_id = -1;
+static int s_flash_attn_cm2h_id = -1;
+static int s_h3_pack_f16_id = -1;
 /* v12: 256x256, 32 warps. Halves BOTH operand streams vs v11 (weight re-reads by the taller M tile,
  * activation re-reads by the wider N tile). 32 KB shared is free here because 1024 threads already
  * caps residency at one workgroup/SM. Opt-in until measured. */
@@ -4026,6 +4038,31 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
     s_scale_rowcol_id = register_shader(ctx, gemm_scale_rowcol_shader,
                                        gemm_scale_rowcol_shader_size, 3, 4);
     s_i8ssbo_probe_id = register_shader(ctx, i8ssbo_probe_shader, i8ssbo_probe_shader_size, 2, 4);
+    /* ALSO last, same reason as above: {Q,K,V,O} = 4 buffers, push = {T, row_stride, scale, head}.
+     * Registered by NAME so the bench and the engine resolve it by identity, not by a drifting id. */
+    s_flash_attn_cm1_id = register_shader_named(ctx, "flash_attn_cm1_shader", flash_attn_cm1_shader,
+                                               flash_attn_cm1_shader_size, 4, 4);
+    fprintf(stderr, "VK: flash_attn_cm1 id=%d (vulkan coopmat attention)\n", s_flash_attn_cm1_id);
+    /* qknorm+rope: the CUDA-free replacement for cuda_h3_qknorm_rope_fast. Registered last for the
+     * same reason as everything above - shader ids are positional. 5 buffers {Q,K,norm_q,norm_k,cos_sin}. */
+    s_qknorm_rope_v1_id = register_shader_named(ctx, "qknorm_rope_v1_shader", qknorm_rope_v1_shader,
+                                                qknorm_rope_v1_shader_size, 5, 4);
+    fprintf(stderr, "VK: qknorm_rope_v1 id=%d (vulkan qknorm+rope)\n", s_qknorm_rope_v1_id);
+    /* Occupancy variant of the attention kernel: BR=32/BC=16 -> ~21 KB shared, two workgroups per SM.
+     * Same maths as cm1. Registered last, for the same positional-id reason as everything above. */
+    s_flash_attn_cm2_id = register_shader_named(ctx, "flash_attn_cm2_shader", flash_attn_cm2_shader,
+                                                flash_attn_cm2_shader_size, 4, 4);
+    fprintf(stderr, "VK: flash_attn_cm2 id=%d (vulkan coopmat attention, 2 wg/SM)\n", s_flash_attn_cm2_id);
+    /* Same kernel, K/V bound as packed f16 (-DKV_HALF=1 in attn_kv_decl.glsl). Half the bytes for
+     * bit-identical maths: the staging tiles are float16_t in both builds.
+     * Registered last, same positional-id reason as everything above. */
+    s_flash_attn_cm2h_id = register_shader_named(ctx, "flash_attn_cm2h_shader", flash_attn_cm2h_shader,
+                                                 flash_attn_cm2h_shader_size, 4, 4);
+    fprintf(stderr, "VK: flash_attn_cm2h id=%d (vulkan coopmat attention, f16 K/V)\n", s_flash_attn_cm2h_id);
+    /* f32 -> packed f16 pairs {src, dst}, 2 push dwords {pairs, pad}. */
+    s_h3_pack_f16_id = register_shader_named(ctx, "h3_pack_f16_shader", h3_pack_f16_shader,
+                                             h3_pack_f16_shader_size, 2, 2);
+    fprintf(stderr, "VK: h3_pack_f16 id=%d (f32 -> packed f16)\n", s_h3_pack_f16_id);
 
     return ctx;
     
