@@ -22,15 +22,28 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "C:/AI_NVMe/pi3/ComfyUI_core")
+sys.path.insert(0, "D:/engines/ComfyUI")
 
 CKPT = "C:/AI_NVMe/models/h3/minimax_h3_pi2step_f16.safetensors"
 TEXT, T, HH, WW = 76, 7, 16, 28
+AUDIO_T = 0
+
+def _apply_args():
+    global CKPT, TEXT, T, HH, WW, AUDIO_T
+    import os
+    CKPT = os.environ.get("ROPE_CKPT", CKPT)
+    TEXT = int(os.environ.get("ROPE_TEXT", TEXT))
+    T = int(os.environ.get("ROPE_T", T))
+    HH = int(os.environ.get("ROPE_H", HH))
+    WW = int(os.environ.get("ROPE_W", WW))
+    AUDIO_T = int(os.environ.get("ROPE_AUDIO_T", AUDIO_T))
 
 
 def main():
+    _apply_args()
     from comfy.ldm.minimax.model import PackedLayout
 
-    lay = PackedLayout(text_len=TEXT, latent_t=T, latent_h=HH, latent_w=WW, audio_t=0)
+    lay = PackedLayout(text_len=TEXT, latent_t=T, latent_h=HH, latent_w=WW, audio_t=AUDIO_T)
     pos = lay.position_ids
 
     f = open(CKPT, "rb")

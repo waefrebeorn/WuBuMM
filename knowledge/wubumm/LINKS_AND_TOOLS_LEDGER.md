@@ -221,6 +221,11 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
   Relevant to us: our decoder is single-pass global-attention; reference decode windows attention per
   temporal clip. For T>7 takes our attention context differs from reference chunking by construction.
   **Status:** SPEC'D - read PR #17993 before any long-take work; do not claim long-take parity today.
+- eternityspring (X 2129544355312709885): CodecOPSD (Adobe Research + UVA) for MiniMax-H3
+  multi-reference generation - automatically prunes ~70% of reference tokens, avg 1.87x speedup,
+  up to 8.4x for 3-video references, near-identical quality. HF: HikariDawn/CodecOPSD-H3-Ref2VA.
+  Checkpoint ALREADY on disk: D:/models/h3_refs/codecopsd/codecopsd_minimax_h3_ref2va.safetensors.
+  **Status:** LOGGED/SPEC'D - relevant when ref2va/multi-ref work starts (current chain is t2v).
 - tazmannner (X 2129487045831578105): "H3 + Motion Dials: Tuning Individual Layers of a Scene" -
   background and subject rendered as separate H3 clips with per-layer motion settings, then composited.
   **Status:** LOGGED - workflow reference for scene layering (WuBuTV), not engine code.
