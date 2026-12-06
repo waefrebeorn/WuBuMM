@@ -823,6 +823,11 @@ int main(int argc, char **argv) {
         }
     }
     G_MAXSEQ = m->seq_len > 0 ? m->seq_len : 1;
+    if (getenv("H3_TEXTENC_TRACE")) {
+        fprintf(stderr, "TRACE tokens[%d]:", m->seq_len);
+        for (int i = 0; i < m->seq_len; i++) fprintf(stderr, " %d", tok[i]);
+        fprintf(stderr, "\n");
+    }
 
     /* Initialize RoPE tables */
     float *cos_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
@@ -884,6 +889,14 @@ int main(int argc, char **argv) {
         upload_layer_gpu(m, l);
         fprintf(stderr, "  Layer %d/50: compute...\n", l); fflush(stderr);
         transformer_layer_gpu(m, l);
+        if (getenv("H3_TEXTENC_TRACE")) {
+            float *tmp = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+            wubumm_vk_buf_download(m->vk, m->gpu_hidden, tmp, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+            double ss = 0; for (size_t i = 0; i < (size_t)m->seq_len * QWEN_HIDDEN; i++) ss += (double)tmp[i] * tmp[i];
+            double s0 = 0; for (int i = 0; i < QWEN_HIDDEN; i++) s0 += (double)tmp[i] * tmp[i];
+            fprintf(stderr, "TRACE layer %d rms=%.4f tok0rms=%.4f\n", l, sqrt(ss / ((double)m->seq_len * QWEN_HIDDEN)), sqrt(s0 / QWEN_HIDDEN));
+            free(tmp);
+        }
         if (l + 1 == tap_layer && !tap_hidden) {
             tap_hidden = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
             if (tap_hidden) {
