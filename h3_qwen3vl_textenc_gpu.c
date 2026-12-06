@@ -15,19 +15,24 @@
 #include <windows.h>
 
 #include "wubumm_vk2.h"
+#include "wubumm_qwen_bpe.h"
 
-#define QWEN_HIDDEN       5120
-#define QWEN_NUM_LAYERS   50
-#define QWEN_NUM_HEADS    64
-#define QWEN_KV_HEADS     8
-#define QWEN_HEAD_DIM     128
-#define QWEN_INTERMEDIATE 25600
-#define QWEN_VOCAB_SIZE   151936
+/* Model geometry is DERIVED from the manifest at load (derive_dims): the checkpoint decides
+   hidden/layers/heads/intermediate/vocab. Nothing about a specific checkpoint is compiled in. */
+static int G_HIDDEN, G_LAYERS, G_HEADS, G_KVHEADS, G_HEADDIM = 128, G_INTER, G_VOCAB, G_MAXSEQ = 128;
+static int g_qd, g_kvd;
+/* Legacy names now alias the derived globals: every use site reads checkpoint geometry. */
+#define QWEN_HIDDEN     (G_HIDDEN)
+#define QWEN_NUM_LAYERS (G_LAYERS)
+#define QWEN_NUM_HEADS  (G_HEADS)
+#define QWEN_KV_HEADS   (G_KVHEADS)
+#define QWEN_HEAD_DIM   (G_HEADDIM)
+#define QWEN_INTERMEDIATE (G_INTER)
+#define QWEN_VOCAB_SIZE (G_VOCAB)
+#define MAX_SEQ_LEN     (G_MAXSEQ)
 #define QWEN_ROPE_THETA   5000000.0f
-#define MAX_SEQ_LEN       128
-
-#define QD  (QWEN_NUM_HEADS * QWEN_HEAD_DIM)   /* 8192 */
-#define KVD (QWEN_KV_HEADS * QWEN_HEAD_DIM)    /* 1024 */
+#define QD  (g_qd)
+#define KVD (g_kvd)
 
 /* Shader IDs */
 #define SHADER_GEMM_TILED  33
@@ -67,11 +72,9 @@ typedef struct {
     float *embed;
 
     /* INT8 weights (kept as INT8 on CPU, uploaded packed to GPU per-layer) */
-    I8Weight q_proj[QWEN_NUM_LAYERS], k_proj[QWEN_NUM_LAYERS], v_proj[QWEN_NUM_LAYERS];
-    I8Weight o_proj[QWEN_NUM_LAYERS];
-    float   *q_norm[QWEN_NUM_LAYERS], *k_norm[QWEN_NUM_LAYERS];
-    float   *norm1[QWEN_NUM_LAYERS], *norm2[QWEN_NUM_LAYERS];
-    I8Weight gate_proj[QWEN_NUM_LAYERS], up_proj[QWEN_NUM_LAYERS], down_proj[QWEN_NUM_LAYERS];
+    I8Weight *q_proj, *k_proj, *v_proj, *o_proj;
+    float   **q_norm, **k_norm, **norm1, **norm2;
+    I8Weight *gate_proj, *up_proj, *down_proj;
     float   *final_norm;
 
     /* GPU activation buffers (persistent) */
@@ -95,6 +98,66 @@ typedef struct {
 
 static inline float bf16_to_f32(uint16_t h) {
     uint32_t v = (uint32_t)h << 16; float f; memcpy(&f, &v, 4); return f;
+}
+
+static TensorInfo* find_tensor(QwenModel *m, const char *name);
+
+/* Derive all model geometry from the manifest tensor shapes; allocate per-layer arrays.
+   Returns -1 (loud) on any inconsistency instead of silently using wrong dims. */
+static int derive_dims(QwenModel *m) {
+    TensorInfo *emb = find_tensor(m, "language_model.embed_tokens.weight");
+    if (!emb || emb->ndims < 2) { fprintf(stderr, "derive: embed tensor missing or shapeless\n"); return -1; }
+    G_VOCAB = emb->shape[0];
+    G_HIDDEN = emb->shape[1];
+    int maxl = -1;
+    for (int i = 0; i < m->n_tinfos; i++) {
+        const char *p = strstr(m->tinfos[i].name, "layers.");
+        if (p) { int li = atoi(p + 7); if (li > maxl) maxl = li; }
+    }
+    if (maxl < 0) { fprintf(stderr, "derive: no layers.* tensors in manifest\n"); return -1; }
+    G_LAYERS = maxl + 1;
+    char buf[256];
+    snprintf(buf, sizeof buf, "language_model.layers.0.mlp.gate_proj.weight");
+    TensorInfo *g = find_tensor(m, buf);
+    snprintf(buf, sizeof buf, "language_model.layers.0.self_attn.q_proj.weight");
+    TensorInfo *q = find_tensor(m, buf);
+    snprintf(buf, sizeof buf, "language_model.layers.0.self_attn.k_proj.weight");
+    TensorInfo *k = find_tensor(m, buf);
+    if (!g || !q || !k) { fprintf(stderr, "derive: gate/q/k proj missing\n"); return -1; }
+    G_INTER = g->shape[0];
+    if (q->shape[1] != G_HIDDEN || k->shape[1] != G_HIDDEN) {
+        fprintf(stderr, "derive: q/k input dim %d/%d != hidden %d\n", q->shape[1], k->shape[1], G_HIDDEN);
+        return -1;
+    }
+    TensorInfo *rf = find_tensor(m, "language_model.rotary_emb.inv_freq");
+    if (rf && rf->ndims >= 1 && rf->shape[0] > 0) G_HEADDIM = rf->shape[0] * 2;
+    if ((q->shape[0] % G_HEADDIM) || (k->shape[0] % G_HEADDIM)) {
+        fprintf(stderr, "derive: q/k rows %d/%d not divisible by head_dim %d\n", q->shape[0], k->shape[0], G_HEADDIM);
+        return -1;
+    }
+    G_HEADS = q->shape[0] / G_HEADDIM;
+    G_KVHEADS = k->shape[0] / G_HEADDIM;
+    g_qd = G_HEADS * G_HEADDIM;
+    g_kvd = G_KVHEADS * G_HEADDIM;
+    fprintf(stderr, "derive: vocab=%d hidden=%d layers=%d heads=%d kv=%d headdim=%d inter=%d (from manifest shapes)\n",
+            G_VOCAB, G_HIDDEN, G_LAYERS, G_HEADS, G_KVHEADS, G_HEADDIM, G_INTER);
+    m->q_proj    = calloc(G_LAYERS, sizeof(I8Weight));
+    m->k_proj    = calloc(G_LAYERS, sizeof(I8Weight));
+    m->v_proj    = calloc(G_LAYERS, sizeof(I8Weight));
+    m->o_proj    = calloc(G_LAYERS, sizeof(I8Weight));
+    m->gate_proj = calloc(G_LAYERS, sizeof(I8Weight));
+    m->up_proj   = calloc(G_LAYERS, sizeof(I8Weight));
+    m->down_proj = calloc(G_LAYERS, sizeof(I8Weight));
+    m->q_norm    = calloc(G_LAYERS, sizeof(float *));
+    m->k_norm    = calloc(G_LAYERS, sizeof(float *));
+    m->norm1     = calloc(G_LAYERS, sizeof(float *));
+    m->norm2     = calloc(G_LAYERS, sizeof(float *));
+    if (!m->q_proj || !m->k_proj || !m->v_proj || !m->o_proj || !m->gate_proj || !m->up_proj ||
+        !m->down_proj || !m->q_norm || !m->k_norm || !m->norm1 || !m->norm2) {
+        fprintf(stderr, "derive: per-layer array alloc failed\n");
+        return -1;
+    }
+    return 0;
 }
 
 static int parse_manifest(QwenModel *m, const char *mp) {
@@ -243,8 +306,54 @@ static int load_i8_weight(QwenModel *m, I8Weight *w, const char *name_base) {
     ts = find_tensor(m, buf);
 
     if (!td || !ts) {
-        fprintf(stderr, "ERROR: Missing tensor for %s (data=%p scale=%p)\n", name_base, (void*)td, (void*)ts);
-        return -1;
+        /* Comfy FP8 format: <base> (F8_E4M3, base already ends in .weight) + <base>_scale (scalar F32).
+           Requantize per-row into the I8Weight contract (int8 data + per-row f32 scales). */
+        char buf2[280];
+        TensorInfo *tw = find_tensor(m, name_base);
+        snprintf(buf2, sizeof(buf2), "%s_scale", name_base);
+        TensorInfo *ts2 = find_tensor(m, buf2);
+        if (!tw || !ts2) {
+            fprintf(stderr, "ERROR: Missing tensor for %s (data=%p scale=%p fp8=%p fp8scale=%p)\n",
+                    name_base, (void*)td, (void*)ts, (void*)tw, (void*)ts2);
+            return -1;
+        }
+        w->n = tw->shape[0];
+        w->k = tw->shape[1];
+        uint8_t *fp8 = (uint8_t*)load_raw(m, tw);
+        float *ws_raw = (float*)load_raw(m, ts2);
+        if (!fp8 || !ws_raw) { fprintf(stderr, "ERROR: fp8 load_raw failed for %s\n", name_base); free(fp8); free(ws_raw); return -1; }
+        float wscale = ws_raw[0];
+        free(ws_raw);
+        w->data = (int8_t*)malloc((size_t)w->n * w->k);
+        w->scale = (float*)malloc((size_t)w->n * sizeof(float));
+        if (!w->data || !w->scale) { fprintf(stderr, "ERROR: OOM fp8 requant %s\n", name_base); free(fp8); return -1; }
+        for (int r = 0; r < w->n; r++) {
+            const uint8_t *row = fp8 + (size_t)r * w->k;
+            float rmax = 0.0f;
+            for (int j = 0; j < w->k; j++) {
+                uint8_t b = row[j];
+                int e = (b >> 3) & 0xF, fr = b & 7;
+                float v = (e == 0) ? (fr / 8.0f) * 0.015625f : (e == 15 && fr == 7) ? 0.0f : (1.0f + fr / 8.0f) * ldexpf(1.0f, e - 7);
+                v *= wscale;
+                if (b & 0x80) v = -v;
+                float av = v < 0 ? -v : v;
+                if (av > rmax) rmax = av;
+            }
+            float isc = rmax > 0.0f ? rmax / 127.0f : 1.0f;
+            w->scale[r] = isc;
+            int8_t *orow = w->data + (size_t)r * w->k;
+            for (int j = 0; j < w->k; j++) {
+                uint8_t b = row[j];
+                int e = (b >> 3) & 0xF, fr = b & 7;
+                float v = (e == 0) ? (fr / 8.0f) * 0.015625f : (e == 15 && fr == 7) ? 0.0f : (1.0f + fr / 8.0f) * ldexpf(1.0f, e - 7);
+                v *= wscale;
+                if (b & 0x80) v = -v;
+                int q = (int)lrintf(v / isc);
+                orow[j] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+            }
+        }
+        free(fp8);
+        return 0;
     }
 
     w->n = td->shape[0];
@@ -653,6 +762,7 @@ int main(int argc, char **argv) {
     QwenModel *m = calloc(1, sizeof(QwenModel));
 
     if (parse_manifest(m, argv[1]) != 0) return 1;
+    if (derive_dims(m) != 0) return 1;
 
     m->vk = wubumm_vk2_create();
     if (!m->vk) { fprintf(stderr, "Failed to create Vulkan context\n"); return 1; }
@@ -680,12 +790,27 @@ int main(int argc, char **argv) {
 
     /* Skip final norm — this model doesn't have one */
 
-    /* Tokenize (byte-level) */
-    const unsigned char *p = (const unsigned char*)argv[3];
-    int tok[MAX_SEQ_LEN];
-    m->seq_len = 0;
-    while (*p && m->seq_len < MAX_SEQ_LEN) tok[m->seq_len++] = (int)(*p++);
-    fprintf(stderr, "[Qwen3-VL GPU] Tokens: %d\n", m->seq_len);
+    /* Tokenize: real BPE via wubumm_qwen_bpe (byte fallback only when no tokenizer file loads,
+       and then it says so loudly -- byte tokens are NOT what the checkpoint was trained on). */
+    int *tok = malloc((strlen(argv[3]) + 16) * sizeof(int));
+    if (!tok) { fprintf(stderr, "tok: malloc failed\n"); return 1; }
+    {
+        const char *tj = getenv("H3_TOKENIZER_JSON");
+        if (!tj) tj = "D:/models/qwen3vl_4b/tokenizer.json";
+        wubumm_bpe *bpe = wubumm_bpe_load(tj);
+        if (bpe) {
+            m->seq_len = wubumm_bpe_encode(bpe, argv[3], tok, (int)(strlen(argv[3]) + 16));
+            if (m->seq_len <= 0) { fprintf(stderr, "FATAL: BPE encode failed for tokenizer %s\n", tj); return 1; }
+            fprintf(stderr, "[Qwen3-VL GPU] BPE tokens: %d (tokenizer %s)\n", m->seq_len, tj);
+            wubumm_bpe_free(bpe);
+        } else {
+            const unsigned char *p = (const unsigned char*)argv[3];
+            m->seq_len = 0;
+            while (*p) tok[m->seq_len++] = (int)(*p++);
+            fprintf(stderr, "WARNING: BPE tokenizer %s unavailable - BYTE fallback (wrong tokens, take will be poor)\n", tj);
+        }
+    }
+    G_MAXSEQ = m->seq_len > 0 ? m->seq_len : 1;
 
     /* Initialize RoPE tables */
     float *cos_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
