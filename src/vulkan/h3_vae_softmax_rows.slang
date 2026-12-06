@@ -9,7 +9,7 @@
 #define TG 256
 [[vk::binding(0)]] StructuredBuffer<float> S;
 [[vk::binding(1)]] RWStructuredBuffer<float> P;
-[[vk::push_constant]] uint params[2];   // { N, asuint(scale) }
+[[vk::push_constant]] uint params[3];   // { N (cols), asuint(scale), rows in this chunk }
 
 groupshared float sh[TG];
 
@@ -19,7 +19,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint N = params[0];
     float scale = asfloat(params[1]);   /* 1/sqrt(head_dim); without it the scores are sqrt(d)x too large */
     uint t = gtid.x;
-    if (row >= N) return;
+    if (row >= params[2]) return;   /* rows in this chunk (chunked attention scratch reuse) */
     const uint base = row * N;
 
     // pass 1: max

@@ -140,6 +140,12 @@ static void compute_rope(float *cos_out, float *sin_out,
 #define VAE_WINDOW       16   /* NonCausalViT3DDecoder(window=16)          */
 #define VAE_LATENT_BLOCK  5   /* NonCausalViT3DDecoder(block=5)            */
 #define VAE_TIME_SHIFT    2   /* NonCausalViT3DDecoder(time_shift=2)       */
+/* Query-row chunk for attention scratch: scores/probs buffer is CHUNK x seq instead of seq x seq.
+   At seq=24025 the full scratch is 2.3 GB x1 aliased (was x2), which pushed total VRAM to the
+   8 GB paging cliff (blocks creep 11s -> 20s -> 100s as WDDM thrashes). Chunk=4096 rows (multiple
+   of the 64-row GEMM tile) keeps every output element's K-accumulation order identical, so the
+   chunked path is byte-identical to the unchunked one -- gated on block0 dump md5. */
+#define VAE_ATTN_CHUNK 4096u
 
 static void compute_rope_pass(float *cos_out, float *sin_out,
                               int lt, int lh, int lw, int seq_full, int s, int st) {
@@ -339,22 +345,10 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
     wubumm_vk_buf_t *bv[2] = { v, vh }; wubumm_vk_dispatch(vk, g_sh_repack, bv, 2, rp, 5, rg, 1, 1);
 
     size_t head_bytes = (size_t)N * HD * sizeof(float);
+    float scl = 1.0f / sqrtf((float)HD); uint32_t sbits; memcpy(&sbits, &scl, 4);
     for (uint32_t h = 0; h < HEADS; h++) {
-        wubumm_vk_buf_t qv_ = h3_view(qh, (size_t)h * head_bytes);
         wubumm_vk_buf_t kv_ = h3_view(kh, (size_t)h * head_bytes);
         wubumm_vk_buf_t vv_ = h3_view(vh, (size_t)h * head_bytes);
-        wubumm_vk_buf_t ov_ = h3_view(oh, (size_t)h * head_bytes);
-
-        /* scores */
-        uint32_t ps[6] = { N, N, HD, 0u, 0u, 0u };
-        wubumm_vk_buf_t *b1[3] = { &qv_, &kv_, sc };
-        wubumm_vk_dispatch(vk, g_sh_gemm, b1, 3, ps, 6, (N + 63u) / 64u, (N + 63u) / 64u, 1);
-
-        /* softmax over the key axis */
-        float scl = 1.0f / sqrtf((float)HD); uint32_t sbits; memcpy(&sbits, &scl, 4);
-        uint32_t pm[2] = { N, sbits };
-        wubumm_vk_buf_t *b2[2] = { sc, pr };
-        wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 2, N, 1, 1);
 
         /* V^T for this head: [HD][N] so it fits the GEMM's B = [N_out][K] shape */
         uint32_t pt[2] = { HD, N };
@@ -364,10 +358,30 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
          * 1733 stale entries -- the attention output came out at 0.10 of the right amplitude. */
         wubumm_vk_dispatch(vk, g_sh_transpose_k, b3, 2, pt, 2, (HD + 15u) / 16u, (N + 15u) / 16u, 1);
 
-        /* P @ V^T -> head-major output */
-        uint32_t po[6] = { N, HD, N, 0u, 0u, 0u };
-        wubumm_vk_buf_t *b4[3] = { pr, vt, &ov_ };
-        wubumm_vk_dispatch(vk, g_sh_gemm, b4, 3, po, 6, (HD + 63u) / 64u, (N + 63u) / 64u, 1);
+        /* scores -> softmax -> P@V^T over query-row chunks, so the [rows x N] scratch stays
+           chunk-sized instead of seq x seq (see VAE_ATTN_CHUNK). Chunk is a multiple of the
+           64-row GEMM tile and per-element K accumulation order does not depend on M tiling,
+           so output is identical to the unchunked path (gated on block0 dump md5). */
+        for (uint32_t co = 0; co < N; co += VAE_ATTN_CHUNK) {
+            uint32_t rows = (N - co < VAE_ATTN_CHUNK) ? (N - co) : VAE_ATTN_CHUNK;
+            size_t coff = (size_t)co * HD * sizeof(float);
+            wubumm_vk_buf_t qv_ = h3_view(qh, (size_t)h * head_bytes + coff);
+            wubumm_vk_buf_t ov_ = h3_view(oh, (size_t)h * head_bytes + coff);
+
+            uint32_t ps[6] = { rows, N, HD, 0u, 0u, 0u };
+            wubumm_vk_buf_t *b1[3] = { &qv_, &kv_, sc };
+            wubumm_vk_dispatch(vk, g_sh_gemm, b1, 3, ps, 6, (N + 63u) / 64u, (rows + 63u) / 64u, 1);
+
+            /* softmax over the key axis; push {cols, scale bits, rows in this chunk} */
+            uint32_t pm[3] = { N, sbits, rows };
+            wubumm_vk_buf_t *b2[2] = { sc, pr };
+            wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 3, rows, 1, 1);
+
+            /* P @ V^T -> head-major output */
+            uint32_t po[6] = { rows, HD, N, 0u, 0u, 0u };
+            wubumm_vk_buf_t *b4[3] = { pr, vt, &ov_ };
+            wubumm_vk_dispatch(vk, g_sh_gemm, b4, 3, po, 6, (HD + 63u) / 64u, (rows + 63u) / 64u, 1);
+        }
     }
 
     rp[4] = 1u;  /* head-major -> token-major */
@@ -451,7 +465,8 @@ int main(int argc, char **argv) {
      * H3_NO_ATTN_GEMM=1 falls back to the bespoke attention shader. */
     int attn_gemm = getenv("H3_NO_ATTN_GEMM") == NULL;
     size_t aqkv_b = (size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
-    size_t asc_b  = (size_t)seq_full*seq_full*sizeof(float);
+    size_t asc_rows = (size_t)seq_full < (size_t)VAE_ATTN_CHUNK ? (size_t)seq_full : (size_t)VAE_ATTN_CHUNK;
+    size_t asc_b  = asc_rows*(size_t)seq_full*sizeof(float);   /* chunked scratch, see VAE_ATTN_CHUNK */
     wubumm_vk_buf_t *gpu_qh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
     wubumm_vk_buf_t *gpu_kh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
     wubumm_vk_buf_t *gpu_vh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;

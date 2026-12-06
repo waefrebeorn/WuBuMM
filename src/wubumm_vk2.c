@@ -4376,7 +4376,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     #include "vulkan/h3_vae_transpose_k.h"
     register_shader_named(ctx, "h3_vae_transpose_k_shader", h3_vae_transpose_k, (size_t)h3_vae_transpose_k_size, 2, 2);
     #include "vulkan/h3_vae_softmax_rows.h"
-    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 2);
+    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 3); /* push {cols, scale, rows}: was 2, silently zero-filled params[2] */
     /* GPU qkv post-processing: deinterleave + per-head RMSNorm + split-half rope in one pass, so the block
      * stops needing a host round-trip (and therefore stops needing a mid-block flush at ~34 ms each). */
     #include "vulkan/h3_vae_qkv_post.h"
@@ -5168,7 +5168,23 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
                          wubumm_vk_buf_t **buffers, int n_buffers,
                          const uint32_t *push_constants, uint32_t push_count,
                          uint32_t gx, uint32_t gy, uint32_t gz) {
-    if (!b || b->n >= b->cap) return;
+    if (!b) return;
+    if (b->n >= b->cap) {
+        /* Grow instead of silently dropping dispatches. The old fixed cap=512 return
+           truncated chunked VAE attention (611 dispatches/session) at head ~26 with no
+           log line: PV writes stopped mid-oh and the final repack never recorded, so
+           attention output read back all-zero while timings looked healthy. */
+        int ncap = b->cap ? b->cap * 2 : 512;
+        void *p;
+        p = realloc(b->shader_id, sizeof(int) * ncap);          if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->shader_id = p;
+        p = realloc(b->n_buffers, sizeof(int) * ncap);          if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->n_buffers = p;
+        p = realloc(b->push, sizeof(uint32_t[16]) * ncap);      if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->push = p;
+        p = realloc(b->gx, sizeof(uint32_t) * ncap);            if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->gx = p;
+        p = realloc(b->gy, sizeof(uint32_t) * ncap);            if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->gy = p;
+        p = realloc(b->gz, sizeof(uint32_t) * ncap);            if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->gz = p;
+        p = realloc(b->ds_list, sizeof(VkDescriptorSet) * ncap); if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->ds_list = p;
+        b->cap = ncap;
+    }
     wubumm_vk_ctx_t *ctx = b->ctx;
     int id = b->n;
     uint32_t num_bufs = ctx->shaders[shader_id].num_buffers;
