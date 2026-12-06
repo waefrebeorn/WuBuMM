@@ -1,0 +1,128 @@
+#version 450
+// gemm_coopmat_i4raw.comp — gemm_coopmat_i8raw.comp with 4-bit weight bytes.
+//
+// Same tiling, same MMA order, same shared f16 staging. The ONLY difference is the weight
+// unpack: int8 reads 2 words (8 bytes) per thread per k-step, int4 reads 1 word (8 nibbles),
+// and each nibble is sign-extended from 4 bits instead of 8. The MMA still sees float16_t in
+// shared, in the same k order, so numerics change only by the int4 quantisation itself.
+//
+// Packing contract (must match the host packer exactly):
+//   element e = row * K + col
+//   byte    b = e >> 1        (two elements per byte)
+//   nibble  n = e & 7         within the 32-bit word, LOW nibble first
+//   even col -> low nibble, odd col -> high nibble
+//   value    = int(n) - (n >= 8 ? 16 : 0)      // signed 4-bit two's complement, range -8..7
+//
+// scale[] is the per-row weight scale. The host divides each scale by 16 when it packs a
+// checkpoint that came from the "high nibble" convention, so this shader always multiplies by
+// the scale it is given and never applies a hidden shift.
+//
+// Requires M % 128 == 0, N % 128 == 0, K % 32 == 0 (identical guards to the int8 sibling).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Abuf  { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer W4buf { uint w4p[]; };   /* int4 nibbles, 8 per word */
+layout(set = 0, binding = 2) buffer        Cbuf  { float c[]; };
+layout(set = 0, binding = 3) readonly buffer A32buf { uvec4 a32[]; };
+layout(set = 0, binding = 4) readonly buffer W32buf { uvec4 w32[]; }; /* unused, keeps layout parity */
+layout(set = 0, binding = 5) readonly buffer Sbuf  { float scale[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint scale_row_offset;
+    uint rot;                 /* must be 0; reserved so the push size can never silently change */
+} pc;
+
+shared float16_t sA[128][32];
+shared float16_t sB[128][32];
+
+/* eight SIGNED 4-bit values from one word, scaled and rounded to f16 */
+#define DEQ16(dst, row, col, w, s)                                                  \
+    { uint q0 = (w >>  0u) & 0xFu, q1 = (w >>  4u) & 0xFu;                          \
+      uint q2 = (w >>  8u) & 0xFu, q3 = (w >> 12u) & 0xFu;                          \
+      uint q4 = (w >> 16u) & 0xFu, q5 = (w >> 20u) & 0xFu;                          \
+      uint q6 = (w >> 24u) & 0xFu, q7 = (w >> 28u) & 0xFu;                          \
+      dst[row][col + 0u] = float16_t((float(int(q0) - (q0 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 1u] = float16_t((float(int(q1) - (q1 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 2u] = float16_t((float(int(q2) - (q2 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 3u] = float16_t((float(int(q3) - (q3 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 4u] = float16_t((float(int(q4) - (q4 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 5u] = float16_t((float(int(q5) - (q5 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 6u] = float16_t((float(int(q6) - (q6 >= 8u ? 16 : 0))) * s);   \
+      dst[row][col + 7u] = float16_t((float(int(q7) - (q7 >= 8u ? 16 : 0))) * s); }
+
+#define UNPACK8(dst, row, col, v)                              \
+    { vec2 p0 = unpackHalf2x16(v.x);                           \
+      dst[row][col + 0u] = float16_t(p0.x);                    \
+      dst[row][col + 1u] = float16_t(p0.y);                    \
+      vec2 p1 = unpackHalf2x16(v.y);                           \
+      dst[row][col + 2u] = float16_t(p1.x);                    \
+      dst[row][col + 3u] = float16_t(p1.y);                    \
+      vec2 p2 = unpackHalf2x16(v.z);                           \
+      dst[row][col + 4u] = float16_t(p2.x);                    \
+      dst[row][col + 5u] = float16_t(p2.y);                    \
+      vec2 p3 = unpackHalf2x16(v.w);                           \
+      dst[row][col + 6u] = float16_t(p3.x);                    \
+      dst[row][col + 7u] = float16_t(p3.y); }
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint wm   = (warp >> 2u) * 32u;
+    uint wn   = (warp & 3u) * 32u;
+
+    uint i = gl_WorkGroupID.y * 128u;
+    uint j = gl_WorkGroupID.x * 128u;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A0, A1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B0, B1;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C00, C01, C10, C11;
+
+    uint r0 = i + wm, c0 = j + wn;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Z =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    C00 = Z; C01 = Z; C10 = Z; C11 = Z;
+
+    uint srow = tid >> 2u;
+    uint scol = (tid & 3u) * 8u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        /* A: activations, already f16 - identical to the int8 sibling */
+        uint abase = ((i + srow) * pc.K + k0 + scol) >> 3u;
+        uvec4 av = a32[abase];
+        UNPACK8(sA, srow, scol, av);
+
+        /* W: 8 nibbles from ONE word (same 8 k-values the int8 path spread over two words) */
+        uint wb = ((j + srow) * pc.K + k0 + scol) >> 3u;
+        uint w0 = w4p[wb];
+        float s = scale[pc.scale_row_offset + j + srow];
+        DEQ16(sB, srow, scol, w0, s);
+
+        barrier();
+        memoryBarrierShared();
+
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            coopMatLoad(A0, sA[0], (wm +  0u) * 32u + kk, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(A1, sA[0], (wm + 16u) * 32u + kk, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B0, sB[0], (wn +  0u) * 32u + kk, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(B1, sB[0], (wn + 16u) * 32u + kk, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            C00 = coopMatMulAdd(A0, B0, C00);
+            C01 = coopMatMulAdd(A0, B1, C01);
+            C10 = coopMatMulAdd(A1, B0, C10);
+            C11 = coopMatMulAdd(A1, B1, C11);
+        }
+        barrier();
+    }
+
+    coopMatStore(C00, c, (r0 +  0u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C01, c, (r0 +  0u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C10, c, (r0 + 16u) * pc.N + (c0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C11, c, (r0 + 16u) * pc.N + (c0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+}
