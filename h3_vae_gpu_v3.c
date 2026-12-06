@@ -458,7 +458,14 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_oh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
     wubumm_vk_buf_t *gpu_vt = attn_gemm ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HEAD_DIM*sizeof(float), 0) : NULL;
     wubumm_vk_buf_t *gpu_sc = attn_gemm ? wubumm_vk_buf_create(vk, asc_b, 0) : NULL;
-    wubumm_vk_buf_t *gpu_pr = attn_gemm ? wubumm_vk_buf_create(vk, asc_b, 0) : NULL;
+    /* gpu_pr ALIASES gpu_sc (same buffer), it does not own a second seq^2 allocation.
+       h3_vae_softmax_rows is in-place safe: passes 1-2 only read S, and pass 3 writes
+       P[base+i] from S[base+i] for the same element in the same thread, so nothing is
+       read after being overwritten. The separate 2.3 GB probs buffer at seq=24025 was
+       starving gpu_ff1/gpu_ff2 into DEVICE_LOCAL allocation FAILURE -> host-visible
+       fallback (m4prof1.log), which put the FFN GEMM output on PCIe. One scratch
+       buffer frees 2.3 GB and lets ff1/ff2 (1.57 GB + 787 MB) stay device-local. */
+    wubumm_vk_buf_t *gpu_pr = gpu_sc;
     wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, hd_bytes, 0);
     wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, hd_bytes, 0);
     wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, hd_bytes, 0);
