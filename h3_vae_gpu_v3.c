@@ -15,6 +15,8 @@
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
 #include "h3vk2_wload.h"
+#include "wubumm_vae_temporal.h"
+#include "wubumm_vae_tiles.h"
 
 #define VAE_HIDDEN   2048
 #define VAE_HEADS    32
@@ -294,7 +296,7 @@ static int vae_load(VAEWeights *v, const char *path) {
         v->bqkv_wh[i] = getenv("H3_NO_F16QKV") ? NULL : wubumm_st_get_f16_raw(v->st, n, NULL);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_qkv.bias",i); LOAD_F16(n,v->bqkv_b[i],3LL*VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.weight",i); LOAD_W(n,v->bout_w[i],(int64_t)VAE_HIDDEN*VAE_HIDDEN,VAE_HIDDEN,VAE_HIDDEN);
-        v->bout_wh[i] = getenv("H3_F16OUT") ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;
+        v->bout_wh[i] = (getenv("H3_F16OUT") || getenv("H3_VAE_GLOBAL") == NULL) ? wubumm_st_get_f16_raw(v->st, n, NULL) : NULL;   /* tiled mode persists fp16 out weights */
         snprintf(n,256,"decoder.transformer_blocks.%d.attn.to_out.bias",i); LOAD_F16(n,v->bout_b[i],VAE_HIDDEN);
         snprintf(n,256,"decoder.transformer_blocks.%d.ff.w1.weight",i); LOAD_W(n,v->bw1_w[i],(int64_t)VAE_FF_OUT*VAE_HIDDEN,VAE_FF_OUT,VAE_HIDDEN);
         v->bw1_wh[i] = getenv("H3_NO_F16FF") ? NULL : wubumm_st_get_f16_raw(v->st, n, NULL);
@@ -468,7 +470,25 @@ int main(int argc, char **argv) {
                 seq_lat, lt, lh, lw, lt * lh * lw);
         return 1;
     }
-    int num_patches=lt*lh*lw, seq_full=num_patches+VAE_SUFFIX;
+    /* Temporal pad (tiled mode): reference _decode_temporal_chunks pads the latent tail with
+       repeats of the last token. Global mode keeps the legacy unpadded sequence. */
+    int tiled_pre = getenv("H3_VAE_GLOBAL") == NULL;
+    int pad_tokens = 0, num_chunks = 1;
+    if (tiled_pre) h3v_temporal_chunks(lt, &pad_tokens, &num_chunks);
+    int lt_pad = lt + pad_tokens;
+    if (tiled_pre && pad_tokens > 0) {
+        float *pq2 = realloc(latents_pq, (size_t)lt_pad*lh*lw*VAE_LATENT*sizeof(float));
+        if (!pq2) { fprintf(stderr, "pq pad: realloc failed\n"); return 1; }
+        latents_pq = pq2;
+        for (int t = lt; t < lt_pad; t++)
+            memcpy(latents_pq + (size_t)t*lh*lw*VAE_LATENT,
+                   latents_pq + (size_t)(lt-1)*lh*lw*VAE_LATENT,
+                   (size_t)lh*lw*VAE_LATENT*sizeof(float));
+    }
+    int num_patches=lt*lh*lw, seq_full=(tiled_pre? lt_pad*lh*lw : num_patches)+VAE_SUFFIX;
+    int emb_n = seq_full - VAE_SUFFIX;
+    int seq_alloc = tiled_pre ? (7*16*16 + VAE_SUFFIX) : seq_full;
+    size_t xa_bytes = (size_t)seq_alloc*VAE_HIDDEN*sizeof(float);
     size_t x_bytes=(size_t)seq_full*VAE_HIDDEN*sizeof(float);
     size_t hd_bytes=(size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
     size_t qkv_bytes=(size_t)seq_full*3*VAE_HIDDEN*sizeof(float);
@@ -492,10 +512,10 @@ int main(int argc, char **argv) {
 
     /* GPU buffers */
     wubumm_vk_buf_t *gpu_x = wubumm_vk_buf_create(vk, x_bytes, 0);
-    wubumm_vk_buf_t *gpu_norm1 = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_norm1 = wubumm_vk_buf_create(vk, tiled_pre ? xa_bytes : x_bytes, 0);
     wubumm_vk_buf_t *gpu_n1_w_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_n2_w_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, tiled_pre ? (size_t)seq_alloc*3*VAE_HIDDEN*sizeof(float) : qkv_bytes, 0);
     /* attention-as-GEMM scratch: head-major q/k/v/o plus per-head scores/probs and a V^T staging buffer */
     /* ON by default: verified cos 0.999992 on a full 36-block tile, block 0.339 -> 0.192 s.
      * H3_NO_ATTN_GEMM=1 falls back to the bespoke attention shader. */
@@ -509,14 +529,19 @@ int main(int argc, char **argv) {
     int tiled = getenv("H3_VAE_GLOBAL") == NULL;
     if (tiled && !vae_cmat) { vae_cmat = 1; fprintf(stderr, "VAE tiled mode: forcing coopmat FFN path (fp16 weights persist across tiles)\n"); }
     uint32_t padM = vae_cmat ? (uint32_t)(((size_t)seq_full + 127u) & ~(size_t)127u) : (uint32_t)seq_full;
+    /* Tile-sized activation budget (tiled mode): max tile = 7 clip tokens x 16x16 latent + suffix.
+       Persistent fp16 weights already hold ~4.8 GB; full-seq activations would push past 8 GB. */
+    uint32_t padM_alloc = tiled_pre ? (uint32_t)(((size_t)seq_alloc + 127u) & ~(size_t)127u) : padM;
+    size_t aqkv_b_tile = (size_t)seq_alloc*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
+    size_t asc_b_tile = ((size_t)seq_alloc < (size_t)VAE_ATTN_CHUNK ? (size_t)seq_alloc : (size_t)VAE_ATTN_CHUNK)*(size_t)padM_alloc*sizeof(float);
     size_t asc_rows = (size_t)seq_full < (size_t)VAE_ATTN_CHUNK ? (size_t)seq_full : (size_t)VAE_ATTN_CHUNK;
     size_t asc_b  = asc_rows*(size_t)padM*sizeof(float);   /* chunked scratch, see VAE_ATTN_CHUNK */
-    wubumm_vk_buf_t *gpu_qh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
-    wubumm_vk_buf_t *gpu_kh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
-    wubumm_vk_buf_t *gpu_vh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
-    wubumm_vk_buf_t *gpu_oh = attn_gemm ? wubumm_vk_buf_create(vk, aqkv_b, 0) : NULL;
-    wubumm_vk_buf_t *gpu_vt = attn_gemm ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HEAD_DIM*sizeof(float), 0) : NULL;
-    wubumm_vk_buf_t *gpu_sc = attn_gemm ? wubumm_vk_buf_create(vk, asc_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_qh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_kh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_vh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_oh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_vt = attn_gemm ? wubumm_vk_buf_create(vk, (size_t)(tiled_pre ? seq_alloc : seq_full)*VAE_HEAD_DIM*sizeof(float), 0) : NULL;
+    wubumm_vk_buf_t *gpu_sc = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? asc_b_tile : asc_b, 0) : NULL;
     /* gpu_pr ALIASES gpu_sc (same buffer), it does not own a second seq^2 allocation.
        h3_vae_softmax_rows is in-place safe: passes 1-2 only read S, and pass 3 writes
        P[base+i] from S[base+i] for the same element in the same thread, so nothing is
@@ -525,24 +550,27 @@ int main(int argc, char **argv) {
        fallback (m4prof1.log), which put the FFN GEMM output on PCIe. One scratch
        buffer frees 2.3 GB and lets ff1/ff2 (1.57 GB + 787 MB) stay device-local. */
     wubumm_vk_buf_t *gpu_pr = gpu_sc;
-    wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, hd_bytes, 0);
-    wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, hd_bytes, 0);
-    wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, hd_bytes, 0);
-    wubumm_vk_buf_t *gpu_attn = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : hd_bytes, 0);
+    wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : hd_bytes, 0);
+    wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : hd_bytes, 0);
+    wubumm_vk_buf_t *gpu_attn = wubumm_vk_buf_create(vk, tiled_pre ? xa_bytes : x_bytes, 0);
     size_t rope_bytes = (size_t)seq_full*VAE_ROPE_DIM*sizeof(float);
-    wubumm_vk_buf_t *gpu_rope_cos = wubumm_vk_buf_create(vk, rope_bytes, 0);
-    wubumm_vk_buf_t *gpu_rope_sin = wubumm_vk_buf_create(vk, rope_bytes, 0);
-    wubumm_vk_buf_upload(vk, gpu_rope_cos, rope_cos, rope_bytes);
-    wubumm_vk_buf_upload(vk, gpu_rope_sin, rope_sin, rope_bytes);
+    size_t rope_bytes_alloc = tiled_pre ? (size_t)seq_alloc*VAE_ROPE_DIM*sizeof(float) : rope_bytes;
+    wubumm_vk_buf_t *gpu_rope_cos = wubumm_vk_buf_create(vk, rope_bytes_alloc, 0);
+    wubumm_vk_buf_t *gpu_rope_sin = wubumm_vk_buf_create(vk, rope_bytes_alloc, 0);
+    if (!tiled_pre) {
+        wubumm_vk_buf_upload(vk, gpu_rope_cos, rope_cos, rope_bytes);
+        wubumm_vk_buf_upload(vk, gpu_rope_sin, rope_sin, rope_bytes);
+    }
     wubumm_vk_buf_t *gpu_rope2_cos = wubumm_vk_buf_create(vk, rope_bytes, 0);
     wubumm_vk_buf_t *gpu_rope2_sin = wubumm_vk_buf_create(vk, rope_bytes, 0);
     wubumm_vk_buf_upload(vk, gpu_rope2_cos, rope2_cos, rope_bytes);
     wubumm_vk_buf_upload(vk, gpu_rope2_sin, rope2_sin, rope_bytes);
     /* vae_cmat/padM defined at the asc scratch allocation above. */
-    wubumm_vk_buf_t *gpu_norm2 = wubumm_vk_buf_create(vk, x_bytes, 0);
-    wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)padM*VAE_FF_OUT*sizeof(float) : ff_out_bytes, 0);
-    wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, ff_hid_bytes, 0);
-    wubumm_vk_buf_t *gpu_tmp = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)padM*VAE_HIDDEN*sizeof(float) : x_bytes, 0);
+    wubumm_vk_buf_t *gpu_norm2 = wubumm_vk_buf_create(vk, tiled_pre ? xa_bytes : x_bytes, 0);
+    wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)(tiled_pre ? padM_alloc : padM)*VAE_FF_OUT*sizeof(float) : ff_out_bytes, 0);
+    wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, tiled_pre ? (size_t)seq_alloc*VAE_FF_HID*sizeof(float) : ff_hid_bytes, 0);
+    wubumm_vk_buf_t *gpu_tmp = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)(tiled_pre ? padM_alloc : padM)*VAE_HIDDEN*sizeof(float) : x_bytes, 0);
     if (getenv("H3_DBG_BUF")) {
         wubumm_vk_buf_t *probe[3] = { gpu_x, gpu_attn, gpu_tmp };
         const char *nm[3] = { "x", "attn", "tmp" };
@@ -566,11 +594,11 @@ int main(int argc, char **argv) {
     int f16out = tiled ? 1 : (getenv("H3_NO_F16OUT") == NULL);   /* default on, verified per stage; tiled forces on */
     size_t nout_w = (size_t)VAE_HIDDEN*VAE_HIDDEN;
     wubumm_vk_buf_t *gpu_bout_wh_single = f16out ? wubumm_vk_buf_create(vk, nout_w*2, 0) : NULL;
-    wubumm_vk_buf_t *gpu_attn_h = f16out ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_attn_h = f16out ? wubumm_vk_buf_create(vk, (size_t)(tiled_pre ? seq_alloc : seq_full)*VAE_HIDDEN*2, 0) : NULL;
     size_t nqkv_w = (size_t)3*VAE_HIDDEN*VAE_HIDDEN;
     size_t nxact  = (size_t)seq_full*VAE_HIDDEN;
     wubumm_vk_buf_t *gpu_bqkv_wh_single = f16qkv ? wubumm_vk_buf_create(vk, nqkv_w*2, 0) : NULL;
-    wubumm_vk_buf_t *gpu_norm1_h = f16qkv ? wubumm_vk_buf_create(vk, nxact*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_norm1_h = f16qkv ? wubumm_vk_buf_create(vk, (size_t)(tiled_pre ? seq_alloc : seq_full)*VAE_HIDDEN*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_bqkv_b_single = wubumm_vk_buf_create(vk, 3*VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_bout_w_single = wubumm_vk_buf_create(vk, wout_sz, 0);
     wubumm_vk_buf_t *gpu_bout_b_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
@@ -593,7 +621,7 @@ int main(int argc, char **argv) {
     g_attn_qh16  = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)VAE_ATTN_CHUNK*VAE_HEAD_DIM*2, 0) : NULL;
     g_attn_kvh16 = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)padM*VAE_HEAD_DIM*2, 0) : NULL;
     g_attn_vth16 = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)padM*VAE_HEAD_DIM*2, 0) : NULL;
-    g_attn_ph16  = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)VAE_ATTN_CHUNK*padM*2, 0) : NULL;
+    g_attn_ph16  = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)VAE_ATTN_CHUNK*(tiled_pre ? padM_alloc : padM)*2, 0) : NULL;
     if (vae_cmat) { /* zero padded staging once: pad rows/cols stay zero (casts write real rows only) */
         wubumm_vk_buf_zero(vk, g_attn_kvh16, (size_t)padM*VAE_HEAD_DIM*2);
         wubumm_vk_buf_zero(vk, g_attn_vth16, (size_t)padM*VAE_HEAD_DIM*2);
@@ -617,20 +645,27 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_upload(vk,gpu_nob,w->norm_out_b,VAE_HIDDEN*sizeof(float));
 
     /* x_embed */
-    wubumm_vk_buf_t *gpu_lat=wubumm_vk_buf_create(vk,num_patches*VAE_LATENT*sizeof(float),0);
-    wubumm_vk_buf_upload(vk,gpu_lat,latents_pq,num_patches*VAE_LATENT*sizeof(float));
+    wubumm_vk_buf_t *gpu_lat=wubumm_vk_buf_create(vk,(size_t)emb_n*VAE_LATENT*sizeof(float),0);
+    wubumm_vk_buf_upload(vk,gpu_lat,latents_pq,(size_t)emb_n*VAE_LATENT*sizeof(float));
     free(latents_pq);
-    { uint32_t p[]={(uint32_t)num_patches,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_LATENT,0,0,0};
+    { uint32_t p[]={(uint32_t)emb_n,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_LATENT,0,0,0};
       wubumm_vk_buf_t *b[]={gpu_lat,gpu_xew,gpu_x};
       vae_gemm(vk,b,p); }
 
     /* Bias + reg/cls on CPU (one-time) */
     float *cpu=x_bytes > qkv_bytes ? malloc(x_bytes) : malloc(qkv_bytes);
     wubumm_vk_buf_download(vk,gpu_x,cpu,x_bytes);
-    for (int i=0;i<num_patches;i++) for (int j=0;j<VAE_HIDDEN;j++) cpu[i*VAE_HIDDEN+j]+=w->x_embed_b[j];
-    memcpy(cpu+num_patches*VAE_HIDDEN,w->reg_tokens,VAE_REG_TOK*VAE_HIDDEN*sizeof(float));
-    memset(cpu+(num_patches+VAE_REG_TOK)*VAE_HIDDEN,0,VAE_CLS_TOK*VAE_HIDDEN*sizeof(float));
-    wubumm_vk_buf_upload(vk,gpu_x,cpu,x_bytes);
+    for (int i=0;i<emb_n;i++) for (int j=0;j<VAE_HIDDEN;j++) cpu[i*VAE_HIDDEN+j]+=w->x_embed_b[j];
+    memcpy(cpu+(size_t)emb_n*VAE_HIDDEN,w->reg_tokens,VAE_REG_TOK*VAE_HIDDEN*sizeof(float));
+    memset(cpu+(size_t)(emb_n+VAE_REG_TOK)*VAE_HIDDEN,0,VAE_CLS_TOK*VAE_HIDDEN*sizeof(float));
+    float *embed_full = NULL;
+    if (tiled) {
+        embed_full = malloc(x_bytes);
+        if (!embed_full) { fprintf(stderr, "embed_full: malloc failed\n"); return 1; }
+        memcpy(embed_full, cpu, x_bytes);
+    } else {
+        wubumm_vk_buf_upload(vk,gpu_x,cpu,x_bytes);
+    }
     wubumm_vk_buf_destroy(vk,gpu_lat);
     if (getenv("H3_DUMP_EMBED")) {   /* stage 1 of the parity ladder: x_embedder output + suffix rows */
         FILE *fe=fopen("build/stage_embed_c11.bin","wb");
@@ -685,6 +720,74 @@ int main(int argc, char **argv) {
         fprintf(stderr, "VAE tiled: persistent weights uploaded for %d blocks\n", VAE_BLOCKS);
     }
 
+    /* ---- Decode driver: temporal chunks x spatial tiles (tiled) / one global pass ---- */
+    const int TOK_CHUNK = 5, TOK_OVL = 2;   /* ceil(17/4), (-3)%5: vae.py clip/token_drop defaults */
+    const int PH = lh*16, PW = lw*16;
+    h3v_seg_t segs[H3V_MAX_SEG];
+    int nseg = 0, total_frames = 0;
+    float *out_frames = NULL, *pending = NULL;
+    int pending_n = 0, write_pos = 0;
+    h3v_tile_span_t *ytiles = NULL, *xtiles = NULL;
+    int nytiles = 1, nxtiles = 1;
+    if (tiled) {
+        nseg = h3v_temporal_plan(lt, segs, H3V_MAX_SEG);
+        if (nseg < 0 || nseg > H3V_MAX_SEG) { fprintf(stderr, "temporal plan failed (nseg=%d)\n", nseg); return 1; }
+        total_frames = h3v_temporal_frame_count(lt);
+        if (total_frames < 0) { fprintf(stderr, "temporal frame count failed\n"); return 1; }
+        out_frames = malloc((size_t)total_frames*3*PH*PW*sizeof(float));
+        pending = malloc((size_t)H3V_FRAME_OVERLAP*3*PH*PW*sizeof(float));
+        if (!out_frames || !pending) { fprintf(stderr, "frame buffers: malloc failed\n"); return 1; }
+        ytiles = malloc(((size_t)PH/256 + 3) * sizeof *ytiles);
+        xtiles = malloc(((size_t)PW/256 + 3) * sizeof *xtiles);
+        nytiles = h3v_split_tiles(PH, 256, 64, 16, ytiles, PH/256 + 3);
+        nxtiles = h3v_split_tiles(PW, 256, 64, 16, xtiles, PW/256 + 3);
+        if (nytiles < 0 || nxtiles < 0) { fprintf(stderr, "split_tiles failed\n"); return 1; }
+    } else {
+        ytiles = malloc(sizeof *ytiles); xtiles = malloc(sizeof *xtiles);
+        ytiles[0] = (h3v_tile_span_t){0, PH, 0};
+        xtiles[0] = (h3v_tile_span_t){0, PW, 0};
+    }
+    fprintf(stderr, "VAE %s: %dx%d tiles, %d chunks, %d frames\n", tiled ? "tiled" : "global", nxtiles, nytiles, num_chunks, total_frames);
+    float *tilebuf = malloc(x_bytes);
+    if (!tilebuf) { fprintf(stderr, "tilebuf: malloc failed\n"); return 1; }
+    float *output = NULL;
+    for (int chunk = 0; chunk < num_chunks; chunk++) {
+        int ct0 = tiled ? chunk*TOK_CHUNK : 0;
+        int ct1 = tiled ? (ct0 + TOK_CHUNK + TOK_OVL < lt_pad ? ct0 + TOK_CHUNK + TOK_OVL : lt_pad) : lt_pad;
+        int clip_tn = ct1 - ct0;
+        float *canvas = NULL, *wcanvas = NULL;
+        size_t canvas_elems = 0;
+        if (tiled) {
+            canvas_elems = (size_t)3*clip_tn*4*PH*PW;
+            canvas = calloc(canvas_elems, sizeof(float));
+            wcanvas = calloc(canvas_elems, sizeof(float));
+            if (!canvas || !wcanvas) { fprintf(stderr, "canvas: malloc failed\n"); return 1; }
+        }
+        for (int tyi = 0; tyi < nytiles; tyi++) {
+        for (int txi = 0; txi < nxtiles; txi++) {
+            int th_px = ytiles[tyi].len, tw_px = xtiles[txi].len;
+            if ((th_px % 16) || (tw_px % 16)) { fprintf(stderr, "VAE tile: non-latent-aligned tile %dx%d\n", th_px, tw_px); return 1; }
+            int th = th_px/16, tw = tw_px/16;
+            { int ty0l = ytiles[tyi].start/16, tx0l = xtiles[txi].start/16;
+              if (ty0l + th > lh) th = lh - ty0l;
+              if (tx0l + tw > lw) tw = lw - tx0l;
+              if (th <= 0 || tw <= 0) { fprintf(stderr, "VAE tile: empty tile %d,%d\n", tyi, txi); return 1; } }
+            seq_full = clip_tn*th*tw + VAE_SUFFIX;
+            padM = vae_cmat ? (uint32_t)(((size_t)seq_full + 127u) & ~(size_t)127u) : (uint32_t)seq_full;
+            if (tiled) {
+                compute_rope(rope_cos, rope_sin, clip_tn, th, tw, seq_full);
+                wubumm_vk_buf_upload(vk, gpu_rope_cos, rope_cos, (size_t)seq_full*VAE_ROPE_DIM*sizeof(float));
+                wubumm_vk_buf_upload(vk, gpu_rope_sin, rope_sin, (size_t)seq_full*VAE_ROPE_DIM*sizeof(float));
+                for (int tt = 0; tt < clip_tn; tt++)
+                    for (int hh = 0; hh < th; hh++)
+                        for (int ww = 0; ww < tw; ww++) {
+                            size_t srow = ((size_t)(ct0+tt)*lh + (ytiles[tyi].start/16 + hh))*lw + (xtiles[txi].start/16 + ww);
+                            size_t drow = ((size_t)tt*th + hh)*tw + ww;
+                            memcpy(tilebuf + drow*VAE_HIDDEN, embed_full + srow*VAE_HIDDEN, (size_t)VAE_HIDDEN*sizeof(float));
+                        }
+                memcpy(tilebuf + (size_t)clip_tn*th*tw*VAE_HIDDEN, embed_full + (size_t)emb_n*VAE_HIDDEN, (size_t)VAE_SUFFIX*VAE_HIDDEN*sizeof(float));
+                wubumm_vk_buf_upload(vk, gpu_x, tilebuf, (size_t)seq_full*VAE_HIDDEN*sizeof(float));
+            }
     for (int bl=0; bl<num_blocks; bl++) {
         /* Weight-buffer aliases (shadow the singles): persistent arrays in tiled mode. */
         wubumm_vk_buf_t *gpu_bqkv_w  = tiled ? NULL : gpu_bqkv_w_single;
@@ -770,9 +873,9 @@ int main(int argc, char **argv) {
         /* QKV GEMM -- f16 storage with f32 accumulate when H3_F16QKV=1 (measured 1.72x at K=2048) */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)(3*VAE_HIDDEN),(uint32_t)VAE_HIDDEN,0,0,0};
           if (f16qkv && gpu_bqkv_wh && gpu_norm1_h && g_sh_gemm_f16 >= 0) {
-             uint32_t pc[1] = { (uint32_t)nxact };
+             uint32_t pc[1] = { (uint32_t)((size_t)seq_full*VAE_HIDDEN) };
              wubumm_vk_buf_t *bc[2] = { gpu_norm1, gpu_norm1_h };
-             wubumm_vk_dispatch(vk, g_sh_cast, bc, 2, pc, 1, (uint32_t)((nxact+255)/256), 1, 1);
+             wubumm_vk_dispatch(vk, g_sh_cast, bc, 2, pc, 1, (uint32_t)(((size_t)seq_full*VAE_HIDDEN+255)/256), 1, 1);
              wubumm_vk_buf_t *b16[]={gpu_norm1_h,gpu_bqkv_wh,gpu_qkv};
              wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
                                 (uint32_t)((3*VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
@@ -794,7 +897,7 @@ int main(int argc, char **argv) {
         /* H3_GPU_QKV=1: deinterleave + per-head RMSNorm + rope run on the GPU, so nothing needs the GEMM's
          * results on the host and the block stays inside ONE record batch. That removes 88 MB of PCIe, ~20 ms
          * of CPU, and the ~34 ms of record_flush overhead the split profile exposed. */
-        if (getenv("H3_GPU_QKV") && SHADER_QKV_POST >= 0) {
+        if ((tiled || getenv("H3_GPU_QKV")) && SHADER_QKV_POST >= 0) {
             union { float f; unsigned u; } e5; e5.f = 1e-5f;
             uint32_t pq[6] = { (uint32_t)seq_full, (uint32_t)VAE_HIDDEN, (uint32_t)VAE_HEADS,
                                (uint32_t)VAE_HEAD_DIM, (uint32_t)VAE_ROPE_DIM, e5.u };
@@ -872,7 +975,7 @@ int main(int argc, char **argv) {
               wubumm_vk_record_flush(vk);
               FILE *fa = fopen("build/c11_attn0.bin", "wb");
               wubumm_vk_wait(vk);
-              if (fa) { wubumm_vk_buf_download(vk, attn_out, cpu, x_bytes);
+              if (fa) { wubumm_vk_buf_download(vk, attn_out, cpu, (size_t)seq_full*VAE_HIDDEN*sizeof(float));
                         fwrite(cpu, 4, (size_t)seq_full*VAE_HIDDEN, fa); fclose(fa); }
           } }
 
@@ -895,7 +998,7 @@ int main(int argc, char **argv) {
         if (bl==0 && getenv("H3_DUMP_ATTN")) {
             wubumm_vk_record_flush(vk);   /* recorded-but-unsubmitted reads back stale bytes */
             wubumm_vk_wait(vk);
-            wubumm_vk_buf_download(vk, gpu_tmp, cpu, x_bytes);
+            wubumm_vk_buf_download(vk, gpu_tmp, cpu, (size_t)seq_full*VAE_HIDDEN*sizeof(float));
             double s=0; size_t n=(size_t)seq_full*VAE_HIDDEN;
             for (size_t z=0; z<n; z++) s+=(double)cpu[z]*cpu[z];
             fprintf(stderr,"OUTPROJ rms %.6f\n", sqrt(s/(double)n));
@@ -927,9 +1030,8 @@ int main(int argc, char **argv) {
         { size_t ffsz = vae_cmat ? (size_t)padM*VAE_FF_HID*sizeof(float) : (size_t)seq_full*VAE_FF_HID*sizeof(float);
           wubumm_vk_buf_t gate_v={.buffer=gpu_ff1->buffer,.memory=gpu_ff1->memory,.size=ffsz,.alloc=gpu_ff1->alloc,.mapped=gpu_ff1->mapped,.offset=0};
           wubumm_vk_buf_t up_v  ={.buffer=gpu_ff1->buffer,.memory=gpu_ff1->memory,.size=ffsz,.alloc=gpu_ff1->alloc,.mapped=gpu_ff1->mapped,.offset=ffsz};
-          size_t wsz=(size_t)VAE_FF_HID*VAE_HIDDEN*sizeof(float);
-          wubumm_vk_buf_t wgate ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=0};
-          wubumm_vk_buf_t wup   ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=wsz};
+          /* f32 gate/up weight views are built lazily in the fallback below: gpu_bw1_w is
+             NULL in tiled mode (persistent fp16 arrays), dereferencing it here segfaulted. */
           uint32_t p1[]={(uint32_t)seq_full,(uint32_t)VAE_FF_HID,(uint32_t)VAE_HIDDEN,0,0,0};
           int ff_done = 0;
           if (vae_cmat && gpu_bw1_wh && gpu_norm2_h) {
@@ -951,6 +1053,9 @@ int main(int argc, char **argv) {
               else { fprintf(stderr, "VAE-CMAT w1 failed (%d/%d) - f32 fallback\n", r1, r2); if (tiled) return 1; }
           }
           if (!ff_done) {
+              size_t wsz=(size_t)VAE_FF_HID*VAE_HIDDEN*sizeof(float);
+              wubumm_vk_buf_t wgate ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=0};
+              wubumm_vk_buf_t wup   ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=wsz};
               wubumm_vk_buf_t *b1[]={gpu_norm2,&wgate,&gate_v};
               vae_gemm(vk,b1,p1);
               wubumm_vk_buf_t *b2[]={gpu_norm2,&wup,&up_v};
@@ -1058,10 +1163,10 @@ int main(int argc, char **argv) {
         total+=bt;
         LARGE_INTEGER t_end; QueryPerformanceCounter(&t_end);
         double ms_cmp = 1000.0*(double)(t_end.QuadPart-t_cmp0.QuadPart)/(double)freq.QuadPart;
-        fprintf(stderr,"  Block %d/%d: %.3f s  (weights %.1f ms, compute %.1f ms)\n",
+        if (chunk==0 && tyi==0 && txi==0) fprintf(stderr,"  Block %d/%d: %.3f s  (weights %.1f ms, compute %.1f ms)\n",
                 bl+1,num_blocks,bt,ms_up,ms_cmp); fflush(stderr);
     }
-    fprintf(stderr,"  Avg: %.3f s/block\n",total/num_blocks);
+    /* (per-block times print on the first tile only; driver reports totals at the end) */
 
     /* Final norm_out + proj_out.
      *
@@ -1070,7 +1175,8 @@ int main(int argc, char **argv) {
      * while the block norms at :355/:358 are ops.RMSNorm. This code did the RMS form (no mean
      * subtraction), which leaves a per-token constant offset; after proj_out that offset becomes a
      * constant per 16x16 patch, which is precisely the tile mosaic seen in the decoded frames. */
-    wubumm_vk_buf_download(vk,gpu_x,cpu,x_bytes);
+    size_t live_xb=(size_t)seq_full*VAE_HIDDEN*sizeof(float);
+    wubumm_vk_buf_download(vk,gpu_x,cpu,live_xb);
     for (int s=0;s<seq_full;s++){
         float *r=cpu+s*VAE_HIDDEN;
         double sum=0.0;
@@ -1082,20 +1188,127 @@ int main(int argc, char **argv) {
         for(int i=0;i<VAE_HIDDEN;i++) r[i]=((float)((double)r[i]-mean))*sc*w->norm_out_w[i];
     }
     for(int i=0;i<seq_full;i++)for(int j=0;j<VAE_HIDDEN;j++)cpu[i*VAE_HIDDEN+j]+=w->norm_out_b[j];
-    wubumm_vk_buf_upload(vk,gpu_norm1,cpu,x_bytes);
+    wubumm_vk_buf_upload(vk,gpu_norm1,cpu,live_xb);
 
-    wubumm_vk_buf_t *gpu_out=wubumm_vk_buf_create(vk,out_bytes,0);
+    static wubumm_vk_buf_t *gpu_out = NULL;
+    if (!gpu_out) gpu_out = wubumm_vk_buf_create(vk, tiled_pre ? (size_t)seq_alloc*VAE_OUT*sizeof(float) : out_bytes, 0);
     { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_OUT,(uint32_t)VAE_HIDDEN,0,0,0};
       wubumm_vk_buf_t *b[]={gpu_norm1,gpu_pow,gpu_out};
       vae_gemm(vk,b,p); }
 
-    float *output=malloc(out_bytes);
-    wubumm_vk_buf_download(vk,gpu_out,output,out_bytes);
+    if (!output) output = malloc(out_bytes);
+    wubumm_vk_buf_download(vk,gpu_out,output,(size_t)seq_full*VAE_OUT*sizeof(float));
     for(int i=0;i<seq_full*VAE_OUT;i++) output[i]+=w->proj_out_b[i%VAE_OUT];
 
-    FILE *out=fopen(argv[3],"wb"); int od[2]={num_patches,VAE_OUT};
-    fwrite(od,8,1,out); fwrite(output,sizeof(float),num_patches*VAE_OUT,out); fclose(out);
-    fprintf(stderr,"  Done -> %s\n",argv[3]);
+    if (tiled) {
+        /* Unpatchify tile tokens into the chunk canvas with separable overlap ramps. */
+        float wy[256], wx[256];
+        if (th_px > 256 || tw_px > 256) { fprintf(stderr, "VAE tile: oversize tile %dx%d\n", th_px, tw_px); return 1; }
+        int ov_py = tyi > 0 ? ytiles[tyi-1].overlap : 0;
+        int ov_ny = ytiles[tyi].overlap;
+        int ov_px = txi > 0 ? xtiles[txi-1].overlap : 0;
+        int ov_nx = xtiles[txi].overlap;
+        for (int p = 0; p < th_px; p++)
+            wy[p] = (ov_py > 0 && p < ov_py) ? (float)p/(float)ov_py
+                  : (ov_ny > 0 && p >= th_px-ov_ny) ? 1.0f - (float)(p-(th_px-ov_ny))/(float)ov_ny : 1.0f;
+        for (int p = 0; p < tw_px; p++)
+            wx[p] = (ov_px > 0 && p < ov_px) ? (float)p/(float)ov_px
+                  : (ov_nx > 0 && p >= tw_px-ov_nx) ? 1.0f - (float)(p-(tw_px-ov_nx))/(float)ov_nx : 1.0f;
+        int Fclip = clip_tn*4;
+        for (int tt = 0; tt < clip_tn; tt++)
+          for (int hh = 0; hh < th; hh++)
+            for (int ww = 0; ww < tw; ww++) {
+                const float *tok = output + ((size_t)(tt*th+hh)*tw+ww)*VAE_OUT;
+                for (int c = 0; c < 3; c++)
+                  for (int st = 0; st < 4; st++)
+                    for (int ph2 = 0; ph2 < 16; ph2++) {
+                        int py = ytiles[tyi].start + hh*16 + ph2;
+                        float wrow = wy[hh*16+ph2];
+                        const float *srcrow = tok + ((c*4+st)*256 + ph2*16);
+                        float *dstrow = canvas + (((size_t)c*Fclip + (tt*4+st))*PH + py)*PW + xtiles[txi].start + ww*16;
+                        float *wrowp = wcanvas + (((size_t)c*Fclip + (tt*4+st))*PH + py)*PW + xtiles[txi].start + ww*16;
+                        for (int pw2 = 0; pw2 < 16; pw2++) {
+                            float wgt = wrow * wx[ww*16+pw2];
+                            dstrow[pw2] += wgt * srcrow[pw2];
+                            wrowp[pw2] += wgt;
+                        }
+                    }
+            }
+    }
+        } /* txi */
+        } /* tyi */
+        if (tiled) {
+            for (size_t i = 0; i < canvas_elems; i++) if (wcanvas[i] > 0) canvas[i] /= wcanvas[i];
+            /* Temporal segment writes for this chunk (reference decode_temporal). */
+            static const float PIX_MEAN[3] = {0.485f, 0.456f, 0.406f};
+            static const float PIX_STD[3] = {0.229f, 0.224f, 0.225f};
+            int Fclip = clip_tn*4;
+            for (int si = 0; si < nseg; si++) {
+                h3v_seg_t *sg = &segs[si];
+                if (sg->chunk != chunk) continue;
+                int nfr = sg->raw_f1 - sg->raw_f0;
+                if (sg->is_overlap) {
+                    pending_n = nfr;
+                    for (int c = 0; c < 3; c++)
+                        memcpy(pending + (size_t)c*H3V_FRAME_OVERLAP*PH*PW,
+                               canvas + (((size_t)c*Fclip + sg->raw_f0)*PH)*PW,
+                               (size_t)nfr*PH*PW*sizeof(float));
+                    continue;
+                }
+                for (int f = 0; f < nfr; f++) {
+                    int sf = sg->raw_f0 + f;
+                    if (write_pos >= total_frames) { fprintf(stderr, "VAE tiled: frame overflow at %d/%d\n", write_pos, total_frames); return 1; }
+                    float *dstf = out_frames + (size_t)write_pos*3*PH*PW;
+                    for (int c = 0; c < 3; c++) {
+                        const float *srcf = canvas + (((size_t)c*Fclip + sf)*PH)*PW;
+                        float *dstp = dstf + (size_t)c*PH*PW;
+                        int blend = (f < sg->blend_frames && pending_n > 0);
+                        float wa = 0.0f, wb = 1.0f;
+                        const float *pendf = NULL;
+                        if (blend) { float pp = (float)f/(float)sg->blend_frames; wa = 1.0f-pp; wb = pp; pendf = pending + (((size_t)c*H3V_FRAME_OVERLAP + f)*PH)*PW; }
+                        for (int i2 = 0; i2 < PH*PW; i2++) {
+                            float v = srcf[i2]*wb + (pendf ? pendf[i2]*wa : 0.0f);
+                            v = v*PIX_STD[c] + PIX_MEAN[c];
+                            dstp[i2] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                        }
+                    }
+                    write_pos++;
+                }
+                if (sg->blend_frames > 0) pending_n = 0;
+            }
+            free(canvas); free(wcanvas); canvas = NULL; wcanvas = NULL;
+        }
+    } /* chunk */
+    if (tiled) {
+        if (pending_n > 0) {
+            static const float PIX_MEAN[3] = {0.485f, 0.456f, 0.406f};
+            static const float PIX_STD[3] = {0.229f, 0.224f, 0.225f};
+            for (int f = 0; f < pending_n; f++) {
+                if (write_pos >= total_frames) { fprintf(stderr, "VAE tiled: pending overflow\n"); return 1; }
+                float *dstf = out_frames + (size_t)write_pos*3*PH*PW;
+                for (int c = 0; c < 3; c++) {
+                    const float *srcf = pending + (((size_t)c*H3V_FRAME_OVERLAP + f)*PH)*PW;
+                    float *dstp = dstf + (size_t)c*PH*PW;
+                    for (int i2 = 0; i2 < PH*PW; i2++) {
+                        float v = srcf[i2]*PIX_STD[c] + PIX_MEAN[c];
+                        dstp[i2] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    }
+                }
+                write_pos++;
+            }
+            pending_n = 0;
+        }
+        if (write_pos != total_frames) { fprintf(stderr, "VAE tiled: wrote %d frames, plan says %d\n", write_pos, total_frames); return 1; }
+        FILE *out = fopen(argv[3], "wb");
+        if (!out) { fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
+        fwrite(out_frames, sizeof(float), (size_t)total_frames*3*PH*PW, out); fclose(out);
+        fprintf(stderr, "  Done (tiled %dx%d, %d chunks) -> %s (%d frames)\n", nxtiles, nytiles, num_chunks, argv[3], total_frames);
+    } else {
+        FILE *out=fopen(argv[3],"wb"); int od[2]={num_patches,VAE_OUT};
+        fwrite(od,8,1,out); fwrite(output,sizeof(float),num_patches*VAE_OUT,out); fclose(out);
+        fprintf(stderr,"  Done -> %s\n",argv[3]);
+    }
     free(output); free(cpu); free(rope_cos); free(rope_sin); free(rope2_cos); free(rope2_sin);
+    free(embed_full); free(tilebuf); free(out_frames); free(pending); free(ytiles); free(xtiles);
     return 0;
 }

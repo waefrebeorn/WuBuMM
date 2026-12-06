@@ -224,3 +224,17 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
 - R@aiaicreate (X 2129445438617190400): H3 Motion Context v0.9 buzz post (48fps interp, per-clip LoRA
   retention, 1080p on 10GB GPU claim; URL in replies). Same primary as Ahab item 1 above; aggregator
   account (self-described unverified). **Status:** LOGGED - corroboration only, no new primary.
+
+---
+
+## E. Grid root cause (2026-12-06, source-diffed against ComfyUI + ncnn)
+
+Our single-pass GLOBAL VAE decode grids/posterizes even on a known-good latent (Comfy encode->decode
+roundtrip: global = grid, tiled = clean). Production semantics are TILED: spatial 256px tiles
+(16 latent, overlap 64px/4 latent, slack in vae_ratio units), per-tile rope ids normalized by tile
+extents, temporal clips 5+2 latents with frame blend/drop (Comfy decode_temporal/tiled_decode and
+nihui/h3-ncnn-vulkan decode_video agree exactly). Windowed-rope on global attention is WORSE (tested).
+C11 decoder now defaults to tiled (H3_VAE_GLOBAL=1 = legacy): cos 0.999419 vs Comfy tiled fp16 oracle,
+55 s for 720p 36-block decode. Also fixed en route: rope coord [64] table UB at W=78 (self-consistent
+here, md5-identical), sigmas[64]/scores[64]/scores[256] capacity hardcodes. Burn-inspector bilateral
+metrics improve on the gridded frames but do not fix the grid (upstream semantics were the bug).
