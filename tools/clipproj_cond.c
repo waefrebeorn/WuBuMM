@@ -25,9 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define D_IN   2560
-#define D_MID  16384
-#define D_OUT  5120
+/* Widths are derived, never compiled in: d_in from the embeds header (cross-checked against
+   mean_in's shape), d_out from mean_out's shape, d_mid from mlp.0.weight's shape. */
+static int D_IN, D_MID, D_OUT;
 
 static float *get_f32(wubumm_st_t *st, const char *name, size_t n)
 {
@@ -57,12 +57,13 @@ int main(int argc, char **argv)
     if (!f) { perror("embeds"); return 1; }
     int hdr[2] = {0, 0};
     if (fread(hdr, sizeof(int), 2, f) != 2) { fclose(f); return 1; }
-    if (hdr[0] <= 0 || hdr[1] != D_IN) {
-        fprintf(stderr, "embeds header says [%d][%d], expected [seq][%d]\n", hdr[0], hdr[1], D_IN);
+    if (hdr[0] <= 0 || hdr[1] <= 0) {
+        fprintf(stderr, "embeds header says [%d][%d], expected [seq][d_in>0]\n", hdr[0], hdr[1]);
         fclose(f);
         return 1;
     }
     const int seq = hdr[0];
+    D_IN = hdr[1];
     float *h = malloc((size_t)seq * D_IN * sizeof(float));
     if (!h || fread(h, sizeof(float), (size_t)seq * D_IN, f) != (size_t)seq * D_IN) {
         fprintf(stderr, "short read on embeds\n");
@@ -73,6 +74,25 @@ int main(int argc, char **argv)
 
     wubumm_st_t *st = wubumm_st_open(argv[2]);
     if (!st) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
+
+    {
+        const st_tensor_info_t *ti_mi = wubumm_st_find(st, "mean_in");
+        const st_tensor_info_t *ti_mo = wubumm_st_find(st, "mean_out");
+        const st_tensor_info_t *ti_w0 = wubumm_st_find(st, "mlp.0.weight");
+        if (!ti_mi || !ti_mo || !ti_w0 || ti_mi->ndim < 1 || ti_mo->ndim < 1 || ti_w0->ndim < 2) {
+            fprintf(stderr, "clipproj checkpoint missing mean_in/mean_out/mlp.0.weight shapes\n");
+            wubumm_st_close(st);
+            return 1;
+        }
+        if ((int)ti_mi->shape[0] != D_IN) {
+            fprintf(stderr, "embeds d_in=%d but checkpoint mean_in=%d\n", D_IN, (int)ti_mi->shape[0]);
+            wubumm_st_close(st);
+            return 1;
+        }
+        D_OUT = (int)ti_mo->shape[0];
+        D_MID = (int)ti_w0->shape[0];
+        printf("clipproj: derived d_in=%d d_mid=%d d_out=%d from header+checkpoint\n", D_IN, D_MID, D_OUT);
+    }
 
     float *W    = get_f32(st, "W",        (size_t)D_IN * D_OUT);
     float *m_in = get_f32(st, "mean_in",  D_IN);

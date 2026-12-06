@@ -119,10 +119,22 @@ static int derive_dims(QwenModel *m) {
     char buf[256];
     snprintf(buf, sizeof buf, "language_model.layers.0.mlp.gate_proj.weight");
     TensorInfo *g = find_tensor(m, buf);
+    if (!g) { /* INT8-split checkpoints name it gate_proj.weight._data */
+        snprintf(buf, sizeof buf, "language_model.layers.0.mlp.gate_proj.weight._data");
+        g = find_tensor(m, buf);
+    }
     snprintf(buf, sizeof buf, "language_model.layers.0.self_attn.q_proj.weight");
     TensorInfo *q = find_tensor(m, buf);
+    if (!q) {
+        snprintf(buf, sizeof buf, "language_model.layers.0.self_attn.q_proj.weight._data");
+        q = find_tensor(m, buf);
+    }
     snprintf(buf, sizeof buf, "language_model.layers.0.self_attn.k_proj.weight");
     TensorInfo *k = find_tensor(m, buf);
+    if (!k) {
+        snprintf(buf, sizeof buf, "language_model.layers.0.self_attn.k_proj.weight._data");
+        k = find_tensor(m, buf);
+    }
     if (!g || !q || !k) { fprintf(stderr, "derive: gate/q/k proj missing\n"); return -1; }
     G_INTER = g->shape[0];
     if (q->shape[1] != G_HIDDEN || k->shape[1] != G_HIDDEN) {

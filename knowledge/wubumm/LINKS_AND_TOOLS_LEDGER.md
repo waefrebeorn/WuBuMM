@@ -224,6 +224,17 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
 - tazmannner (X 2129487045831578105): "H3 + Motion Dials: Tuning Individual Layers of a Scene" -
   background and subject rendered as separate H3 clips with per-layer motion settings, then composited.
   **Status:** LOGGED - workflow reference for scene layering (WuBuTV), not engine code.
+- PRODUCTION TEXT PATH (found while fixing takes): Comfy minimax.py uses Qwen3-VL-32B truncated to
+  50 layers, unnormalized final hidden state (5120 wide), raw prompt (no chat template, no special
+  tokens for t2va). The on-disk checkpoint `D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/
+  Qwen3-VL-32B-Instruct-layer50_quanto_bf16_int8.safetensors` + `build/qwen3vl32.manifest.json`
+  (INT8-split, embed [151936,5120]) match our textenc loader/derive_dims exactly. Direct-32B path
+  (QWEN_TAP=50, skip ClipProj) is available; current shipping chain is 4B tap24 -> ClipProj -> 5120.
+  VERDICT (same day): cos(ClipProj cond, 32B-direct cond) = -0.0028 -- the ClipProj bridge output is
+  orthogonal to production conditioning; takes now use the 32B-direct chain into the Vulkan DiT
+  (text_embeds_raw.bin). CPU engine convicted separately: split weights are convrot-rotated
+  (plain cos 0.062 vs fp16, undo cos 0.99996+, tools/check_split_basis.c) and its conditioning path
+  never rotates activations.
 - CuteGuy (X 2129335008376615327): AnyFlow 2.0 distributional trajectory regression - 4-step BF16 LoRAs
   for FLUX.1 Dev / FLUX.3 Klein / Wan2.1 T2V 14B / MiniMax H3 T2VA + Ref2VA 33B (HF folders per base +
   inference configs, GitHub training code, 16xGB200 runs). Alternative 4-step distillation line to
