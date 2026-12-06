@@ -37,6 +37,12 @@ done
 mkdir -p "$OUTDIR" build/embed_cache
 export PATH="/c/msys64/mingw64/bin:$PATH"
 
+# Cold page-cache streaming of multi-GB checkpoints costs minutes of fault time per run
+# (measured: 333-906s cold vs 81s warm). A sequential warmup read costs ~9s at 4.4GB/s
+# and collapses the cold case to the warm case. Always worth it for >1GB inputs.
+warmup() { dd if="$1" of=/dev/null bs=4M status=none 2>/dev/null || true; }
+warmup "$TEXTENC_CKPT"
+
 # ---- 1. text encode (cached by prompt hash; header stripped to DiT raw format) ----
 HASH=$(printf '%s' "$PROMPT" | sha256sum | cut -c1-16)
 RAW="build/embed_cache/${HASH}_x${H3_TEXT_SCALE:-1}.rawbin"
@@ -63,6 +69,8 @@ if [ ! -f "$DIT_EXE" ]; then
   bash build_vk.sh "$T" "$LH" "$LW" "_t${T}_h${LH}_w${LW}" > "$OUTDIR/dit_build.log" 2>&1
 fi
 echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
+warmup "$DIT_CKPT"
+cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
 export H3_WS_MIN_MB="${H3_WS_MIN_MB:-8192}"   # pin working set against balance-set trim (H3_STAGE_MT removed: measured velocity corruption)
 export H3_I4_CACHE="${H3_I4_CACHE:-1}"        # i4 pack cache: first run packs, later runs stream ~17GB not 40GB (H3_DIT_I4=0 -> fp16 path)
 if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
