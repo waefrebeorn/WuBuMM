@@ -205,7 +205,7 @@ v0.9.0 continuation with mask-preserve default + missing-latent error, 48fps via
 pi-H3 2/4-step pruning adapters (HF); (8) MiniMini-H3 Ref2VA ~8.8 GiB / 4090 peak ~11.5 GiB via OrbitX2V
 loader - corroborates MiniMini numbers above from a second source; (6) Alissonerdx Qwen4 vision adapter
 for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
-**Status:** LOGGED, no adoption; Motion Context repo is the one to read for continuation semantics.
+**Status:** READ (cloned reference/h3-motion-context, GPL - reference only). Mechanism: latent-tail slicing for bit-exact continuation (no pixel roundtrip), backward audio window ending at the join, masked-hold default (v0.9), live layout checks vs ComfyUI with loud refusal. Ours has no chaining yet; port the seam-probe metric idea when long-take work starts.
 
 ### AgentSparko (X 2129273505774551079) + Kamimoto/sep_is_heim (X 2129452828515246373)
 - AgentSparko: "video compressors that make videos 1000X smaller" - primary RETRIEVED 2026-12-06:
