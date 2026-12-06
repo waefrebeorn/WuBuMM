@@ -3536,7 +3536,7 @@ int main(int argc, char **argv) {
     /* ===== Compute sigmas for flow matching (shift=12) ===== */
     const int *t_ptr = timesteps_4;
     int t_count = num_steps;
-    float sigmas[64];
+    float *sigmas = malloc((size_t)(t_count + 1) * sizeof(float));
     /* Sigma grid, in three modes.
      *
      * simple (default) -- ComfyUI's basic_scheduler + SigmaShift, which is what
@@ -3615,14 +3615,14 @@ int main(int argc, char **argv) {
         float fss = getenv("H3_FINAL_STEP_SCALE") ? (float)atof(getenv("H3_FINAL_STEP_SCALE")) : def_fss;
         float denom = (t_count > 1) ? ((float)t_count - 1.0f + fss) : fss;
         float raw_end = (max_raw - min_raw) * fss / denom + min_raw;
-        for (int i = 0; i <= t_count && i < 64; i++) {
+        for (int i = 0; i <= t_count; i++) {
             if (i == t_count) { sigmas[i] = 0.0f; break; }
             float frac = (t_count > 1) ? (float)i / ((float)t_count - 1.0f) : 0.0f;
             float raw_t = max_raw + (raw_end - max_raw) * frac;
             sigmas[i] = h3_shift_video() * raw_t / (1.0f + (h3_shift_video() - 1.0f) * raw_t);
         }
     } else {
-        for (int i = 0; i <= t_count && i < 64; i++) {
+        for (int i = 0; i <= t_count; i++) {
             float base = 1.0f - (float)i / (float)t_count;
             if (sched_mode == 2) base = (float)i / (float)t_count;
             float ts = h3_shift_video() * base / (1.0f + (h3_shift_video() - 1.0f) * base);
@@ -6119,7 +6119,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
     }
 
     /* Cleanup */
-    free(vae_input); free(patches_cpu);
+    free(vae_input); free(patches_cpu); free(sigmas);
     free(final_layer_weight); free(final_layer_bias); free(fl_norm_w); free(fl_adaln_w); free(fl_adaln_b); free(audio_out_w); free(audio_out_b); free(audio_latents);
     free(adaln_table); free(text_emb_backup);
     free(dit_rope_cos_sin);

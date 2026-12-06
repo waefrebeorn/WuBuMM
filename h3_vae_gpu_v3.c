@@ -106,10 +106,8 @@ static int vae_resolve_shaders(wubumm_vk_ctx_t *vk) {
 
 static void compute_rope(float *cos_out, float *sin_out,
                          int lt, int lh, int lw, int seq_full) {
-    float tc[64], hc[64], wc[64];
-    for (int i = 0; i < lt; i++) tc[i] = 2.0f*(i+0.5f)/lt - 1.0f;
-    for (int i = 0; i < lh; i++) hc[i] = 2.0f*(i+0.5f)/lh - 1.0f;
-    for (int i = 0; i < lw; i++) wc[i] = 2.0f*(i+0.5f)/lw - 1.0f;
+    /* Coords computed inline from the loop indices below: a fixed [64] coord table silently
+       corrupted every token with w >= 64 (720p latent W=78) while 480p (W=28) stayed clean. */
     int np = lt*lh*lw;
     float invf[8];
     /* freq[k] = 100^(-2k/16), NOT /48: the reference builds eight pairs PER AXIS over a 16-dim base.
@@ -118,7 +116,7 @@ static void compute_rope(float *cos_out, float *sin_out,
     for (int i = 0; i < 8; i++) invf[i] = 1.0f/powf(100.0f, 2.0f*i/16.0f);
     int idx = 0;
     for (int t = 0; t < lt; t++) for (int h = 0; h < lh; h++) for (int w = 0; w < lw; w++) {
-        float pos[3] = {tc[t], hc[h], wc[w]};
+        float pos[3] = { 2.0f*(t+0.5f)/lt - 1.0f, 2.0f*(h+0.5f)/lh - 1.0f, 2.0f*(w+0.5f)/lw - 1.0f };
         float ang[48];
         for (int a = 0; a < 3; a++) for (int f = 0; f < 8; f++)
             ang[a*8+f] = 2.0f*3.14159265f*pos[a]*invf[f];

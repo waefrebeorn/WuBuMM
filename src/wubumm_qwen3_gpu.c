@@ -150,10 +150,11 @@ void wubumm_qwen3_forward_gpu(wubumm_qwen3_t *blk, float *x, int pos) {
     {
         float scale = 1.0f / sqrtf((float)hd);
         float *q_cur = s->gq_host + (size_t)pos * qhd;
+        float *scores = malloc((size_t)(pos + 1) * sizeof(float));
         for (int h = 0; h < qh; h++) {
             int g = h / (qh / kvh);
             float *qh = q_cur + (size_t)h * hd;
-            float scores[256];
+            /* scores: pos+1 floats, allocated once above */
             float mx = -1e30f;
             for (int t = 0; t <= pos; t++) {
                 float *kt = s->gk_host + (size_t)t * khd + (size_t)g * hd;
@@ -174,6 +175,7 @@ void wubumm_qwen3_forward_gpu(wubumm_qwen3_t *blk, float *x, int pos) {
                 attn_out[(size_t)h * hd + d] = acc;
             }
         }
+        free(scores);
     }
 
     /* Wo GEMM */

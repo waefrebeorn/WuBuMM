@@ -109,12 +109,13 @@ static void causal_attn(const float *Q, const float *K, const float *V, float *O
     /* O: [seq_len, heads*head_dim] */
     int d = heads * head_dim;
     float scale = 1.0f / sqrtf((float)head_dim);
+    float *scores = malloc((size_t)seq_len * sizeof(float));
     
     for (int h = 0; h < heads; h++) {
         for (int qi = 0; qi < seq_len; qi++) {
             float *out = O + qi * d + h * head_dim;
             /* Compute attention scores */
-            float scores[64]; /* max seq_len */
+            /* scores: seq_len floats, allocated once above */
             float max_score = -1e9f;
             for (int ki = 0; ki <= qi; ki++) {
                 float dot = 0;
@@ -171,6 +172,7 @@ static void causal_attn(const float *Q, const float *K, const float *V, float *O
             }
         }
     }
+    free(scores);
 }
 
 /* ---- API ---- */

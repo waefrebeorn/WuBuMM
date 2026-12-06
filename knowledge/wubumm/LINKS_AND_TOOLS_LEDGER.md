@@ -197,3 +197,30 @@ OrbitQuant-W4A8, MiniMini-H3. **MiniMini size VERIFIED on HF:** `OrientLuna/Mini
 safetensors 9,971,432,872 B = 9.29 GiB exactly as claimed; 4090 speed/residency numbers unverified
 (not our rig); license `other` (custom LICENSE in repo - read before any use).
 **Status:** SPEC'D (W4A8/SVDQuant loader candidate; our W8A8 path already ships).
+
+### Ahab daily digest (X @ahab_developer 2129412808962117911, 2026-12-06, 20 items)
+Aggregator (rung 1) - primaries noted, none cloned yet. Relevant: (1) NikoDemon80/ComfyUI-H3-Motion-Context
+v0.9.0 continuation with mask-preserve default + missing-latent error, 48fps via output interpolation
+(our temporal lattice uses output-side assembly; read when continuation work starts); (2) silveroxides
+pi-H3 2/4-step pruning adapters (HF); (8) MiniMini-H3 Ref2VA ~8.8 GiB / 4090 peak ~11.5 GiB via OrbitX2V
+loader - corroborates MiniMini numbers above from a second source; (6) Alissonerdx Qwen4 vision adapter
+for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
+**Status:** LOGGED, no adoption; Motion Context repo is the one to read for continuation semantics.
+
+### AgentSparko (X 2129273505774551079) + Kamimoto/sep_is_heim (X 2129452828515246373)
+- AgentSparko: "video compressors that make videos 1000X smaller" - root post only retrieved; the quoted
+  post + blog/paper link sit in replies, NOT yet fetched. **Status:** UNRETRIEVED primary, no verdict.
+- Kamimoto re Kijai PR Comfy-Org/ComfyUI#17993: Context Windows node gains sequential generation for
+  long H3 takes (carries previous segment video+audio forward, fixes boundary composition shift/doubling,
+  officially verified 3-minute continuous generation, no extra model, merged to master).
+  Relevant to us: our decoder is single-pass global-attention; reference decode windows attention per
+  temporal clip. For T>7 takes our attention context differs from reference chunking by construction.
+  **Status:** SPEC'D - read PR #17993 before any long-take work; do not claim long-take parity today.
+- CuteGuy (X 2129335008376615327): AnyFlow 2.0 distributional trajectory regression - 4-step BF16 LoRAs
+  for FLUX.1 Dev / FLUX.3 Klein / Wan2.1 T2V 14B / MiniMax H3 T2VA + Ref2VA 33B (HF folders per base +
+  inference configs, GitHub training code, 16xGB200 runs). Alternative 4-step distillation line to
+  pi-H3; sampler config lives in the AnyFlow model classes, not stock Comfy nodes.
+  **Status:** SPEC'D candidate for 4-step comparison; primaries (HF/GitHub t.co links) not yet resolved.
+- R@aiaicreate (X 2129445438617190400): H3 Motion Context v0.9 buzz post (48fps interp, per-clip LoRA
+  retention, 1080p on 10GB GPU claim; URL in replies). Same primary as Ahab item 1 above; aggregator
+  account (self-described unverified). **Status:** LOGGED - corroboration only, no new primary.
