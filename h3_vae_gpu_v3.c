@@ -497,10 +497,14 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_rope2_sin = wubumm_vk_buf_create(vk, rope_bytes, 0);
     wubumm_vk_buf_upload(vk, gpu_rope2_cos, rope2_cos, rope_bytes);
     wubumm_vk_buf_upload(vk, gpu_rope2_sin, rope2_sin, rope_bytes);
+    /* Coopmat FFN (H3_VAE_CMAT): M padded to 128 for the v9 tile; ff1/tmp are sized padded
+       at creation below so coopmat stores never overrun. Flag OFF = seq-sized, the gated path. */
+    int vae_cmat = getenv("H3_VAE_CMAT") != NULL;
+    uint32_t padM = vae_cmat ? (uint32_t)(((size_t)seq_full + 127u) & ~(size_t)127u) : (uint32_t)seq_full;
     wubumm_vk_buf_t *gpu_norm2 = wubumm_vk_buf_create(vk, x_bytes, 0);
-    wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, ff_out_bytes, 0);
+    wubumm_vk_buf_t *gpu_ff1 = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)padM*VAE_FF_OUT*sizeof(float) : ff_out_bytes, 0);
     wubumm_vk_buf_t *gpu_ff2 = wubumm_vk_buf_create(vk, ff_hid_bytes, 0);
-    wubumm_vk_buf_t *gpu_tmp = wubumm_vk_buf_create(vk, x_bytes, 0);
+    wubumm_vk_buf_t *gpu_tmp = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)padM*VAE_HIDDEN*sizeof(float) : x_bytes, 0);
     if (getenv("H3_DBG_BUF")) {
         wubumm_vk_buf_t *probe[3] = { gpu_x, gpu_attn, gpu_tmp };
         const char *nm[3] = { "x", "attn", "tmp" };
@@ -540,10 +544,13 @@ int main(int argc, char **argv) {
      * enabling it before those two gemm_f16 calls exist would make the block read stale VRAM. Turn on with
      * H3_F16FF=1 only once w1/w2 dispatch through g_sh_gemm_f16. */
     int f16ff = getenv("H3_F16FF") != NULL && g_sh_gemm_f16 >= 0 && g_sh_cast >= 0;
-    wubumm_vk_buf_t *gpu_bw1_wh = f16ff ? wubumm_vk_buf_create(vk, (size_t)VAE_FF_OUT*VAE_HIDDEN*2, 0) : NULL;
-    wubumm_vk_buf_t *gpu_bw2_wh = f16ff ? wubumm_vk_buf_create(vk, (size_t)VAE_HIDDEN*VAE_FF_HID*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bw1_wh = (f16ff || vae_cmat) ? wubumm_vk_buf_create(vk, (size_t)VAE_FF_OUT*VAE_HIDDEN*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bw2_wh = (f16ff || vae_cmat) ? wubumm_vk_buf_create(vk, (size_t)VAE_HIDDEN*VAE_FF_HID*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_ffa_h = f16ff ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_ffh_h = f16ff ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_FF_HID*2, 0) : NULL;
+    /* Coopmat activation staging, padded rows (pad tails zeroed at cast time). */
+    wubumm_vk_buf_t *gpu_norm2_h = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)padM*VAE_HIDDEN*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_ff2_h = vae_cmat ? wubumm_vk_buf_create(vk, (size_t)padM*VAE_FF_HID*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_bw2_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_s1 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_s2 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
@@ -618,11 +625,11 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_upload(vk,gpu_bout_w,w->bout_w[bl],wout_sz);
         if (f16out && w->bout_wh[bl]) wubumm_vk_buf_upload(vk,gpu_bout_wh,(void*)w->bout_wh[bl],nout_w*2);
         wubumm_vk_buf_upload(vk,gpu_bout_b,w->bout_b[bl],VAE_HIDDEN*sizeof(float));
-        if (!f16ff) wubumm_vk_buf_upload(vk,gpu_bw1_w,w->bw1_w[bl],ww1_sz);
-        else wubumm_vk_buf_upload(vk,gpu_bw1_wh,(const void*)w->bw1_wh[bl],(size_t)VAE_FF_OUT*VAE_HIDDEN*2);
+        if (!f16ff || vae_cmat) wubumm_vk_buf_upload(vk,gpu_bw1_w,w->bw1_w[bl],ww1_sz);
+        if (f16ff || vae_cmat) wubumm_vk_buf_upload(vk,gpu_bw1_wh,(const void*)w->bw1_wh[bl],(size_t)VAE_FF_OUT*VAE_HIDDEN*2);
         wubumm_vk_buf_upload(vk,gpu_bw1_b,w->bw1_b[bl],VAE_FF_OUT*sizeof(float));
-        if (!f16ff) wubumm_vk_buf_upload(vk,gpu_bw2_w,w->bw2_w[bl],ww2_sz);
-        else wubumm_vk_buf_upload(vk,gpu_bw2_wh,(const void*)w->bw2_wh[bl],(size_t)VAE_HIDDEN*VAE_FF_HID*2);
+        if (!f16ff || vae_cmat) wubumm_vk_buf_upload(vk,gpu_bw2_w,w->bw2_w[bl],ww2_sz);
+        if (f16ff || vae_cmat) wubumm_vk_buf_upload(vk,gpu_bw2_wh,(const void*)w->bw2_wh[bl],(size_t)VAE_HIDDEN*VAE_FF_HID*2);
         wubumm_vk_buf_upload(vk,gpu_bw2_b,w->bw2_b[bl],VAE_HIDDEN*sizeof(float));
         if (bl==0 && getenv("H3_DBG_ATTN")) {
             double s1=0, s2=0;
@@ -808,17 +815,43 @@ int main(int argc, char **argv) {
          * tokens: token i's gate was read from token (i/2)'s row. Verified offline: the reference FF is
          * value*SiLU(gate) and reconstructing it in numpy reaches cos 0.999998 against ref_block0, while the
          * row-interleaved read scored 0.971. */
-        { size_t ffsz=(size_t)seq_full*VAE_FF_HID*sizeof(float);
+        { size_t ffsz = vae_cmat ? (size_t)padM*VAE_FF_HID*sizeof(float) : (size_t)seq_full*VAE_FF_HID*sizeof(float);
           wubumm_vk_buf_t gate_v={.buffer=gpu_ff1->buffer,.memory=gpu_ff1->memory,.size=ffsz,.alloc=gpu_ff1->alloc,.mapped=gpu_ff1->mapped,.offset=0};
           wubumm_vk_buf_t up_v  ={.buffer=gpu_ff1->buffer,.memory=gpu_ff1->memory,.size=ffsz,.alloc=gpu_ff1->alloc,.mapped=gpu_ff1->mapped,.offset=ffsz};
           size_t wsz=(size_t)VAE_FF_HID*VAE_HIDDEN*sizeof(float);
           wubumm_vk_buf_t wgate ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=0};
           wubumm_vk_buf_t wup   ={.buffer=gpu_bw1_w->buffer,.memory=gpu_bw1_w->memory,.size=wsz,.alloc=gpu_bw1_w->alloc,.mapped=gpu_bw1_w->mapped,.offset=wsz};
           uint32_t p1[]={(uint32_t)seq_full,(uint32_t)VAE_FF_HID,(uint32_t)VAE_HIDDEN,0,0,0};
-          wubumm_vk_buf_t *b1[]={gpu_norm2,&wgate,&gate_v};
-          vae_gemm(vk,b1,p1);
-          wubumm_vk_buf_t *b2[]={gpu_norm2,&wup,&up_v};
-          vae_gemm(vk,b2,p1);
+          int ff_done = 0;
+          if (vae_cmat && gpu_bw1_wh && gpu_norm2_h) {
+              /* Coopmat FFN w1: f16 activations (cast once) x f16 weights straight from the
+                 checkpoint upload, f32 accumulate/output. Pad rows zeroed (UB otherwise). */
+              wubumm_vk_f32_to_f16(vk, gpu_norm2_h, gpu_norm2, (uint32_t)((size_t)seq_full*VAE_HIDDEN));
+              if (padM > (uint32_t)seq_full) {
+                  wubumm_vk_buf_t xt = *gpu_norm2_h;
+                  xt.offset += (uint32_t)((size_t)seq_full * VAE_HIDDEN * sizeof(uint16_t));
+                  wubumm_vk_buf_zero(vk, &xt, (size_t)(padM - (uint32_t)seq_full) * VAE_HIDDEN * sizeof(uint16_t));
+              }
+              wubumm_vk_buf_t wgate_h = *gpu_bw1_wh;
+              wgate_h.offset = 0; wgate_h.size = (size_t)VAE_FF_HID*VAE_HIDDEN*2;
+              wubumm_vk_buf_t wup_h = *gpu_bw1_wh;
+              wup_h.offset = (uint32_t)((size_t)VAE_FF_HID*VAE_HIDDEN*2); wup_h.size = wgate_h.size;
+              int r1 = wubumm_vk_gemm_coopmat_v6(vk, &gate_v, gpu_norm2_h, &wgate_h, padM, (uint32_t)VAE_FF_HID, (uint32_t)VAE_HIDDEN);
+              int r2 = wubumm_vk_gemm_coopmat_v6(vk, &up_v, gpu_norm2_h, &wup_h, padM, (uint32_t)VAE_FF_HID, (uint32_t)VAE_HIDDEN);
+              if (r1 == 0 && r2 == 0) ff_done = 1;
+              else fprintf(stderr, "VAE-CMAT w1 failed (%d/%d) - f32 fallback\n", r1, r2);
+          }
+          if (!ff_done) {
+              wubumm_vk_buf_t *b1[]={gpu_norm2,&wgate,&gate_v};
+              vae_gemm(vk,b1,p1);
+              wubumm_vk_buf_t *b2[]={gpu_norm2,&wup,&up_v};
+              vae_gemm(vk,b2,p1);
+          }
+          /* Completion point before the bias/swiglu consumers: the batched single-submit
+             path races on fast coopmat dispatches in this pipeline (vk2.c batch notes:
+             stable maxdiff 57 batched vs 6e-5 per-dispatch). The long f32 GEMMs hid it;
+             coopmat exposed it (swiglu cos 0.006 in-session, 0.99999998 split). */
+          if (vae_cmat && ff_done) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
           /* biases for the two halves */
           size_t bsz=(size_t)VAE_FF_HID*sizeof(float);
           wubumm_vk_buf_t bgate={.buffer=gpu_bw1_b->buffer,.memory=gpu_bw1_b->memory,.size=bsz,.alloc=gpu_bw1_b->alloc,.mapped=gpu_bw1_b->mapped,.offset=0};
@@ -847,8 +880,24 @@ int main(int argc, char **argv) {
         QueryPerformanceCounter(&pc);
         /* FFN w2 */
         { uint32_t p[]={(uint32_t)seq_full,(uint32_t)VAE_HIDDEN,(uint32_t)VAE_FF_HID,0,0,0};
-          wubumm_vk_buf_t *b[]={gpu_ff2,gpu_bw2_w,gpu_tmp};
-          vae_gemm(vk,b,p); }
+          int w2_done = 0;
+          if (vae_cmat && gpu_bw2_wh && gpu_ff2_h) {
+              wubumm_vk_f32_to_f16(vk, gpu_ff2_h, gpu_ff2, (uint32_t)((size_t)seq_full*VAE_FF_HID));
+              if (padM > (uint32_t)seq_full) {
+                  wubumm_vk_buf_t xt = *gpu_ff2_h;
+                  xt.offset += (uint32_t)((size_t)seq_full * VAE_FF_HID * sizeof(uint16_t));
+                  wubumm_vk_buf_zero(vk, &xt, (size_t)(padM - (uint32_t)seq_full) * VAE_FF_HID * sizeof(uint16_t));
+              }
+              int r = wubumm_vk_gemm_coopmat_v6(vk, gpu_tmp, gpu_ff2_h, gpu_bw2_wh, padM, (uint32_t)VAE_HIDDEN, (uint32_t)VAE_FF_HID);
+              if (r == 0) w2_done = 1;
+              else fprintf(stderr, "VAE-CMAT w2 failed (%d) - f32 fallback\n", r);
+          }
+          if (!w2_done) {
+              wubumm_vk_buf_t *b[]={gpu_ff2,gpu_bw2_w,gpu_tmp};
+              vae_gemm(vk,b,p);
+          }
+          /* Same completion point before bias/residual consumers (see w1 note). */
+          if (vae_cmat && w2_done) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); } }
 
         /* Bias add */
         { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
