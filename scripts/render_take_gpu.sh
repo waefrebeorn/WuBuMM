@@ -63,7 +63,7 @@ if [ ! -f "$DIT_EXE" ]; then
   bash build_vk.sh "$T" "$LH" "$LW" "_t${T}_h${LH}_w${LW}" > "$OUTDIR/dit_build.log" 2>&1
 fi
 echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
-export H3_STAGE_MT=1 H3_WS_MIN_MB="${H3_WS_MIN_MB:-8192}"   # 8-worker staged upload (measured 10.86 GB/s in-engine) + pin working set against balance-set trim
+export H3_WS_MIN_MB="${H3_WS_MIN_MB:-8192}"   # pin working set against balance-set trim (H3_STAGE_MT removed: measured velocity corruption)
 S=$(date +%s)
 timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR/latent.bin" > "$OUTDIR/dit.log" 2>&1
 echo "[take-gpu] DiT done in $(( $(date +%s) - S ))s"
@@ -72,7 +72,7 @@ grep -E "Sigmas:|text_len=" "$OUTDIR/dit.log" | sed 's/^/[take-gpu]   /' || true
 # ---- 3. VAE decode (tiled default; frame count parsed from its own log) ----
 echo "[take-gpu] 3/4 VAE tiled decode"
 timeout 900 ./build/h3_vae_gpu.exe "$VAE_CKPT" "$OUTDIR/latent.bin" "$OUTDIR/frames.f32" 36 "$T" "$LH" "$LW" > "$OUTDIR/vae.log" 2>&1
-NFRAMES=$(grep -o 'Done (tiled[^)]*) -> [^(]*([0-9]* frames)' "$OUTDIR/vae.log" | grep -o '[0-9]*' | head -1)
+NFRAMES=$(grep 'Done (tiled' "$OUTDIR/vae.log" | grep -oE '\([0-9]+ frames\)' | tr -d '()' | awk '{print $1}')
 [ -n "${NFRAMES:-}" ] || { echo "[take-gpu] FAIL: frame count not in vae.log" >&2; tail -5 "$OUTDIR/vae.log" >&2; exit 3; }
 echo "[take-gpu] decoded $NFRAMES frames"
 
