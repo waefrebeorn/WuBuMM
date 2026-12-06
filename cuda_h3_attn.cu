@@ -500,3 +500,15 @@ extern "C" int cuda_h3_attn_device_exact(const void *Q, const void *K, const voi
     }
     return cudaDeviceSynchronize() == cudaSuccess ? 0 : -2;
 }
+
+/* ---- Cross-API fence ----------------------------------------------------------------------
+ * The qknorm entry points enqueue their kernel and return; only the attention entry points
+ * synchronise. That is fine while attention is also CUDA, because both land on the same stream and
+ * are ordered. The moment attention moves to Vulkan (H3_ATTN_VK=2) the ordering disappears and the
+ * Vulkan dispatch reads Q/K from BEFORE the normalisation: measured cos 0.743 end-to-end, every row
+ * tile wrong from tile 0, per-head cosine scattered -0.36..0.94, magnitudes plausible. Silent,
+ * because stale data is well-formed data.
+ *
+ * Callers that hand a CUDA-written buffer to another API must call this first. */
+extern "C" int cuda_h3_sync(void);
+int cuda_h3_sync(void) { return cudaDeviceSynchronize() == cudaSuccess ? 0 : -2; }

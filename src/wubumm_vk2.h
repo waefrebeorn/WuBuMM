@@ -54,6 +54,10 @@ void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need);
 /* Actual staging capacity, so callers stop guessing a byte budget. Returns the reserved capacity when one exists,
  * otherwise the allocated staging size; 0 before any reserve. */
 size_t wubumm_vk_upload_capacity(void);
+/* Where an upload's bytes land in staging, so a producer can fill that region itself and the pipe
+ * can skip its memcpy (see the staging handoff hook). Read-only. */
+size_t wubumm_vk_upload_used(void);
+void  *wubumm_vk_upload_base(void);
 /* Resolve the readback/copy shader by identity instead of a numeric id: ids are assigned in registration order, so
  * inserting any shader shifts every later one. Four call sites dispatched a literal 42 here and landed on
  * h3_sla_attention_shader (7 buffers) instead of readback (2 buffers) once ids drifted. */
@@ -162,6 +166,24 @@ int  wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                                uint32_t M, uint32_t N, uint32_t K);
 /* v9 is selected through wubumm_vk_gemm_coopmat_v6 with H3_CMAT_V9=1; there is no
  * separate entry point because the callers and the precision contract are identical. */
+
+/* int8/int4 weight-only cooperative-matrix GEMMs. A is f16 in every one of them; the weight
+ * buffer differs only in packing (int4 = 8 nibbles per uint32, low nibble = even column).
+ * These had no prototypes until now, so callers were relying on an implicit declaration -
+ * exactly the kind of thing that silently changes meaning when a parameter is added. */
+int  wubumm_vk_gemm_cmat_i8raw(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i8,
+                               wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
+                               uint32_t scale_row_offset);
+int  wubumm_vk_gemm_cmat_i4raw(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i4,
+                               wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
+                               uint32_t scale_row_offset);
+/* group-wise int4: scale is [N, NG], NG = K/G, G%32==0. G=64 measured best (4.5 bits/weight). */
+int  wubumm_vk_gemm_cmat_i4g(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                             wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i4,
+                             wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
+                             uint32_t scale_row_offset, uint32_t G);
 void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void *data, size_t size);
 void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx);

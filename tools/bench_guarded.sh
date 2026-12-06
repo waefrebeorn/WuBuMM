@@ -52,8 +52,8 @@ fi
 echo "=== $LABEL | free=${FREE}MiB | engines=0 | H3_* scrubbed ==="
 echo "    overrides: ${PAIRS[*]:-none}"
 LOG="build/guard_${LABEL}.log"
-env "${PAIRS[@]}" H3_TIMING=1 H3_SCHED=pi15 \
-    ./build/h3vk2_pi_tiled_vk.exe "$MODEL" "${ARGS[@]}" > "$LOG" 2>&1
+env ${PAIRS[@]+"${PAIRS[@]}"} H3_TIMING=1 H3_SCHED=pi15 \
+    ./build/h3vk2_pi_tiled_vk.exe "$MODEL" ${ARGS[@]+"${ARGS[@]}"} > "$LOG" 2>&1
 RC=$?
 
 # --- report ----------------------------------------------------------------------

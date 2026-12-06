@@ -2,6 +2,7 @@
 #include "h3vk2_sol_head.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,6 +80,18 @@ int h3vk2_sol_head_forward(const h3vk2_sol_head_cfg *c, const h3vk2_sol_head_w *
         }
     }
 
+    if (getenv("DWD_FEAT_DEBUG")) {
+        /* Energy metrics, not sums: the perturbation is a zero-mean pattern, so `sum` is cancellation-
+         * dominated and can only show rounding noise. L2 and L1 both respond to a direction change. */
+        const size_t nin = (size_t)T * (size_t)egrid * (size_t)c->in_ch;
+        const size_t nx = (size_t)N * (size_t)dim;
+        double l2in = 0, l1in = 0, l2x = 0, l1x = 0, l2e = 0;
+        for (size_t i = 0; i < nin; i++) { double v = features[i]; l2in += v * v; l1in += (v < 0 ? -v : v); }
+        for (size_t i = 0; i < nx; i++) { double v = x[i]; l2x += v * v; l1x += (v < 0 ? -v : v); }
+        for (size_t i = 0; i < nin; i++) { double v = exp_buf[i]; l2e += v * v; }
+        printf("[FEAT] in: sum2=%.3f l1=%.3f | exp: sum2=%.3f | x: sum2=%.3f l1=%.3f\n", l2in, l1in, l2e, l2x, l1x);
+    }
+
     /* global tokens: the pretrained registers plus a zero class token, one set per native block */
     for (int blk = 0; blk < nb; blk++)
         for (int i = 0; i < S; i++) {
@@ -92,6 +105,53 @@ int h3vk2_sol_head_forward(const h3vk2_sol_head_cfg *c, const h3vk2_sol_head_w *
     rows_even = h3vk2_sol_rows_create(1, T, H, W, S, 0, 0);
     rows_odd = h3vk2_sol_rows_create(1, T, H, W, S, H3_SOL_WINDOW / 2, 2);
     if (!rope_even || !rope_odd || !rows_even || !rows_odd) goto done;
+
+    /* DWD_GEOM_DEBUG=1: how many keys does a window actually admit, and how many windows exist?
+     * A window that admits only its own slot is the signature of per-token isolation (32 px mosaic). */
+    if (getenv("DWD_GEOM_DEBUG")) {
+        for (int wsel = 0; wsel < 2; wsel++) {
+            const h3vk2_sol_rows *rr = wsel ? rows_odd : rows_even;
+            const int klen = rr->L + 2 * rr->S;            long vtot = 0;
+            for (int wv = 0; wv < rr->nwin; wv++)
+                for (int i = 0; i < klen; i++) vtot += rr->key_valid[(size_t)wv * (size_t)klen + (size_t)i] ? 1 : 0;
+            printf("[GEOM] %s: grid %dx%dx%d  nwin=%d  L=%d  S=%d  mean valid keys/window=%.1f  q_rows[0..3]=%d,%d,%d,%d\n",
+                   wsel ? "shifted" : "even", rr->T, rr->H, rr->W, rr->nwin, rr->L, rr->S,
+                   (double)vtot / (double)(rr->nwin ? rr->nwin : 1),
+                   rr->q_rows[0], rr->q_rows[1], rr->q_rows[2], rr->q_rows[3]);
+            if (getenv("DWD_GEOM_DUMP")) {
+                /* A slot is a real token iff key_valid says so (q_rows stores the row index, and row 0 is a
+                 * legitimate token, so 0 cannot be used as the masked marker). */
+                const size_t kw = (size_t)(rr->L + 2 * rr->S);
+                printf("[GEOM] %s tokens per window:", wsel ? "shifted" : "even");
+                int tot = 0;
+                for (int wv = 0; wv < rr->nwin; wv++) {
+                    int c = 0;
+                    for (int i = 0; i < rr->L; i++) if (rr->key_valid[(size_t)wv * kw + (size_t)i]) c++;
+                    if (wv < 32) printf(" %d", c);
+                    tot += c;
+                }
+                printf("   total=%d (should equal N=%d)\n", tot, rr->N);
+                /* Coverage: every queued slot must be claimed by exactly one token, or some token reads a
+                 * stale slot (garbage pixels) and another is overwritten. */
+                {
+                    int dup = 0, unused = 0;
+                    unsigned char *seen = (unsigned char *)calloc((size_t)rr->nwin * (size_t)rr->L, 1);
+                    if (seen) {
+                        for (int r = 0; r < rr->N; r++) {
+                            const int s = rr->output_rows[r];
+                            if (s < 0 || s >= rr->nwin * rr->L) { dup++; continue; }
+                            if (seen[s]) dup++;
+                            seen[s] = 1;
+                        }
+                        for (int s = 0; s < rr->nwin * rr->L; s++) if (!seen[s]) unused++;
+                        printf("[GEOM] %s output_rows: duplicates=%d unused_slots=%d (N=%d, nwin*L=%d)\n",
+                               wsel ? "shifted" : "even", dup, unused, rr->N, rr->nwin * rr->L);
+                        free(seen);
+                    }
+                }
+            }
+        }
+    }
 
     for (int i = 0; i < c->nblocks; i++) {
         const int shifted = ((c->block_index_base + i) & 1) ? 1 : 0;
@@ -111,8 +171,31 @@ int h3vk2_sol_head_forward(const h3vk2_sol_head_cfg *c, const h3vk2_sol_head_w *
     for (int r = 0; r < N; r++)
         layernorm_row(x + (size_t)r * dim, w->norm_w, w->norm_b, dim, c->eps, x + (size_t)r * dim);
 
+    /* DWD_SOL_DUMP=<path>: the refiner's post-LayerNorm token features, [T*H*W][dim].
+     * The pixel projection below is a per-token linear, so any spatial coherence in the output has to
+     * come from these features. If they are smooth and the picture is still a mosaic, the assembly is
+     * at fault; if they are white, the eight Sol blocks are not mixing tokens. */
+    {
+        const char *dd = getenv("DWD_SOL_DUMP");
+        if (dd) {
+            FILE *fd = fopen(dd, "wb");
+            if (fd) {
+                fwrite(x, sizeof(float), (size_t)N * (size_t)dim, fd);
+                fclose(fd);
+                printf("[DWD] sol token features -> %s (%d x %d)\n", dd, N, dim);
+            }
+        }
+    }
+
     const int out_f = SOL_OUT_CH * (SOL_PATCH_T - SOL_TRIM) * SOL_PATCH * SOL_PATCH; /* first: 768 */
     const int out_r = SOL_OUT_CH * SOL_PATCH_T * SOL_PATCH * SOL_PATCH;             /* rest:  3072 */
+    /* The reference layout is view(..., OUT_CH, PATCH_T, PATCH, PATCH) -- two 16s of identical shape, so
+     * which one is the image ROW is not decidable from the shapes. Our default assumes the 5th dim is py.
+     * H3_DWD_PT_SWAP=1 reads each 16x16 patch transposed, which settles it empirically: the refiner's
+     * token features are smoother along W (0.476) than along H (0.579), so the correct mapping must give
+     * the image a SMALLER |d/dx| than |d/dy|. */
+    static int s_pt_swap = -1;
+    if (s_pt_swap < 0) s_pt_swap = getenv("H3_DWD_PT_SWAP") ? atoi(getenv("H3_DWD_PT_SWAP")) : 0;
     lin = (float *)malloc(sizeof(float) * (size_t)out_r * (size_t)H * (size_t)W);
     if (!lin) goto done;
 
@@ -156,7 +239,9 @@ int h3vk2_sol_head_forward(const h3vk2_sol_head_cfg *c, const h3vk2_sol_head_w *
                                 for (int ch = 0; ch < SOL_OUT_CH; ch++)
                                     for (int py = 0; py < SOL_PATCH; py++)
                                         for (int px = 0; px < SOL_PATCH; px++) {
-                                            const int v = ((ch * SOL_PATCH_T + k) * SOL_PATCH + py) * SOL_PATCH + px;
+                                            const int v = s_pt_swap
+                                                ? ((ch * SOL_PATCH_T + k) * SOL_PATCH + px) * SOL_PATCH + py
+                                                : ((ch * SOL_PATCH_T + k) * SOL_PATCH + py) * SOL_PATCH + px;
                                             const size_t o = ((((size_t)fo * SOL_OUT_CH + (size_t)ch) *
                                                                    (size_t)(H * SOL_PATCH) +
                                                                (size_t)(yy * SOL_PATCH + py)) *

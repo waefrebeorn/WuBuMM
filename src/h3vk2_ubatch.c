@@ -1,6 +1,7 @@
 /* h3vk2_ubatch.c — see h3vk2_ubatch.h. Split out of h3vk2_safetensors_v2.c. */
 #include "h3vk2_ubatch.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 
 /* 768 MiB per submit: large enough that fence round-trips stop dominating a block, small enough that
@@ -36,8 +37,35 @@ void h3vk2_ub_begin(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk) {
     ub->used = 0; ub->count = 0; ub->open = 1;
 }
 
+/* Time every staged copy that passes through this file, whatever tensor it belongs to. The i4c
+ * counters only cover the int4 GEMM weights, which explained ~40% of load+upload; this covers the rest. */
+#ifdef _WIN32
+#include <windows.h>
+static double ub_now(void) {
+    static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+#else
+extern double h3_now_s(void);
+static double ub_now(void) { return h3_now_s(); }
+#endif
+static double g_ubadd_ms = 0.0, g_ubadd_bytes = 0.0;
+static double g_ubadd_calls = 0.0, g_ubadd_small = 0.0, g_ubadd_smallbytes = 0.0, g_ubadd_max = 0.0;
+double h3vk2_ubadd_ms(void)    { return g_ubadd_ms; }
+double h3vk2_ubadd_bytes(void) { return g_ubadd_bytes; }
+double h3vk2_ubadd_calls(void)      { return g_ubadd_calls; }
+double h3vk2_ubadd_small(void)      { return g_ubadd_small; }
+double h3vk2_ubadd_smallbytes(void) { return g_ubadd_smallbytes; }
+double h3vk2_ubadd_max(void)        { return g_ubadd_max; }
+
 void h3vk2_ub_add(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
-                  const void *d, size_t sz) {
+                      const void *d, size_t sz) {
+    double _t0 = ub_now();
+    if (!d || !sz) {
+        fprintf(stderr, "UB: refusing NULL/empty upload to buffer %p (size=%zu)\n", (void *)b, sz);
+        return;
+    }
     ub->bytes += (double)sz;
     if (!ub->open) {
         /* The first transfer sizes the staging buffer, so the reserve always equals a real requirement. */
@@ -55,14 +83,30 @@ void h3vk2_ub_add(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b,
      * and fast destination instead of a cold buffer through a narrow window. */
     if (wubumm_vk_r2x_mode == 1 && wubumm_vk_r2x_stage_add(b, 0, d, sz) == 0) {
         ub->used += sz; ub->count++;
+        g_ubadd_ms += (ub_now() - _t0) * 1000.0; g_ubadd_bytes += (double)sz;
+        g_ubadd_calls += 1.0;
+        if (sz < 65536) { g_ubadd_small += 1.0; g_ubadd_smallbytes += (double)sz; }
+        if ((double)sz > g_ubadd_max) g_ubadd_max = (double)sz;
         return;
     }
     wubumm_vk_upload_add(vk, b, d, sz);
     ub->used += sz; ub->count++;
+    g_ubadd_ms += (ub_now() - _t0) * 1000.0; g_ubadd_bytes += (double)sz;
+    g_ubadd_calls += 1.0;
+    if (sz < 65536) { g_ubadd_small += 1.0; g_ubadd_smallbytes += (double)sz; }
+    if ((double)sz > g_ubadd_max) g_ubadd_max = (double)sz;
 }
 
 void h3vk2_ub_add_off(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *b, size_t off,
                       const void *d, size_t sz) {
+    /* A NULL source here used to reach memcpy and kill the process inside the staging thread, with
+     * no line number and no message. Fail loud and skip instead: every caller passes a stack or
+     * heap array that is either alive or has been freed by a documented fast path. */
+    if (!d || !sz) {
+        fprintf(stderr, "UB: refusing NULL/empty upload to buffer %p (off=%zu size=%zu)\n",
+                (void *)b, off, sz);
+        return;
+    }
     ub->bytes += (double)sz;
     if (!ub->open) {
         /* The first transfer sizes the staging buffer, so the reserve always equals a real requirement. */

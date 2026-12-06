@@ -283,6 +283,15 @@ static int mmap_file_win32(wubumm_st_t *st, const char *path) {
     }
 
     st->data = (uint8_t *)MapViewOfFile(st->h_map, FILE_MAP_READ, 0, 0, 0);
+    {   /* MAPTRACE: "40 GB munmap" was repeated as fact without counting the views. Count them. */
+        static int mt = -1; static double tot = 0.0;
+        if (mt < 0) mt = getenv("H3_MAP_TRACE") ? 1 : 0;
+        if (mt && st->data) {
+            tot += (double)st->file_size;
+            fprintf(stderr, "MAPTRACE: size=%.2f GB cumulative=%.2f GB views=%s\n",
+                    (double)st->file_size / 1073741824.0, tot / 1073741824.0, path);
+        }
+    }
     /* H3_ST_ARENA=1: force the mapping resident so denoise steps never re-read the file.
      * A plain mapping is served from the standby list, and measured here the 37.5 GB
      * checkpoint came back at 2.72 GB/s on three consecutive passes - i.e. it was being

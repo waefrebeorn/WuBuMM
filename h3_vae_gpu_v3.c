@@ -856,7 +856,11 @@ int main(int argc, char **argv) {
                     1000.0*(double)(pd.QuadPart-pc.QuadPart)/ff,
                     0.0);
         }
-        if (bl%10==9 || bl==num_blocks-1) wubumm_vk_reset_pool_no_wait(vk);
+        /* Reset after EVERY block, not every 10th. The pool holds per-block temporaries and nothing
+         * survives a block boundary, but at 448x256 the 10-block window was cheap enough that the
+         * accumulation hid: at 6,006 patches the same window measured 24.9 s, 97.4 s, 246.8 s on
+         * consecutive blocks as VRAM filled, turning a 15 s decode into 15 minutes. */
+        wubumm_vk_reset_pool_no_wait(vk);
         /* Stage dump for 1:1 bisection against build/ref_block*.npy. */
         if (getenv("H3_DUMP_BLOCKS")) {
             char dp[256];

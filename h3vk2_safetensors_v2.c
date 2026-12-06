@@ -10,6 +10,7 @@
  */
 
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -40,6 +41,7 @@
  * ------------------------------------------------------------------------------- */
 #include "h3vk2_blockw.h"    /* BlockWeights record + per-block loader */
 #include "h3vk2_ubatch.h"    /* chunked weight-upload batching */
+#include "h3vk2_i4pack.h"    /* W4A8: byte-identical int8 -> int4 nibble packer (G=64 group scales) */
 
 
 #ifdef _WIN32
@@ -90,7 +92,7 @@ static wubumm_vk_buf_t *h3_buf_at(wubumm_vk_ctx_t *vk, size_t sz, int flags, int
 #define ADALN_SZ (ADALN_GROUPS * H)
 
 /* ---- Video latent dimensions ----
- * Every one of these is build-time overridable (`-DLATENT_T=13`) so a geometry experiment
+ * Every one of these is build-time overridable (-DLATENT_T=13) so a geometry experiment
  * is a build, not a code edit. The defaults are the verified 448x256 / 22-frame take.
  *
  * HISTORY, and it is a warning: LATENT_T was raised 7 -> 13 once and reverted because the
@@ -184,7 +186,10 @@ static int convrot = 0;
  * and convrot are final. */
 static h3vk2_wload *gw = NULL;
 /* Upload batcher (opaque): byte counter + open/flush state live in the module. */
-static h3vk2_ubatch *ub = NULL;
+/* THREAD-LOCAL upload arena. A single shared arena meant the prefetch thread and the main thread
+ * recorded their copies into the SAME staging window: the second writer clobbers the first thread's
+ * pending bytes. Each thread now owns an arena and creates it lazily on first use. */
+static __declspec(thread) h3vk2_ubatch *ub = NULL;
 /* Model geometry, handed to the block loader so it never reads these globals itself. */
 static const h3vk2_bwdims g_dims = { IH, H, FD, TE, HDIM, (ADALN_GROUPS * H) };
 
@@ -225,12 +230,17 @@ static size_t g_hive_slot_elems = 0;
 /* LOW-VRAM level 2 (H3_GEMM_I8RAW=2) drops fc2's f16 expansion as well, which means f2_16 must not
  * exist. Set once where the hive layout is built, read at the view block and at the fc2 GEMM. */
 static int g_h3_lv2 = 0;
+/* Run-time step count, so the schedule can follow the checkpoint instead of a literal.
+ * Distilled few-step students (pi 2-step, lightx2v turbo, FastH3) are trained at video shift 6 /
+ * audio 3; only the full 20-step base is trained at 12 / 3. Evaluating a student on the teacher's
+ * schedule degrades quietly -- no error, just flatter motion and less detail. */
+static int    g_run_steps = 0;
 static int    g_hive_slots = 0;
 static size_t g_hive_off_qkv = 0, g_hive_off_fc1g = 0, g_hive_off_fc1u = 0, g_hive_off_fc2 = 0;
 /* The slot is a PURE FUNCTION of the block index. It used to come from the mutable global
  * g_par_slot, and H3_DUMP_DESC/H3_DUMP_PLAN_ITEMS proved the two sides disagreed: the replay wrote
  * fg at base 308,281,344 + 770,703,360 = 1,078,984,704 (slot 1) while the GEMM descriptor for the
- * same block read offset 308,281,344 (slot 0). Deriving it from `bl` at every use site means the
+ * same block read offset 308,281,344 (slot 0). Deriving it from bl at every use site means the
  * writer and the reader cannot disagree, because neither consults shared state. */
 static size_t slot_of(unsigned long long bl) {
     /* H3_HIVE_FORCE_SLOT0 keeps the multi-slot ALLOCATION but pins every base to slot 0. If that is
@@ -340,6 +350,65 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
             fprintf(stderr, "R2X-SPLIT block %d stage=%.1fms (thread total %.1fms)\n",
                     c->bi + 1, (h3_now_s() - ts0) * 1000.0, (h3_now_s() - c->t_start) * 1000.0);
     }
+    else if (0) {
+        /* Overlap DISABLED. MEASURED (TPROBE): main blocks 21.1 ms/block on the worker, worker takes
+         * 75.7 ms/block versus 50 ms when serial, and main's own compute inflates 62 -> 87 ms. The two
+         * threads fight over the SAME CPU, so the overlap is a net loss: CPU work per block is ~100 ms
+         * (read 21-33 + dequant/pack 30 + staging memcpy 47) against only 62 ms of GPU compute.
+         * THE ENGINE IS CPU-BOUND - speed must come from removing CPU work, not from more threads.
+         * Previously measured as: with every thread-safety fix in, sync validation
+         * reports ZERO threading errors, the run completes 46 blocks, but (a) the latent is
+         * deterministically WRONG (952c2ecb113caefa on every run => clobber, not a race: the worker
+         * uploads block N+1 into the SAME single-buffered weight buffers main computes block N from)
+         * and (b) it is SLOWER: 10068 ms vs 9388, upload 50->24 but compute 60->86.5, per-block wall
+         * flat at ~110 ms, so the threads contend instead of overlapping. Needs double-buffered weights
+         * AND a look at what compute waits on before it can be enabled.
+         * DISABLED AGAIN BY DEFAULT. SIX defects fixed, all kept; validation also
+         * named the live race: both threads reach vkCmdDispatch and vkQueueSubmit (shared pools +
+         * unlocked submits). Per-thread work/copy pools + submit_locked() are now in place, but the
+         * overlap STILL device-losts - a seventh hazard remains, so keep it off until measured.
+         * SIXTH defect fixed: the ring re-began a command buffer that up_flush() had
+         * left in the recording state (validation: "Cannot be called ... while it is still recording").
+         * That was UB in the single-threaded path too, and is the likely source of the device-lost.
+         * Earlier, all kept:
+         * 5th: submit_lock()'s double-checked lazy init - INIT_ONCE now, see wubumm_vk2.c.
+         * Still device-lost at ~block 2 when enabled. Validation (H3_VK_VALIDATE=1) names two real
+         * pipeline defects logged in build/val.log - those are the next lead, see skill reference.
+         * Earlier, all kept:
+         *  1. thread-local upload ring + per-thread VkCommandPool
+         *  2. thread-local upload batch + per-thread fence (the path weights travel)
+         *  3. staging growth drains only our own fences, never vkDeviceWaitIdle
+         *  4. thread-local upload ARENA (`ub`) + lazy creation  <-- found this session
+         * With all four, the worker reaches block 17 and then STALLS (no device-lost, no hash) inside
+         * "PREFETCH consume block 17". A stall is a fifth mode: the safest reading is that main and
+         * worker deadlock on a shared GPU or CPU resource that is neither pool, fence nor arena.
+         * Next step is a lock/wait inventory of BOTH threads, then a targeted fix - not another
+         * speculative re-enable. Every re-enable attempt so far produced no hash, i.e. no evidence.
+         *  1. upload ring is thread-local + per-thread VkCommandPool,
+         *  2. upload BATCH is thread-local with a per-thread fence (this is the path weights use),
+         *  3. staging growth drains only our own fences instead of vkDeviceWaitIdle.
+         * With those in place the worker gets further (block 15-20) before the device is lost, so a
+         * FOURTH hazard remains that is not command-pool or fence related. Prime suspect now: the
+         * worker calls prepare_block_weights, which reaches h3vk2's own CPU-side state (g_par_slot,
+         * i4g stripe helpers, OpenMP regions) that was never written to be re-entrant. Needs a
+         * host-side audit before another GPU attempt - do not re-enable on a hunch.
+         * (1) the upload ring is thread-local and each thread creates its own VkCommandPool, and
+         * (2) the upload BATCH is thread-local (it was the path weights actually travel) with a
+         *     per-thread fence instead of vkQueueWaitIdle on the shared queue.
+         * A device-lost run prints no hash, so the latent hash decides - never the wall time.
+         * The per-thread command pool + thread-local ring state fixed the first failure mode, so what
+         * remains is GPU-side: the worker's dequant copies run while the main thread's dispatches
+         * read the same device buffers. Parity slots cover the i8 codes, the scales and the norms, but
+         * bq..bf2 (the f32 dequant targets, FBCOPY 21504 B writes seen right before the first -4)
+         * are still SINGLE buffers, and the worker writes them every block. Next step is to give the
+         * f32 tier parity too (or prove no dispatch reads it under H3_GEMM_I4G), then re-enable.
+         * Do NOT re-enable without a latent-hash pass; a device-lost run prints no hash at all. */
+        double ts0 = h3_now_s();
+        g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)c->blg) : 0;
+        prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
+        if (getenv("H3_TIMING"))
+            fprintf(stderr, "PFUPLOAD block %d %.1f ms\n", c->bi + 1, (h3_now_s() - ts0) * 1000.0);
+    }
     fprintf(stderr, "PREFETCH thread done block %d\n", c->bi+1);
     return 0;
 }
@@ -443,8 +512,8 @@ sla_cleanup:
  * sc_msa<-chunk0, s_msa<-chunk1, g_msa<-chunk2, sc_mlp<-chunk3, s_mlp<-chunk4, g_mlp<-chunk5.
  * An earlier revision of this comment listed gate first, which is wrong; do not
  * "fix" the code to match that old comment. */
-/* Cost accumulator: this is called 6x per block and each call memcpys one row of `hdim` floats
- * across all `total_tokens` rows, i.e. 860*5376*4 = 18.5 MB per call, ~111 MB per block. Measure
+/* Cost accumulator: this is called 6x per block and each call memcpys one row of hdim floats
+ * across all total_tokens rows, i.e. 860*5376*4 = 18.5 MB per call, ~111 MB per block. Measure
  * before deciding whether to move the broadcast to the GPU or avoid materialising it at all. */
 /* Provenance for diagnostic dumps.
  *
@@ -470,15 +539,19 @@ static int g_dump_seq = 0;
  */
 static float h3_shift_video(void)
 {
-    static int init = 0; static float v = 12.0f;
-    if (!init) { const char *e = getenv("H3_SHIFT_VIDEO"); if (e && *e) v = (float)atof(e); init = 1; }
+    static int init = 0; static float v = -1.0f;
+    if (!init) { const char *e = getenv("H3_SHIFT_VIDEO");
+                 if (e && *e) v = (float)atof(e);
+                 else v = (g_run_steps > 0 && g_run_steps <= 8) ? 6.0f : 12.0f; init = 1; }
     return v;
 }
 
 static float h3_shift_audio(void)
 {
-    static int init = 0; static float v = 3.0f;
-    if (!init) { const char *e = getenv("H3_SHIFT_AUDIO"); if (e && *e) v = (float)atof(e); init = 1; }
+    static int init = 0; static float v = -1.0f;
+    if (!init) { const char *e = getenv("H3_SHIFT_AUDIO");
+                 if (e && *e) v = (float)atof(e);
+                 else v = 3.0f; init = 1; }
     return v;
 }
 
@@ -628,7 +701,12 @@ static void h3_mod_stage(wubumm_vk_ctx_t *vk, const float *params, int hdim) {
 }
 /* GPU weight buffers for one block. File-scope so prepare_block_weights() can be called
  * from the prefetch thread (R2X stage) as well as inline from the block loop. */
-static wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_qkw,
+/* THREAD-LOCAL (measured necessity, not theory): prepare_block_weights() assigns these and the block
+ * loop reads them at dispatch time. If the prefetch thread sets them while the main thread is
+ * recording dispatches, the main thread can bind the WRONG block's weight buffer - a silent wrong
+ * latent, no crash. Each thread therefore owns its own copy; the main thread's assignments come from
+ * its own prepare_block_weights()/parity selection and are unaffected by the worker. */
+static __declspec(thread) wubumm_vk_buf_t *bq, *bk, *bv, *bo, *bfg, *bf1, *bf2, *scratch_f16, *gpu_qkw,
                        *norm1_w, *norm2_w, *i8_qkv, *sc_qkv, *i8_out, *sc_out,
                        *i8_fc1, *sc_fc1, *i8_fc2, *sc_fc2, *fg16, *f1_16, *f2_16;
 
@@ -655,8 +733,330 @@ static wubumm_vk_buf_t *res_i8_qkv[H3_RES_MAX], *res_sc_qkv[H3_RES_MAX],
                        *res_i8_fc2[H3_RES_MAX], *res_sc_fc2[H3_RES_MAX];
 static unsigned char res_state[H3_RES_MAX];   /* 0=absent, 1=allocated+uploaded */
 /* Shared (non-resident) buffers, saved so pointers can be restored for streamed blocks. */
+/* Parity-1 copies of the two INT8 buffers that had no per-block slot. With these, block N+1 can be
+ * uploaded into its own slot while block N computes - the prerequisite for moving the upload into the
+ * prefetch thread. The int4 codes already had two parity slots for exactly this reason. */
+static wubumm_vk_buf_t *i8_qkv_p1, *i8_out_p1;
+/* Canonical (NON-TLS) handles for the small per-block tensors, plus parity-1 copies. The weight
+ * pointers above are thread-local, so a thread that never bound them sees NULL - which is exactly
+ * what would have happened to the prefetch thread's norm1_w/sc_* after the TLS change. Canonical
+ * handles are what prepare_block_weights() binds from at entry, per block parity. ~500 KB total. */
+static wubumm_vk_buf_t *c_norm1_w, *c_norm2_w, *c_sc_qkv, *c_sc_out, *c_sc_fc1, *c_sc_fc2;
+static wubumm_vk_buf_t *c_norm1_w_p1, *c_norm2_w_p1, *c_sc_qkv_p1, *c_sc_out_p1,
+                       *c_sc_fc1_p1, *c_sc_fc2_p1;
 static wubumm_vk_buf_t *sh_i8_qkv, *sh_sc_qkv, *sh_i8_out, *sh_sc_out,
                        *sh_i8_fc1, *sh_sc_fc1, *sh_i8_fc2, *sh_sc_fc2;
+
+/* H3_GEMM_I4G: W4A8 tier. The int8 checkpoint is repacked on the host into int4 nibbles with
+ * group-wise scales (G=64, 4.5 bits/weight) and uploaded into half-size buffers, then the three
+ * FFN/attn GEMMs dispatch gemm_coopmat_i4g. Verified: the C packer is byte-identical to
+ * tools/pack_i4.py (0/22,020,096 bytes, 0/688,128 scales) and the kernel reproduces the double
+ * reference on real H3 weights at cos 0.999999976, 10-13 TFLOP/s vs 4 for per-row i4raw.
+ * Off unless H3_GEMM_I4G=1, so the int8 and f16 paths are untouched by default. */
+#define H3_I4G_GROUP_DEFAULT 64u
+/* Group size for the W4A8 tier. The kernel takes G as a push constant and only requires G % 32 == 0,
+ * so this is a host-side knob (H3_I4G_G=32|64|128) and needs no shader rebuild. G=64 was chosen from
+ * weight-space cos on the int8 checkpoint; the end-to-end cost is measured, not assumed. */
+static unsigned g_i4g_group = 0;
+static unsigned h3_i4g_group(void) {
+    if (!g_i4g_group) {
+        const char *e = getenv("H3_I4G_G");
+        unsigned g = e ? (unsigned)atoi(e) : H3_I4G_GROUP_DEFAULT;
+        if (g < 32u || (g % 32u) || ((unsigned)(5376u % g)) || ((unsigned)(14336u % g))) g = H3_I4G_GROUP_DEFAULT;
+        g_i4g_group = g;
+    }
+    return g_i4g_group;
+}
+static __declspec(thread) wubumm_vk_buf_t *i4_fc1, *scg_fc1, *i4_fc2, *scg_fc2;
+
+/* Pack int8 weights (+ per-row scales) into int4 nibbles + [N, K/G] group scales and upload.
+ * Rows are packed in place of the int8 layout, so a fused gate/up buffer keeps its row order and
+ * a caller can point at the second half with a byte offset of FD*(H/2). */
+/* STRIPED CACHE READ. The int4 cache holds 115.5 MB per block (fc1 codes 77 MB + fc2 38.5 MB) and
+ * was read with a single fread, which is page-fault bound exactly like the mmap loader was: one
+ * sequential reader measured 2.2 GB/s on a device that does 5.75 GB/s with several readers. This
+ * lives INSIDE the load+upload span but outside both instruments (LOADSPLIT covers the int8 weight
+ * reader, H3_UPLOAD_SPLIT covers the staging memcpy), which is why ~53 ms/block of a 98 ms span had
+ * no instrument on it. H3_I4C_PF=N sets the stripe count (default 4, 1 = the old serial read). */
+/* H3_I4C_TIME=1: the three stages of the cached int4 path, so the remainder of load+upload is not
+ * guessed at again. read = striped fread, up_pk/up_sc = the codes and scales going to VRAM. */
+static double g_i4c_rd_ms = 0.0, g_i4c_uppk_ms = 0.0, g_i4c_upsc_ms = 0.0;
+/* ub_end = batch submit + fence wait. Without this the i4c instruments explained only ~40% of
+ * load+upload, so the biggest stage in the span had no name. */
+static double g_i4c_ubend_ms = 0.0;
+extern double h3vk2_ubadd_ms(void);
+extern double h3vk2_ubadd_bytes(void);
+extern double h3vk2_ubadd_calls(void);
+extern double h3vk2_ubadd_small(void);
+extern double h3vk2_ubadd_smallbytes(void);
+extern double h3vk2_ubadd_max(void);
+
+typedef struct { const char *path; long long off; uint8_t *dst; size_t bytes; int ok; } i4c_job_t;
+
+static DWORD WINAPI i4c_stripe_worker(LPVOID p) {
+    i4c_job_t *j = (i4c_job_t *)p;
+    FILE *f = fopen(j->path, "rb");
+    if (!f) { j->ok = 0; return 0; }
+    if (_fseeki64(f, j->off, SEEK_SET) != 0) { fclose(f); j->ok = 0; return 0; }
+    size_t got = fread(j->dst, 1, j->bytes, f);
+    fclose(f);
+    j->ok = (got == j->bytes);
+    return 0;
+}
+
+static int i4c_read_region(const char *path, long long off, uint8_t *dst, size_t bytes) {
+    static int nt = -1;
+    if (nt < 0) {
+        const char *e = getenv("H3_I4C_PF");
+        nt = e ? atoi(e) : 8;          /* measured: 8 beats 4 by ~200 ms, 1 is the old serial read */
+        if (nt < 1) nt = 1;
+        if (nt > 16) nt = 16;
+    }
+    if (nt <= 1 || bytes < ((size_t)4 << 20)) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        int ok = (_fseeki64(f, off, SEEK_SET) == 0) && (fread(dst, 1, bytes, f) == bytes);
+        fclose(f);
+        return ok;
+    }
+    i4c_job_t j[16];
+    HANDLE th[16];
+    size_t per = (bytes / (size_t)nt) & ~(size_t)4095;   /* keep stripes page-aligned */
+    int ok = 1;
+    for (int i = 0; i < nt; i++) {
+        size_t b = (i == nt - 1) ? (bytes - per * (size_t)(nt - 1)) : per;
+        j[i].path = path; j[i].off = off + (long long)(per * (size_t)i);
+        j[i].dst = dst + per * (size_t)i; j[i].bytes = b; j[i].ok = 0;
+        th[i] = (i == 0) ? NULL : CreateThread(NULL, 0, i4c_stripe_worker, &j[i], 0, NULL);
+    }
+    i4c_stripe_worker(&j[0]);                      /* this thread takes stripe 0 */
+    for (int i = 1; i < nt; i++) {
+        if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
+        else       { i4c_stripe_worker(&j[i]); }   /* CreateThread failed: do it here, never silently skip */
+    }
+    for (int i = 0; i < nt; i++) if (!j[i].ok) ok = 0;
+    return ok;
+}
+
+static uint8_t *g_i4c_pk[2][2];        /* [bl & 1][tidx]; tidx 0 = fc1, 1 = fc2 */
+static float   *g_i4c_sc[2][2];
+static size_t   g_i4c_pkc[2][2], g_i4c_scc[2][2];
+static void i4c_cache_path(char *out, size_t cap, const char *cdir, int bl, int N, int K);
+
+/* CODES READ-AHEAD. Reads block n+1's codes into the parity buffers while block n computes.
+ * Protocol is deliberately dumb so it cannot repeat the earlier failure: state is PER PARITY and
+ * holds the exact block number stored in that parity's buffers (-1 = nothing). A consumer trusts it
+ * only on an exact match, and joins its own parity's worker first. Every failure path falls back to
+ * the synchronous read, so a broken worker costs time, never correctness. Source-buffer reuse is
+ * safe per Khronos' staging rule (see the note above the buffers). Files only; no Vulkan calls. */
+static HANDLE g_pre_th[2] = { NULL, NULL };
+static volatile LONG g_pre_have[2] = { -1, -1 };
+static int g_i4c_dim[2][2];            /* [tidx] = {N, K}, set on first use */
+
+static DWORD WINAPI i4c_pre_worker(LPVOID pv) {
+    int bl = (int)(intptr_t)pv;
+    int par = bl & 1;
+    const char *cdir = getenv("H3_I4_CACHE");
+    if (!cdir || !*cdir) return 0;
+    for (int t = 0; t < 2; t++) {
+        int N = g_i4c_dim[t][0], K = g_i4c_dim[t][1];
+        if (N <= 0 || K <= 0) return 0;
+        if (!g_i4c_pk[par][t] || !g_i4c_sc[par][t]) return 0;      /* consumer sizes them first */
+        size_t pkb = (size_t)N * (size_t)(K / 2);
+        size_t scb = (size_t)N * (size_t)(K / (int)h3_i4g_group()) * sizeof(float);
+        char p[600];
+        i4c_cache_path(p, sizeof p, cdir, bl, N, K);
+        if (!i4c_read_region(p, 0, (uint8_t *)g_i4c_sc[par][t], scb)) return 0;
+        if (!i4c_read_region(p, (long long)scb, g_i4c_pk[par][t], pkb)) return 0;
+    }
+    InterlockedExchange(&g_pre_have[par], (LONG)bl);
+    return 0;
+}
+
+static void i4c_pre_start(int bl) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("H3_I4C_PRELOAD"); on = !(e && atoi(e) == 0); }
+    if (!on || bl < 0) return;
+    int par = bl & 1;
+    if (g_pre_th[par]) { WaitForSingleObject(g_pre_th[par], INFINITE); CloseHandle(g_pre_th[par]); g_pre_th[par] = NULL; }
+    g_pre_th[par] = CreateThread(NULL, 0, i4c_pre_worker, (LPVOID)(intptr_t)bl, 0, NULL);
+}
+
+/* 1 only when this block's codes are known to be sitting in its parity buffers. */
+static int i4c_pre_take(int bl) {
+    int par = bl & 1;
+    if (g_pre_th[par]) { WaitForSingleObject(g_pre_th[par], INFINITE); CloseHandle(g_pre_th[par]); g_pre_th[par] = NULL; }
+    return (g_pre_have[par] == (LONG)bl);
+}
+
+/* PERSISTENT SOURCE BUFFERS. The codes path allocated and freed ~130 MB per block. These are the
+ * SOURCE of a memcpy into the upload staging buffer, and Khronos' staging guidance makes the source
+ * reusable the moment that memcpy returns - only the staging side must survive until the copy
+ * completes. Reused across blocks by parity, so block N and N+2 share a buffer (they are never in
+ * flight together: ub_add memcpys synchronously inside the block). One change at a time: the
+ * preload thread and the cache-path helper are NOT reintroduced here. */
+/* Path construction, factored out and already hash-verified in isolation. */
+static void i4c_cache_path(char *out, size_t cap, const char *cdir, int bl, int N, int K) {
+    const char *stamp = getenv("H3_I4_CACHE_STAMP");
+    snprintf(out, cap, "%s/i4_%s_bl%03d_N%d_K%d_G%u.bin", cdir,
+             (stamp && *stamp) ? stamp : "nostamp", bl, N, K, h3_i4g_group());
+}
+
+
+/* ub != NULL: the codes and scales join the caller's open ubatch and are submitted by its ub_end,
+ * so they cost ZERO extra round trips. ub == NULL keeps the old pair of blocking uploads (A/B).
+ * Calls come fc1 then fc2 for a block; each uploads its own codes and scales into its own VRAM slot. */
+/* zero-copy bind (implemented in src/wubumm_vk2.c; proven by build/spike_zerocopy.c) */
+extern int wubumm_vk_buf_import_file(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const char *path,
+                                     size_t offset, size_t size);
+extern void wubumm_vk_buf_adopt(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, const wubumm_vk_buf_t *src);
+extern int wubumm_vk_upload_batch_add_buf(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, size_t dst_off,
+                                          VkBuffer src, size_t src_off, size_t size);
+
+static void h3_i4g_pack_upload(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *dst, wubumm_vk_buf_t *dsc,
+                              const int8_t *w, const float *rs, int N, int K, unsigned slot, int bl, int tidx) {
+    /* w/rs may be NULL: a warm H3_I4_CACHE hit supplies the codes without the int8 tensors. */
+    if (!vk || !dst || !dsc || (K % (int)h3_i4g_group())) return;
+    const int NG = K / (int)h3_i4g_group();
+    const size_t pk_bytes = (size_t)N * (size_t)(K / 2);
+    const size_t sc_bytes = (size_t)N * (size_t)NG * sizeof(float);
+    int par = bl & 1;
+    g_i4c_dim[tidx][0] = N; g_i4c_dim[tidx][1] = K;
+    int pre = i4c_pre_take(bl);          /* joins this parity's worker, exact-match check */
+    if (g_i4c_pkc[par][tidx] < pk_bytes) {
+        uint8_t *np = (uint8_t *)realloc(g_i4c_pk[par][tidx], pk_bytes);
+        if (!np) return;
+        g_i4c_pk[par][tidx] = np; g_i4c_pkc[par][tidx] = pk_bytes;
+    }
+    if (g_i4c_scc[par][tidx] < sc_bytes) {
+        float *ns = (float *)realloc(g_i4c_sc[par][tidx], sc_bytes);
+        if (!ns) return;
+        g_i4c_sc[par][tidx] = ns; g_i4c_scc[par][tidx] = sc_bytes;
+    }
+    uint8_t *pk = g_i4c_pk[par][tidx];
+    float   *sc = g_i4c_sc[par][tidx];
+    /* OFFLINE PACK CACHE (H3_I4_CACHE=<dir>). Packing 368 MB per block costs 555 ms and is the
+     * entire reason the int4 tier measured 2.1x SLOWER than int8 (43.0 s vs 20.4 s, 50 blocks).
+     * The codes depend only on (block, N, K, G) and the checkpoint, so they belong on disk, exactly
+     * like tela's quantize.py / Nunchaku's pre-packed checkpoints. Key includes bl so blocks never
+     * alias; a truncated or absent file simply falls through to pack+write. */
+    const char *cdir = getenv("H3_I4_CACHE");
+    char cpath[600];
+    int from_cache = 0;
+    if (cdir && *cdir) {
+        i4c_cache_path(cpath, sizeof cpath, cdir, bl, N, K);
+        if (getenv("H3_ZC")) {
+            /* ZERO-COPY: bind the pack file directly as the GEMM's weight buffers. Removes the
+             * 47 ms/block CPU memcpy AND the pack read. Layout on disk is [scales][codes] and both
+             * regions are page aligned (9,633,792 and 77,070,336 for fc1), so each side imports
+             * straight from the mapping. Falls back to the copy path on any failure. */
+            /* Import the file once (CPU never copies 331 MiB), then have the COPY ENGINE move it into
+             * the existing VRAM buffers inside this block's upload batch. Direct shader binding of
+             * imported host memory DEVICE-LOSTS on this GPU (-4), so the transfer engine must be the
+             * only consumer. Requires an open batch; otherwise fall through to the CPU copy path. */
+            wubumm_vk_buf_t _tsc = {0}, _tpk = {0};
+            if (ub &&
+                wubumm_vk_buf_import_file(vk, &_tsc, cpath, 0, sc_bytes) == 0 &&
+                wubumm_vk_buf_import_file(vk, &_tpk, cpath, sc_bytes, pk_bytes) == 0 &&
+                wubumm_vk_upload_batch_add_buf(vk, dst, slot ? pk_bytes : 0, _tpk.buffer, 0, pk_bytes) == 0 &&
+                wubumm_vk_upload_batch_add_buf(vk, dsc, slot ? sc_bytes : 0, _tsc.buffer, 0, sc_bytes) == 0) {
+                static int _zc_shown = 0;
+                if (!_zc_shown) { _zc_shown = 1; fprintf(stderr, "H3-ZC: GPU-pull weights ON -> %s\n", cpath); }
+                return;
+            }
+            static int _zc_warn = 0;
+            if (!_zc_warn) { _zc_warn = 1; fprintf(stderr, "H3-ZC: import failed, using copy path\n"); }
+        }
+        if (pre) from_cache = 1;
+        /* Layout on disk: [scales][codes]. Steady state this is a no-op (the worker already placed
+         * the bytes); the striped read remains as the fallback and is itself the fast path. */
+        if (!from_cache) {
+            double _r0 = h3_now_s();
+            int ok_s = i4c_read_region(cpath, 0, (uint8_t *)sc, sc_bytes);
+            int ok_p = ok_s && i4c_read_region(cpath, (long long)sc_bytes, (uint8_t *)pk, pk_bytes);
+            g_i4c_rd_ms += (h3_now_s() - _r0) * 1000.0;
+            if (ok_s && ok_p) from_cache = 1;
+        }
+    }
+    if (!from_cache) {
+        if (!w || !rs) {
+            static int warned = 0;
+            if (!warned) { warned = 1; fprintf(stderr, "I4CACHE: miss and no int8 weights for bl=%d (skipped reads?) -- cannot pack\n", bl); }
+            return;
+        }
+        h3vk2_i4_pack(w, rs, N, K, (int)h3_i4g_group(), pk, sc);
+        if (cdir && *cdir) {
+            FILE *fw = fopen(cpath, "wb");
+            if (fw) {
+                if (fwrite(sc, 1, sc_bytes, fw) != sc_bytes || fwrite(pk, 1, pk_bytes, fw) != pk_bytes)
+                    fprintf(stderr, "I4CACHE: short write %s\n", cpath);
+                fclose(fw);
+            }
+        }
+    }
+    if (getenv("H3_I4G_CACHE_TRACE") || getenv("H3_TIMING"))
+        fprintf(stderr, "I4CACHE bl=%d N=%d K=%d %s\n", bl, N, K, from_cache ? "hit" : "packed");
+    if (getenv("H3_I4G_CORRUPT")) {
+        /* falsification probe: if the kernel really executes, scaling every group scale by 1.5 must
+         * change the result. If the output stays bit-identical to v6, the dispatch performs no work. */
+        for (size_t z = 0; z < sc_bytes / sizeof(float); z++) sc[z] *= 1.5f;
+    }
+    /* slot == block parity: block N and N+1 must never share these bytes (see the alloc note). */
+    wubumm_vk_buf_t dv = *dst, sv = *dsc;
+    dv.offset += (uint32_t)(slot ? pk_bytes : 0u);
+    sv.offset += (uint32_t)(slot ? sc_bytes : 0u);
+    {   double _u0 = h3_now_s();
+        if (ub) {
+            /* Recorded into the batch the caller already opened; its ub_end submits these copies
+             * together with the block's other weights, so they cost no extra round trip. Khronos'
+             * staging-lifetime rule is met because the batch's own fence covers its one staging
+             * region before anything reuses it. */
+            /* The slot-parity offset must travel as an OFFSET, not as a modified stack copy of the
+             * buffer: ub_add retains the buffer pointer, so a stack copy dangles (that crashed), and
+             * passing the raw buffer drops the offset (that silently shared bytes between blocks N
+             * and N+1 - caught by the latent hash). add_off adds off on top of buf->offset. */
+            h3vk2_ub_add_off(ub, vk, dst, slot ? (size_t)pk_bytes : (size_t)0, pk, pk_bytes);
+            h3vk2_ub_add_off(ub, vk, dsc, slot ? (size_t)sc_bytes : (size_t)0, sc, sc_bytes);
+            g_i4c_uppk_ms += (h3_now_s() - _u0) * 1000.0;
+        } else {
+            wubumm_vk_buf_upload(vk, &dv, pk, pk_bytes);
+            g_i4c_uppk_ms += (h3_now_s() - _u0) * 1000.0;
+            _u0 = h3_now_s();
+            wubumm_vk_buf_upload(vk, &sv, sc, sc_bytes);
+            g_i4c_upsc_ms += (h3_now_s() - _u0) * 1000.0;
+        }
+    }
+    if (getenv("H3_I4C_TIME"))
+        fprintf(stderr, "I4CT bl=%d N=%d K=%d %s read=%.1fms up_pk=%.1fms up_sc=%.1fms ubend=%.1fms ubadd=%.1fms ubaddMB=%.0f calls=%.0f small=%.0f/%.0fKB max=%.0fKB (cum)\n",
+                bl, N, K, from_cache ? "hit" : "pack", g_i4c_rd_ms, g_i4c_uppk_ms, g_i4c_upsc_ms, g_i4c_ubend_ms,
+                h3vk2_ubadd_ms(), h3vk2_ubadd_bytes() / 1048576.0,
+                h3vk2_ubadd_calls(), h3vk2_ubadd_small(), h3vk2_ubadd_smallbytes() / 1024.0, h3vk2_ubadd_max() / 1024.0);
+    if (getenv("H3_I4G_VERIFY")) {
+        /* Round-trip what the kernel will actually read. Reasoning about the layout has been
+         * wrong three times; the bytes in VRAM are the only authority. */
+        uint8_t *chk = (uint8_t *)malloc(pk_bytes);
+        float   *chs = (float   *)malloc(sc_bytes);
+        if (chk) {
+            wubumm_vk_buf_download(vk, &dv, chk, pk_bytes);
+            size_t bad = 0, first = (size_t)-1;
+            for (size_t z = 0; z < pk_bytes; z++) if (chk[z] != pk[z]) { if (first == (size_t)-1) first = z; bad++; }
+            fprintf(stderr, "I4GVER pk N=%d K=%d slot=%u bytes=%zu bad=%zu first=%zd ",
+                    N, K, slot, pk_bytes, bad, (ptrdiff_t)first);
+            free(chk);
+        }
+        if (chs) {
+            wubumm_vk_buf_download(vk, &sv, chs, sc_bytes);
+            size_t nf = sc_bytes / sizeof(float), bads = 0, fs = (size_t)-1;
+            for (size_t z = 0; z < nf; z++) if (chs[z] != sc[z]) { if (fs == (size_t)-1) fs = z; bads++; }
+            fprintf(stderr, "I4GVER sc N=%d slot=%u n=%zu bad=%zu first=%zd ",
+                    N, slot, nf, bads, (ptrdiff_t)fs);
+            free(chs);
+        }
+    }
+    /* pk/sc are g_i4c_*; never freed here. Kick the next block's read-ahead after the block's last
+     * tensor, so it overlaps this block's compute and the next block's upload. */
+    if (tidx == 1) i4c_pre_start(bl + 1);
+}
 /* The F32 dequantised tier the GEMM actually reads for an INT8 checkpoint. Pinning this is what
  * removes the per-step dequant; pinning the INT8 source (the first attempt) removed only the PCIe
  * upload, which was never the cost. 7 buffers per block, ~1.54 GB. */
@@ -697,12 +1097,32 @@ double g_t_prev_done = 0.0;
 /* End-of-body marker: separates "between iterations" from "inside the next block's head". */
 double g_t_tail = 0.0;
 
+/* Bind THIS thread's thread-local weight pointers for block bl, without uploading anything.
+ * Needed because the main thread no longer runs prepare_block_weights() for blocks the prefetch
+ * thread uploaded - without this it kept block 0's slot forever (measured: sha 0873a13535f0a7aa). */
+static void h3_bind_block_tls(int bl) {
+    int par = (bl & 1);
+    norm1_w = par ? c_norm1_w_p1 : c_norm1_w;
+    norm2_w = par ? c_norm2_w_p1 : c_norm2_w;
+    sc_qkv  = par ? c_sc_qkv_p1  : c_sc_qkv;
+    sc_out  = par ? c_sc_out_p1  : c_sc_out;
+    sc_fc1  = par ? c_sc_fc1_p1  : c_sc_fc1;
+    sc_fc2  = par ? c_sc_fc2_p1  : c_sc_fc2;
+    i8_qkv  = par ? i8_qkv_p1 : sh_i8_qkv;
+    i8_out  = par ? i8_out_p1 : sh_i8_out;
+    i8_fc1  = sh_i8_fc1;
+    i8_fc2  = sh_i8_fc2;
+}
+
 /* Weight preparation for one block: INT8+GPU-dequant branch, or the F16/F32 branch plus
  * the widening passes. Extracted verbatim from the block loop so the same code path can
  * run on the prefetch thread (R2X stage/replay) instead of only inline under compute. */
 static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const BlockWeights *bw,
                                   int bl, const int *phys, int h3_f16) {
     double _ub_t0 = 0.0, _ub_t1 = 0.0;   /* H3_WLOAD_SPLIT: split the weight phase */
+    /* Per-thread arena: the setup path creates the main thread's one; a prefetch worker calls this
+     * first on its own thread and must get its own. */
+    if (!ub) ub = h3vk2_ubatch_create();
     /* Audit range for this block: every large binding must fall inside its own slot. */
     if (g_hive && getenv("H3_R2X_AUDIT")) {
         const size_t sb = (size_t)g_hive_slot_elems * sizeof(uint16_t);
@@ -731,6 +1151,9 @@ if (gpu_dequant && bw->qkv_i8) {
      * weight upload once that slot already holds the block. Only the weights are skipped -- the
      * per-block norms and q/k scales are small and are refreshed every time, because they live in
      * the shared buffers and would otherwise carry the previous block's values. */
+    /* Bind this thread's TLS handles for the small per-block tensors BEFORE anything is uploaded.
+     * Also repairs the TLS-NULL hazard: a prefetch thread never ran the setup that assigned them. */
+    h3_bind_block_tls(bl);
     int res_on = (h3_resident_n > 0 && bl < h3_resident_n);
     int res_cached = 0;
     if (res_on) {
@@ -753,8 +1176,8 @@ if (gpu_dequant && bw->qkv_i8) {
     } else {
         bq = sh_bq; bk = sh_bk; bv = sh_bv; bo = sh_bo;
         bfg = sh_bfg; bf1 = sh_bf1; bf2 = sh_bf2;
-        i8_qkv = sh_i8_qkv; sc_qkv = sh_sc_qkv;
-        i8_out = sh_i8_out; sc_out = sh_sc_out;
+        i8_qkv = (bl & 1) ? i8_qkv_p1 : sh_i8_qkv; sc_qkv = (bl & 1) ? c_sc_qkv_p1 : sh_sc_qkv;
+        i8_out = (bl & 1) ? i8_out_p1 : sh_i8_out; sc_out = (bl & 1) ? c_sc_out_p1 : sh_sc_out;
         i8_fc1 = sh_i8_fc1; sc_fc1 = sh_sc_fc1;
         i8_fc2 = sh_i8_fc2; sc_fc2 = sh_sc_fc2;
     }
@@ -777,15 +1200,49 @@ if (gpu_dequant && bw->qkv_i8) {
         h3vk2_ub_add(ub, vk, sc_qkv, bw->qkv_scale, (size_t)3*IH*sizeof(float));
         h3vk2_ub_add(ub, vk, i8_out, bw->out_i8, (size_t)IH*H);
         h3vk2_ub_add(ub, vk, sc_out, bw->out_scale, (size_t)H*sizeof(float));
-        h3vk2_ub_add(ub, vk, i8_fc1, bw->fc1_i8, (size_t)2*FD*H);
-        h3vk2_ub_add(ub, vk, sc_fc1, bw->fc1_scale, (size_t)2*FD*sizeof(float));
-        h3vk2_ub_add(ub, vk, i8_fc2, bw->fc2_i8, (size_t)FD*H);
-        h3vk2_ub_add(ub, vk, sc_fc2, bw->fc2_scale, (size_t)H*sizeof(float));
+        /* The int4 cache-skip frees these host arrays on purpose: the codes are already in VRAM and
+         * the int8 bytes are never read. Uploading them anyway is what crashed r2x with rc=139 — a
+         * memcpy from a NULL source inside the staging thread. Guard rather than assume. */
+        if (bw->fc1_i8) {
+            h3vk2_ub_add(ub, vk, i8_fc1, bw->fc1_i8, (size_t)2*FD*H);
+            h3vk2_ub_add(ub, vk, sc_fc1, bw->fc1_scale, (size_t)2*FD*sizeof(float));
+        }
+        if (bw->fc2_i8) {
+            h3vk2_ub_add(ub, vk, i8_fc2, bw->fc2_i8, (size_t)FD*H);
+            h3vk2_ub_add(ub, vk, sc_fc2, bw->fc2_scale, (size_t)H*sizeof(float));
+        }
+    }
+    /* W4A8: the int4 codes now join the SAME batch. Previously they were uploaded after ub_end with
+     * two blocking wubumm_vk_buf_upload calls, which closed the command buffer first (adding copies
+     * afterwards is invalid and gives VK_ERROR_DEVICE_LOST) and cost two extra fence round trips per
+     * block. The source int8 bytes are staged above and stay alive for the whole checkpoint.
+     * H3_I4C_INBATCH=0 restores the old after-the-batch path for A/B. */
+    {
+        const char *ib = getenv("H3_I4C_INBATCH");
+        h3vk2_ubatch *ubp = (ib && atoi(ib) == 0) ? NULL : ub;
+        /* The int4 nibbles are NOT part of the resident set: res_* pins the INT8 sources (and the
+         * f32 dequant for the int8 tier), while the int4 codes live in the shared i4_fc1/i4_fc2
+         * buffers. Gating this on !res_cached meant a resident block never received its own codes
+         * and the GEMM read the PREVIOUS block's nibbles - silently wrong (sha 5b9da75f..., never a
+         * crash). Same rule as the norms and q/k scales above: shared buffer, refresh every block. */
+        if (i4_fc1) {
+            fprintf(stderr, "PARPK bl=%d slot=%u ", bl, (unsigned)(bl & 1));
+            {   /* LAYOUT PROBE: the exact staging window the codes land in. Needed before a producer
+                 * can be told where to write, and cheaper to print than to derive from sizes. */
+                static __declspec(thread) int lay = -1;
+                if (lay < 0) lay = getenv("H3_STG_LAYOUT") ? 1 : 0;
+                if (lay && bl < 3)
+                    fprintf(stderr, "STGLAYOUT bl=%d base=%p before=%zu cap=%zu\n", bl,
+                            wubumm_vk_upload_base(), wubumm_vk_upload_used(), wubumm_vk_upload_capacity());
+            }
+            h3_i4g_pack_upload(ubp, vk, i4_fc1, scg_fc1, bw->fc1_i8, bw->fc1_scale, 2 * FD, H, (unsigned)(bl & 1), bl, 0);
+            h3_i4g_pack_upload(ubp, vk, i4_fc2, scg_fc2, bw->fc2_i8, bw->fc2_scale, H, FD, (unsigned)(bl & 1), bl, 1);
+        }
     }
     h3vk2_ub_add(ub, vk, gpu_qkw, qkw, sizeof(qkw));
     h3vk2_ub_add(ub, vk, norm1_w, bw->norm1, H*sizeof(float));
     h3vk2_ub_add(ub, vk, norm2_w, bw->norm2, H*sizeof(float));
-    h3vk2_ub_end(ub, vk);
+    { double _e0 = h3_now_s(); h3vk2_ub_end(ub, vk); g_i4c_ubend_ms += (h3_now_s() - _e0) * 1000.0; }
     double t_wup = h3_now_s();
     /* Only mark resident after the bytes actually reached VRAM. In r2x STAGE mode (== 1) the
      * uploads above were recorded into a plan, not executed, so marking the block cached here
@@ -805,11 +1262,11 @@ if (gpu_dequant && bw->qkv_i8) {
  * cos 0.0615. The gate before this becomes the default: cos >= 0.999 vs the f16 latent and
  * PHASE blocks < 2177 ms. Note k is an ELEMENT count while the row stride is in BYTES. */
     /* One dequant kernel for both paths and every width. convrot_i8_f16 wrote PACKED F16 and
-     * addressed its store as `dst_elem_offset + grp*256 + lane` -- no row term -- so every row
-     * stamped the same 256 floats; it also read `scale[row]` with no per-matrix offset. Every
+     * addressed its store as dst_elem_offset + grp*256 + lane -- no row term -- so every row
+     * stamped the same 256 floats; it also read scale[row] with no per-matrix offset. Every
      * destination here is f32 (the f32 upload branch memcpys into bq..bf2, wubumm_vk_widen_f16
      * writes f32 into them, gemm_tiled binds StructuredBuffer<float>), so convrot_i8_f32 stores
-     * floats, includes the `row*k` term and takes the scale row base. Measured before the switch:
+     * floats, includes the row*k term and takes the scale row base. Measured before the switch:
      * the i8 checkpoint through the f16 kernel gave latent cos 0.0376 vs the f16 reference.
      * H3_CONVROT_GPU now only selects the rotation, not the kernel. */
     const uint32_t rot = 0u;
@@ -857,13 +1314,13 @@ if (gpu_dequant && bw->qkv_i8) {
         /* LOW-VRAM MODE: when the FFN gate/up GEMMs read int8 directly, these two expansions must not
          * be built at all - spending 30.4 ms to fill a buffer nothing reads is the exact waste this
          * mode exists to remove. fc2 still needs its f16 copy, so only the first two are gated. */
-        if (!getenv("H3_GEMM_I8RAW")) {
+        if (!getenv("H3_GEMM_I8RAW") && !getenv("H3_GEMM_I4G")) {
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, fg16, 0, 0,
                                                (uint32_t)H, (uint32_t)FD, (uint32_t)H, 0, rot);
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc1, sc_fc1, f1_16, (uint32_t)(FD*H), 0,
                                                (uint32_t)H, (uint32_t)FD, (uint32_t)H, (uint32_t)FD, rot);
         }
-        if (f2_16)
+        if (f2_16 && !getenv("H3_GEMM_I4G"))
         convrot_rc |= wubumm_vk_convrot_i8_f16(vk, i8_fc2, sc_fc2, f2_16, 0, 0,
                                                (uint32_t)FD, (uint32_t)H, (uint32_t)FD, 0, rot);
         /* QKV + out_proj into the same f16 scratch the coopmat QKV path reads. The offsets are
@@ -1318,7 +1775,39 @@ static int dispatch_pack_f16(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *src, wubumm_v
     return wubumm_vk_dispatch(vk, id, b, 2, p, 2, (groups + per_wg - 1u) / per_wg, 1, 1);
 }
 
+/* Fine-grained setup stamp. The phase marks are too coarse for the 1 s setup window and stopwatch
+ * reasoning about it produced two wrong conclusions already. Opt-in only (H3_TSTAMP=1). */
+static double g_tl = 0.0;
+static void tstamp(const char *tag) {
+    static int on = -1;
+    if (on < 0) on = getenv("H3_TSTAMP") ? 1 : 0;
+    double n = h3_now_s();
+    if (on && g_tl > 0.0) fprintf(stderr, "TSTAMP %-26s %7.1f ms\n", tag, (n - g_tl) * 1000.0);
+    g_tl = n;
+}
+
+/* MEASURED: unmapping the view on a worker thread while the VAE phase runs saves nothing - the
+ * worker does run and finish, but st closed stays at 1.41 s and wall is unchanged, so the teardown
+ * is not overlappable with CPU VAE work. Recorded so this is not attempted again; the serial unmap
+ * below is the correct shape. */
 int main(int argc, char **argv) {
+    /* 8-worker staged upload is normally switched on only by the prefetch worker (line ~335),
+     * which measures SLOWER and segfaults when enabled alone. The fast staging path does not
+     * need that thread: unlock it independently so its measured 10.86 GB/s can be used with the
+     * worker off. Single-threaded staging is ~6 GB/s, which is the whole CPU surplus. */
+    if (getenv("H3_STAGE_MT")) { extern int wubumm_vk_r2x_mode; wubumm_vk_r2x_mode = 1; }
+    /* CHECKPOINT STAMP for H3_I4_CACHE. The pack cache is keyed by block geometry, which is identical
+     * across checkpoints, so a cache built for a different model would silently load foreign codes.
+     * Publish size+mtime of the model once; both the packer and the loader fold it into the filename. */
+    if (argc > 1 && getenv("H3_I4_CACHE")) {
+        struct _stat64 _sb;
+        if (_stat64(argv[1], &_sb) == 0) {
+            char _b[64];
+            snprintf(_b, sizeof _b, "%llx%llx", (unsigned long long)_sb.st_size,
+                     (unsigned long long)_sb.st_mtime);
+            _putenv_s("H3_I4_CACHE_STAMP", _b);
+        }
+    }
     wubu_crt_guard_install();  /* must be first: a silent CRT fastfail is unreadable from outside */
     phase_mark("start");   /* so text/weights show a split instead of the first mark reading 0.0 */
     /* Geometry banner. A geometry experiment must be identifiable from the run's own output,
@@ -1355,6 +1844,7 @@ int main(int argc, char **argv) {
     h3_phase("start");
     const char *st_path = argv[1];
     int num_steps = atoi(argv[2]);
+    g_run_steps = num_steps;   /* the schedule getters below read this */
     if (num_steps < 1) num_steps = 1;
     if (num_steps > 63) num_steps = 63;
     /* Tensor-core flash attention is the default: 1,344 ms vs 33,017 ms for the SIMT
@@ -1476,7 +1966,7 @@ int main(int argc, char **argv) {
     gpu_widen = !getenv("H3_NO_GPU_WIDEN") && !pi3_adapter;
     /* Read the option, do not infer it from the marker's existence.
      *
-     * This line used to be `convrot = wubumm_st_find(st, "...comfy_quant") ? 1 : 0;` and that
+     * This line used to be convrot = wubumm_st_find(st, "...comfy_quant") ? 1 : 0; and that
      * single inference is why the INT8 path measured cos 0.59 while its weights were fine.
      * Measured on minimax_h3_pi2step_i8.safetensors: its 200 comfy_quant markers are 72 bytes of
      * non-JSON binary, and its int8 linears are NOT Hadamard-rotated - dequantised with their
@@ -2004,7 +2494,7 @@ int main(int argc, char **argv) {
                               "so the count must be even (or 0 to disable the audio stream)\n", want);
               return 2;
           }
-          /* This used to be `if (want != AUDIO_ROWS) want = AUDIO_ROWS;` -- a silent override.
+          /* This used to be if (want != AUDIO_ROWS) want = AUDIO_ROWS; -- a silent override.
            * It made a T=12 run with H3_AUDIO_ROWS=130 build a 1493-token rope table while
            * claiming 1549, i.e. every audio row rotated from the wrong base, with no error.
            * An environment parameter that is quietly ignored is worse than one that is absent:
@@ -2031,7 +2521,11 @@ int main(int argc, char **argv) {
      * This has to be done HERE because the buffers are created below, while pad_rows appears 200
      * lines later. Every consumer of qkv_bytes either sizes a buffer (bigger is fine) or
      * downloads/uploads the whole buffer, so a padded allocation is consistent. */
-    const int pad_rows_qkv = ((total_tokens + 63) / 64) * 64;
+    /* 128-aligned, not 64: the int8 and int4 "raw" GEMMs (gemm_coopmat_i8raw / i4raw / i4g) are
+     * dispatched with M = pad_rows and each of them rejects M % 128 != 0 outright. At a 64-row pad
+     * the real token count (e.g. 800 -> 832) silently failed the guard and every low-VRAM GEMM fell
+     * back to coopmat_v6, which is what made the int8 tier look slow rather than broken. */
+    const int pad_rows_qkv = ((total_tokens + 127) / 128) * 128;
     size_t qkv_bytes = (size_t)pad_rows_qkv * IH * sizeof(float);
     int wq_bytes = IH * H, wf_bytes = FD * H;
 
@@ -2051,6 +2545,7 @@ int main(int argc, char **argv) {
      * refiner (wubumm_h3_text_refine), not weight mapping or uploads. */
     h3_phase("text conditioning done");
 
+    h3_phase("  A: text/cond setup");
     /* Final layer weights (used per-step for Euler update) */
     /* pi-H3 replaces the whole final layer (distilled heads + AdaLN table). */
     wubumm_st_t *fl_st = pi3_has("final_layer.video_out.weight") ? pi3_adapter : st;
@@ -2167,12 +2662,14 @@ int main(int argc, char **argv) {
     fwrite(patches, sizeof(float), NUM_PATCHES * VIDEO_CH, f_patches);
     fclose(f_patches);
 
+    h3_phase("  B: final layer + text proj");
     /* Create GPU buffers: DEVICE_LOCAL for GPU compute, staging in HOST_VISIBLE for CPU uploads */
     wubumm_vk_buf_t *gpu_x = wubumm_vk_buf_create(vk, x_bytes, 0); /* DEVICE_LOCAL */
     wubumm_vk_buf_t *gpu_x_staging = wubumm_vk_buf_create(vk, x_bytes, 1); /* HOST_VISIBLE staging */
     fprintf(stderr, "gpu_x: DEVICE_LOCAL, staging mapped=%d\n", gpu_x_staging->mapped ? 1 : 0);
     wubumm_vk_buf_t *gpu_rms_out = wubumm_vk_buf_create(vk, x_bytes, 0); /* RMSNorm output */
     wubumm_vk_buf_t *gpu_res = wubumm_vk_buf_create(vk, x_bytes, 0); /* block residual input */
+    h3_phase("  C: GPU buffers created");
     /* RMS weight buffer: filled with target_rms for per-block normalization */
     wubumm_vk_buf_t *gpu_rms_weight = wubumm_vk_buf_create(vk, H * sizeof(float), 1);
     {
@@ -2213,7 +2710,12 @@ int main(int argc, char **argv) {
      * so it writes rows total_tokens..pad_rows-1 unconditionally. Allocating at x_bytes (860 rows)
      * made that a 1 MB write past the end, which took the device down with VK_ERROR_DEVICE_LOST
      * rather than producing a wrong number. */
-    wubumm_vk_buf_t *gpu_o = wubumm_vk_buf_create(vk, (size_t)pad_rows_qkv * H * sizeof(float), 0);
+    static wubumm_vk_buf_t *s_gpu_o = NULL; static size_t s_gpu_o_rows = 0; static const void *s_gpu_o_vk = NULL;
+    if (s_gpu_o_vk != (const void *)vk || s_gpu_o_rows != (size_t)pad_rows_qkv) {
+        s_gpu_o = wubumm_vk_buf_create(vk, (size_t)pad_rows_qkv * H * sizeof(float), 0);
+        s_gpu_o_rows = (size_t)pad_rows_qkv; s_gpu_o_vk = (const void *)vk;
+    }
+    wubumm_vk_buf_t *gpu_o = s_gpu_o;
     /* H3_VK_F16=1: run the three big FFN GEMMs on the tensor-core f16 kernel (v5,
      * 7.72 TFLOPS measured vs ~4.05 for shader 33). v5 needs M % 64 == 0, so the
      * activations and the outputs get padded rows; every downstream stage addresses by
@@ -2230,7 +2732,7 @@ int main(int argc, char **argv) {
      * with the tiled register-stacked GEMM forced, the result is BIT-IDENTICAL to the
      * coopmat_v10 build - cos 1.000000000, maxabs 0.000e+00 (b44 vs ref_default, 2026-12-03).
      * Forcing tiling would cost 2x (1469 vs 777 ms/block) for zero correctness gain, so
-     * cooperative matrices stay on. The 0.228 outlier was `a26.bin`, produced two minutes
+     * cooperative matrices stay on. The 0.228 outlier was a26.bin, produced two minutes
      * before 2a3cb6b "the flash kernel was async, not fast; sync it and make it the
      * default" - a race artifact, not a kernel difference. Do not reintroduce a guard here
      * without a measurement that shows a divergence between the two paths.
@@ -2264,20 +2766,39 @@ int main(int argc, char **argv) {
           else if (wubumm_vk_r2x_reserve(vk, (size_t)820 * 2 << 20) == 0) r2x_on = 1;
           else fprintf(stderr, "R2X: staging reserve failed, staying immediate\n");
       } }
-    int pad_rows = ((total_tokens + 63) / 64) * 64;
+    int pad_rows = ((total_tokens + 127) / 128) * 128;   /* 128-aligned: see pad_rows_qkv above */
 
-    wubumm_vk_buf_t *gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
+    /* Activation buffers NEVER grow with the block: their size is a function of total_tokens
+     * alone, which is fixed for the whole run. They were allocated per block and never destroyed,
+     * which cost 1-2 GB of vkAllocateMemory per block, pinned VRAM at 7.6 of 8.2 GB, and drove
+     * block upload from 124 ms to 24,000 ms (measured: TIMING block 19 load+upload=22856 ms).
+     * Allocate once for the run and reuse for every block. */
+    static wubumm_vk_buf_t *s_gpu_temp = NULL, *s_gpu_gate = NULL, *s_gpu_up = NULL, *s_gpu_ff = NULL;
+    static size_t s_buf_tokens = 0; static const void *s_buf_vk = NULL;
+    if (s_buf_vk != (const void *)vk || s_buf_tokens != (size_t)total_tokens) {
+        s_gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
+        s_gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+        s_gpu_up   = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+        s_gpu_ff   = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+        s_buf_tokens = (size_t)total_tokens; s_buf_vk = (const void *)vk;
+    }
+    wubumm_vk_buf_t *gpu_temp = s_gpu_temp;
     /* The fp32 FFN intermediates are allocated ONLY for the fp32 path. Under h3_f16 the tensor-core
      * block below rebinds gpu_gate/gpu_up/gpu_ff to the padded buffers (gpu_*_p), so the unpadded
      * 3 x 755 MB allocations were never touched. They still occupied 2.26 GB of an 8 GB card, which
      * pushed the AdaLN modulation tensors (6 x 283 MB) into system RAM - and every shader reading
      * them ran at 14 GB/s, which is PCIe 3.0 x16 speed (measured: bcast 20.2 ms for 283 MB). */
-    wubumm_vk_buf_t *gpu_gate = h3_f16 ? NULL : wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_up   = h3_f16 ? NULL : wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    /* Allocated unconditionally: the ELSE33 fallback dispatches into gpu_gate/gpu_up even when
+     * h3_f16 is set (it is entered from paths the f16 gate does not cover), and a NULL here is a
+     * hard access-violation inside wubumm_vk_dispatch — caught by ASan at wubumm_vk2.c:4895 on the
+     * int8 convrot checkpoint at block 0. Guarding by h3_f16 assumed those buffers are only touched
+     * on the non-f16 route; the int8 route disproves that. */
+    wubumm_vk_buf_t *gpu_gate = s_gpu_gate;
+    wubumm_vk_buf_t *gpu_up   = s_gpu_up;
     /* gpu_ff stays unconditional: under h3_f16 the FFN rebinds gate and up to the padded buffers but
      * swiglu still writes the UNPADDED gpu_ff, so this one is real. (Proved by the first attempt at
      * this patch segfaulting with gpu_ff = NULL: swiglu indexed past the end of a padded row count.) */
-    wubumm_vk_buf_t *gpu_ff   = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_ff   = s_gpu_ff;
     /* f16 tensor-core FFN buffers (only allocated when H3_VK_F16 is on) */
     fg16 = NULL; f1_16 = NULL; f2_16 = NULL;
     wubumm_vk_buf_t *x16 = NULL, *ff16 = NULL;
@@ -2326,10 +2847,10 @@ int main(int argc, char **argv) {
               const size_t drop_fc2 = g_h3_lv2 ? (size_t)H * FD : 0u;
               const size_t drop = drop1 + drop_fc2;
               if (lay.slot_elems > drop) {
-                  /* fc2 is the START of the last region, not the slot end - subtracting `drop`
+                  /* fc2 is the START of the last region, not the slot end - subtracting drop
                    * from slot_elems instead of from fc2 shifted every offset by H*FD and
                    * segfaulted level 1, which had been working. Keep the arithmetic that was
-                   * measured bit-identical and only change what `drop` contains. */
+                   * measured bit-identical and only change what drop contains. */
                   lay.fc1_gate = lay.fc2 - drop;
                   lay.fc1_up   = lay.fc2 - drop;
                   lay.fc2      = lay.fc2 - drop;
@@ -2397,13 +2918,28 @@ int main(int argc, char **argv) {
         /* Sized by IH, not H: out_proj consumes an activation row of width IH (56 heads x 128), so an
          * arena of pad_rows*H is 13 MB short at T=32 and the GEMM reads past it - a device loss with no
          * message. pad_rows >= total_tokens, so this covers every consumer including the qkv CM path. */
-        x16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * IH * sizeof(uint16_t), 0);
+        /* Same rule as gpu_temp/gate/up/ff above: these depend only on pad_rows, which is fixed for
+         * the whole run, but they were created per block and never destroyed. At 6,208 tokens that
+         * is x16 89 MB + ff16 178 MB + gate_p 356 MB + up_p 356 MB + o_p 133 MB = 1.1 GB per block;
+         * after a few blocks VRAM was full and every later block ran at PCIe speed (measured:
+         * block 1 155 ms -> block 50 30,015 ms at 986 tokens). Cache by (vk, pad_rows). */
+        static wubumm_vk_buf_t *s_x16 = NULL, *s_ff16 = NULL, *s_gate_p = NULL, *s_up_p = NULL, *s_o_p = NULL;
+        static size_t s_pad_rows = 0; static const void *s_p16_vk = NULL;
+        if (s_p16_vk != (const void *)vk || s_pad_rows != (size_t)pad_rows) {
+            s_x16    = wubumm_vk_buf_create(vk, (size_t)pad_rows * IH * sizeof(uint16_t), 0);
+            s_ff16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
+            s_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
+            s_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
+            s_o_p    = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(float), 0);
+            s_pad_rows = (size_t)pad_rows; s_p16_vk = (const void *)vk;
+        }
+        x16   = s_x16;
         if (!g_bo16)
             g_bo16 = wubumm_vk_buf_create(vk, (size_t)H * IH * sizeof(uint16_t), 0);
-        ff16  = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
-        gpu_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
-        gpu_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
-        gpu_o_p    = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(float), 0);
+        ff16  = s_ff16;
+        gpu_gate_p = s_gate_p;
+        gpu_up_p   = s_up_p;
+        gpu_o_p    = s_o_p;
         /* Level 2 removes f2_16 FROM THE LAYOUT on purpose, so its absence is a design fact, not an
          * allocation failure. Testing it unconditionally demoted the engine to the FP32 path, which
          * then segfaulted on f16 weight buffers that level 2 also never creates. */
@@ -2473,6 +3009,7 @@ int main(int argc, char **argv) {
         patches_cpu[5], patches_cpu[6], patches_cpu[7], patches_cpu[8], patches_cpu[9]);
     }
 
+    h3_phase("  D: rms + hive + adaln");
     /* Check patch_w before upload */
     {
         float *pw_check = malloc((size_t)H * VIDEO_CH * sizeof(float));
@@ -2483,6 +3020,8 @@ int main(int argc, char **argv) {
         free(pw_check);
     }
 
+    tstamp("E1 start");
+    h3_phase("  E1: pw check + get");
     /* gpu_x = patches @ patch_w^T (FP32 GEMM) */
     /* GEMM shader expects B in [N, K] = [out, in] layout */
     /* video_patch_proj.weight is F32 in this checkpoint */
@@ -2502,6 +3041,7 @@ int main(int argc, char **argv) {
         patch_w[0], patch_w[1], patch_w[2], patch_w[3], patch_w[4],
         patch_w[5], patch_w[6], patch_w[7], patch_w[8], patch_w[9]);
     }
+    tstamp("patch_w get+upload");
     free(patch_w);
 
     { uint32_t p[] = {(uint32_t)NUM_PATCHES, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
@@ -2517,14 +3057,23 @@ int main(int argc, char **argv) {
        * computing the same projection with different kernels. Using 33 here makes the run
        * self-consistent. Grid order matches the existing shader-33 call site: (ceil(N/64),
        * ceil(M/64), 1). */
+      tstamp("pre patch gemm");
+      /* Shader 20 vs 33 measured IDENTICAL here (489/489 ms waits, same hash), so the ~1 s is not
+       * this kernel - it is the GPU draining ~1.5 GB of queued uploads, surfacing at the next
+       * sync point. Kept at 33 for consistency with the sampler path. */
       int gemm_ret = wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64,
                                         (NUM_PATCHES + 63) / 64, 1);
       fprintf(stderr, "Patch proj GEMM dispatch (shader 33) returned: %d\n", gemm_ret); }
+    tstamp("patch gemm dispatched");
     
-    /* Debug: check patch projection output */
+    /* Debug: check patch projection output. OPT-IN: this readback is a full GPU sync and it makes the
+     * engine wait on everything already queued, which turns overlappable GPU work into serialized
+     * wall time (measured ~490 ms here). Production runs do not read these numbers. */
+    if (getenv("H3_DEBUG"))
     {
         float *dbg = malloc(x_bytes);
         wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        tstamp("debug copy back (waits for GEMM)");
         memcpy(dbg, gpu_x_staging->mapped, x_bytes);
         float dmin=1e30f, dmax=-1e30f;
         int zero_cnt = 0;
@@ -2541,6 +3090,7 @@ int main(int argc, char **argv) {
     if (text_emb && text_len > 0) {
         float *cpu_x = malloc(x_bytes);
         wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        tstamp("text-emb readback (2nd copy)");
         memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
         // Shift patch data to make room for text embeddings
         memmove(cpu_x + (size_t)video_start * H, cpu_x, (size_t)NUM_PATCHES * H * sizeof(float));
@@ -2550,6 +3100,7 @@ int main(int argc, char **argv) {
         const float text_scale = 1.0f;
         for (int i = 0; i < (size_t)text_len * H; i++)
             cpu_x[i] = text_emb[i] * text_scale;
+        tstamp("text-emb scale loop");
         // Copy to GPU via staging buffer (CPU write → staging → vkCmdCopyBuffer → gpu_x)
         memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
         wubumm_vk_buf_flush(vk, gpu_x_staging);
@@ -2594,20 +3145,36 @@ int main(int argc, char **argv) {
                         an[i+1] = (float)(mag * sin(2.0 * 3.141592653589793 * u2));
                 }
             }
+        h3_phase("  E2: patch_w upload");
+        tstamp("audio get + noise gen");
         audio_noise_done:
             { FILE *f = fopen("build/audio_noise.bin", "wb");
               fwrite(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f); fclose(f); }
             float *ae = calloc((size_t)audio_rows * H, sizeof(float));
-            for (int r = 0; r < audio_rows; r++)
-                for (int c = 0; c < AUDIO_CH; c++) {
-                    float v = an[(size_t)r * AUDIO_CH + c];
-                    for (int i = 0; i < H; i++) ae[(size_t)r * H + i] += v * aw[(size_t)i * AUDIO_CH + c];
+            /* Loop order swapped to (r, i, c). Each element still accumulates in ASCENDING c, so the
+             * arithmetic - and therefore the output - is bit-identical; MSVC does not reassociate
+             * floats at /O2 without /fp:fast. What changes is locality: aw[] row i is now walked
+             * contiguously once, instead of a fresh cache line per multiply-add. The old order did
+             * audio_rows x AUDIO_CH x H strided FMAs and measured 0.98 s - essentially the whole
+             * 1.0 s setup phase. */
+            for (int r = 0; r < audio_rows; r++) {
+                const float *anr = an + (size_t)r * AUDIO_CH;
+                float *aer = ae + (size_t)r * H;
+                for (int i = 0; i < H; i++) {
+                    const float *awr = aw + (size_t)i * AUDIO_CH;
+                    float acc = 0.0f;
+                    for (int c = 0; c < AUDIO_CH; c++) acc += anr[c] * awr[c];
+                    aer[i] = acc;
                 }
+            }
+            tstamp("audio proj loop");
             for (int r = 0; r < audio_rows; r++)
                 for (int i = 0; i < H; i++) ae[(size_t)r * H + i] += ab[i];
+            tstamp("audio bias");
             float *cpu_x = malloc(x_bytes);
             wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
             memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
+            h3_phase("  E3: gpu_x copy + back");
             for (int r = 0; r < audio_rows; r++)
                 memcpy(cpu_x + (size_t)(text_len + r) * H, ae + (size_t)r * H, H * sizeof(float));
             memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
@@ -2619,14 +3186,32 @@ int main(int argc, char **argv) {
         audio_pw = aw; audio_pb = ab;   /* kept: re-packed each step */
     }
 
-    /* Debug: check x after text upload */
+    /* Debug: check x after text upload. OPT-IN for the same reason as the block above. */
+    if (getenv("H3_DEBUG"))
     {
         float *dbg = malloc(x_bytes);
         wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        tstamp("2nd readback (sync point)");
         memcpy(dbg, gpu_x_staging->mapped, x_bytes);
         fprintf(stderr, "After text upload: text[0..2] = %.4f %.4f %.4f, video[0..2] = %.4f %.4f %.4f\n",
             dbg[0], dbg[1], dbg[2],
             dbg[text_len*H], dbg[text_len*H+1], dbg[text_len*H+2]);
+        /* Are the text rows actually distinct? If the upload tiled one row, the prompt never reaches
+         * the transformer however good the encoder is. */
+        {
+            double r0 = 0.0;
+            for (int d = 0; d < H; d++) r0 += (double)dbg[d] * dbg[d];
+            r0 = sqrt(r0 / H);
+            double dd = 0.0;
+            for (int r = 1; r < text_len; r++) {
+                double s = 0.0;
+                for (int d = 0; d < H; d++) s += fabs((double)dbg[(size_t)r*H+d] - (double)dbg[d]);
+                dd += s / H;
+            }
+            if (text_len > 1) dd /= (text_len - 1);
+            fprintf(stderr, "TEXT ROWS on GPU: %d rows, rms(row0)=%.4f, mean|row_i-row0|=%.5f (%.2f%%)\n",
+                    text_len, r0, dd, r0 > 0 ? 100.0*dd/r0 : 0.0);
+        }
         float dmin=1e30f, dmax=-1e30f;
         int zero_count = 0;
         for (int i = 0; i < NUM_PATCHES * H; i++) {
@@ -2655,6 +3240,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 16; i++)
         rope_inv_freq[i] = 1.0f / powf(10000.0f, (float)i / 16.0f);
     
+    tstamp("gpu_x copy + writeback");
+    h3_phase("  E4: write-back + patches");
     float *dit_rope_cos_sin = malloc((size_t)total_tokens * 96 * sizeof(float));
     /* Exact ComfyUI position scheme (comfy/ldm/minimax/model.py::PackedLayout):
      *   text rows   : (t=i, h=0, w=0) for i < text_len
@@ -2738,6 +3325,7 @@ int main(int argc, char **argv) {
     fclose(f_cs);
     /* v4 shader expects ROPE_DIM=96 with cos[0..95], sin[0..95].
      * Authoritative convention: 48 pairs (d, d+48) sharing the same (c,s). */
+    h3_phase("  E: audio proj + pre-rope");
     wubumm_vk_buf_t *gpu_cos_sin96 = wubumm_vk_buf_create(vk, (size_t)total_tokens * 192 * sizeof(float), 0);
     {
         float *cs96 = (float*)malloc((size_t)total_tokens * 192 * sizeof(float));
@@ -2768,9 +3356,9 @@ int main(int argc, char **argv) {
      *   - f32 checkpoints: h3vk2_ub_add(ub, vk, bq, bw->qkv, IH*H*sizeof(float)) copies f32 in;
      *   - f16 checkpoints: wubumm_vk_widen_f16() WIDENS f16 -> f32 into bq..bf2 (its dst is f32 by
      *     contract, see src/wubumm_vk2.c:2103 "Widen src_f16 into dst_f32");
-     *   - the GEMM reads them: gemm_tiled (shader 33) declares `StructuredBuffer<float> B`.
+     *   - the GEMM reads them: gemm_tiled (shader 33) declares StructuredBuffer<float> B.
      *
-     * dc0dc62 sized these `sizeof(uint16_t)` by reasoning only about convrot_i8_f16's packed-f16
+     * dc0dc62 sized these sizeof(uint16_t) by reasoning only about convrot_i8_f16's packed-f16
      * output, and that was a 2x under-allocation of all seven matrices (IH*H = 38,535,168 elems,
      * so each was 77 MB short). Every widen then ran 77 MB past the end of its buffer -- silent
      * VRAM corruption, measured as the 16-px mosaic: T=7 latent neighbour-cos 0.517 against 0.905
@@ -2781,6 +3369,7 @@ int main(int argc, char **argv) {
      * an f16 staging region and then widen into these f32 buffers (or gain an f32 output variant).
      * Never resize the GEMM's buffers to match a writer that disagrees with the reader. */
     const size_t wcell = sizeof(float);
+    h3_phase("  F: rope built");
     bq = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
     bk = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
     bv = wubumm_vk_buf_create(vk, (size_t)IH * H * wcell, 0);
@@ -2832,12 +3421,50 @@ int main(int argc, char **argv) {
     /* Raw INT8 weight + scale buffers for GPU dequant */
     i8_qkv = wubumm_vk_buf_create(vk, (size_t)3 * IH * H, 0);
     i8_out = wubumm_vk_buf_create(vk, (size_t)IH * H, 0);
+    /* +147 MiB of parity-1 slots so a later block's upload never clobbers the current block's bytes. */
+    i8_qkv_p1 = wubumm_vk_buf_create(vk, (size_t)3 * IH * H, 0);
+    i8_out_p1 = wubumm_vk_buf_create(vk, (size_t)IH * H, 0);
     i8_fc1 = wubumm_vk_buf_create(vk, (size_t)2 * FD * H, 0);
     i8_fc2 = wubumm_vk_buf_create(vk, (size_t)FD * H, 0);
+    h3_phase("  G: per-block weight buffers");
     sc_qkv = wubumm_vk_buf_create(vk, (size_t)3 * IH * sizeof(float), 0);
     sc_out = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
     sc_fc1 = wubumm_vk_buf_create(vk, (size_t)2 * FD * sizeof(float), 0);
     sc_fc2 = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    /* Canonical handles + parity-1 copies: the worker writes N+1's scales/norms into its own slot
+     * while block N's compute reads slot N&1. Without these the scales are a shared-buffer race. */
+    c_norm1_w = norm1_w; c_norm2_w = norm2_w;
+    c_sc_qkv = sc_qkv; c_sc_out = sc_out; c_sc_fc1 = sc_fc1; c_sc_fc2 = sc_fc2;
+    c_norm1_w_p1 = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    c_norm2_w_p1 = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    c_sc_qkv_p1  = wubumm_vk_buf_create(vk, (size_t)3 * IH * sizeof(float), 0);
+    c_sc_out_p1  = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    c_sc_fc1_p1  = wubumm_vk_buf_create(vk, (size_t)2 * FD * sizeof(float), 0);
+    c_sc_fc2_p1  = wubumm_vk_buf_create(vk, (size_t)H * sizeof(float), 0);
+    /* W4A8 tier: int4 halves the weight bytes and the [N, K/64] scale tables add 6.2%, so all four
+     * buffers together are ~130 MB where the pinned F32 tier is 1.54 GB per block. */
+    if (getenv("H3_GEMM_I4G") && getenv("H3_RESIDENT")) {
+        fprintf(stderr, "H3_GEMM_I4G: ignored - the W4A8 buffers are shared slots, which cannot coexist\n"
+                        "             with pinned per-block weights (H3_RESIDENT). Unset H3_RESIDENT.\n");
+    } else if (getenv("H3_GEMM_I4G")) {
+        /* TWO slots, one per block parity - same reason res_i8_* is pinned per block: the prefetch
+         * thread prepares block N+1 while the main thread still reads block N's weights. With one
+         * shared slot the next block's repack lands in the middle of the current block's GEMMs; that
+         * measured cos 0.6417 against the v6 reference, which is the signature of reading someone
+         * else's weights, not of quantisation error. Two slots cost ~130 MB and remove the race. */
+        i4_fc1  = wubumm_vk_buf_create(vk, (size_t)2 * FD * (size_t)H, 0);
+        scg_fc1 = wubumm_vk_buf_create(vk, (size_t)2 * (size_t)(2 * FD) * (size_t)(H / h3_i4g_group()) * sizeof(float), 0);
+        i4_fc2  = wubumm_vk_buf_create(vk, (size_t)2 * (size_t)FD * (size_t)H / 2u, 0);
+        scg_fc2 = wubumm_vk_buf_create(vk, (size_t)2 * (size_t)H * (size_t)(FD / h3_i4g_group()) * sizeof(float), 0);
+        if (!i4_fc1 || !scg_fc1 || !i4_fc2 || !scg_fc2) {
+            fprintf(stderr, "H3_GEMM_I4G: buffer alloc failed - staying on the int8/f16 path\n");
+            i4_fc1 = NULL; scg_fc1 = NULL; i4_fc2 = NULL; scg_fc2 = NULL;
+        } else {
+            fprintf(stderr, "H3_GEMM_I4G: W4A8 buffers ON (%.0f MB weights + %.0f MB group scales)\n",
+                    (double)((long long)FD * H + ((long long)FD * H) / 2) / 1048576.0,
+                    (double)((2LL * FD * (H / h3_i4g_group()) + (long long)H * (FD / h3_i4g_group())) * 4) / 1048576.0);
+        }
+    }
     /* Remember the shared slots: prepare_block_weights() repoints these for resident blocks. */
     sh_i8_qkv = i8_qkv; sh_sc_qkv = sc_qkv; sh_i8_out = i8_out; sh_sc_out = sc_out;
     sh_i8_fc1 = i8_fc1; sh_sc_fc1 = sc_fc1; sh_i8_fc2 = i8_fc2; sh_sc_fc2 = sc_fc2;
@@ -2879,7 +3506,7 @@ int main(int argc, char **argv) {
                 }
                 res_bytes += (size_t)3*IH*H + (size_t)IH*H + (size_t)2*FD*H + (size_t)FD*H;
                 /* The tier the GEMM reads: 7 FLOATS per weight element, not halves. The GEMM
-                 * (gemm_tiled, shader 33) binds `StructuredBuffer<float> B`, and widen_f16 writes
+                 * (gemm_tiled, shader 33) binds StructuredBuffer<float> B, and widen_f16 writes
                  * f32 here, so sizeof(uint16_t) under-allocated this tier by 2x as well -- and
                  * because these are the buffers that actually get pinned, an H3_RESIDENT run
                  * corrupted exactly the blocks it cached. Sized as the consumer reads them. */
@@ -3015,11 +3642,13 @@ int main(int argc, char **argv) {
 
     /* ===== MAIN DENOISING LOOP: outer=steps, inner=blocks ===== */
     h3_phase("setup done (layer weights, adaln table, buffers, uploads)");
+    tstamp("post-setup");
 
     /* H3_ROT_SELFTEST=1: validate the h3_rot_x shader against the CPU butterfly ON REAL DATA,
      * before it is wired into the model path. Takes a slice of gpu_x, rotates a copy on the CPU
      * with the engine's own wubumm_convrot_group256, runs the shader on the same slice, and
      * compares. Prints only; the model output is untouched. */
+    tstamp("pre-gemm-bench");
     /* H3_GEMM_BENCH=1: measure the coopmat kernel in ISOLATION across shapes, so its scaling law
      * comes from data instead of from reading the source. Four successive models of this kernel
      * have been wrong this session; this prints TFLOPS and effective GB/s per shape, varying M
@@ -3258,6 +3887,7 @@ int main(int argc, char **argv) {
                   apth, anchor_n, VIDEO_CH);
       } }
 
+    tstamp("step loop entry");
     for (int step = 0; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
@@ -3369,7 +3999,7 @@ int main(int argc, char **argv) {
          * patch-projection dispatch, and cost a 3500x blow-up of the 17 conditioning rows from
          * step 1 (rms 2.2283 -> 6930.69). Reference behaviour: comfy/ldm/minimax/model.py
          * _embed_and_pack() allocates a fresh packed tensor per forward and re-assigns text rows
-         * from `text_states` every call. */
+         * from text_states every call. */
 
         /* Compute time embedding */
         {
@@ -3492,6 +4122,7 @@ int main(int argc, char **argv) {
             if (bl_end > n_layers) bl_end = n_layers;
             fprintf(stderr, "  === Pass %d: logical blocks %d-%d ===\n", pass+1, bl_start+1, bl_end);
             for (int bl_logical = bl_start; bl_logical < bl_end; bl_logical++) {
+               tstamp("blk gap");
             phase_mark("weights");
             int bl = phys[bl_logical];
             /* Where does the mystery 9 s go? Split it: this stamp is the first statement of the
@@ -3510,7 +4141,11 @@ int main(int argc, char **argv) {
                   probe_done = 1;
                   wubumm_vk_probe_copy_async(vk, (size_t)768 << 20);
               } }
-            int do_debug = (bl_logical == start_bl) && !getenv("H3_NO_DEBUG");
+            /* OPT-IN. This dump downloads GPU buffers to the host and syncs on the first block, and
+             * measured 1.3 s of pure wall time per run (10,347/10,371 ms with it off vs
+             * 11,783/11,603 with it on, identical latent). Diagnostics that cost more than the thing
+             * they diagnose must be asked for: H3_DEBUG=1. */
+            int do_debug = (bl_logical == start_bl) && getenv("H3_DEBUG");
             fprintf(stderr, "    logical %d -> physical %d\n", bl_logical + 1, bl + 1);
                 if (do_debug) {
                     float *xin = malloc(x_bytes);
@@ -3520,7 +4155,7 @@ int main(int argc, char **argv) {
                       fprintf(stderr, "BLOCK0 INPUT: text rows rms=%.4f absmax=%.2f (text_len=%d video_start=%d total=%d)\n",
                               sqrt(acc/((double)text_len*H)), amx, text_len, video_start, total_tokens); }
                     if (bl_logical == 0 && (step == 0 || getenv("H3_DUMP_STAGE"))) {
-                        /* Dumped for EVERY step, not just step 0. The original `step == 0` gate hid exactly the
+                        /* Dumped for EVERY step, not just step 0. The original step == 0 gate hid exactly the
                          * thing that mattered: step 0 enters block 0 at rms 2.09 and step 1's residual explodes to
                          * 965, but we never observed what step 1 actually fed in. If this reads ~2.1 at step 1 too,
                          * the corruption is inside the block; if it reads ~336 or worse, gpu_x was only partially
@@ -3558,11 +4193,13 @@ int main(int argc, char **argv) {
 
             /* Load block weights (one block ahead, overlapped with compute) */
             BlockWeights bw;
+            int pf_did_upload = 0;
             if (hPrefetch && prefetch_bi == bl) {
                 fprintf(stderr, "PREFETCH consume block %d\n", bl+1);
                 WaitForSingleObject(hPrefetch, INFINITE);
                 CloseHandle(hPrefetch); hPrefetch = NULL;
                 bw = prefetch_bw;
+                pf_did_upload = 0;   /* worker off: CPU-bound, overlap is a net loss (see comment above) */
             } else if (h3vk2_blockw_load(gw, st, bl, &g_dims, gpu_dequant, gpu_widen, &bw) < 0) {
                 fprintf(stderr, "  ERROR: failed to load block %d\n", bl);
                 break;
@@ -3590,7 +4227,8 @@ int main(int argc, char **argv) {
                 wubumm_vk_r2x_mode = 0;
             } else {
                 g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)bl) : 0;
-                prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
+                if (!pf_did_upload) prepare_block_weights(vk, st, &bw, bl, phys, h3_f16);
+                else h3_bind_block_tls(bl);   /* worker uploaded it; still bind OUR pointers */
             }
             double t_upload_done = h3_now_s();
             /* Prefetch across pass boundaries too (bl_logical+1 may equal bl_end):
@@ -3901,6 +4539,15 @@ int main(int argc, char **argv) {
                 if (qkv_cmat && scratch_f16 && x16 && g_f16_weights_ready && pad_rows >= 64) {
                     const size_t slice = (size_t)IH * H;
                     wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
+                if (pad_rows > total_tokens && x16) {
+                    /* x16 holds only total_tokens*H f16 - the 128-row pad is still DISPATCHED by the
+                     * CM/int4 GEMMs, which then read rows nobody wrote. Vulkan calls that poison and
+                     * consuming it is undefined behaviour, so the pad tail is zeroed explicitly
+                     * instead of being whatever the arena last held. */
+                    wubumm_vk_buf_t xt = *x16;
+                    xt.offset += (uint32_t)((size_t)total_tokens * H * sizeof(uint16_t));
+                    wubumm_vk_buf_zero(vk, &xt, (size_t)(pad_rows - total_tokens) * H * sizeof(uint16_t));
+                }
                     wubumm_vk_buf_t wq = *scratch_f16, wk = *scratch_f16, wv = *scratch_f16;
                     if (getenv("H3_FILLPROBE") && bl == 0)
                         fprintf(stderr, "VIEW base=%p qkv_src=%u\n",
@@ -4120,7 +4767,7 @@ int main(int argc, char **argv) {
                 if (nr) fprintf(stderr, "CUDA_INTEROP: qknorm-only failed rc=%d\n", nr);
             }
             /* Attention runs on whichever backend was selected. It used to live entirely inside
-             * `use_cuda_interop && use_cuda_attn`, which meant a Vulkan build (interop off) took
+             * use_cuda_interop && use_cuda_attn, which meant a Vulkan build (interop off) took
              * the else-chain below and never executed the coopmat kernel at all -- and the
              * else-chain's first arm is a CUDA host-f32 call. Silent-wrong is worse than slow:
              * the block still "succeeded", it just had no attention in it. */
@@ -4335,6 +4982,27 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
               }
             }
             }
+                  { static int attnstat_done = 0;
+                  if (!attnstat_done && getenv("H3_ATTNSTAT")) {
+                      attnstat_done = 1;
+                      /* Does the attention output actually depend on the token? If every row is the
+                       * same, attention is a no-op and each token only sees position-wise ops. */
+                      float *st = (float*)malloc((size_t)total_tokens * IH * sizeof(float));
+                      wubumm_vk_buf_download(vk, gpu_attn_buf, st, (size_t)total_tokens * IH * sizeof(float));
+                      double ss = 0; for (long i = 0; i < (long)total_tokens * IH; i++) ss += (double)st[i]*st[i];
+                      double r0 = 0, dd = 0;
+                      for (int d = 0; d < IH; d++) r0 += (double)st[d]*st[d];
+                      r0 = sqrt(r0 / IH);
+                      for (int r = 1; r < total_tokens; r++) {
+                          double s2 = 0; for (int d = 0; d < IH; d++) s2 += fabs(st[(size_t)r*IH+d] - st[d]);
+                          dd += s2 / IH;
+                      }
+                      dd /= (double)(total_tokens - 1);
+                      fprintf(stderr, "ATTNSTAT block0: rms(all)=%.4f rms(row0)=%.5f mean|row_i-row0|=%.5f (%.2f%%)\n",
+                              sqrt(ss / ((double)total_tokens * IH)), r0, dd, r0 > 0 ? 100.0*dd/r0 : 0.0);
+                      free(st);
+                  }
+                  }
                   if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
                   double t_out0 = h3_now_s();
 
@@ -4602,15 +5270,27 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             }
             /* 7. FFN gate + up */
             /* The int8 request must select this branch on its own. At low-VRAM level 2 the f16
-             * expansion of fc1 does not exist by design, so `bw.fc1_f16` is null and the old
+             * expansion of fc1 does not exist by design, so bw.fc1_f16 is null and the old
              * condition fell through to the shader-33 path, which binds bfg/bf1 - buffers that
              * also do not exist - and segfaulted on the null handle. A mode defined by the
              * ABSENCE of a tensor cannot be gated on the presence of that tensor. */
             const int i8raw_on = getenv("H3_GEMM_I8RAW") != NULL;
             if ((bw.fc1_f16 || g_i8_f16_ready || i8raw_on) && h3_f16) {
+                if (getenv("H3_FFNSEL") || getenv("H3_TIMING"))
+                    fprintf(stderr, "FFNSEL bl=%d h3_f16=%d fc1_f16=%p i8_ready=%d i8raw=%d -> branch=CM\n",
+                            bl, h3_f16, (void *)bw.fc1_f16, g_i8_f16_ready, i8raw_on);
                 /* tensor-core f16: one activation cast serves both gate and up.
                  * v6 zero-initialises the accumulator in-register, so no C clear is needed. */
                 wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
+                if (pad_rows > total_tokens && x16) {
+                    /* x16 holds only total_tokens*H f16 - the 128-row pad is still DISPATCHED by the
+                     * CM/int4 GEMMs, which then read rows nobody wrote. Vulkan calls that poison and
+                     * consuming it is undefined behaviour, so the pad tail is zeroed explicitly
+                     * instead of being whatever the arena last held. */
+                    wubumm_vk_buf_t xt = *x16;
+                    xt.offset += (uint32_t)((size_t)total_tokens * H * sizeof(uint16_t));
+                    wubumm_vk_buf_zero(vk, &xt, (size_t)(pad_rows - total_tokens) * H * sizeof(uint16_t));
+                }
                 gpu_gate = gpu_gate_p;
                 gpu_up   = gpu_up_p;
                 if (getenv("H3_DUMP_RT") && bl < 6)
@@ -4621,6 +5301,40 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                             (unsigned long long)(fg16->offset + FG_BY(bl)));
                 const double tf0 = h3_now_s();
                 { wubumm_vk_buf_t fg_par = *fg16; fg_par.offset += (uint32_t)FG_BY(bl);
+                  if (getenv("H3_F16_VERIFY") && do_debug) {
+                      /* Is the f16 weight buffer actually this block's weights? The kernel is 1e-8
+                       * accurate in the bench, so production inputs are the suspect. */
+                      size_t nb = (size_t)FD * H * sizeof(uint16_t);
+                      wubumm_vk_queue_wait(vk);   /* instrument validity: read AFTER the work lands */
+                      {
+                          size_t xb = (size_t)total_tokens * H * sizeof(uint16_t);
+                          uint16_t *dx = (uint16_t *)malloc(xb);
+                          if (dx) {
+                              wubumm_vk_buf_download(vk, x16, dx, xb);
+                              FILE *fx = fopen("build/x16_vram.bin", "wb");
+                              if (fx) { fwrite(dx, 1, xb, fx); fclose(fx); }
+                              free(dx);
+                          }
+                      }
+                      {   /* base-vs-view discriminator: same size read from fg16 offset 0 */
+                          uint16_t *dvb = (uint16_t *)malloc(nb);
+                          if (dvb) {
+                              wubumm_vk_buf_download(vk, fg16, dvb, nb);
+                              FILE *fb = fopen("build/fg16_base.bin", "wb");
+                              if (fb) { fwrite(dvb, 1, nb, fb); fclose(fb); }
+                              free(dvb);
+                          }
+                      }
+                      uint16_t *dvw = (uint16_t *)malloc(nb);
+                      if (dvw) {
+                          wubumm_vk_buf_download(vk, &fg_par, dvw, nb);
+                          FILE *fv = fopen("build/fg16_vram.bin", "wb");
+                          if (fv) { fwrite(dvw, 1, nb, fv); fclose(fv); }
+                          free(dvw);
+                      }
+                      FILE *fh2 = fopen("build/fg16_host.bin", "wb");
+                      if (fh2) { fwrite(bw.fc1_f16, 1, nb, fh2); fclose(fh2); }
+                  }
                   /* LOW-VRAM MODE (H3_GEMM_I8RAW=1), not a speed path. Measured: bit-identical to
                    * v10 (cos 1.000000000 / maxabs 0.000e+00) but 1,023 -> 3,094 ms per block, because
                    * a 128-row M tile re-reads the weight tile M/128 = 93 times, so the dequant is
@@ -4628,19 +5342,118 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                    * forces x onto the PCIe bus, that trade is worth taking; on a card with room it
                    * never is. Gate half: int8 bytes [0, FD*H), scale row 0. */
                   int r_i8 = -1;
-                  if (getenv("H3_GEMM_I8RAW"))
+                  if (i4_fc1 && getenv("H3_GEMM_I4G") && !getenv("H3_I4G_NOGATE")) {
+                      /* parity slot: block N+1 is packed into the other half, so this block's GEMMs
+                       * must read the half that matches its own parity. */
+                      wubumm_vk_buf_t w4g = *i4_fc1, s4g = *scg_fc1;
+                      if (bl & 1) {
+                          w4g.offset += (uint32_t)((size_t)FD * (size_t)H);
+                          s4g.offset += (uint32_t)((size_t)(2 * FD) * (size_t)(H / h3_i4g_group()) * sizeof(float));
+                      }
+                      fprintf(stderr, "PARG bl=%d slot=%u ", bl, (unsigned)(bl & 1));
+                      r_i8 = wubumm_vk_gemm_cmat_i4g(vk, gpu_gate, x16, &w4g, &s4g,
+                                                     (uint32_t)pad_rows, FD, H, 0u, h3_i4g_group());
+                      fprintf(stderr, "GTRC gate=%d ", r_i8);
+                      if (getenv("H3_I4G_IMMDUMP") && do_debug) {   /* do_debug == bl_logical == start_bl, so this is the SAME block the c_ffn_gate.bin dump uses */
+                          /* does the dispatch land AT ALL? wait the queue and read the buffer back right
+                           * here, before SwiGLU, then compare with the post-stage dump (which equals v6). */
+                          wubumm_vk_queue_wait(vk);
+                          {   /* AFTER the dispatch: this is what the GEMM actually consumed */
+                              size_t nb2 = (size_t)FD * H * sizeof(uint16_t);
+                              uint16_t *dwa = (uint16_t *)malloc(nb2);
+                              if (dwa) {
+                                  wubumm_vk_buf_download(vk, &fg_par, dwa, nb2);
+                                  FILE *fa = fopen("build/fg16_after.bin", "wb");
+                                  if (fa) { fwrite(dwa, 1, nb2, fa); fclose(fa); }
+                                  free(dwa);
+                              }
+                          }
+                          float *dq = (float *)malloc((size_t)total_tokens * FD * sizeof(float));
+                          if (dq) {
+                              wubumm_vk_buf_download(vk, gpu_gate, dq, (size_t)total_tokens * FD * sizeof(float));
+                              FILE *fq = fopen("build/gate_i4_imm.bin", "wb");
+                              if (fq) { fwrite(dq, sizeof(float), (size_t)total_tokens * FD, fq); fclose(fq); }
+                              free(dq);
+                          }
+                      }
+                  }
+                  else if (getenv("H3_GEMM_I8RAW"))
                       r_i8 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_gate, x16, i8_fc1, sc_fc1,
                                                        (uint32_t)pad_rows, FD, H, 0u);
+                  if (getenv("H3_FFNSEL") || getenv("H3_TIMING"))
+                      fprintf(stderr, "GATER r_i8=%d i4_fc1=%p\n", r_i8, (void *)i4_fc1);
                   if (r_i8 != 0) {
                       if (getenv("H3_GEMM_I8RAW"))
                           fprintf(stderr, "I8RAW gate rc=%d - falling back to v6\n", r_i8);
                       wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H);
                   } }
-                { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);
+                if (getenv("H3_BFG_DUMP") && do_debug) {
+                /* The tensor-core FFN binds bfg/bf1 (widened f16), NOT fg16. Dump the real store. */
+                wubumm_vk_queue_wait(vk);
+                size_t nbb = (size_t)FD * H * sizeof(uint16_t);
+                uint16_t *dbg2 = (uint16_t *)malloc(nbb);
+                if (dbg2) {
+                    wubumm_vk_buf_download(vk, bfg, dbg2, nbb);
+                    FILE *fb2 = fopen("build/bfg_dump.bin", "wb");
+                    if (fb2) { fwrite(dbg2, 1, nbb, fb2); fclose(fb2); }
+                    free(dbg2);
+                    fprintf(stderr, "HANDLES bfg=(%p,%zu) f1=(%p,%zu) f2=(%p,%zu) fg16=(%p,%zu) scratch=(%p,%zu)\n",
+                            bfg ? (void *)bfg->buffer : NULL, bfg ? (size_t)bfg->offset : (size_t)0,
+                            f1_16 ? (void *)f1_16->buffer : NULL, f1_16 ? (size_t)f1_16->offset : (size_t)0,
+                            f2_16 ? (void *)f2_16->buffer : NULL, f2_16 ? (size_t)f2_16->offset : (size_t)0,
+                            fg16 ? (void *)fg16->buffer : NULL, fg16 ? (size_t)fg16->offset : (size_t)0,
+                            scratch_f16 ? (void *)scratch_f16->buffer : NULL, scratch_f16 ? (size_t)scratch_f16->offset : (size_t)0);
+                    fprintf(stderr, "BFGDUMP done (%zu bytes)\n", nbb);
+                }
+            }
+            if (getenv("H3_CANARY")) {
+                /* Discriminator: poison gpu_gate AFTER the FFN branch. If the final latent contains
+                 * NaN, this branch is the live producer of gpu_ff. If it is finite, the branch is
+                 * dead code and the real FFN producer is elsewhere. */
+                size_t nbcan = (size_t)pad_rows * FD * sizeof(float);
+                float *nanc = (float *)malloc(nbcan);
+                if (nanc) {
+                    for (size_t z = 0; z < nbcan / sizeof(float); z++) { unsigned bits = 0x7FC00000u; float fv; memcpy(&fv, &bits, 4); nanc[z] = fv; }
+                    wubumm_vk_buf_upload(vk, gpu_gate, nanc, nbcan);
+                    free(nanc);
+                    fprintf(stderr, "CANARY gpu_gate poisoned (%.1f MB)\n", (double)nbcan / 1048576.0);
+                }
+            }
+            if (getenv("H3_F16_AFTER_DUMP") && do_debug) {
+                /* after the gate GEMM has been recorded for whichever path ran: what did it consume? */
+                wubumm_vk_queue_wait(vk);
+                size_t nb3 = (size_t)FD * H * sizeof(uint16_t);
+                uint16_t *dwx = (uint16_t *)malloc(nb3);
+                if (dwx) {
+                    wubumm_vk_buf_t fgv = *fg16; fgv.offset += (uint32_t)FG_BY(bl);
+                    wubumm_vk_buf_download(vk, &fgv, dwx, nb3);
+                    FILE *fa = fopen("build/fg16_after.bin", "wb");
+                    if (fa) { fwrite(dwx, 1, nb3, fa); fclose(fa); }
+                    free(dwx);
+                }
+            }
+            { wubumm_vk_buf_t f1_par = *f1_16; f1_par.offset += (uint32_t)F1_BY(bl);
                   /* up half: int8 bytes [FD*H, 2*FD*H), scale rows start at FD */
                   wubumm_vk_buf_t w8u = *i8_fc1; w8u.offset += (uint32_t)(FD * H);
                   int r_i8u = -1;
-                  if (getenv("H3_GEMM_I8RAW"))
+                  if (i4_fc1 && getenv("H3_GEMM_I4G") && !getenv("H3_I4G_NOUP")) {
+                      /* W4A8: rows FD..2FD of the packed fc1, i.e. FD*(H/2) bytes in; scale rows
+                       * start at FD because the scale table is [2*FD, H/64]. */
+                      wubumm_vk_buf_t w4u = *i4_fc1, s4u = *scg_fc1;
+                      const uint32_t ng1 = (uint32_t)(H / h3_i4g_group());
+                      /* the packed WEIGHTS are split by row (up lives at row FD), but the SCALE table is
+                       * addressed by pc.scale_row_offset inside the kernel - shifting the buffer as well
+                       * made the kernel read row 2*FD and wrap into the other slot (cos 0.6417 -> 0.9829
+                       * only after the parity fix; this is the second half of that bug). */
+                      w4u.offset += (uint32_t)((size_t)FD * (size_t)(H / 2));
+                      if (bl & 1) {
+                          w4u.offset += (uint32_t)((size_t)FD * (size_t)H);
+                          s4u.offset += (uint32_t)((size_t)(2 * FD) * ng1 * sizeof(float));
+                      }
+                      r_i8u = wubumm_vk_gemm_cmat_i4g(vk, gpu_up, x16, &w4u, &s4u,
+                                                      (uint32_t)pad_rows, FD, H, (uint32_t)FD, h3_i4g_group());
+                      fprintf(stderr, "GTRC up=%d ", r_i8u);
+                  } else if (getenv("H3_GEMM_I8RAW"))
                       r_i8u = wubumm_vk_gemm_cmat_i8raw(vk, gpu_up, x16, &w8u, sc_fc1,
                                                         (uint32_t)pad_rows, FD, H, (uint32_t)FD);
                   if (r_i8u != 0) {
@@ -4653,6 +5466,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             } else {
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
+              fprintf(stderr, "ELSE33 bl=%d ", bl);
               wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
             { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
@@ -4710,7 +5524,16 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                    * exist and the coopmat_v6 result is the known-good answer. If level 1 with
                    * this flag still matches a26, the kernel is fine at N=H/K=FD and level 2's
                    * divergence is elsewhere; if it breaks, the bug is in this call. */
-                  if (g_h3_lv2 || getenv("H3_FC2_I8RAW")) {
+                  if (i4_fc2 && getenv("H3_GEMM_I4G") && !getenv("H3_I4G_NOFC2")) {
+                      wubumm_vk_buf_t w4f = *i4_fc2, s4f = *scg_fc2;
+                      const uint32_t ng2 = (uint32_t)(FD / h3_i4g_group());
+                      if (bl & 1) {
+                          w4f.offset += (uint32_t)((size_t)FD * (size_t)H / 2u);
+                          s4f.offset += (uint32_t)((size_t)H * ng2 * sizeof(float));
+                      }
+                      r_fc2 = wubumm_vk_gemm_cmat_i4g(vk, gpu_o, ff16, &w4f, &s4f,
+                                                      (uint32_t)pad_rows, H, FD, 0u, h3_i4g_group());
+                  } else if (g_h3_lv2 || getenv("H3_FC2_I8RAW")) {
                       r_fc2 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_o, ff16, i8_fc2, sc_fc2,
                                                         (uint32_t)pad_rows, H, FD, 0u);
                   } else {
@@ -4848,7 +5671,9 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             h3vk2_blockw_free(&bw);
 
 
-            if (!getenv("H3_NO_DEBUG") && (bl_logical == start_bl || bl == 0 || bl == 1 || bl == 49)) {
+            /* OPT-IN for the same reason as do_debug: this downloads the full latent from the GPU and
+             * therefore drains the queue, three times per run. H3_DEBUG=1 to enable. */
+            if (getenv("H3_DEBUG") && (bl_logical == start_bl || bl == 0 || bl == 1 || bl == 49)) {
                 float *dbg = malloc(x_bytes);
                 wubumm_vk_buf_download(vk, gpu_x, dbg, x_bytes);
                 float dmin = 1e30f, dmax = -1e30f;
@@ -4977,7 +5802,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
              *   v = video_out @ h + bias
              * The old shader-46 path computed only rmsnorm-without-weight then
              * video_out: it dropped the learned norm weight AND the whole AdaLN
-             * modulation, whose `shift` contributes a constant global velocity.
+             * modulation, whose shift contributes a constant global velocity.
              * The correct math runs in the CPU final-layer block below, which
              * already has to read gpu_x back for the audio head.
              */
@@ -4995,28 +5820,35 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             free(_xf);
         }
         /* CPU spec-exact audio head: RMSNorm -> AdaLN(audio row) -> audio_out[32] */
+        tstamp("audio head entry (last block done)");
         if (fl_norm_w && fl_adaln_w && fl_adaln_b && audio_out_w && audio_out_b) {
             float *fm = (float*)calloc((size_t)2 * H, sizeof(float));
-            for (int j = 0; j < 2 * H; j++) {
-                double acc = fl_adaln_b[j];
-                for (int t = 0; t < TE; t++) acc += (double)emb[t] * fl_adaln_w[(size_t)j * TE + t];
-                fm[j] = (float)acc;
-            }
+            /* 2*H x TE double MACs (22M). Each j is an independent output with a private acc and the
+             * same ascending-t accumulation, so this is bit-identical - just no longer one core. */
+            { int _j;
+            #pragma omp parallel for schedule(static)
+            for (_j = 0; _j < 2 * H; _j++) {
+                double acc = fl_adaln_b[_j];
+                for (int t = 0; t < TE; t++) acc += (double)emb[t] * fl_adaln_w[(size_t)_j * TE + t];
+                fm[_j] = (float)acc;
+            } }
             /* The audio rows run on their own timestep, so the final layer must modulate them with
              * the AUDIO row of the curve, not the video one. Reference: FinalLayer.forward does
-             * `shift, scale = self.adaln_proj(t_emb)` on a *per-segment* t_emb, and
-             * `rows_to_mod_index(audio_rows_t, tag) // 3` selects the row for t_a. Using the video
+             * shift, scale = self.adaln_proj(t_emb) on a *per-segment* t_emb, and
+             * rows_to_mod_index(audio_rows_t, tag) // 3 selects the row for t_a. Using the video
              * row instead is invisible at the first step (t_v = 0.0062 vs t_a = 0.0240, neighbouring
              * curve rows) and only shows up from the second step on -- measured audio latent cos
              * 0.9809 after one step but 0.7840 after two, while video degraded only 0.9955 -> 0.9754. */
             float *fm_a = NULL;
             if (audio_rows > 0 && getenv("H3_FINAL_AUDIO_ROW")) {
                 fm_a = (float*)calloc((size_t)2 * H, sizeof(float));
-                for (int j = 0; j < 2 * H; j++) {
-                    double acc = fl_adaln_b[j];
-                    for (int t = 0; t < TE; t++) acc += (double)emb_a[t] * fl_adaln_w[(size_t)j * TE + t];
-                    fm_a[j] = (float)acc;
-                }
+                { int _j2;
+                #pragma omp parallel for schedule(static)
+                for (_j2 = 0; _j2 < 2 * H; _j2++) {
+                    double acc = fl_adaln_b[_j2];
+                    for (int t = 0; t < TE; t++) acc += (double)emb_a[t] * fl_adaln_w[(size_t)_j2 * TE + t];
+                    fm_a[_j2] = (float)acc;
+                } }
                 fprintf(stderr, "    FINAL-AUDIO: using audio timestep row (fm_a[H-1]=%.5f vm=%.5f)\n",
                         fm_a[H - 1], fm[H - 1]);
             }
@@ -5031,7 +5863,13 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
              * device allocation (one of the allocations that was FAILING and silently falling back to
              * host memory) plus a 245 MB host allocation, twice per 2-step run. Both sizes already
              * exist as live scratch, so reuse them instead of churning 490 MB per block. */
-            {
+            /* DEFAULT: copy the buffer straight down. Measured 472.6 ms -> 6.2 ms on the audio
+             * readback with the latent hash UNCHANGED (1af822a216f4e817), so the two-dispatch
+             * "Turing workaround" was costing ~465 ms per step for no correctness benefit here.
+             * H3_LEGACY_RB=1 restores the old two-dispatch + two-wait dance. */
+            if (!getenv("H3_LEGACY_RB")) {
+                wubumm_vk_buf_download(vk, gpu_x, audio_x, x_bytes);
+            } else {
                 wubumm_vk_buf_t *ac = gpu_temp;
                 wubumm_vk_buf_t *ar = gpu_x_staging;
                 if (ac && ar) {
@@ -5045,11 +5883,13 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                     wubumm_vk_buf_download(vk, ar, audio_x, x_bytes);
                 }
             }
+            tstamp("audio readback done");
             const float *audio_xv = audio_x + (size_t)text_len * H;
 
             /* ---- VIDEO HEAD: identical reference FinalLayer math to the audio head ---- */
             { FILE *f1=fopen("build/c_fm.bin","wb"); if(f1){ fwrite(fm,sizeof(float),2*H,f1); fclose(f1);}
               FILE *f2=fopen("build/c_flnw.bin","wb"); if(f2){ fwrite(fl_norm_w,sizeof(float),H,f2); fclose(f2);} }
+            tstamp("pre final-layer GEMM");
             if (velocity) {
                 const float *vx = audio_x + (size_t)video_start * H;
                 int q;
@@ -5070,6 +5910,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                     if (q == NUM_PATCHES - 1) { FILE *f4=fopen("build/c_xi_last.bin","wb"); if(f4){ fwrite(xi,sizeof(float),H,f4); fclose(f4);} }
                     free(vhn);
                 }
+                tstamp("final-layer GEMM (CPU, OMP)");
                 { double vr = 0, vm = 0; size_t nv = (size_t)NUM_PATCHES * VIDEO_CH;
                   for (size_t i = 0; i < nv; i++) { vr += (double)velocity[i] * velocity[i]; vm += velocity[i]; }
                   { FILE *fv = fopen("build/c_velocity.bin", "wb");
@@ -5227,6 +6068,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             fprintf(stderr, "    EULER step %d total=%.1f ms\n",
                     step+1, (h3_now_s() - t_eu0) * 1000.0);
     } /* end outer step loop */
+    tstamp("loop exit");
     h3_phase("diffusion loop");
     /* The final Euler update also writes frame 0; restore the anchor so the delivered frame 0 is
      * the conditioning frame, not a step of noise on top of it. */
@@ -5284,8 +6126,12 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
     /* NOTE: rope_inv_freq is stack-allocated, do NOT free it */
     /* Teardown measured 7.03 s of a 44.37 s run (16%) - more than the whole text conditioning
      * used to cost, and it is pure shutdown. Stamp the three parts so the cost is attributed
-     * instead of guessed: the 40 GB munmap, the GPU drain, or the buffer/device destruction. */
-    /* Munmapping the 40 GB checkpoint costs 6.77 s (measured, 44.65 s run). Skipping it with
+     * instead of guessed: the ~19.6 GB munmap, the GPU drain, or the buffer/device destruction. */
+    /* STALE NUMBERS CORRECTED: this was written in the fp32 era and said "40 GB ... 6.77 s (measured,
+     * 44.65 s run)". Current measurements: ONE 19.55 GB view (H3_MAP_TRACE=1), 1.45 s to tear down,
+     * on a ~9 s run. The ratio still holds - see the H3_FAST_EXIT note.
+     *
+     * Munmapping the 19.55 GB checkpoint costs 1.45 s. Skipping it with
      * H3_FAST_EXIT=1 drops the REPORTED total to 37.78 s, but paired wall-clock timing shows the
      * real run is unchanged: 44796 ms with the unmap, 44846 ms without, because the kernel does
      * the same page-table teardown at process exit.
@@ -5300,7 +6146,10 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
         wubumm_st_close(st);
     else
         fprintf(stderr, "H3_FAST_EXIT: leaving the 40 GB mapping to process exit\n");
-    h3_phase("  st closed (40 GB munmap)");
+    /* MEASURED 19.55 GB, ONE view (H3_MAP_TRACE=1). The label said "40 GB" and implied a double
+     * mapping or arena padding; neither exists. Keep the number honest so the teardown cost is not
+     * mis-attributed to a bug that was never there. */
+    h3_phase("  st closed (19.55 GB munmap)");
     wubumm_vk_wait(vk);
     h3_phase("  vk drained");
     wubumm_vk2_destroy(vk);

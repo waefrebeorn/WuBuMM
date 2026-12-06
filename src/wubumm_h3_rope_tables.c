@@ -44,6 +44,10 @@ int wubumm_h3_rope_tables_from_dir(const char *dir, int tokens, float *cos_out, 
     int ok = 0;
     if (npos != tokens) {
         fprintf(stderr, "h3: %s has %d rows, engine token count is %d\n", pos_path, npos, tokens);
+        /* The rows must match the take's text+audio+latent packing exactly. Name the remedy: an
+         * earlier session lost runs to this mismatch looking like a silent exit. */
+        fprintf(stderr, "h3: regenerate with: gen_h3_positions <weights_dir> <text_len> <audio_t> "
+                        "<latent_t> <latent_h> <latent_w>\n");
     } else if (nfreq * 6 != 96) {
         fprintf(stderr, "h3: %d freqs cannot fill the 96-wide rotary table (need 16)\n", nfreq);
     } else {

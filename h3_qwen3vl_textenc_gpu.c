@@ -150,6 +150,34 @@ static int parse_manifest(QwenModel *m, const char *mp) {
         }
         if ((p = strstr(line, "\"offset\""))) cur->file_offset = atoll(strchr(p, ':') + 1);
         if ((p = strstr(line, "\"size\""))) cur->size = atoll(strchr(p, ':') + 1);
+        /* The manifest writes safetensors-style "data_offsets":[start,end] (offsets relative to the
+           data section). Without this parse every tensor keeps file_offset 0 / size 0, load_raw
+           returns nothing, and the encoder embeds an empty table. */
+        if ((p = strstr(line, "\"data_offsets\""))) {
+            p = strchr(p, '[');
+            if (p) {
+                int64_t a = atoll(p + 1);
+                char *c = strchr(p, ',');
+                if (c) {
+                    cur->file_offset = a;
+                    cur->size = atoll(c + 1) - a;
+                }
+            }
+        }
+    }
+    /* This manifest carries shape+offset only — there is no "size" field, so cur->size above
+       never fires and every tensor ends up size 0 (embed_tokens came back 0 and the encoder
+       embedded nothing). safetensors data is contiguous, so the exact byte size is the next
+       tensor's offset minus ours, for any dtype. */
+    for (int i = 0; i < m->n_tinfos; i++) {
+        if (m->tinfos[i].size > 0) continue;
+        int64_t next = -1;
+        for (int j = 0; j < m->n_tinfos; j++) {
+            int64_t o = m->tinfos[j].file_offset;
+            if (o > m->tinfos[i].file_offset && (next < 0 || o < next)) next = o;
+        }
+        if (next > m->tinfos[i].file_offset)
+            m->tinfos[i].size = next - m->tinfos[i].file_offset;
     }
     fclose(f);
     fprintf(stderr, "[Qwen3-VL GPU] Parsed %d tensors\n", m->n_tinfos);
@@ -166,7 +194,7 @@ static TensorInfo* find_tensor(QwenModel *m, const char *name) {
 static void* load_raw(QwenModel *m, TensorInfo *t) {
     void *buf = malloc(t->size);
     if (!buf) { fprintf(stderr, "OOM: malloc(%lld) for %s\n", t->size, t->name); return NULL; }
-    int64_t pos = t->file_offset;
+    int64_t pos = m->data_start + t->file_offset;  /* data_offsets are relative to the data section */
 
     /* Clear EOF/error flags before seeking (required after reading to EOF) */
     clearerr(m->fp);
@@ -619,6 +647,7 @@ int main(int argc, char **argv) {
 
     /* Load embedding */
     TensorInfo *t = find_tensor(m, "language_model.embed_tokens.weight");
+    if (!t) { fprintf(stderr, "FATAL: embed_tokens.weight not found in manifest\n"); return -1; }
     fprintf(stderr, "DEBUG: embed tensor offset=%lld size=%lld\n", t->file_offset, t->size); fflush(stderr);
     uint16_t *embed_raw = (uint16_t*)load_raw(m, t);
     fprintf(stderr, "DEBUG: embed loaded, converting BF16->F32...\n"); fflush(stderr);

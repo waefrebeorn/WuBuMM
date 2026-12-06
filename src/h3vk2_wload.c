@@ -56,7 +56,21 @@ int h3vk2_wload_i8(wubumm_st_t *st, const char *name, uint8_t *dst, int64_t coun
     int64_t n = ti->size;
     if (n < count) { fprintf(stderr, "FAIL: %s size %lld < %lld\n", name, (long long)n, (long long)count); return -3; }
     const uint8_t *src = st->data + st->data_offset + ti->offset;
-    memcpy(dst, src, (size_t)count);
+    /* Reading through the mapping is PAGE-FAULT bound, not memcpy bound: one memcpy faults one page
+     * at a time and this disk delivers 2.2 GB/s that way (qkv 115.6 MB in 52 ms), while several
+     * threads faulting disjoint ranges reach 5.75 GB/s (tools/bench_mmap_read.c). Faults on
+     * disjoint ranges are independent, so striping the copy is safe and keeps the destination
+     * byte-identical. H3_WLOAD_PF=<n> sets the stripe count; 1 restores the old serial copy. */
+    const char *pfe = getenv("H3_WLOAD_PF");
+    int nt = pfe ? atoi(pfe) : 4;   /* 4 measured best: pf4 beat serial 3/3 by ~755 ms, pf16 regressed */
+    if (nt <= 1 || count < (1 << 20)) { memcpy(dst, src, (size_t)count); return 0; }
+    int c;   /* MSVC OpenMP 2.0: the induction variable must be declared outside the pragma (C3015) */
+    #pragma omp parallel for schedule(static) num_threads(nt)
+    for (c = 0; c < nt; c++) {
+        int64_t lo = (count * (int64_t)c) / nt;
+        int64_t hi = (count * (int64_t)(c + 1)) / nt;
+        if (hi > lo) memcpy(dst + lo, src + lo, (size_t)(hi - lo));
+    }
     return 0;
 }
 

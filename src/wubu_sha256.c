@@ -85,7 +85,13 @@ int wubu_sha256_buf(const void *data, size_t n, uint8_t out[32]) {
 void wubu_sha256_fp(const void *data, size_t n, char out17[17]) {
     static const char HX[] = "0123456789abcdef";
     uint8_t d[32]; wubu_sha256_buf(data, n, d);
-    for (int i = 0; i < 16; i++) { out17[i*2] = HX[d[i] >> 4]; out17[i*2+1] = HX[d[i] & 15]; }
+    /* 8 digest bytes -> 16 hex chars -> out17[16] = NUL. The bound is 8, not 16: with 16 this
+     * wrote 32 chars plus the terminator into a 17-byte buffer, so every caller overran its own
+     * stack frame by 16 bytes. That is what produced 0xC0000409 at whatever large call happened
+     * next (the crash "moving" between qknorm variants was this same overrun resurfacing), and it
+     * is why ASan has to exist in this repo. The 16 visible chars are unchanged -- they always came
+     * from d[0..7]; only the 16 bytes written past the end are gone. */
+    for (int i = 0; i < 8; i++) { out17[i*2] = HX[d[i] >> 4]; out17[i*2+1] = HX[d[i] & 15]; }
     out17[16] = 0;
 }
 

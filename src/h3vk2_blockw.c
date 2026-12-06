@@ -16,6 +16,31 @@ static double wl_now(void) { return (double)clock() * 1000.0 / (double)CLOCKS_PE
 #include "h3vk2_pi3.h"
 #include "h3vk2_f16.h"   /* sim_i8_roundtrip_f16 (H3_SIM_I8 oracle) */
 
+
+/* OFFLINE PACK CACHE HIT TEST. When H3_I4_CACHE holds this block's packed codes, the int8 fc1/fc2
+ * weights do not have to be read at all: they exist only to be packed. Those two tensors are
+ * 231 MB/block (11.5 GB per run), so skipping them is the difference between warm int4 trailing
+ * int8 and beating it. Names must match h3_i4g_pack_upload() exactly. A size mismatch is treated
+ * as a miss so a stale/truncated file can never be consumed silently. */
+static int i4_cache_have(const char *dir, int bi, int N, int K, unsigned G) {
+    char p[600];
+    size_t expect = (size_t)N * (size_t)(K / 2) + (size_t)N * (size_t)(K / (int)G) * sizeof(float);
+    {
+        const char *stamp = getenv("H3_I4_CACHE_STAMP");
+        snprintf(p, sizeof p, "%s/i4_%s_bl%03d_N%d_K%d_G%u.bin", dir,
+                 (stamp && *stamp) ? stamp : "nostamp", bi, N, K, G);
+    }
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    int ok = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz >= 0 && (size_t)sz == expect) ok = 1;
+    }
+    fclose(f);
+    return ok;
+}
+
 int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
                       const h3vk2_bwdims *d, int gpu_dequant, int gpu_widen, BlockWeights *bw) {
     char name[256];
@@ -165,6 +190,20 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         } }
     }
 
+    /* Decide once whether this block's FFN int8 weights are needed at all. */
+    int i4_skip = 0;
+    /* H3_R2X stages weights on its prefetch thread and dereferences them there, so it cannot run
+     * with the tensors skipped: force the read (and the pack cache stays warm for later runs). */
+    if (getenv("H3_GEMM_I4G") && getenv("H3_I4_CACHE")
+        && (!getenv("H3_R2X") || getenv("H3_R2X_ALLOW_SKIP"))) {
+        const char *cdir = getenv("H3_I4_CACHE");
+        const char *ge = getenv("H3_I4G_G");
+        unsigned G = ge ? (unsigned)atoi(ge) : 64u;
+        if (G >= 32u && (G % 32u) == 0 && (5376u % G) == 0 && (14336u % G) == 0)
+            i4_skip = i4_cache_have(cdir, bi, 2 * d->FD, d->H, G) &&
+                      i4_cache_have(cdir, bi, d->H, d->FD, G);
+        if (i4_skip) bw->fc1_i8 = NULL, bw->fc2_i8 = NULL;
+    }
     /* FFN fc1: load INT8, dequantize to FP32 */
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
@@ -178,7 +217,8 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         }
         free(tmp_fc1); tmp_fc1 = NULL;
     } else {
-    { double _t = wl_now(); h3vk2_wload_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes); g_wl_ms[2] += wl_now() - _t; }
+    if (bw->fc1_i8 == NULL && i4_skip) { /* codes come from H3_I4_CACHE: no int8 read */ }
+    else { double _t = wl_now(); h3vk2_wload_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes); g_wl_ms[2] += wl_now() - _t; }
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
     wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * d->FD);
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
@@ -205,7 +245,8 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         }
         free(tmp_fc2); tmp_fc2 = NULL;
     } else {
-    { double _t = wl_now(); h3vk2_wload_i8(st_fc2, name, tmp_fc2, wf_bytes); g_wl_ms[3] += wl_now() - _t; }
+    if (bw->fc2_i8 == NULL && i4_skip) { /* codes come from H3_I4_CACHE: no int8 read */ }
+    else { double _t = wl_now(); h3vk2_wload_i8(st_fc2, name, tmp_fc2, wf_bytes); g_wl_ms[3] += wl_now() - _t; }
     if (getenv("H3_WLOAD_DEEP"))
         fprintf(stderr, "WDEEP blk=%d qkv %.1f out %.1f fc1 %.1f fc2 %.1f | copies %.1f ms\n",
                 g_wl_blk, g_wl_ms[0], g_wl_ms[1], g_wl_ms[2], g_wl_ms[3],
@@ -235,6 +276,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         } }
     }
 
+    if (i4_skip) { free(tmp_fc1); free(tmp_fc2); bw->fc1_i8 = NULL; bw->fc2_i8 = NULL; tmp_fc1 = NULL; tmp_fc2 = NULL; }
     if (!gpu_dequant) { free(tmp_out); free(tmp_fc1); free(tmp_fc2); }
     (void)0;
 

@@ -8,6 +8,7 @@
 #include "h3vk2_sol_block.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,6 +21,8 @@ static int attend_rows(const float *q, int nq, const float *k, const float *v, i
     const double scale = 1.0 / sqrt((double)dh);
     double *scores = (double *)malloc(sizeof(double) * (size_t)nk);
     if (!scores) return -1;
+    double dbg_maxp = 0.0;   /* softmax concentration: ~1/nk is healthy, ~1.0 means saturated */
+    int dbg_any = 0;
     for (int hd = 0; hd < heads; hd++) {
         for (int i = 0; i < nq; i++) {
             const float *qrow = q + ((size_t)i * (size_t)heads + (size_t)hd) * (size_t)dh;
@@ -57,6 +60,7 @@ static int attend_rows(const float *q, int nq, const float *k, const float *v, i
             for (int j = 0; j < nk; j++) {
                 if (scores[j] == -INFINITY) continue;
                 const double p = scores[j] / den;
+                if (p > dbg_maxp) dbg_maxp = p;
                 const float *vrow = v + ((size_t)j * (size_t)heads + (size_t)hd) * (size_t)dh;
                 for (int d = 0; d < dh; d++) acc[d] += p * (double)vrow[d];
             }
@@ -65,6 +69,17 @@ static int attend_rows(const float *q, int nq, const float *k, const float *v, i
         }
     }
     free(scores);
+    if (getenv("SOL_ATTN_DEBUG")) {
+        static long calls = 0;
+        if (calls < 6) {
+            calls++;
+            int nvalid = 0;
+            for (int j = 0; j < nk; j++) if (!valid || valid[j]) nvalid++;
+            printf("[ATTN] nq=%4d nk=%5d valid=%5d maxp=%.4f  uniform=%.4f\n",
+                   nq, nk, nvalid, dbg_maxp, nvalid > 0 ? 1.0 / nvalid : 0.0);
+            fflush(stdout);
+        }
+    }
     return 0;
 }
 

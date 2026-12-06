@@ -14,6 +14,7 @@
  * write-combined memory is an order of magnitude slower (Vulkan memory-type guidance). */
 static int g_prefer_cached = 0;
 #include <windows.h>
+#include <emmintrin.h>
 /* Upload split instrumentation (H3_UPLOAD_SPLIT=1): how much of an upload is
  * the CPU staging memcpy vs the actual GPU transfer+wait. */
 static double up_cpu_ms = 0.0, up_gpu_ms = 0.0;
@@ -91,6 +92,8 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v10_shader.h"
 #include "vulkan/gemm_coopmat_i8raw_shader.h"
+#include "vulkan/gemm_coopmat_i4raw_shader.h"   /* int4 sibling: same tiling, nibbles expanded in shared */
+#include "vulkan/gemm_coopmat_i4g_shader.h"     /* int4 + group-wise scales (4.5 bits/weight) */
 #include "vulkan/gemm_coopmat_v11_shader.h"
 #include "vulkan/gemm_coopmat_v12_shader.h"
 #include "vulkan/gemm_coopmat_v13_shader.h"
@@ -101,6 +104,8 @@ int wubumm_vk_add_rows_id = -1;
 #include "vulkan/flash_attn_cm2_shader.h"
 #include "vulkan/flash_attn_cm2h_shader.h"
 #include "vulkan/h3_pack_f16_shader.h"
+#include "vulkan/flash_attn_cm3_shader.h"
+#include "vulkan/flash_attn_cm3h_shader.h"
 #include "vulkan/gemm_scale_rowcol_shader.h"
 #include "vulkan/i8ssbo_probe_shader.h"
 #include "vulkan/gemm_coopmat_v14_shader.h"
@@ -122,6 +127,8 @@ static int s_qknorm_rope_v1_id = -1;
 static int s_flash_attn_cm2_id = -1;
 static int s_flash_attn_cm2h_id = -1;
 static int s_h3_pack_f16_id = -1;
+static int s_flash_attn_cm3_id = -1;
+static int s_flash_attn_cm3h_id = -1;
 /* v12: 256x256, 32 warps. Halves BOTH operand streams vs v11 (weight re-reads by the taller M tile,
  * activation re-reads by the wider N tile). 32 KB shared is free here because 1024 threads already
  * caps residency at one workgroup/SM. Opt-in until measured. */
@@ -133,6 +140,8 @@ static int s_gemm_v11_id = -1;
  * expansion never has to exist. Declared here rather than next to the other gemm ids because the
  * registration and the dispatch below are the only two places that touch it. */
 static int s_gemm_i8raw_id = -1;
+static int s_gemm_i4raw_id = -1;
+static int s_gemm_i4g_id = -1;
 #include "vulkan/gemm_i8cm_shader.h"
 #include "vulkan/gemm_i8cm_probe_shader.h"
 #include "vulkan/gemm_f16cm_shader.h"   /* int8 cooperative-matrix GEMM, source: src/vulkan/gemm_coopmat_i8.comp */
@@ -143,6 +152,7 @@ static int s_gemm_i8raw_id = -1;
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include <malloc.h>
 #include <vulkan/vulkan.h>
 #include <windows.h>
@@ -167,6 +177,10 @@ struct wubumm_vk_ctx {
     uint32_t queue_count;
     uint32_t queue_family;
     VkCommandPool cmd_pool;
+    /* Copy CBs are submitted to copy_queue. A command buffer may ONLY be submitted to a queue of the
+     * family its pool was created for, so with a dedicated transfer family those CBs need their own
+     * pool. Submitting a compute-family CB to the transfer queue was the VK_ERROR_DEVICE_LOST (-4). */
+    VkCommandPool copy_pool;
     VkDescriptorPool desc_pool;
     VkDescriptorPool batch_pool;  /* large pool for the batched recorder */
     
@@ -278,6 +292,7 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = mr.size;
     VkMemoryPropertyFlags props;
+    double _a0 = up_now_ms();   /* how long the alloc itself takes; a 1.5 GB commit is not free */
     if (host_visible) {
         /* Try DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT first (BAR memory).
          * This gives CPU direct access to GPU VRAM without staging copies.
@@ -315,8 +330,8 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
     if (size >= 16u * 1024u * 1024u) {
         /* Census: where does 8 GB of VRAM actually go? Only host-visible buffers printed before, so
          * every device-local allocation was invisible and "VRAM is full" was unanswerable. */
-        fprintf(stderr, "VK-ALLOC: size=%zu type=%u %s\n", size, ai.memoryTypeIndex,
-                host_visible ? "HOST/VISIBLE" : "DEVICE_LOCAL");
+        fprintf(stderr, "VK-ALLOC: size=%zu type=%u %s took=%.2fms\n", size, ai.memoryTypeIndex,
+                host_visible ? "HOST/VISIBLE" : "DEVICE_LOCAL", up_now_ms() - _a0);
     }
     if (host_visible) {
         fprintf(stderr, "VK-BUF: size=%zu type=%u mapped=", size, ai.memoryTypeIndex);
@@ -416,16 +431,224 @@ void *wubumm_vk_buf_export_win32(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf) {
 /* Fast upload path: use a single pre-allocated command buffer, record all copies,
  * submit once per block. Call wubumm_vk_upload_begin() before a block's uploads,
  * then wubmitt_vk_upload_add() for each weight, then wubumm_vk_upload_end(). */
-static VkCommandBuffer upload_cmd = NULL;
-static VkBuffer upload_stg_buf = VK_NULL_HANDLE;
+/* THREAD-LOCAL upload state. vkQueueSubmit and VkCommandPool both require external synchronisation,
+ * and a shared staging buffer would be written by two threads at once. Making the whole ring
+ * thread-local gives each recording thread its own staging buffer, command pool, command buffers and
+ * fences; the lazy-allocation paths below then do the right thing per thread. Measured consequence of
+ * sharing any of this: VK_ERROR_DEVICE_LOST at block 4 while overlapping the prefetch upload. */
+static __declspec(thread) VkCommandBuffer upload_cmd = NULL;
+static __declspec(thread) VkBuffer upload_stg_buf = VK_NULL_HANDLE;
 static VkDeviceMemory upload_stg_mem = VK_NULL_HANDLE;
-static void *upload_stg_ptr = NULL;
+static __declspec(thread) void *upload_stg_ptr = NULL;
 static size_t upload_stg_size = 0;
-static size_t upload_stg_used = 0;
+static __declspec(thread) size_t upload_stg_used = 0;
 static VkDevice upload_dev = VK_NULL_HANDLE;
+/* vkQueueSubmit requires EXTERNAL synchronisation, and upload_queue == ctx->queue, so the prefetch
+ * thread submitting an upload can collide with the main thread submitting compute on the same queue.
+ * Guard every submit with this lock. Hold time is microseconds; the copies still run concurrently
+ * with compute after submission, which is the whole point of moving them off the main thread. */
+/* vkQueueSubmit requires external synchronisation when two threads share a queue.
+ * The lazy init MUST be one-time, not double-checked: with a bare
+ * `if (CAS(state,1,0)==0) InitializeCriticalSection();` a second thread can win the CAS and call
+ * EnterCriticalSection BEFORE the first has finished initialising - undefined behaviour that showed up
+ * as the prefetch worker hanging inside block 21 with the main thread blocked in
+ * WaitForSingleObject(hPrefetch). InitOnceExecuteOnce blocks every caller until the callback returns,
+ * which is exactly the guarantee needed here. */
+static INIT_ONCE g_submit_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_submit_cs;
+static BOOL CALLBACK submit_cs_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_submit_cs);
+    return TRUE;
+}
+static void submit_lock(void) {
+    InitOnceExecuteOnce(&g_submit_once, submit_cs_init, NULL, NULL);
+    EnterCriticalSection(&g_submit_cs);
+}
+static void submit_unlock(void) { LeaveCriticalSection(&g_submit_cs); }
 static VkQueue upload_queue = VK_NULL_HANDLE;
-static VkCommandPool upload_pool = VK_NULL_HANDLE;
-static int upload_count = 0;
+static __declspec(thread) VkCommandPool upload_pool = VK_NULL_HANDLE;  /* created per thread */
+static __declspec(thread) int upload_count = 0;
+
+/* PER-THREAD RECORDING POOLS. Validation proved both threads reach vkCmdDispatch:
+ *   "object of type VkCommandPool is simultaneously used in current thread A (vkCmdDispatch)
+ *    and thread B (vkCmdDispatch)"
+ * The prefetch worker records a GPU dequant dispatch, so it needs its own pool per queue family.
+ * One pool per (thread, family): a command buffer's pool family must match the queue it submits to. */
+static __declspec(thread) VkCommandPool g_work_pool = VK_NULL_HANDLE;
+static __declspec(thread) VkCommandPool g_copy_pool_tls = VK_NULL_HANDLE;
+
+static VkCommandPool work_pool_get(wubumm_vk_ctx_t *ctx) {
+    if (g_work_pool == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo ci = {0};
+        ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        ci.queueFamilyIndex = ctx->queue_family;
+        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(ctx->device, &ci, NULL, &g_work_pool) != VK_SUCCESS) {
+            fprintf(stderr, "VK: per-thread work pool create failed; using ctx->cmd_pool\n");
+            g_work_pool = ctx->cmd_pool;
+        }
+    }
+    return g_work_pool;
+}
+
+static VkCommandPool copy_pool_get(wubumm_vk_ctx_t *ctx) {
+    if (g_copy_pool_tls == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo ci = {0};
+        ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        ci.queueFamilyIndex = ctx->copy_family ? ctx->copy_family : ctx->queue_family;
+        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(ctx->device, &ci, NULL, &g_copy_pool_tls) != VK_SUCCESS) {
+            fprintf(stderr, "VK: per-thread copy pool create failed; using ctx->copy_pool\n");
+            g_copy_pool_tls = ctx->copy_pool;
+        }
+    }
+    return g_copy_pool_tls;
+}
+
+/* PER-THREAD DESCRIPTOR POOL. Validation: "object of type VkDescriptorPool is simultaneously used in
+ * current thread A (vkFreeDescriptorSets) and thread B (vkAllocateDescriptorSets)". The Vulkan threading
+ * guide is explicit that descriptor pools are not shareable either - one pool per host thread, same
+ * shape as the batch pool (large, FREE_DESCRIPTOR_SET_BIT). */
+static __declspec(thread) VkDescriptorPool g_batch_pool_tls = VK_NULL_HANDLE;
+
+static VkDescriptorPool desc_batch_get(wubumm_vk_ctx_t *ctx) {
+    if (g_batch_pool_tls == VK_NULL_HANDLE) {
+        VkDescriptorPoolSize bps = {0};
+        bps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bps.descriptorCount = 65536 * 4;
+        VkDescriptorPoolCreateInfo bdp = {0};
+        bdp.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        bdp.poolSizeCount = 1; bdp.pPoolSizes = &bps;
+        bdp.maxSets = 65536;
+        bdp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        if (vkCreateDescriptorPool(ctx->device, &bdp, NULL, &g_batch_pool_tls) != VK_SUCCESS) {
+            fprintf(stderr, "VK: per-thread batch descriptor pool failed; sharing ctx->batch_pool\n");
+            g_batch_pool_tls = ctx->batch_pool;
+        }
+    }
+    return g_batch_pool_tls;
+}
+
+/* Record a DEVICE-SIDE copy from an imported (mapped-file) buffer into a normal buffer, as part of
+ * the caller's open upload batch. The copy engine may read imported host memory even though shader
+ * storage reads of it DEVICE-LOST on this part - that asymmetry is measured, see
+ * wubumm-engine/references/zero-copy-weights.md. */
+static VkCommandBuffer batch_cmd_get(void);   /* defined with the batch statics further down */
+
+int wubumm_vk_upload_batch_add_buf(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, size_t dst_off,
+                                   VkBuffer src, size_t src_off, size_t size) {
+    if (!ctx || !dst || !src || !size) return -1;
+    VkCommandBuffer cbuf = batch_cmd_get();
+    if (!cbuf) return -1;   /* caller falls back to the CPU copy path */
+    VkBufferCopy c = {0};
+    c.srcOffset = (VkDeviceSize)src_off;
+    c.dstOffset = (VkDeviceSize)(dst->offset + dst_off);
+    c.size = (VkDeviceSize)size;
+    vkCmdCopyBuffer(cbuf, src, dst->buffer, 1, &c);
+    return 0;
+}
+
+/* ZERO-COPY BIND: point this buffer at a slice of a MAPPED FILE instead of copying bytes in.
+ * Proven by build/spike_zerocopy.c: 86,704,128 bytes round-trip byte-identical, 11.02 GB/s read.
+ * Traps that cost real time and are encoded here:
+ *   - VK_EXT_external_memory_host is a DEVICE extension (instance-level => -7);
+ *   - the allocation type must be in the INTERSECTION of the buffer's requirement and the host
+ *     pointer's compatible mask, else vkAllocateMemory returns -2;
+ *   - a PAGE_READONLY view is NOT importable (-2): open read+write and map PAGE_READWRITE;
+ *   - the host pointer must meet minImportedHostPointerAlignment (4096 here).
+ * The mapping is intentionally never unmapped: it is process-lifetime, file-backed and clean. */
+int wubumm_vk_buf_import_file(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const char *path,
+                              size_t offset, size_t size) {
+    if (!ctx || !buf || !path || !size) return -1;
+    /* PAGE_READWRITE mapping needs write access, but another handle in-process may hold the cache file;
+     granting every share bit avoids ERROR_SHARING_VIOLATION (32) for the open. */
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "VK-ZC: open rw failed (err=%lu) path=%s\n", GetLastError(), path);
+        return -1;
+    }
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL);
+    if (!m) { fprintf(stderr, "VK-ZC: mapping failed (err=%lu)\n", GetLastError()); CloseHandle(f); return -1; }
+    void *view = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!view) { fprintf(stderr, "VK-ZC: view failed (err=%lu)\n", GetLastError()); CloseHandle(m); CloseHandle(f); return -1; }
+    unsigned char *ptr = (unsigned char *)view + offset;
+    if (((uintptr_t)ptr & 0xFFFu) != 0) {
+        fprintf(stderr, "VK-ZC: %s offset %zu is not page aligned; refusing\n", path, offset);
+        return -1;
+    }
+    PFN_vkGetMemoryHostPointerPropertiesEXT pGet =
+        (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(ctx->device,
+                                                                    "vkGetMemoryHostPointerPropertiesEXT");
+    if (!pGet) { fprintf(stderr, "VK-ZC: no vkGetMemoryHostPointerPropertiesEXT\n"); return -1; }
+    VkMemoryHostPointerPropertiesEXT mhp = {0};
+    mhp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    { VkResult _hr = pGet(ctx->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &mhp);
+      if (_hr != VK_SUCCESS) { fprintf(stderr, "VK-ZC: host props failed %d\n", (int)_hr); return -1; } }
+
+    VkExternalMemoryBufferCreateInfo emb = {0};
+    emb.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo bci = {0};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &emb;
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer nb = VK_NULL_HANDLE;
+    if (vkCreateBuffer(ctx->device, &bci, NULL, &nb) != VK_SUCCESS) return -1;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(ctx->device, nb, &req);
+    uint32_t bits = req.memoryTypeBits & mhp.memoryTypeBits;
+    uint32_t mt = find_mem_type(ctx->physical, bits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt == UINT32_MAX) { fprintf(stderr, "VK-ZC: no importable host type\n"); vkDestroyBuffer(ctx->device, nb, NULL); return -1; }
+    VkImportMemoryHostPointerInfoEXT imp = {0};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = ptr;
+    VkMemoryAllocateInfo mai = {0};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mt;
+    VkDeviceMemory nmem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(ctx->device, &mai, NULL, &nmem) != VK_SUCCESS) {
+        fprintf(stderr, "VK-ZC: import alloc failed for %s (%zu bytes)\n", path, size);
+        vkDestroyBuffer(ctx->device, nb, NULL);
+        return -1;
+    }
+    if (vkBindBufferMemory(ctx->device, nb, nmem, 0) != VK_SUCCESS) {
+        vkFreeMemory(ctx->device, nmem, NULL);
+        vkDestroyBuffer(ctx->device, nb, NULL);
+        return -1;
+    }
+    /* Fill a CALLER-OWNED temp only. Swapping here would leave the engine half-converted when the
+     * second region fails to import (scales imported, codes not => garbage weights, no blocks). */
+    buf->buffer = nb; buf->memory = nmem; buf->size = size; buf->offset = 0; buf->mapped = NULL;
+    return 0;
+}
+
+/* Commit an imported temp over a live buffer: descriptors key off this struct, so nothing else moves. */
+void wubumm_vk_buf_adopt(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, const wubumm_vk_buf_t *src) {
+    if (!ctx || !dst || !src) return;
+    if (dst->mapped) { vkUnmapMemory(ctx->device, dst->memory); dst->mapped = NULL; }
+    if (dst->buffer) vkDestroyBuffer(ctx->device, dst->buffer, NULL);
+    if (dst->memory) vkFreeMemory(ctx->device, dst->memory, NULL);
+    *dst = *src;
+}
+
+/* Every submit goes through here: vkQueueSubmit requires external synchronisation on the queue. */
+static VkResult submit_locked(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    VkResult r;
+    submit_lock();
+    r = vkQueueSubmit(q, n, si, f);
+    submit_unlock();
+    return r;
+}
 
 /* Instrumentation: how many compute dispatches (each currently one submit + one
  * fence wait) does a block cost? Sizes the batching prize. */
@@ -588,13 +811,35 @@ void wubumm_vk_dispatch_count_reset(void) { vk_dispatch_count = 0; }
  * only the last transfer is exposed. Staging offsets change; destination offsets and the
  * bytes copied do not, so the latent hash must stay identical. */
 static int up_pipe = -1;              /* -1 = not probed yet, 0 = off, 1 = on */
-static VkCommandBuffer up_cmd[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-static VkFence up_fence[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-static int up_slot = 0;               /* region currently being filled */
-static int up_flight[2] = {0, 0};     /* region has an outstanding submit */
-static size_t up_cap = 0;             /* bytes per region (0 disables pipelining) */
-static size_t up_base[2] = {0, 0};    /* byte offset of each region within staging */
+/* Ring depth. MEASURED NEUTRAL at 4 vs 2 (load+upload 47.2 vs 47.1 ms/block, inside noise), so it
+ * stays at 2 and the extra 232 MB of staging is not carried. Reason it cannot help: the copies must
+ * COMPLETE before the block's compute can read the weights, so the 19.6 ms submit+wait is DMA time,
+ * not a ring stall. Overlap only comes from copying block n+1 during block n's compute. The code
+ * below is written for depth N anyway (modulo walk, looped bases) so raising it is a one-line test. */
+#define UP_RING 2
+static __declspec(thread) VkCommandBuffer up_cmd[UP_RING] = {VK_NULL_HANDLE};
+static __declspec(thread) VkFence up_fence[UP_RING] = {VK_NULL_HANDLE};
+static __declspec(thread) int up_slot = 0;               /* region currently being filled */
+static __declspec(thread) int up_flight[UP_RING] = {0};  /* region has an outstanding submit */
+static __declspec(thread) size_t up_cap = 0;             /* bytes per region (0 disables pipelining) */
+static size_t up_base[UP_RING] = {0}; /* byte offset of each region within staging */
 static int up_pending = 0;            /* copies recorded into the current region */
+
+/* Drain only THIS thread's in-flight copies. vkDeviceWaitIdle / vkQueueWaitIdle require external
+ * synchronisation of every queue created from the device, so calling either from the prefetch thread
+ * while the compute thread submits is a host-side data race (seen as a segfault during staging
+ * growth). Waiting on our own fences is thread-safe and sufficient: only our own copies reference the
+ * staging buffer we are about to destroy. */
+static void up_drain_own(wubumm_vk_ctx_t *ctx) {
+    if (!ctx || !ctx->device) return;
+    for (int i = 0; i < UP_RING; i++) {
+        if (up_flight[i] && up_fence[i] != VK_NULL_HANDLE) {
+            vkWaitForFences(ctx->device, 1, &up_fence[i], VK_TRUE, UINT64_MAX);
+            vkResetFences(ctx->device, 1, &up_fence[i]);
+            up_flight[i] = 0;
+        }
+    }
+}
 
 /* Allocate (or grow) the upload staging buffer. MUST NOT be called while a
  * command buffer is recording against upload_stg_buf: growing destroys the
@@ -609,7 +854,7 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
          * allocation -- which is exactly how the block-1 crash presented. up_flush() submits but does
          * not necessarily complete, so drain the device first. Growth is rare (twice per run), so the
          * stall is irrelevant next to correctness. */
-        if (upload_dev) vkDeviceWaitIdle(upload_dev);
+        up_drain_own(ctx);   /* NOT vkDeviceWaitIdle: see up_drain_own's comment */
         vkUnmapMemory(upload_dev, upload_stg_mem);
         vkDestroyBuffer(upload_dev, upload_stg_buf, NULL);
         vkFreeMemory(upload_dev, upload_stg_mem, NULL);
@@ -735,18 +980,20 @@ static int upload_stg_alloc(wubumm_vk_ctx_t *ctx, size_t need) {
 void wubumm_vk_upload_reserve(wubumm_vk_ctx_t *ctx, size_t need) {
     if (!ctx || need == 0) return;
     if (up_pipe_on()) {
-        if (upload_stg_alloc(ctx, need * 2) != 0) {
-            fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", (need * 2) >> 20);
+        if (upload_stg_alloc(ctx, need * UP_RING) != 0) {
+            fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", (need * UP_RING) >> 20);
             return;
         }
         up_cap = need;
-        up_base[0] = 0;
-        up_base[1] = need;
+        for (int _r = 0; _r < UP_RING; _r++) up_base[_r] = need * (size_t)_r;
         return;
     }
     if (upload_stg_alloc(ctx, need) != 0)
         fprintf(stderr, "VK-UPLOAD: reserve of %zu MB FAILED\n", need >> 20);
 }
+
+size_t wubumm_vk_upload_used(void) { return upload_stg_used; }
+void  *wubumm_vk_upload_base(void) { return upload_stg_ptr; }
 
 size_t wubumm_vk_upload_capacity(void) {
     /* up_cap is the reserved budget the batching logic must respect; upload_stg_size is what actually got
@@ -850,8 +1097,18 @@ int wubumm_vk_r2x_reserve(wubumm_vk_ctx_t *ctx, size_t bytes) {
     if (ai.memoryTypeIndex == UINT32_MAX)
         ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits,
                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (ai.memoryTypeIndex == UINT32_MAX) return -1;
-    if (vkAllocateMemory(ctx->device, &ai, NULL, &r2x_mem) != VK_SUCCESS) return -1;
+    if (ai.memoryTypeIndex == UINT32_MAX) {
+        fprintf(stderr, "R2X: FAIL no HOST_VISIBLE memtype for %.0f MB (BAR is the only host-visible "
+                        "heap here) - falling back to direct mapped writes\n", bytes / 1048576.0);
+        return -1;
+    }
+    {   VkResult ar = vkAllocateMemory(ctx->device, &ai, NULL, &r2x_mem);
+        if (ar != VK_SUCCESS) {
+            fprintf(stderr, "R2X: FAIL vkAllocateMemory(%.0f MB memtype %u) = %d - falling back to "
+                            "direct mapped writes\n", bytes / 1048576.0, ai.memoryTypeIndex, (int)ar);
+            return -1;
+        }
+    }
     if (vkBindBufferMemory(ctx->device, r2x_buf, r2x_mem, 0) != VK_SUCCESS) return -1;
     if (vkMapMemory(ctx->device, r2x_mem, 0, VK_WHOLE_SIZE, 0, &r2x_map) != VK_SUCCESS) return -1;
     r2x_cap = bytes; r2x_used[0] = r2x_used[1] = 0;
@@ -904,7 +1161,7 @@ static int r2x_submit_chunk_sig(wubumm_vk_ctx_t *ctx, int p, int from, int to, V
     if (r2x_nf[p] >= 64) return -1;
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool;
+    cai.commandPool = copy_pool_get(ctx);
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -922,7 +1179,20 @@ static int r2x_submit_chunk_sig(wubumm_vk_ctx_t *ctx, int p, int from, int to, V
                                      ? (VkDeviceSize)r2x_plan[p][i].dst->alloc
                                      : (VkDeviceSize)r2x_plan[p][i].dst->offset +
                                        (VkDeviceSize)r2x_plan[p][i].dst->size;
-            if (room && c.dstOffset + c.size > room) c.size = (room > c.dstOffset) ? room - c.dstOffset : 0;
+            if (room && c.dstOffset + c.size > room) {
+                const VkDeviceSize keep = (room > c.dstOffset) ? room - c.dstOffset : 0;
+                if (c.size != keep) {   /* a shortened copy is a silent correctness loss: say so */
+                    static int clamp_warned = 0;
+                    if (clamp_warned < 6) {
+                        fprintf(stderr, "R2X-CLAMP: item %d size %llu -> %llu (room %llu, dstOff %llu, alloc %d)\n",
+                                i, (unsigned long long)c.size, (unsigned long long)keep,
+                                (unsigned long long)room, (unsigned long long)c.dstOffset,
+                                r2x_plan[p][i].dst->alloc);
+                        clamp_warned++;
+                    }
+                }
+                c.size = keep;
+            }
             if (!c.size) continue; }
         vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
     }
@@ -940,10 +1210,18 @@ static int r2x_submit_chunk_sig(wubumm_vk_ctx_t *ctx, int p, int from, int to, V
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     if (sig != VK_NULL_HANDLE) { si.signalSemaphoreCount = 1; si.pSignalSemaphores = &sig; }
-    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    submit_locked(ctx->copy_queue, 1, &si, fence);
     r2x_dev = ctx->device;
     r2x_lock_acq();
-    if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
+    /* The fence array is bounded at 64. Dropping the excess (the old behaviour) meant copies whose
+     * fence was never recorded were never waited on and could still be in flight when compute ran -
+     * a silent, deterministic corruption of exactly the staged weights. Drain instead of dropping. */
+    if (r2x_nf[p] >= 64) {
+        vkWaitForFences(ctx->device, (uint32_t)r2x_nf[p], r2x_f[p], VK_TRUE, UINT64_MAX);
+        for (int k = 0; k < r2x_nf[p]; k++) vkDestroyFence(ctx->device, r2x_f[p][k], NULL);
+        r2x_nf[p] = 0;
+    }
+    r2x_f[p][r2x_nf[p]++] = fence;
     r2x_unlock_acq();
     return 0;
 }
@@ -957,7 +1235,7 @@ static int r2x_submit_chunk(wubumm_vk_ctx_t *ctx, int p, int from, int to) {
 static int r2x_submit_barrier(wubumm_vk_ctx_t *ctx, int p) {
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool;
+    cai.commandPool = copy_pool_get(ctx);
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -981,10 +1259,18 @@ static int r2x_submit_barrier(wubumm_vk_ctx_t *ctx, int p) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    submit_locked(ctx->copy_queue, 1, &si, fence);
     r2x_dev = ctx->device;
     r2x_lock_acq();
-    if (r2x_nf[p] < 64) r2x_f[p][r2x_nf[p]++] = fence;
+    /* The fence array is bounded at 64. Dropping the excess (the old behaviour) meant copies whose
+     * fence was never recorded were never waited on and could still be in flight when compute ran -
+     * a silent, deterministic corruption of exactly the staged weights. Drain instead of dropping. */
+    if (r2x_nf[p] >= 64) {
+        vkWaitForFences(ctx->device, (uint32_t)r2x_nf[p], r2x_f[p], VK_TRUE, UINT64_MAX);
+        for (int k = 0; k < r2x_nf[p]; k++) vkDestroyFence(ctx->device, r2x_f[p][k], NULL);
+        r2x_nf[p] = 0;
+    }
+    r2x_f[p][r2x_nf[p]++] = fence;
     r2x_unlock_acq();
     return 0;
 }
@@ -1112,7 +1398,7 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     if (!r2x_ready[p]) { fprintf(stderr, "R2X: replay before stage (parity %d)\n", p); return -1; }
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool;
+    cai.commandPool = copy_pool_get(ctx);
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -1140,7 +1426,20 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
                                      ? (VkDeviceSize)r2x_plan[p][i].dst->alloc
                                      : (VkDeviceSize)r2x_plan[p][i].dst->offset +
                                        (VkDeviceSize)r2x_plan[p][i].dst->size;
-            if (room && c.dstOffset + c.size > room) c.size = (room > c.dstOffset) ? room - c.dstOffset : 0;
+            if (room && c.dstOffset + c.size > room) {
+                const VkDeviceSize keep = (room > c.dstOffset) ? room - c.dstOffset : 0;
+                if (c.size != keep) {   /* a shortened copy is a silent correctness loss: say so */
+                    static int clamp_warned = 0;
+                    if (clamp_warned < 6) {
+                        fprintf(stderr, "R2X-CLAMP: item %d size %llu -> %llu (room %llu, dstOff %llu, alloc %d)\n",
+                                i, (unsigned long long)c.size, (unsigned long long)keep,
+                                (unsigned long long)room, (unsigned long long)c.dstOffset,
+                                r2x_plan[p][i].dst->alloc);
+                        clamp_warned++;
+                    }
+                }
+                c.size = keep;
+            }
             if (!c.size) continue; }
         vkCmdCopyBuffer(cmd, r2x_buf, r2x_plan[p][i].dst->buffer, 1, &c);
         bytes += c.size;
@@ -1161,7 +1460,7 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     double t0 = up_now_ms();
-    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    submit_locked(ctx->copy_queue, 1, &si, fence);
     /* DEFERRED WAIT (H3_ASYNC_R2X): submit and return. The prefetch thread lands block n+1 in its
      * own slot while the main thread computes block n; the wait happens only when that block is
      * about to be used (wubumm_vk_r2x_wait). This is the overlap the ring exists for, and its
@@ -1170,7 +1469,7 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL);
     double dt = up_now_ms() - t0;
     vkDestroyFence(ctx->device, fence, NULL);
-    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    vkFreeCommandBuffers(ctx->device, ctx->copy_pool, 1, &cmd);
     if (getenv("H3_R2X_VERBOSE"))
         fprintf(stderr, "R2X: replayed %d copies, %.0f MB in %.1f ms\n", r2x_n[p], bytes / 1048576.0, dt);
     if (getenv("H3_DUMP_PLAN")) {
@@ -1326,7 +1625,7 @@ int wubumm_vk_probe_hostimp(wubumm_vk_ctx_t *ctx, size_t bytes) {
     if (!dst) { fprintf(stderr, "HOSTIMP-PROBE: dst create failed\n"); free(src); return -1; }
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    cai.commandPool = copy_pool_get(ctx); cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     vkAllocateCommandBuffers(ctx->device, &cai, &cmd);
     VkCommandBufferBeginInfo bi = {0};
@@ -1342,7 +1641,7 @@ int wubumm_vk_probe_hostimp(wubumm_vk_ctx_t *ctx, size_t bytes) {
     VkSubmitInfo si = {0}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
     double t0 = up_now_ms();
-    vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+    submit_locked(ctx->copy_queue, 1, &si, fence);
     vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 60000000000ULL);
     double dt = up_now_ms() - t0;
     unsigned char *back = (unsigned char *)malloc(bytes);
@@ -1354,22 +1653,41 @@ int wubumm_vk_probe_hostimp(wubumm_vk_ctx_t *ctx, size_t bytes) {
             bad ? " first at " : "", bad ? firstbad : 0);
     free(back); free(src);
     vkDestroyFence(ctx->device, fence, NULL);
-    vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
+    vkFreeCommandBuffers(ctx->device, ctx->copy_pool, 1, &cmd);
     wubumm_vk_buf_destroy(ctx, dst);
     return 0;
 }
 
+/* Per-thread upload command pool. VkCommandPool is NOT thread-safe: recording from the same pool on
+ * two threads (prefetch upload vs main compute) corrupts the pool and surfaces as
+ * VK_ERROR_DEVICE_LOST. Every thread that records must get its own, so this is lazily created per
+ * thread and the TLS handle makes each thread allocate exactly once. */
+static VkCommandPool up_pool_get(wubumm_vk_ctx_t *ctx) {
+    if (upload_pool == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo upi = {0};
+        upi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        upi.queueFamilyIndex = ctx->queue_family;
+        upi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(ctx->device, &upi, NULL, &upload_pool) != VK_SUCCESS) {
+            fprintf(stderr, "VK-UPLOAD: per-thread pool create failed; sharing ctx->cmd_pool (main thread only)\n");
+            upload_pool = ctx->cmd_pool;
+        }
+    }
+    return upload_pool;
+}
+
 void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
     if (wubumm_vk_r2x_mode != 0) return;   /* stage: no Vulkan; replay: nothing to record */
+    (void)up_pool_get(ctx);   /* this thread's own pool, created once */
     upload_stg_used = 0;
     upload_count = 0;
     if (up_pipe_on() && up_cap > 0) {
         if (!up_cmd[0]) {
             VkCommandBufferAllocateInfo pcai = {0};
             pcai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-            pcai.commandPool = ctx->cmd_pool;
+            pcai.commandPool = upload_pool;
             pcai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            pcai.commandBufferCount = 2;
+            pcai.commandBufferCount = UP_RING;
             vkAllocateCommandBuffers(ctx->device, &pcai, up_cmd);
         }
         up_slot = 0;
@@ -1378,6 +1696,11 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
         VkCommandBufferBeginInfo pbbi = {0};
         pbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         pbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        /* Reset before Begin: a buffer left in the recording state by an early-returning up_flush()
+         * (up_pending == 0) is NOT in the initial state, and vkBeginCommandBuffer on it is UB -
+         * validation reports "Cannot be called ... while it is still recording". Reset is legal here
+         * because this slot has either never been submitted or has been fence-waited. */
+        vkResetCommandBuffer(up_cmd[0], 0);
         vkBeginCommandBuffer(up_cmd[0], &pbbi);
         return;
     }
@@ -1387,7 +1710,7 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
             fprintf(stderr, "VK-UPLOAD: staging alloc failed\n");
         VkCommandBufferAllocateInfo cai = {0};
         cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cai.commandPool = ctx->cmd_pool;
+        cai.commandPool = work_pool_get(ctx);
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         vkAllocateCommandBuffers(ctx->device, &cai, &upload_cmd);
@@ -1409,6 +1732,8 @@ static DWORD WINAPI stg_copy_worker(LPVOID p) {
     memcpy(j->dst, j->src, j->bytes);
     return 0;
 }
+
+static int stg_copy_mt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("H3_UPLOAD_MT"); v = e && atoi(e) != 0; } return v; }
 
 static int stg_copy_threads(void) {
     static int n = -1;
@@ -1475,6 +1800,10 @@ static void up_wait_slot(int sl) {
 /* Submit the region being filled, then flip to the other and make sure it is free. */
 static void up_flush(wubumm_vk_ctx_t *ctx) {
     (void)ctx;
+    /* An empty flush must NOT return with the command buffer still recording: the ring would later
+     * call vkBeginCommandBuffer on it, which is undefined behaviour (and the Reset above only papers
+     * over it). Nothing to submit means nothing to close either - the Reset at the next Begin handles
+     * the state - so just drop the pending marker. */
     if (!up_pending) return;
     VkCommandBuffer cb = up_cmd[up_slot];
     vkEndCommandBuffer(cb);
@@ -1487,17 +1816,57 @@ static void up_flush(wubumm_vk_ctx_t *ctx) {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    vkQueueSubmit(upload_queue, 1, &si, up_fence[up_slot]);
+    submit_lock();
+    submit_locked(upload_queue, 1, &si, up_fence[up_slot]);
+    submit_unlock();
     up_flight[up_slot] = 1;
     up_pending = 0;
-    up_slot ^= 1;
+    up_slot = (up_slot + 1) % UP_RING;   /* walk the whole ring, not just the low bit */
     up_wait_slot(up_slot);          /* cannot overwrite a region still being read */
     VkCommandBufferBeginInfo bbi = {0};
     bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkResetCommandBuffer(up_cmd[up_slot], 0);   /* see the note at the first Begin: up_flush() can
+                                                 * return with the buffer still recording */
     vkBeginCommandBuffer(up_cmd[up_slot], &bbi);
     upload_cmd = up_cmd[up_slot];
     upload_stg_used = 0;
+}
+
+/* STREAMING-STORE UPLOAD INTO WRITE-COMBINED BAR MEMORY.
+ *
+ * The weight buffers are created HOST_VISIBLE|DEVICE_LOCAL and mapped, so this path is a plain
+ * memcpy into write-combined PCIe memory. A normal memcpy there performs a read-for-ownership of
+ * every destination line before writing it - a DRAM round trip the device never asked for - which is
+ * why it measured 183.8 MB in ~94 ms = 1.95 GB/s on a link with several times that headroom.
+ * _mm_stream_si128 bypasses the cache and fills whole lines, the standard pattern for host->device
+ * uploads. Gated by H3_UPLOAD_NT=1 so the default path stays byte-for-byte what it was until the
+ * A/B says otherwise; a latent change would mean the copy semantics broke, not that it got faster. */
+static void up_copy_streaming(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t head = (16u - ((uintptr_t)d & 15u)) & 15u;
+    if (head > n) head = n;
+    if (head) { memcpy(d, s, head); d += head; s += head; n -= head; }
+    size_t v = n & ~(size_t)63;
+    for (size_t i = 0; i < v; i += 64) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i *)(s + i + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(s + i + 32));
+        __m128i e = _mm_loadu_si128((const __m128i *)(s + i + 48));
+        _mm_stream_si128((__m128i *)(d + i), a);
+        _mm_stream_si128((__m128i *)(d + i + 16), b);
+        _mm_stream_si128((__m128i *)(d + i + 32), c);
+        _mm_stream_si128((__m128i *)(d + i + 48), e);
+    }
+    if (n > v) memcpy(d + v, s + v, n - v);
+    _mm_sfence();
+}
+
+static int up_nt_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("H3_UPLOAD_NT"); v = e && atoi(e) != 0; }
+    return v;
 }
 
 void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
@@ -1505,9 +1874,23 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
     if (wubumm_vk_r2x_mode == 1) { wubumm_vk_r2x_stage_add(buf, dst_off, data, size); return; }
     if (wubumm_vk_r2x_mode == 2) return;
     if (!ctx || !buf || !data || !upload_cmd) return;
-    if (buf->mapped) { memcpy((char*)buf->mapped + buf->offset + dst_off, data, size); return; }
+    if (buf->mapped) {
+        /* H3_UP_BYTES=1: total bytes pushed over the mapped (BAR) path, so the load cost can be
+         * stated as a link rate instead of guessed at. */
+        char *dstp = (char *)buf->mapped + buf->offset + dst_off;
+        if (up_nt_on() && size >= ((size_t)1 << 20)) up_copy_streaming(dstp, data, size);
+        /* stg_copy_run already existed (8 workers, measured 16830 -> 7666 ms on this box) but this
+         * path never called it, so every weight upload ran single-threaded at ~6 GB/s -- the whole
+         * CPU surplus. Gate kept while it is being verified against the latent hash. */
+        else if (stg_copy_mt_on() && size >= (32u << 20)) stg_copy_run(dstp, data, size);
+        else                                        memcpy(dstp, data, size);
+        return;
+    }
     if (up_pipe_on() && up_cap > 0 && upload_cmd && upload_stg_ptr) {
-        /* Region full? Ship it and continue into the other region. */
+        /* Region full? Ship it and continue into the other region.
+         * FALSIFIED: chunking this (H3_UP_CHUNK=8 MB) changes nothing (47.5 vs 47.0 ms) because the
+         * per-block weights do not come through here at all - they are BAR-mapped DEVICE_LOCAL and
+         * take the direct host-write path above. Do not re-try chunking the staging ring. */
         if (upload_stg_used + size > up_cap) up_flush(ctx);
         /* A SINGLE tensor can be larger than the reserved region: the widest MLP matrix
          * (fd x hidden int8) exceeds the region size that reserve() picks for a typical batch.
@@ -1560,8 +1943,8 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
         /* up_base[] has exactly two regions. An out-of-range up_slot reads past the array, which is a
          * silent OOB read that segfaults in the middle of the upload path with no other symptom --
          * consistent with the crash landing between the staging map and the copy. */
-        if (up_slot < 0 || up_slot > 1) {
-            fprintf(stderr, "UPLOAD: up_slot=%d out of range (expected 0..1) -- resetting to 0\n", up_slot);
+        if (up_slot < 0 || up_slot >= UP_RING) {
+            fprintf(stderr, "UPLOAD: up_slot=%d out of range (expected 0..%d) -- resetting to 0\n", up_slot, UP_RING - 1);
             up_slot = 0;
         }
         int slot_used = up_slot;
@@ -1582,10 +1965,22 @@ void wubumm_vk_upload_add_off(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf,
          * anybody refactors load_block_weights to read straight into the mapping. */
         if (!getenv("H3_SKIP_STG")) {
             double pt0 = up_now_ms();
-            fprintf(stderr, "STGCPY: src=%p dst=%p size=%zu (soff=%zu stg=%zu)\n",
-                    data, (void *)((uint8_t *)upload_stg_ptr + soff), size, soff, upload_stg_size);
-            stg_copy_run((uint8_t*)upload_stg_ptr + soff, data, size);
-            fprintf(stderr, "STGCPY: done size=%zu\n", size);
+            /* Trace only on request. These two fprintf calls used to run on every copy - 1100
+             * lines and 1100 stderr writes per run, inside the upload hot path. */
+            static int stgtrace = -1;
+            if (stgtrace < 0) stgtrace = getenv("H3_STGCPY_TRACE") ? 1 : 0;
+            if (stgtrace)
+                fprintf(stderr, "STGCPY: src=%p dst=%p size=%zu (soff=%zu stg=%zu)\n",
+                        data, (void *)((uint8_t *)upload_stg_ptr + soff), size, soff, upload_stg_size);
+            /* STAGING HANDOFF HOOK. If the caller already wrote the bytes to this exact staging
+             * address, copying them onto themselves is pure waste. This is the hook the
+             * "remove the staged copy" work needs: the producer (weight loader / codes reader)
+             * fills staging during the previous block's compute and passes the staging pointer as
+             * `data` here, and no memcpy happens. Inert today - no caller passes a staging
+             * pointer yet - so behaviour is bit-identical until it is wired up. */
+            if ((const void *)data != (const void *)((uint8_t *)upload_stg_ptr + soff))
+                stg_copy_run((uint8_t*)upload_stg_ptr + soff, data, size);
+            if (stgtrace) fprintf(stderr, "STGCPY: done size=%zu\n", size);
             up_cpu_ms += up_now_ms() - pt0;
         }
         VkBufferCopy pcopy = {0};
@@ -2004,7 +2399,7 @@ int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes)
 
     VkCommandBufferAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = ctx->cmd_pool;
+    ai.commandPool = work_pool_get(ctx);
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
     VkCommandBuffer cmd;
@@ -2032,7 +2427,9 @@ int wubumm_vk_buf_zero(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, size_t bytes)
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    submit_lock();
+    submit_locked(ctx->queue, 1, &si, fence);
+    submit_unlock();
     vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 60000000000ULL);
     vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
@@ -2197,18 +2594,80 @@ int wubumm_vk_gemm_cmat_i8raw(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i8,
                               wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
                               uint32_t scale_row_offset) {
-    if (!ctx || !c_f32 || !a_f16 || !w_i8 || !scale) return -1;
-    if (s_gemm_i8raw_id < 0) return -1;
-    if ((M % 128u) || (N % 128u) || (K % 32u)) return -1;   /* same guards as v10 */
+    if (!ctx || !c_f32 || !a_f16 || !w_i8 || !scale) {
+        fprintf(stderr, "DIAG i8raw nulls: ctx=%p c=%p a=%p w=%p s=%p\n", (void*)ctx, (void*)c_f32, (void*)a_f16, (void*)w_i8, (void*)scale);
+        return -1;
+    }
+    if (s_gemm_i8raw_id < 0) { fprintf(stderr, "DIAG i8raw id=%d\n", s_gemm_i8raw_id); return -1; }
+    if ((M % 128u) || (N % 128u) || (K % 32u)) {
+        fprintf(stderr, "DIAG i8raw shape M=%u N=%u K=%u\n", M, N, K);
+        return -1;
+    }
     uint32_t p[5] = { M, N, K, scale_row_offset, 0u };
     wubumm_vk_buf_t *b[6] = { a_f16, w_i8, c_f32, a_f16, a_f16, scale };
     return wubumm_vk_dispatch(ctx, s_gemm_i8raw_id, b, 6, p, 5, N / 128u, M / 128u, 1);
+}
+
+/* INT4 twin of the int8 raw kernel above: same 6 bindings, same 5-word push, same dispatch shape
+ * and the same M/N/K guards, so a caller can switch purely on the checkpoint's weight width.
+ * `w_i4` holds int4 nibbles packed 8 per uint32 (low nibble = even column) and `scale` is used
+ * verbatim - a checkpoint written with the "high nibble" convention must have each per-row scale
+ * pre-divided by 16 on the host, which is why no shift appears in the inner loop. */
+int wubumm_vk_gemm_cmat_i4raw(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                              wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i4,
+                              wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t scale_row_offset) {
+    if (!ctx || !c_f32 || !a_f16 || !w_i4 || !scale) return -1;
+    if (s_gemm_i4raw_id < 0) return -1;
+    if ((M % 128u) || (N % 128u) || (K % 32u)) return -1;
+    uint32_t p[5] = { M, N, K, scale_row_offset, 0u };
+    wubumm_vk_buf_t *b[6] = { a_f16, w_i4, c_f32, a_f16, a_f16, scale };
+    return wubumm_vk_dispatch(ctx, s_gemm_i4raw_id, b, 6, p, 5, N / 128u, M / 128u, 1);
+}
+
+/* Group-wise int4: identical to wubumm_vk_gemm_cmat_i4raw except that `scale` is a [N, NG]
+ * table with one scale per G contracting elements, instead of one per row. G must be a multiple
+ * of 32 (the k-tile width) so every thread sees a single group inside a tile; NG must equal
+ * ceil(K / G). Measured on real H3 weights, G=64 moves cos from 0.976-0.987 (per-row) to
+ * 0.993-0.9998 for 12.5% more scale bytes, i.e. 4.5 bits per weight. */
+int wubumm_vk_gemm_cmat_i4g(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
+                            wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_i4,
+                            wubumm_vk_buf_t *scale, uint32_t M, uint32_t N, uint32_t K,
+                            uint32_t scale_row_offset, uint32_t G) {
+    if (!ctx || !c_f32 || !a_f16 || !w_i4 || !scale) {
+        fprintf(stderr, "DIAG i4g nulls ctx=%p c=%p a=%p w=%p s=%p ", (void*)ctx,(void*)c_f32,(void*)a_f16,(void*)w_i4,(void*)scale);
+        return -1;
+    }
+    if (s_gemm_i4g_id < 0) { fprintf(stderr, "DIAG i4g id=%d ", s_gemm_i4g_id); return -1; }
+    if ((M % 128u) || (N % 128u) || (K % 32u)) {
+        fprintf(stderr, "DIAG i4g shape M=%u N=%u K=%u ", M, N, K); return -1;
+    }
+    if (!G || (G % 32u) || (K % G)) {
+        fprintf(stderr, "DIAG i4g G=%u K=%u ", G, K); return -1;
+    }
+    uint32_t NG = K / G;
+    uint32_t p[7] = { M, N, K, scale_row_offset, NG, G, 0u };
+    static int once = 0;
+    if (!once) { once = 1; fprintf(stderr, "I4G: id=%d NG=%u G=%u K=%u\n", s_gemm_i4g_id, NG, G, K); }
+    wubumm_vk_buf_t *b[6] = { a_f16, w_i4, c_f32, a_f16, a_f16, scale };
+    {
+        int rc = wubumm_vk_dispatch(ctx, s_gemm_i4g_id, b, 6, p, 7, N / 128u, M / 128u, 1);
+        if (rc != 0)
+            fprintf(stderr, "DIAG i4g dispatch rc=%d M=%u N=%u K=%u off=%u G=%u ",
+                    rc, M, N, K, scale_row_offset, G);
+        return rc;
+    }
 }
 
 int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
                               wubumm_vk_buf_t *a_f16, wubumm_vk_buf_t *w_f16,
                               uint32_t M, uint32_t N, uint32_t K) {
     if (!ctx || !c_f32 || !a_f16 || !w_f16) return -1;
+    if (getenv("H3_GEMM_TRACE"))
+        fprintf(stderr, "GEMMTRACE v6 M=%u N=%u K=%u A=(%p,%zu) W=(%p,%zu) C=(%p,%zu)\n",
+                M, N, K, (void *)a_f16->buffer, (size_t)a_f16->offset,
+                (void *)w_f16->buffer, (size_t)w_f16->offset,
+                (void *)c_f32->buffer, (size_t)c_f32->offset);
     /* v9: 8 warps over a 128x64 tile. v6 sits at 17% of tensor peak and 44% of DRAM peak at the
      * SAME time, so nothing is saturated and the limiter is work-in-flight; doubling the tile in M
      * halves the weight re-reads (M/128 instead of M/64) and doubling the warps doubles the
@@ -2524,7 +2983,9 @@ void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &upload_cmd;
     double up_g0 = up_now_ms();
-    vkQueueSubmit(upload_queue, 1, &si, fence);
+    submit_lock();
+    submit_locked(upload_queue, 1, &si, fence);
+    submit_unlock();
     vkWaitForFences(upload_dev, 1, &fence, VK_TRUE, 60000000000ULL);
     vkDestroyFence(upload_dev, fence, NULL);
     up_gpu_ms += up_now_ms() - up_g0;
@@ -2576,7 +3037,11 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
     static int initialized = 0;
     
     if (!initialized) {
-        stg_size = 200*1024*1024;
+        /* Sized to hold the LARGEST single upload (one block's int8 weights ~= 280-370 MB).
+         * At 200 MB every block exceeded it and fell into the per-call dedicated-staging path below:
+         * vkCreateBuffer + vkAllocateMemory + map for 280 MB, once per block per step, measured at
+         * 24055 ms/block of load+upload against 67 ms of compute. Allocate it once instead. */
+        stg_size = 512u * 1024u * 1024u;
         VkBufferCreateInfo bi = {0};
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bi.size = stg_size;
@@ -2638,7 +3103,7 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
         
         VkCommandBufferAllocateInfo cai = {0};
         cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cai.commandPool = ctx->cmd_pool;
+        cai.commandPool = work_pool_get(ctx);
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cai.commandBufferCount = 1;
         VkCommandBuffer cmd;
@@ -2664,7 +3129,7 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
         VkSubmitInfo si = {0};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        vkQueueSubmit(ctx->queue, 1, &si, fence);
+        submit_locked(ctx->queue, 1, &si, fence);
         vkWaitForFences(stg_dev, 1, &fence, VK_TRUE, 60000000000ULL);
         vkDestroyFence(stg_dev, fence, NULL);
         vkFreeCommandBuffers(stg_dev, ctx->cmd_pool, 1, &cmd);
@@ -2678,7 +3143,7 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
     memcpy(stg_ptr, data, size);
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool;
+    cai.commandPool = work_pool_get(ctx);
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     VkCommandBuffer cmd;
@@ -2703,7 +3168,7 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    submit_locked(ctx->queue, 1, &si, fence);
     vkWaitForFences(stg_dev, 1, &fence, VK_TRUE, 60000000000ULL);
     vkDestroyFence(stg_dev, fence, NULL);
     vkFreeCommandBuffers(stg_dev, ctx->cmd_pool, 1, &cmd);
@@ -2712,6 +3177,7 @@ void wubumm_vk_buf_upload(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, const void
 /* Batch upload path: record multiple copies into one command buffer, submit once. */
 #define BATCH_STG_SIZE (512*1024*1024)  /* 512MB staging per batch */
 static VkCommandBuffer batch_cmd = NULL;
+static VkCommandBuffer batch_cmd_get(void) { return batch_cmd; }
 static VkBuffer batch_stg_buf = VK_NULL_HANDLE;
 static VkDeviceMemory batch_stg_mem = VK_NULL_HANDLE;
 static void *batch_stg_ptr = NULL;
@@ -2754,7 +3220,7 @@ void wubumm_vk_upload_batch2_begin(wubumm_vk_ctx_t *ctx) {
     }
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    cai.commandPool = work_pool_get(ctx); cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     vkAllocateCommandBuffers(ctx->device, &cai, &batch_cmd);
     VkCommandBufferBeginInfo bbi = {0};
     bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -2788,7 +3254,7 @@ void wubumm_vk_upload_batch2_flush(wubumm_vk_ctx_t *ctx) {
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &batch_cmd;
-    vkQueueSubmit(batch_queue, 1, &si, fence);
+    submit_locked(batch_queue, 1, &si, fence);
     vkWaitForFences(batch_dev, 1, &fence, VK_TRUE, 60000000000ULL); /* 60s timeout for large uploads */
     vkDestroyFence(batch_dev, fence, NULL);
     vkFreeCommandBuffers(batch_dev, batch_pool, 1, &batch_cmd);
@@ -2809,7 +3275,7 @@ void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, con
     memcpy(stg->mapped, data, size);
     VkCommandBufferAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    ai.commandPool = work_pool_get(ctx); ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
     VkCommandBuffer cmd;
     vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
     VkCommandBufferBeginInfo bi = {0};
@@ -2824,7 +3290,7 @@ void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, con
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+    submit_locked(ctx->queue, 1, &si, VK_NULL_HANDLE);
     /* Don't wait — just free the command buffer later */
     /* NOTE: This is unsafe without proper synchronization! */
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
@@ -2832,12 +3298,19 @@ void wubumm_vk_buf_upload_nowait(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, con
 
 /* Upload batching: record multiple copies into one command buffer, submit once.
  * Uses a large staging buffer (128MB) to hold all weights for one block. */
-static VkCommandBuffer upload_batch_cmd = NULL;
-static wubumm_vk_ctx_t *upload_batch_ctx = NULL;
-static uint8_t *upload_batch_staging = NULL;
-static VkBuffer upload_batch_staging_buf = VK_NULL_HANDLE;
-static size_t upload_batch_staging_size = 0;
-static size_t upload_batch_staging_used = 0;
+/* THREAD-LOCAL batch state. This is the path prepare_block_weights uses for weights, and sharing it
+ * meant two threads recording into ONE command buffer: the second thread's begin/end re-records a
+ * buffer the first is still submitting. Symptoms are a truncated batch, dropped copies and
+ * VK_ERROR_DEVICE_LOST. Per thread also means a per-thread fence, so the flush never has to call
+ * vkQueueWaitIdle - which the spec requires to be externally synchronised across the WHOLE device
+ * and which thus races with the other thread's vkQueueSubmit. */
+static __declspec(thread) VkCommandBuffer upload_batch_cmd = NULL;
+static __declspec(thread) wubumm_vk_ctx_t *upload_batch_ctx = NULL;
+static __declspec(thread) uint8_t *upload_batch_staging = NULL;
+static __declspec(thread) VkBuffer upload_batch_staging_buf = VK_NULL_HANDLE;
+static __declspec(thread) size_t upload_batch_staging_size = 0;
+static __declspec(thread) size_t upload_batch_staging_used = 0;
+static __declspec(thread) VkFence upload_batch_fence = VK_NULL_HANDLE;
 
 void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx) {
     if (!ctx) return;
@@ -2879,8 +3352,14 @@ void wubumm_vk_upload_batch_begin(wubumm_vk_ctx_t *ctx) {
     /* Allocate command buffer */
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    /* pool family MUST match the queue this batch submits to (now the transfer queue) */
+    cai.commandPool = copy_pool_get(ctx); cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     vkAllocateCommandBuffers(ctx->device, &cai, &upload_batch_cmd);
+    if (upload_batch_fence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fci = {0};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        vkCreateFence(ctx->device, &fci, NULL, &upload_batch_fence);
+    }
     VkCommandBufferBeginInfo bbi = {0};
     bbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2917,9 +3396,27 @@ void wubumm_vk_upload_batch_flush(wubumm_vk_ctx_t *ctx) {
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &upload_batch_cmd;
-    vkQueueSubmit(upload_batch_ctx->queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(upload_batch_ctx->queue);
-    vkFreeCommandBuffers(upload_batch_ctx->device, upload_batch_ctx->cmd_pool, 1, &upload_batch_cmd);
+    submit_lock();
+    /* Submit on the TRANSFER queue when the device exposes a separate one. Vulkan: submits to the same
+     * queue start in order, so copies placed on the compute queue can never overlap the dispatches that
+     * follow them - that is why hiding the upload made compute go 60 -> 86.5 ms instead of speeding the
+     * run up. A different queue is the only way two threads make progress at once. The fence still
+     * synchronises the handoff, so this stays correct. */
+    VkQueue _uq = upload_batch_ctx->copy_queue ? upload_batch_ctx->copy_queue : upload_batch_ctx->queue;
+    VkResult _sr = submit_locked(_uq, 1, &si, upload_batch_fence);
+    submit_unlock();
+    /* Wait on OUR fence, never vkQueueWaitIdle: that requires external synchronisation of every queue
+     * on the device and would race with the other thread's submits. But an UNSIGNALLED fence waits
+     * forever, so if the submit itself failed (a lost device being the common cause) the fence will
+     * never signal - report and skip the wait instead of hanging the run with no output. */
+    if (_sr != VK_SUCCESS) {
+        fprintf(stderr, "VK-UPLOAD-BATCH: submit failed %d - %d copies dropped, not waiting on fence\n",
+                (int)_sr, (int)si.commandBufferCount);
+    } else {
+        vkWaitForFences(upload_batch_ctx->device, 1, &upload_batch_fence, VK_TRUE, UINT64_MAX);
+        vkResetFences(upload_batch_ctx->device, 1, &upload_batch_fence);
+    }
+    vkFreeCommandBuffers(upload_batch_ctx->device, copy_pool_get(upload_batch_ctx), 1, &upload_batch_cmd);
     upload_batch_cmd = NULL;
     upload_batch_ctx = NULL;
 }
@@ -2945,7 +3442,12 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
     /* Bounds check. Without it an over-long `size` is an out-of-bounds host read and a SIGSEGV
      * (run=139), which presents to the caller as a mysterious crash after a correct dispatch. */
     {
-        size_t avail = (buf->offset < buf->size) ? (size_t)(buf->size - buf->offset) : 0;
+        /* `size` is the view's LENGTH STARTING AT `offset`, so `size - offset` underflows for any
+         * view whose slot base is larger than its own length (hive slot 1+: offset 154 MB, size
+         * 154 MB -> avail 0 -> a silent zero-length read that looks exactly like all-zero weights).
+         * Bounds must be checked within the PARENT allocation: `alloc` when known, else offset+size. */
+        size_t parent = (buf->alloc > buf->offset) ? buf->alloc : (size_t)(buf->offset + buf->size);
+        size_t avail = (parent > buf->offset) ? (size_t)(parent - buf->offset) : 0;
         if (size > avail) {
             fprintf(stderr, "VK-DOWNLOAD-CLAMP: requested %zu but only %zu available (buf=%zu off=%zu)\n",
                     size, avail, (size_t)buf->size, (size_t)buf->offset);
@@ -2956,14 +3458,27 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
     /* Destination capacity is NOT known to this function and was not checked anywhere: two call sites were
      * observed passing 78,167,040 bytes with destinations 36,864 bytes apart, which is a heap smash that surfaces
      * later as a SIGSEGV wherever the corruption lands. _msize asks the allocator directly, so this both proves the
-     * mismatch and prevents it. */
+     * mismatch and prevents it.
+     *
+     * BUT: _msize is only defined for a pointer returned by malloc/calloc/realloc, and several callers pass a
+     * stack struct member or an interior pointer. Calling _msize on one of those raises the CRT invalid-parameter
+     * handler, which calls _invoke_watson -> __fastfail(FAST_FAIL_INVALID_ARG) = 0xC0000409, printing NOTHING.
+     * That was the whole "Vulkan-only binary crashes after two 512-byte buffers" mystery: it was this probe, not
+     * the kernel, not CUDA, not the driver. Measured: exactly 2 hits per run, and once the guard stopped fastfailing
+     * the run completed 50/50 blocks.
+     *
+     * HeapValidate first, and treat "not a heap block" as "capacity unknown, skip the clamp" -- an unverifiable
+     * destination is not evidence of a mismatch, and killing the process over it is worse than not checking. */
 #ifdef _MSC_VER
-    {
+    if (HeapValidate(GetProcessHeap(), 0, data)) {
         size_t cap = _msize(data);
         if (size > cap) {
             fprintf(stderr, "VK-DOWNLOAD-DST-CLAMP: requested %zu but destination holds only %zu\n", size, cap);
             size = cap;
         }
+    } else if (getenv("H3_DL_TRACE")) {
+        fprintf(stderr, "DL-CAP: %p is not a default-heap block (stack/interior pointer) - capacity check skipped\n",
+                data);
     }
 #endif
     if (getenv("H3_DL_TRACE"))
@@ -2991,7 +3506,7 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         size_t n = size - done; if (n > CHUNK) n = CHUNK;
         VkCommandBufferAllocateInfo ai = {0};
         ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+        ai.commandPool = work_pool_get(ctx); ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         if (vkAllocateCommandBuffers(ctx->device, &ai, &cmd) != VK_SUCCESS || cmd == VK_NULL_HANDLE) {
             fprintf(stderr, "VK-DOWNLOAD-ALLOC-FAIL at done=%zu\n", done);
@@ -3014,7 +3529,7 @@ void wubumm_vk_buf_download(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *buf, void *da
         VkSubmitInfo si = {0};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        vkQueueSubmit(ctx->queue, 1, &si, VK_NULL_HANDLE);
+        submit_locked(ctx->queue, 1, &si, VK_NULL_HANDLE);
         vkQueueWaitIdle(ctx->queue);
         vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
         if (!stg->mapped) {
@@ -3031,7 +3546,7 @@ void wubumm_vk_buf_copy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, wubumm_vk_bu
     if (!ctx || !dst || !src) return;
     VkCommandBufferAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = ctx->cmd_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+    ai.commandPool = work_pool_get(ctx); ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
     VkCommandBuffer cmd;
     vkAllocateCommandBuffers(ctx->device, &ai, &cmd);
     VkCommandBufferBeginInfo bi = {0};
@@ -3053,7 +3568,7 @@ void wubumm_vk_buf_copy(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *dst, wubumm_vk_bu
     VkFence fence;
     VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     vkCreateFence(ctx->device, &fi, NULL, &fence);
-    vkQueueSubmit(ctx->queue, 1, &si, fence);
+    submit_locked(ctx->queue, 1, &si, fence);
     vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 30000000000ULL);
     vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
@@ -3298,7 +3813,17 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
     cp_info.stage.module = mod;
     cp_info.stage.pName = "main";
     VkPipeline pipeline;
+    double _p0 = up_now_ms();
     VkResult pipeResult = vkCreateComputePipelines(ctx->device, ctx->pipe_cache, 1, &cp_info, NULL, &pipeline);
+    /* Compilation cost per pipeline. If these are expensive on EVERY run the pipeline cache is not
+     * being hit, and that is a fixed multi-second tax on the first block. */
+    {
+        static int _pon = -1;
+        if (_pon < 0) _pon = getenv("H3_VK_TIME") ? 1 : 0;
+        static double _ptot = 0; static int _pn = 0;
+        double _pd = up_now_ms() - _p0; _ptot += _pd; _pn++;
+        if (_pon) fprintf(stderr, "VK-PIPE: id=%d create=%.2fms (cum %.1fms over %d)\n", id, _pd, _ptot, _pn);
+    }
     if (pipeResult != VK_SUCCESS) {
         fprintf(stderr, "VK: shader %d FAILED pipeline creation (result=%d, VK_SUCCESS=0, VK_ERROR_OUT_OF_HOST_MEMORY=-1, VK_ERROR_OUT_OF_DEVICE_MEMORY=-2, VK_ERROR_INVALID_SHADER_NV=-3)\n", id, (int)pipeResult);
         vkDestroyPipelineLayout(ctx->device, layout, NULL);
@@ -3492,6 +4017,9 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME;
+    /* Zero-copy weight import. Verified present on this NVIDIA Windows driver (revision 1) by
+     * build/spike_zerocopy.c - do NOT assume it is missing because it is Windows. */
+    if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
     dev_exts[n_dev_exts++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
     /* Host-memory import: lets the copy engine DMA straight out of the page-cached
@@ -3696,6 +4224,22 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     cp_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     if (vkCreateCommandPool(ctx->device, &cp_info, NULL, &ctx->cmd_pool) != VK_SUCCESS) {
         fprintf(stderr, "VK: failed to create command pool\n"); goto fail;
+    }
+    /* Dedicated transfer family needs its own pool for copy CBs (see copy_pool comment above). */
+    ctx->copy_pool = ctx->cmd_pool;
+    if (ctx->copy_family != ctx->queue_family) {
+        VkCommandPoolCreateInfo cpi = {0};
+        cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpi.queueFamilyIndex = ctx->copy_family;
+        cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(ctx->device, &cpi, NULL, &ctx->copy_pool) != VK_SUCCESS) {
+            fprintf(stderr, "VK: copy-family pool create failed; falling back to same-family queue\n");
+            ctx->copy_pool = ctx->cmd_pool;
+            ctx->copy_family = ctx->queue_family;
+            vkGetDeviceQueue(ctx->device, ctx->copy_family, 0, &ctx->copy_queue);
+        } else {
+            fprintf(stderr, "VK: copy pool created on family %u\n", ctx->copy_family);
+        }
     }
     
     /* Descriptor pool */
@@ -3951,6 +4495,16 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
              * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */
             s_gemm_i8raw_id = register_shader(ctx, gemm_coopmat_i8raw_shader,
                                               gemm_coopmat_i8raw_shader_size, 6, 5);
+            /* int4 sibling: identical binding count and push size, so the two are interchangeable
+             * at the call site - only the weight buffer is packed 8-per-word instead of 4. */
+            s_gemm_i4raw_id = register_shader(ctx, gemm_coopmat_i4raw_shader,
+                                              gemm_coopmat_i4raw_shader_size, 6, 5);
+            /* int4 with group-wise scales: same bindings, but the push carries NG and G as well,
+             * because the scale table is [N, NG] instead of [N]. 4.5 bits/weight at G=64. */
+            s_gemm_i4g_id = register_shader(ctx, gemm_coopmat_i4g_shader,
+                                            gemm_coopmat_i4g_shader_size, 6, 7);
+            fprintf(stderr, "SHADERIDS v6=%d v9=%d i8raw=%d i4g=%d ",
+                    s_gemm_v6_id, s_gemm_v9_id, s_gemm_i8raw_id, s_gemm_i4g_id);
             s_gemm_v11_id = register_shader(ctx, gemm_coopmat_v11_shader,
                                             gemm_coopmat_v11_shader_size, 5, 4);
             s_gemm_v12_id = register_shader(ctx, gemm_coopmat_v12_shader,
@@ -4063,6 +4617,22 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
     s_h3_pack_f16_id = register_shader_named(ctx, "h3_pack_f16_shader", h3_pack_f16_shader,
                                              h3_pack_f16_shader_size, 2, 2);
     fprintf(stderr, "VK: h3_pack_f16 id=%d (f32 -> packed f16)\n", s_h3_pack_f16_id);
+    /* BR=64 attention: cm2's maths with twice the query rows per workgroup. Each staged K/V tile
+     * feeds 64 queries instead of 32, so total K/V traffic halves; measured against cm2's
+     * 647.60 ms/call. Dispatch MUST use atb=64 (H3_ATTN_CM_BR=64) -- the grid is in units of BR
+     * and the kernel stores whole BR-row tiles, so a smaller grid under-covers and a larger one
+     * writes past O. Shared 33,536 B -> one workgroup per SM. */
+    s_flash_attn_cm3_id = register_shader_named(ctx, "flash_attn_cm3_shader", flash_attn_cm3_shader,
+                                                flash_attn_cm3_shader_size, 4, 4);
+    fprintf(stderr, "VK: flash_attn_cm3 id=%d (vulkan coopmat attention, BR=64)\n", s_flash_attn_cm3_id);
+    /* cm3h = cm3 with KV_HALF: BR=64 rows per workgroup AND packed f16 K/V, i.e. a quarter of cm2's
+     * global traffic for bit-identical maths (f16->f32->f16 is exact, see attn_kv_decl.glsl).
+     * This is the combination the bandwidth argument predicts is fastest; it still has to be
+     * measured, because halving bytes does nothing if the kernel stops being bandwidth-bound. */
+    s_flash_attn_cm3h_id = register_shader_named(ctx, "flash_attn_cm3h_shader", flash_attn_cm3h_shader,
+                                                 flash_attn_cm3h_shader_size, 4, 4);
+    fprintf(stderr, "VK: flash_attn_cm3h id=%d (vulkan coopmat attention, BR=64 + f16 K/V)\n",
+            s_flash_attn_cm3h_id);
 
     return ctx;
     
@@ -4103,6 +4673,8 @@ void wubumm_vk2_destroy(wubumm_vk_ctx_t *ctx) {
         if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, NULL);
         if (ctx->batch_pool) vkDestroyDescriptorPool(ctx->device, ctx->batch_pool, NULL);
         if (ctx->staging) wubumm_vk_buf_destroy(ctx, ctx->staging);
+        if (ctx->copy_pool && ctx->copy_pool != ctx->cmd_pool)
+            vkDestroyCommandPool(ctx->device, ctx->copy_pool, NULL);
         if (ctx->cmd_pool) vkDestroyCommandPool(ctx->device, ctx->cmd_pool, NULL);
         vkDestroyDevice(ctx->device, NULL);
     }
@@ -4167,7 +4739,7 @@ static DWORD probe_thread(void *arg) {
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
         double t0 = up_now_ms();
-        vkQueueSubmit(ctx->copy_queue, 1, &si, fence);
+        submit_locked(ctx->copy_queue, 1, &si, fence);
         vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 60000000000ULL);
         double dt = up_now_ms() - t0;
         vkDestroyFence(ctx->device, fence, NULL);
@@ -4305,7 +4877,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     /* Allocate descriptor set */
     VkDescriptorSetAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = ctx->batch_pool;
+    ai.descriptorPool = desc_batch_get(ctx);
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &ctx->shaders[shader_id].set_layout;
     VkDescriptorSet ds;
@@ -4366,7 +4938,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     double dp_t1 = up_now_ms();
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool;
+    cai.commandPool = work_pool_get(ctx);
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     VkCommandBuffer cmd;
@@ -4424,16 +4996,16 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) {
         fprintf(stderr, "VK: fence create failed\n");
         vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        vkFreeDescriptorSets(ctx->device , desc_batch_get(ctx), 1, &ds);
         return -1;
     }
-    VkResult submitResult = vkQueueSubmit(ctx->queue, 1, &si, fence);
+    VkResult submitResult = submit_locked(ctx->queue, 1, &si, fence);
     double dp_t3 = up_now_ms(); dp_sub_ms += dp_t3 - dp_t2;
     if (submitResult != VK_SUCCESS) {
         fprintf(stderr, "VK: queue submit failed %d\n", (int)submitResult);
         vkDestroyFence(ctx->device, fence, NULL);
         vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        vkFreeDescriptorSets(ctx->device , desc_batch_get(ctx), 1, &ds);
         return -1;
     }
     /* Wait up to 120 seconds for GPU to finish */
@@ -4443,13 +5015,13 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
         fprintf(stderr, "VK: DEVICE LOST! GPU crashed.\n");
         vkDestroyFence(ctx->device, fence, NULL);
         vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        vkFreeDescriptorSets(ctx->device , desc_batch_get(ctx), 1, &ds);
         return -2;
     } else if (waitResult == VK_TIMEOUT) {
         fprintf(stderr, "VK: fence timeout — possible GPU hang\n");
         vkDestroyFence(ctx->device, fence, NULL);
         vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+        vkFreeDescriptorSets(ctx->device , desc_batch_get(ctx), 1, &ds);
         return -3;
     } else if (waitResult != VK_SUCCESS) {
         fprintf(stderr, "VK: wait failed %d\n", (int)waitResult);
@@ -4489,7 +5061,7 @@ int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
     }
     vkDestroyFence(ctx->device, fence, NULL);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
-    vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &ds);
+    vkFreeDescriptorSets(ctx->device , desc_batch_get(ctx), 1, &ds);
     dp_clean_ms += up_now_ms() - dp_t4;
     hg_last_end = up_now_ms();
 
@@ -4575,7 +5147,7 @@ wubumm_vk_batch_t *wubumm_vk_batch_begin(wubumm_vk_ctx_t *ctx) {
     }
     VkCommandBufferAllocateInfo cai = {0};
     cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cai.commandPool = ctx->cmd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandPool = work_pool_get(ctx); cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(ctx->device, &cai, &b->cmd) != VK_SUCCESS) { wubumm_vk_batch_abort(b); return NULL; }
     VkCommandBufferBeginInfo cbi = {0};
@@ -4604,7 +5176,7 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
 
     VkDescriptorSetAllocateInfo ai = {0};
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = ctx->batch_pool;   /* use the large batch pool */
+    ai.descriptorPool = desc_batch_get(ctx);   /* use the large batch pool */
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &ctx->shaders[shader_id].set_layout;
     VkDescriptorSet ds;
@@ -4697,13 +5269,13 @@ int wubumm_vk_batch_submit(wubumm_vk_batch_t *b) {
     VkFence fence;
     VkFenceCreateInfo fi = {0}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vkCreateFence(ctx->device, &fi, NULL, &fence) != VK_SUCCESS) return -1;
-    if (vkQueueSubmit(ctx->queue, 1, &si, fence) != VK_SUCCESS) {
+    if (submit_locked(ctx->queue, 1, &si, fence) != VK_SUCCESS) {
         vkDestroyFence(ctx->device, fence, NULL); return -2;
     }
     vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, 300000000000ULL);
     vkDestroyFence(ctx->device, fence, NULL);
     for (int i = 0; i < b->n; i++)
-        vkFreeDescriptorSets(ctx->device, ctx->batch_pool, 1, &b->ds_list[i]);
+        vkFreeDescriptorSets(ctx->device , desc_batch_get(ctx), 1, &b->ds_list[i]);
     vkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &b->cmd);
     free(b->shader_id); free(b->n_buffers); free(b->push);
     free(b->gx); free(b->gy); free(b->gz); free(b->ds_list);
