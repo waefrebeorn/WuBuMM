@@ -3116,8 +3116,9 @@ int main(int argc, char **argv) {
         memmove(cpu_x + (size_t)video_start * H, cpu_x, (size_t)NUM_PATCHES * H * sizeof(float));
         // Scale text embeddings to match video token magnitude
         /* The reference adds the refined text rows un-scaled
-         * (_impl.py::_embed does embeddings.index_add_(text_positions, text_embeddings)). */
-        const float text_scale = 1.0f;
+         * (_impl.py::_embed does embeddings.index_add_(text_positions, text_embeddings)).
+         * H3_TEXT_SCALE exists only as a diagnostic for conditioning-strength probes. */
+        const float text_scale = getenv("H3_TEXT_SCALE") ? atof(getenv("H3_TEXT_SCALE")) : 1.0f;
         for (int i = 0; i < (size_t)text_len * H; i++)
             cpu_x[i] = text_emb[i] * text_scale;
         tstamp("text-emb scale loop");
