@@ -356,6 +356,11 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
     if (attn_cmat && g_sh_trk_f16 < 0) g_sh_trk_f16 = wubumm_vk_shader_id(vk, "h3_vae_transpose_k_f16_shader");
     if (attn_cmat && g_sh_trk_f16 < 0) attn_cmat = 0;
     uint32_t padSeq = attn_cmat ? ((N + 127u) & ~127u) : N;
+    /* Single-chunk coopmat (tiles): oh uses a padded head stride so PV pad rows stay inside
+       their head slice; the out-repack reads with the same padded stride. Multi-chunk global
+       keeps stride N (oh allocated N-strided there). */
+    int oh_padded = (attn_cmat && N <= VAE_ATTN_CHUNK);
+    size_t oh_head_bytes = (size_t)(oh_padded ? padSeq : N) * HD * sizeof(float);
     for (uint32_t h = 0; h < HEADS; h++) {
         wubumm_vk_buf_t kv_ = h3_view(kh, (size_t)h * head_bytes);
         wubumm_vk_buf_t vv_ = h3_view(vh, (size_t)h * head_bytes);
@@ -387,16 +392,17 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
             uint32_t rows = (N - co < VAE_ATTN_CHUNK) ? (N - co) : VAE_ATTN_CHUNK;
             size_t coff = (size_t)co * HD * sizeof(float);
             wubumm_vk_buf_t qv_ = h3_view(qh, (size_t)h * head_bytes + coff);
-            wubumm_vk_buf_t ov_ = h3_view(oh, (size_t)h * head_bytes + coff);
+            wubumm_vk_buf_t ov_ = h3_view(oh, (size_t)h * oh_head_bytes + coff);
 
-            if (attn_cmat && rows == VAE_ATTN_CHUNK) {
+            uint32_t padRows = (rows + 127u) & ~127u;
+            if (attn_cmat && (rows == VAE_ATTN_CHUNK || (oh_padded && co == 0))) {
                 wubumm_vk_f32_to_f16(vk, g_attn_qh16, &qv_, rows*HD);
-                int r1 = wubumm_vk_gemm_coopmat_v6(vk, sc, g_attn_qh16, g_attn_kvh16, VAE_ATTN_CHUNK, padSeq, HD);
-                uint32_t pm[4] = { padSeq, sbits, rows, N };
+                int r1 = wubumm_vk_gemm_coopmat_v6(vk, sc, g_attn_qh16, g_attn_kvh16, padRows, padSeq, HD);
+                uint32_t pm[4] = { padSeq, sbits, padRows, N };
                 wubumm_vk_buf_t *b2[2] = { sc, pr };
-                wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 4, rows, 1, 1);
-                wubumm_vk_f32_to_f16(vk, g_attn_ph16, sc, (uint32_t)((size_t)rows*padSeq));
-                int r2 = wubumm_vk_gemm_coopmat_v6(vk, &ov_, g_attn_ph16, g_attn_vth16, VAE_ATTN_CHUNK, HD, padSeq);
+                wubumm_vk_dispatch(vk, g_sh_softmax_rows, b2, 2, pm, 4, padRows, 1, 1);
+                wubumm_vk_f32_to_f16(vk, g_attn_ph16, sc, (uint32_t)((size_t)padRows*padSeq));
+                int r2 = wubumm_vk_gemm_coopmat_v6(vk, &ov_, g_attn_ph16, g_attn_vth16, padRows, HD, padSeq);
                 if (r1 == 0 && r2 == 0) continue;
                 fprintf(stderr, "VAE-CMAT attn head %u chunk %u failed (%d/%d) - f32 chunk\n", h, co, r1, r2);
                 attn_cmat = 0;
@@ -416,12 +422,13 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
             wubumm_vk_buf_t *b4[3] = { pr, vt, &ov_ };
             wubumm_vk_dispatch(vk, g_sh_gemm, b4, 3, po, 6, (HD + 63u) / 64u, (rows + 63u) / 64u, 1);
         }
-        if (attn_cmat) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
+        if (attn_cmat && !oh_padded) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
     }
 
     rp[4] = 1u;  /* head-major -> token-major */
+    if (oh_padded) rp[0] = padSeq;
     wubumm_vk_buf_t *bo[2] = { oh, out };
-    wubumm_vk_dispatch(vk, g_sh_repack, bo, 2, rp, 5, rg, 1, 1);
+    wubumm_vk_dispatch(vk, g_sh_repack, bo, 2, rp, 5, oh_padded ? (padSeq*DIM+255u)/256u : rg, 1, 1);
 }
 
 int main(int argc, char **argv) {
@@ -515,7 +522,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_norm1 = wubumm_vk_buf_create(vk, tiled_pre ? xa_bytes : x_bytes, 0);
     wubumm_vk_buf_t *gpu_n1_w_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_n2_w_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, tiled_pre ? (size_t)seq_alloc*3*VAE_HIDDEN*sizeof(float) : qkv_bytes, 0);
+    wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, tiled_pre ? (size_t)(((seq_alloc+255u)&~255u))*3*VAE_HIDDEN*sizeof(float) : qkv_bytes, 0);
     /* attention-as-GEMM scratch: head-major q/k/v/o plus per-head scores/probs and a V^T staging buffer */
     /* ON by default: verified cos 0.999992 on a full 36-block tile, block 0.339 -> 0.192 s.
      * H3_NO_ATTN_GEMM=1 falls back to the bespoke attention shader. */
@@ -531,15 +538,16 @@ int main(int argc, char **argv) {
     uint32_t padM = vae_cmat ? (uint32_t)(((size_t)seq_full + 127u) & ~(size_t)127u) : (uint32_t)seq_full;
     /* Tile-sized activation budget (tiled mode): max tile = 7 clip tokens x 16x16 latent + suffix.
        Persistent fp16 weights already hold ~4.8 GB; full-seq activations would push past 8 GB. */
-    uint32_t padM_alloc = tiled_pre ? (uint32_t)(((size_t)seq_alloc + 127u) & ~(size_t)127u) : padM;
+    uint32_t padM_alloc = tiled_pre ? (uint32_t)(((size_t)seq_alloc + 255u) & ~(size_t)255u) : padM;
     size_t aqkv_b_tile = (size_t)seq_alloc*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
-    size_t asc_b_tile = ((size_t)seq_alloc < (size_t)VAE_ATTN_CHUNK ? (size_t)seq_alloc : (size_t)VAE_ATTN_CHUNK)*(size_t)padM_alloc*sizeof(float);
+    size_t asc_b_tile = (((size_t)seq_alloc + 127u) & ~(size_t)127u)*(size_t)padM_alloc*sizeof(float);
     size_t asc_rows = (size_t)seq_full < (size_t)VAE_ATTN_CHUNK ? (size_t)seq_full : (size_t)VAE_ATTN_CHUNK;
+    if (vae_cmat && asc_rows < (size_t)VAE_ATTN_CHUNK) asc_rows = (asc_rows + 127u) & ~(size_t)127u;   /* padRows for single-chunk coopmat */
     size_t asc_b  = asc_rows*(size_t)padM*sizeof(float);   /* chunked scratch, see VAE_ATTN_CHUNK */
     wubumm_vk_buf_t *gpu_qh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
     wubumm_vk_buf_t *gpu_kh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
     wubumm_vk_buf_t *gpu_vh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
-    wubumm_vk_buf_t *gpu_oh = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : aqkv_b, 0) : NULL;
+    wubumm_vk_buf_t *gpu_oh = attn_gemm ? wubumm_vk_buf_create(vk, vae_cmat ? (size_t)VAE_HEADS*(((seq_alloc+127u)&~127u))*VAE_HEAD_DIM*sizeof(float) : (tiled_pre ? aqkv_b_tile : aqkv_b), 0) : NULL;
     wubumm_vk_buf_t *gpu_vt = attn_gemm ? wubumm_vk_buf_create(vk, (size_t)(tiled_pre ? seq_alloc : seq_full)*VAE_HEAD_DIM*sizeof(float), 0) : NULL;
     wubumm_vk_buf_t *gpu_sc = attn_gemm ? wubumm_vk_buf_create(vk, tiled_pre ? asc_b_tile : asc_b, 0) : NULL;
     /* gpu_pr ALIASES gpu_sc (same buffer), it does not own a second seq^2 allocation.
@@ -553,7 +561,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_t *gpu_q = wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : hd_bytes, 0);
     wubumm_vk_buf_t *gpu_k = wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : hd_bytes, 0);
     wubumm_vk_buf_t *gpu_v = wubumm_vk_buf_create(vk, tiled_pre ? aqkv_b_tile : hd_bytes, 0);
-    wubumm_vk_buf_t *gpu_attn = wubumm_vk_buf_create(vk, tiled_pre ? xa_bytes : x_bytes, 0);
+    wubumm_vk_buf_t *gpu_attn = wubumm_vk_buf_create(vk, vae_cmat ? (size_t)(((seq_alloc+127u)&~127u))*VAE_HIDDEN*sizeof(float) : (tiled_pre ? xa_bytes : x_bytes), 0);
     size_t rope_bytes = (size_t)seq_full*VAE_ROPE_DIM*sizeof(float);
     size_t rope_bytes_alloc = tiled_pre ? (size_t)seq_alloc*VAE_ROPE_DIM*sizeof(float) : rope_bytes;
     wubumm_vk_buf_t *gpu_rope_cos = wubumm_vk_buf_create(vk, rope_bytes_alloc, 0);
@@ -625,6 +633,7 @@ int main(int argc, char **argv) {
     if (vae_cmat) { /* zero padded staging once: pad rows/cols stay zero (casts write real rows only) */
         wubumm_vk_buf_zero(vk, g_attn_kvh16, (size_t)padM*VAE_HEAD_DIM*2);
         wubumm_vk_buf_zero(vk, g_attn_vth16, (size_t)padM*VAE_HEAD_DIM*2);
+        wubumm_vk_buf_zero(vk, g_attn_qh16, (size_t)VAE_ATTN_CHUNK*VAE_HEAD_DIM*2);
     }
     wubumm_vk_buf_t *gpu_bw2_b_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_s1_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
@@ -773,7 +782,7 @@ int main(int argc, char **argv) {
               if (tx0l + tw > lw) tw = lw - tx0l;
               if (th <= 0 || tw <= 0) { fprintf(stderr, "VAE tile: empty tile %d,%d\n", tyi, txi); return 1; } }
             seq_full = clip_tn*th*tw + VAE_SUFFIX;
-            padM = vae_cmat ? (uint32_t)(((size_t)seq_full + 127u) & ~(size_t)127u) : (uint32_t)seq_full;
+            padM = vae_cmat ? (uint32_t)(((size_t)seq_full + (tiled ? 255u : 127u)) & ~(size_t)(tiled ? 255u : 127u)) : (uint32_t)seq_full;
             if (tiled) {
                 compute_rope(rope_cos, rope_sin, clip_tn, th, tw, seq_full);
                 wubumm_vk_buf_upload(vk, gpu_rope_cos, rope_cos, (size_t)seq_full*VAE_ROPE_DIM*sizeof(float));
@@ -876,9 +885,14 @@ int main(int argc, char **argv) {
              uint32_t pc[1] = { (uint32_t)((size_t)seq_full*VAE_HIDDEN) };
              wubumm_vk_buf_t *bc[2] = { gpu_norm1, gpu_norm1_h };
              wubumm_vk_dispatch(vk, g_sh_cast, bc, 2, pc, 1, (uint32_t)(((size_t)seq_full*VAE_HIDDEN+255)/256), 1, 1);
-             wubumm_vk_buf_t *b16[]={gpu_norm1_h,gpu_bqkv_wh,gpu_qkv};
-             wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
-                                (uint32_t)((3*VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
+             if (tiled) {
+                 int rq = wubumm_vk_gemm_coopmat_v6(vk, gpu_qkv, gpu_norm1_h, gpu_bqkv_wh, padM, (uint32_t)(3*VAE_HIDDEN), (uint32_t)VAE_HIDDEN);
+                 if (rq != 0) { fprintf(stderr, "VAE-CMAT qkv failed (%d)\n", rq); return 1; }
+             } else {
+                 wubumm_vk_buf_t *b16[]={gpu_norm1_h,gpu_bqkv_wh,gpu_qkv};
+                 wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
+                                    (uint32_t)((3*VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
+             }
           } else {
              wubumm_vk_buf_t *b[]={gpu_norm1,gpu_bqkv_w,gpu_qkv};
              vae_gemm(vk,b,p);
@@ -988,9 +1002,14 @@ int main(int argc, char **argv) {
              wubumm_vk_buf_t *bc[2] = { gpu_attn, gpu_attn_h };
              wubumm_vk_dispatch(vk, g_sh_cast, bc, 2, pc, 1,
                                 (uint32_t)(((size_t)seq_full*VAE_HIDDEN+255)/256), 1, 1);
-             wubumm_vk_buf_t *b16[]={gpu_attn_h,gpu_bout_wh,gpu_tmp};
-             wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
-                                (uint32_t)((VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
+             if (tiled) {
+                 int ro = wubumm_vk_gemm_coopmat_v6(vk, gpu_tmp, gpu_attn_h, gpu_bout_wh, padM, (uint32_t)VAE_HIDDEN, (uint32_t)VAE_HIDDEN);
+                 if (ro != 0) { fprintf(stderr, "VAE-CMAT outproj failed (%d)\n", ro); return 1; }
+             } else {
+                 wubumm_vk_buf_t *b16[]={gpu_attn_h,gpu_bout_wh,gpu_tmp};
+                 wubumm_vk_dispatch(vk, g_sh_gemm_f16, b16, 3, p, 6,
+                                    (uint32_t)((VAE_HIDDEN+63)/64), (uint32_t)((seq_full+63)/64), 1);
+             }
           } else {
              wubumm_vk_buf_t *b[]={gpu_attn,gpu_bout_w,gpu_tmp};
              vae_gemm(vk,b,p);
@@ -1065,7 +1084,7 @@ int main(int argc, char **argv) {
              path races on fast coopmat dispatches in this pipeline (vk2.c batch notes:
              stable maxdiff 57 batched vs 6e-5 per-dispatch). The long f32 GEMMs hid it;
              coopmat exposed it (swiglu cos 0.006 in-session, 0.99999998 split). */
-          if (vae_cmat && ff_done) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
+          if (vae_cmat && ff_done && !tiled) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); }
           /* biases for the two halves */
           size_t bsz=(size_t)VAE_FF_HID*sizeof(float);
           wubumm_vk_buf_t bgate={.buffer=gpu_bw1_b->buffer,.memory=gpu_bw1_b->memory,.size=bsz,.alloc=gpu_bw1_b->alloc,.mapped=gpu_bw1_b->mapped,.offset=0};
@@ -1111,7 +1130,7 @@ int main(int argc, char **argv) {
               vae_gemm(vk,b,p);
           }
           /* Same completion point before bias/residual consumers (see w1 note). */
-          if (vae_cmat && w2_done) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); } }
+          if (vae_cmat && w2_done && !tiled) { wubumm_vk_record_flush(vk); wubumm_vk_record_begin(vk); } }
 
         /* Bias add */
         { uint32_t p[]={(uint32_t)seq_full*VAE_HIDDEN,(uint32_t)VAE_HIDDEN,0,0};
