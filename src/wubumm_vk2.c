@@ -4384,7 +4384,7 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     #include "vulkan/h3_vae_transpose_k.h"
     register_shader_named(ctx, "h3_vae_transpose_k_shader", h3_vae_transpose_k, (size_t)h3_vae_transpose_k_size, 2, 2);
     #include "vulkan/h3_vae_softmax_rows.h"
-    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 3); /* push {cols, scale, rows}: was 2, silently zero-filled params[2] */
+    register_shader_named(ctx, "h3_vae_softmax_rows_shader", h3_vae_softmax_rows, (size_t)h3_vae_softmax_rows_size, 2, 4); /* push {stride, scale, rows, valid}: was 3, silently zero-filled params[3] */
     /* GPU qkv post-processing: deinterleave + per-head RMSNorm + split-half rope in one pass, so the block
      * stops needing a host round-trip (and therefore stops needing a mid-block flush at ~34 ms each). */
     #include "vulkan/h3_vae_qkv_post.h"
@@ -4641,6 +4641,11 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                                                  flash_attn_cm3h_shader_size, 4, 4);
     fprintf(stderr, "VK: flash_attn_cm3h id=%d (vulkan coopmat attention, BR=64 + f16 K/V)\n",
             s_flash_attn_cm3h_id);
+    /* VAE coopmat attention transpose (f16). Appended at the END: shader ids are positional
+       and some call sites still use literals, so nothing above may shift. */
+    #include "vulkan/h3_vae_transpose_k_f16_shader.h"
+    register_shader_named(ctx, "h3_vae_transpose_k_f16_shader", h3_vae_transpose_k_f16_shader,
+                          sizeof(h3_vae_transpose_k_f16_shader), 2, 3);
 
     return ctx;
     

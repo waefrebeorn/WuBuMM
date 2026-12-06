@@ -174,3 +174,26 @@ a linear cross-fade in the leading overlap region. **Status:** WIRED — replica
   the missing list instead of echoing "ALL TILES DONE".
 * Two values per register is free throughput when the k-loop is long and neutral when it is short — pick the
   kernel by shape, not by fashion.
+
+---
+
+## D. Links received 2026-12-06 (burn-inspector pair + Phantom derivatives map)
+
+### `yzrkbys/burn-inspector` (X @yzr_koba 2128773395173298262, quoted @craftcapitallab 2129403624807866471)
+Local tool removing AI "burn-in": horizontal chroma banding/色滲み + block noise, YCbCr edge-preserving
+bilateral (radius 32, stride 4, range σ luma 5.0/chroma 8.5, 3x3-range edge protect, triangular dither,
+1-3 passes) + flat-tile metrics (chromaStd, stripeScore). MIT. Cloned `reference/burn-inspector`;
+oracle-tested on `take720/fix_000.ppm` via its own `compute-core.mjs` (node, CPU): chromaStd
+1.577->0.833, stripeScore 0.673->0.259 in 8.2 s — but vision check shows the 16px token **grid and
+posterize persist** (edge-protect preserves steps in textured areas; clipped values stay clipped).
+**Status:** NOT a fix for our grid — upstream DiT/VAE scale work stands. Optional SlopCannon finishing
+stage (C11 port) only after upstream is fixed; do not claim the grid solved by this.
+
+### Phantom derivatives map (X @Phantom_202601 2129306682593534342 -> make-profit.net genai-lab-153)
+HF counts 12/5: 234 LoRA / 290 finetune / 107 quantized, base weights unchanged since Aug.
+Untagged engines column is the fast-growing part: tela (C++20/CUDA — reference only, we are Vulkan),
+nihui/h3-ncnn-vulkan (already WIRED above), SparkStreamer-H3 (Alibaba, 4-step+sparse+FP8),
+OrbitQuant-W4A8, MiniMini-H3. **MiniMini size VERIFIED on HF:** `OrientLuna/MiniMini-H3-FL2VA` single
+safetensors 9,971,432,872 B = 9.29 GiB exactly as claimed; 4090 speed/residency numbers unverified
+(not our rig); license `other` (custom LICENSE in repo - read before any use).
+**Status:** SPEC'D (W4A8/SVDQuant loader candidate; our W8A8 path already ships).
