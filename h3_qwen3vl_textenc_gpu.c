@@ -388,95 +388,6 @@ static int load_i8_weight(QwenModel *m, I8Weight *w, const char *name_base) {
     return 0;
 }
 
-/* Load all weights to CPU (INT8 for weights, F32 for norms/embedding) */
-static int load_all_weights_cpu(QwenModel *m, const char *safetensors_path) {
-    strncpy(m->safetensors_path, safetensors_path, sizeof(m->safetensors_path) - 1);
-    m->fp = fopen(safetensors_path, "rb");
-    if (!m->fp) return -1;
-    uint64_t hs;
-    fread(&hs, 8, 1, m->fp);
-    m->data_start = 8 + (int64_t)hs;
-
-    char buf[280];
-    TensorInfo *t;
-
-    /* Embedding (BF16) */
-    t = find_tensor(m, "language_model.embed_tokens.weight");
-    uint16_t *embed_raw = (uint16_t*)load_raw(m, t);
-    m->embed = (float*)malloc((size_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN * sizeof(float));
-    for (int64_t i = 0; i < (int64_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN; i++)
-        m->embed[i] = bf16_to_f32(embed_raw[i]);
-    free(embed_raw);
-
-    for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
-        fprintf(stderr, "  Loading layer %d/50...\n", l); fflush(stderr);
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.q_proj.weight", l);
-        if (load_i8_weight(m, &m->q_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d q_proj\n", l); return -1; }
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.k_proj.weight", l);
-        if (load_i8_weight(m, &m->k_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d k_proj\n", l); return -1; }
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.v_proj.weight", l);
-        if (load_i8_weight(m, &m->v_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d v_proj\n", l); return -1; }
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.o_proj.weight", l);
-        if (load_i8_weight(m, &m->o_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d o_proj\n", l); return -1; }
-        fprintf(stderr, "    QKV+O done\n"); fflush(stderr);
-
-        /* Norms (BF16 -> F32) */
-        fprintf(stderr, "    Loading norms for layer %d\n", l); fflush(stderr);
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.q_norm.weight", l);
-        t = find_tensor(m, buf);
-        if (!t) { fprintf(stderr, "FAIL: no q_norm for layer %d\n", l); return -1; }
-        fprintf(stderr, "    q_norm: offset=%lld size=%lld\n", t->file_offset, t->size); fflush(stderr);
-        uint16_t *raw = (uint16_t*)load_raw(m, t);
-        if (!raw) { fprintf(stderr, "FAIL: q_norm load_raw for layer %d\n", l); return -1; }
-        m->q_norm[l] = (float*)malloc(QWEN_HEAD_DIM * sizeof(float));
-        for (int i = 0; i < QWEN_HEAD_DIM; i++) m->q_norm[l][i] = bf16_to_f32(raw[i]);
-        free(raw);
-
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.self_attn.k_norm.weight", l);
-        t = find_tensor(m, buf);
-        raw = (uint16_t*)load_raw(m, t);
-        if (!raw) { fprintf(stderr, "FAIL: k_norm load_raw for layer %d\n", l); return -1; }
-        m->k_norm[l] = (float*)malloc(QWEN_HEAD_DIM * sizeof(float));
-        for (int i = 0; i < QWEN_HEAD_DIM; i++) m->k_norm[l][i] = bf16_to_f32(raw[i]);
-        free(raw);
-
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.input_layernorm.weight", l);
-        t = find_tensor(m, buf);
-        raw = (uint16_t*)load_raw(m, t);
-        m->norm1[l] = (float*)malloc(QWEN_HIDDEN * sizeof(float));
-        for (int i = 0; i < QWEN_HIDDEN; i++) m->norm1[l][i] = bf16_to_f32(raw[i]);
-        free(raw);
-
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.post_attention_layernorm.weight", l);
-        t = find_tensor(m, buf);
-        raw = (uint16_t*)load_raw(m, t);
-        m->norm2[l] = (float*)malloc(QWEN_HIDDEN * sizeof(float));
-        for (int i = 0; i < QWEN_HIDDEN; i++) m->norm2[l][i] = bf16_to_f32(raw[i]);
-        free(raw);
-
-        /* MLP INT8 */
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.gate_proj.weight", l);
-        if (load_i8_weight(m, &m->gate_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d gate\n", l); return -1; }
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.up_proj.weight", l);
-        if (load_i8_weight(m, &m->up_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d up\n", l); return -1; }
-        snprintf(buf, sizeof(buf), "language_model.layers.%d.mlp.down_proj.weight", l);
-        if (load_i8_weight(m, &m->down_proj[l], buf) != 0) { fprintf(stderr, "FAIL at layer %d down\n", l); return -1; }
-
-        if (l % 10 == 0) fprintf(stderr, "  Loaded layer %d/50 to CPU (INT8)\n", l);
-    }
-
-    /* Final norm */
-    t = find_tensor(m, "language_model.model.norm.weight");
-    uint16_t *raw = (uint16_t*)load_raw(m, t);
-    m->final_norm = (float*)malloc(QWEN_HIDDEN * sizeof(float));
-    for (int i = 0; i < QWEN_HIDDEN; i++) m->final_norm[i] = bf16_to_f32(raw[i]);
-    free(raw);
-
-    fclose(m->fp);
-    fprintf(stderr, "[Qwen3-VL GPU] All weights loaded to CPU (INT8 format)\n");
-    return 0;
-}
-
 /* Pack INT8 data for GPU: 4 int8 -> 1 uint32 */
 static uint32_t* pack_int8(const int8_t *data, int64_t count) {
     int64_t packed_size = (count + 3) / 4;
@@ -678,10 +589,13 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
                 sh_rmsnorm3, S_RMSV2, S_GEMMI8, S_ROPE, S_ATTN, S_SWIGLU, S_ELEMADD);
     }
 
-    /* 1. RMSNorm (input_layernorm) into gpu_xn; gpu_hidden (residual) stays untouched */
+    /* 1. RMSNorm (input_layernorm) into gpu_xn; gpu_hidden (residual) stays untouched.
+       A wait follows every stage below: batched recording without flushes between
+       dependent dispatches races (measured: identical encode twice -> different taps). */
     { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n1, m->gpu_xn};
       wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 2. QKV INT8 GEMM: xn @ W^T -> q/k/v */
     /* Q: [S, H] @ [QD, H]^T -> [S, QD] */
@@ -711,40 +625,16 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
     { uint32_t p[] = {(uint32_t)(S * KVH), HD, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_k, m->gpu_w_kn};
       wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*KVH, 1, 1); }
+    wubumm_vk_wait(m->vk);
 
-    /* 4. RoPE on Q and K */
-    /* Upload cos/sin for this sequence length */
-    /* cos/sin are [S, HD] but we only need [S, HD/2] for our shader */
-    /* Actually our shader uses [S, half_dim] */
+    /* 4. RoPE on Q and K (persistent tables, uploaded once — no per-layer
+       create/destroy to race recorded dispatches) */
     {
         int half_dim = HD / 2;
-        /* Create cos/sin tables for this seq len */
-        float *cos_data = (float*)malloc((size_t)S * half_dim * sizeof(float));
-        float *sin_data = (float*)malloc((size_t)S * half_dim * sizeof(float));
-        for (int pos = 0; pos < S; pos++) {
-            for (int d = 0; d < half_dim; d++) {
-                float freq = 1.0f / powf(QWEN_ROPE_THETA, (float)(2 * d) / (float)HD);
-                float angle = (float)pos * freq;
-                cos_data[pos * half_dim + d] = cosf(angle);
-                sin_data[pos * half_dim + d] = sinf(angle);
-            }
-        }
-        /* Upload to GPU */
-        wubumm_vk_buf_t *gpu_cos = wubumm_vk_buf_create(m->vk, (size_t)S * half_dim * sizeof(float), 0);
-        wubumm_vk_buf_t *gpu_sin = wubumm_vk_buf_create(m->vk, (size_t)S * half_dim * sizeof(float), 0);
-        wubumm_vk_buf_upload(m->vk, gpu_cos, cos_data, (size_t)S * half_dim * sizeof(float));
-        wubumm_vk_buf_upload(m->vk, gpu_sin, sin_data, (size_t)S * half_dim * sizeof(float));
-        free(cos_data); free(sin_data);
-
-        /* Dispatch RoPE shader */
-        /* Push: [seq_len, heads, half_dim, pad] */
         { uint32_t p[] = {(uint32_t)S, (uint32_t)QH, (uint32_t)half_dim, 0};
-          wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_k, gpu_cos, gpu_sin};
+          wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_k, m->gpu_rope_cos, m->gpu_rope_sin};
           wubumm_vk_dispatch(m->vk, SHADER_QWEN3_ROPE, bufs, 4, p, 4,
                              (uint32_t)(S * QH * half_dim), 1, 1); }
-
-        wubumm_vk_buf_destroy(m->vk, gpu_cos);
-        wubumm_vk_buf_destroy(m->vk, gpu_sin);
     }
 
     wubumm_vk_wait(m->vk);
@@ -756,21 +646,25 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
       wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_k, m->gpu_v, m->gpu_attn_out};
       wubumm_vk_dispatch(m->vk, SHADER_QWEN3_ATTN, bufs, 4, p, 4,
                          (uint32_t)(S * QH), 1, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 6. Output projection: attn_out @ W_o^T -> [S, H] */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)QWEN_HIDDEN, (uint32_t)QD, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_attn_out, m->gpu_w_o, m->gpu_s_o, m->gpu_ffn_tmp};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QWEN_HIDDEN+15)/16, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 7. Residual: hidden += ffn_tmp (elem_add with 3 bufs: A, B, out) */
     { uint32_t p[] = {(uint32_t)(S * QWEN_HIDDEN), 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_ffn_tmp, m->gpu_hidden};
       wubumm_vk_dispatch(m->vk, SHADER_ELEM_ADD, bufs, 3, p, 4, (S*QWEN_HIDDEN+63)/64, 1, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 8. RMSNorm (post_attention_layernorm) into gpu_xn; residual untouched */
     { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n2, m->gpu_xn};
       wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 9. MLP: gate = xn @ W_gate^T, up = xn @ W_up^T */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
@@ -780,16 +674,19 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
     { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_up, m->gpu_s_up, m->gpu_up_buf};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (IH+15)/16, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 10. SwiGLU: gate = silu(gate) * up */
     { uint32_t p[] = {(uint32_t)(S * IH), 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_gate_buf, m->gpu_up_buf, m->gpu_gate_buf};
       wubumm_vk_dispatch(m->vk, SHADER_SWIGLU, bufs, 3, p, 1, (S*IH+255)/256, 1, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 11. Down projection: ffn_out = gate @ W_down^T */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)QWEN_HIDDEN, (uint32_t)IH, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_gate_buf, m->gpu_w_down, m->gpu_s_down, m->gpu_ffn_tmp};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QWEN_HIDDEN+15)/16, 1); }
+    wubumm_vk_wait(m->vk);
 
     /* 12. Residual: hidden += ffn_tmp */
     { uint32_t p[] = {(uint32_t)(S * QWEN_HIDDEN), 0, 0, 0};
@@ -821,22 +718,8 @@ int main(int argc, char **argv) {
     fread(&hs, 8, 1, m->fp);
     m->data_start = 8 + (int64_t)hs;
 
-    /* Load embedding */
-    TensorInfo *t = find_tensor(m, "language_model.embed_tokens.weight");
-    if (!t) { fprintf(stderr, "FATAL: embed_tokens.weight not found in manifest\n"); return -1; }
-    fprintf(stderr, "DEBUG: embed tensor offset=%lld size=%lld\n", t->file_offset, t->size); fflush(stderr);
-    uint16_t *embed_raw = (uint16_t*)load_raw(m, t);
-    fprintf(stderr, "DEBUG: embed loaded, converting BF16->F32...\n"); fflush(stderr);
-    m->embed = (float*)malloc((size_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN * sizeof(float));
-    for (int64_t i = 0; i < (int64_t)QWEN_VOCAB_SIZE * QWEN_HIDDEN; i++)
-        m->embed[i] = bf16_to_f32(embed_raw[i]);
-    free(embed_raw);
-    fprintf(stderr, "DEBUG: embed done\n"); fflush(stderr);
-
-    /* Skip final norm — this model doesn't have one */
-
-    /* Tokenize: real BPE via wubumm_qwen_bpe (byte fallback only when no tokenizer file loads,
-       and then it says so loudly -- byte tokens are NOT what the checkpoint was trained on). */
+    /* Tokenize FIRST (needs only the tokenizer file): embedding rows are then loaded
+       only for the tokens this prompt actually uses. */
     int *tok = malloc((strlen(argv[3]) + 16) * sizeof(int));
     if (!tok) { fprintf(stderr, "tok: malloc failed\n"); return 1; }
     {
@@ -861,6 +744,33 @@ int main(int argc, char **argv) {
         for (int i = 0; i < m->seq_len; i++) fprintf(stderr, " %d", tok[i]);
         fprintf(stderr, "\n");
     }
+
+    /* Load embedding rows (BF16) for exactly the prompt's tokens, in prompt order:
+       m->embed[i] is token i's row. (Full-vocab load+convert was 1.5 GB of IO and
+       a 3.1 GB allocation to use 14 rows.) */
+    {
+        TensorInfo *t = find_tensor(m, "language_model.embed_tokens.weight");
+        if (!t) { fprintf(stderr, "FATAL: embed_tokens.weight not found in manifest\n"); return -1; }
+        if (tok[0] < 0 || tok[0] >= t->shape[0]) { fprintf(stderr, "FATAL: token id %d outside embed rows %d\n", tok[0], t->shape[0]); return -1; }
+        m->embed = (float*)malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+        if (!m->embed) { fprintf(stderr, "OOM embed rows\n"); return 1; }
+        uint16_t *row = (uint16_t*)malloc((size_t)QWEN_HIDDEN * sizeof(uint16_t));
+        if (!row) { fprintf(stderr, "OOM embed row\n"); return 1; }
+        for (int i = 0; i < m->seq_len; i++) {
+            if (tok[i] < 0 || tok[i] >= t->shape[0]) { fprintf(stderr, "FATAL: token id %d outside embed rows %d\n", tok[i], t->shape[0]); return -1; }
+            int64_t pos = m->data_start + t->file_offset + (int64_t)tok[i] * QWEN_HIDDEN * 2;
+            if (_fseeki64(m->fp, pos, SEEK_SET) != 0 || fread(row, 2, QWEN_HIDDEN, m->fp) != (size_t)QWEN_HIDDEN) {
+                fprintf(stderr, "FAIL embed row read tok=%d\n", tok[i]); return -1;
+            }
+            for (int j = 0; j < QWEN_HIDDEN; j++)
+                m->embed[(size_t)i * QWEN_HIDDEN + j] = bf16_to_f32(row[j]);
+        }
+        free(row);
+        fprintf(stderr, "DEBUG: embed rows loaded (%d tokens)\n", m->seq_len); fflush(stderr);
+    }
+
+    /* Skip final norm — this model doesn't have one */
+    /* (Tokenization + embedding rows moved above: tokenize first, load only used rows.) */
 
     /* Initialize RoPE tables */
     float *cos_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
@@ -888,8 +798,20 @@ int main(int argc, char **argv) {
     m->gpu_ffn_tmp  = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
     m->gpu_rope_cos = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float), 0);
     m->gpu_rope_sin = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float), 0);
-    wubumm_vk_buf_upload(m->vk, m->gpu_rope_cos, cos_data, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
-    wubumm_vk_buf_upload(m->vk, m->gpu_rope_sin, sin_data, (size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
+    /* Rope shader wants half-stride [S, HD/2] tables; repack from the full-HD tables once.
+       (Persistent buffers: per-layer create/destroy raced recorded dispatches.) */
+    {
+        float *ch = (float*)malloc((size_t)MAX_SEQ_LEN * (QWEN_HEAD_DIM/2) * sizeof(float));
+        float *sh = (float*)malloc((size_t)MAX_SEQ_LEN * (QWEN_HEAD_DIM/2) * sizeof(float));
+        for (int p2 = 0; p2 < MAX_SEQ_LEN; p2++)
+            for (int d = 0; d < QWEN_HEAD_DIM/2; d++) {
+                ch[p2*(QWEN_HEAD_DIM/2)+d] = cos_data[p2*QWEN_HEAD_DIM+d];
+                sh[p2*(QWEN_HEAD_DIM/2)+d] = sin_data[p2*QWEN_HEAD_DIM+d];
+            }
+        wubumm_vk_buf_upload(m->vk, m->gpu_rope_cos, ch, (size_t)MAX_SEQ_LEN * (QWEN_HEAD_DIM/2) * sizeof(float));
+        wubumm_vk_buf_upload(m->vk, m->gpu_rope_sin, sh, (size_t)MAX_SEQ_LEN * (QWEN_HEAD_DIM/2) * sizeof(float));
+        free(ch); free(sh);
+    }
     free(cos_data); free(sin_data);
 
     /* Allocate per-layer weight buffers */
@@ -898,7 +820,7 @@ int main(int argc, char **argv) {
     /* Initialize hidden state from embeddings */
     float *init_hidden = calloc((size_t)MAX_SEQ_LEN * QWEN_HIDDEN, sizeof(float));
     for (int i = 0; i < m->seq_len; i++)
-        memcpy(init_hidden + (size_t)i * QWEN_HIDDEN, m->embed + (size_t)tok[i] * QWEN_HIDDEN, QWEN_HIDDEN * sizeof(float));
+        memcpy(init_hidden + (size_t)i * QWEN_HIDDEN, m->embed + (size_t)i * QWEN_HIDDEN, QWEN_HIDDEN * sizeof(float));
     wubumm_vk_buf_upload(m->vk, m->gpu_hidden, init_hidden, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
     free(init_hidden);
 

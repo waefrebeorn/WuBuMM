@@ -24,7 +24,7 @@ layout(push_constant) uniform PushConstants {
 layout(binding = 0) readonly buffer Q_BUF { float q[]; };
 layout(binding = 1) readonly buffer K_BUF { float k[]; };
 layout(binding = 2) readonly buffer V_BUF { float v[]; };
-layout(binding = 3) writeonly buffer O_BUF { float out[]; };
+layout(binding = 3) writeonly buffer O_BUF { float oval[]; };
 
 shared float s_scores[128];
 shared float s_max[128];
@@ -78,7 +78,10 @@ void main() {
     barrier();
     max_score = s_max[0];
 
-    // Phase 2: Softmax
+    // Phase 2: Softmax (s_sum must start at 0: shared memory is uninitialized,
+    // and accumulating into garbage made the softmax denominator nondeterministic)
+    if (lid == 0) s_sum[0] = 0.0;
+    barrier();
     float sum_exp = 0.0;
     for (uint ki = 0; ki < n_attend; ki++) {
         if (lid == 0) {
@@ -99,6 +102,6 @@ void main() {
             uint vbase = ki * pc.kv_heads * hd + kv_h * hd;
             val += s_scores[ki] * inv_sum * v[vbase + d];
         }
-        out[obase + d] = val;
+        oval[obase + d] = val;
     }
 }

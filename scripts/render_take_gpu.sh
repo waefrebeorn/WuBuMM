@@ -63,6 +63,7 @@ if [ ! -f "$DIT_EXE" ]; then
   bash build_vk.sh "$T" "$LH" "$LW" "_t${T}_h${LH}_w${LW}" > "$OUTDIR/dit_build.log" 2>&1
 fi
 echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
+export H3_STAGE_MT=1 H3_WS_MIN_MB="${H3_WS_MIN_MB:-8192}"   # 8-worker staged upload (measured 10.86 GB/s in-engine) + pin working set against balance-set trim
 S=$(date +%s)
 timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR/latent.bin" > "$OUTDIR/dit.log" 2>&1
 echo "[take-gpu] DiT done in $(( $(date +%s) - S ))s"
