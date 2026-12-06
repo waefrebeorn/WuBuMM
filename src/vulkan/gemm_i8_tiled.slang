@@ -79,10 +79,13 @@ void main() {
         
         barrier();
         
-        // Compute partial dot product
+        // Compute partial dot product. tile_b is stored [n][k] (thread (lx,ly) wrote
+        // B[gy0+ly][t*16+lx] into tile_b[ly][lx]), so the contract index is tile_b[ly][k].
+        // The old tile_b[k][ly] read the tile transposed -- every GEMM output was a
+        // within-16x16-tile scramble of the true product (textenc tap cos 0.007 vs oracle).
         [[unroll]]
         for (uint k = 0; k < 16; k++) {
-            sum += tile_a[lx][k] * tile_b[k][ly];
+            sum += tile_a[lx][k] * tile_b[ly][k];
         }
         
         barrier();

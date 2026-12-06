@@ -44,7 +44,7 @@ warmup() { dd if="$1" of=/dev/null bs=4M status=none 2>/dev/null || true; }
 warmup "$TEXTENC_CKPT"
 
 # ---- 1. text encode (cached by prompt hash; header stripped to DiT raw format) ----
-HASH=$(printf '%s' "$PROMPT" | sha256sum | cut -c1-16)
+HASH=$(printf '%s|%s' "$PROMPT" "$(md5sum build/h3_textenc_gpu.exe 2>/dev/null | cut -c1-12)" | sha256sum | cut -c1-16)
 RAW="build/embed_cache/${HASH}_x${H3_TEXT_SCALE:-1}.rawbin"
 if [ ! -f "$RAW" ]; then
   echo "[take-gpu] 1/4 text encode (32B, tap 50) prompt=$HASH"

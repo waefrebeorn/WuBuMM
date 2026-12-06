@@ -596,6 +596,13 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n1, m->gpu_xn};
       wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
     wubumm_vk_wait(m->vk);
+    if (getenv("H3_DUMP_LAYERS") && l == 0) {
+        float *_x1 = malloc((size_t)S * QWEN_HIDDEN * sizeof(float));
+        wubumm_vk_buf_download(m->vk, m->gpu_xn, _x1, (size_t)S * QWEN_HIDDEN * sizeof(float));
+        FILE *_f1 = fopen("build/enc_xn1_l0.bin", "wb");
+        if (_f1) { fwrite(_x1, sizeof(float), (size_t)S * QWEN_HIDDEN, _f1); fclose(_f1); }
+        free(_x1);
+    }
 
     /* 2. QKV INT8 GEMM: xn @ W^T -> q/k/v */
     /* Q: [S, H] @ [QD, H]^T -> [S, QD] */
@@ -792,7 +799,7 @@ int main(int argc, char **argv) {
     m->gpu_q        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QD * sizeof(float), 0);
     m->gpu_k        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * KVD * sizeof(float), 0);
     m->gpu_v        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * KVD * sizeof(float), 0);
-    m->gpu_attn_out = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_attn_out = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QD * sizeof(float), 0); /* QD, not HIDDEN: the 32B writes 8192/row */
     m->gpu_gate_buf = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_INTERMEDIATE * sizeof(float), 0);
     m->gpu_up_buf   = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_INTERMEDIATE * sizeof(float), 0);
     m->gpu_ffn_tmp  = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
@@ -851,6 +858,11 @@ int main(int argc, char **argv) {
             double ss = 0; for (size_t i = 0; i < (size_t)m->seq_len * QWEN_HIDDEN; i++) ss += (double)tmp[i] * tmp[i];
             double s0 = 0; for (int i = 0; i < QWEN_HIDDEN; i++) s0 += (double)tmp[i] * tmp[i];
             fprintf(stderr, "TRACE layer %d rms=%.4f tok0rms=%.4f\n", l, sqrt(ss / ((double)m->seq_len * QWEN_HIDDEN)), sqrt(s0 / QWEN_HIDDEN));
+            if (getenv("H3_DUMP_LAYERS")) {
+                char _dp[128]; snprintf(_dp, sizeof _dp, "build/enc_layer%02d.bin", l);
+                FILE *_df = fopen(_dp, "wb");
+                if (_df) { fwrite(tmp, sizeof(float), (size_t)m->seq_len * QWEN_HIDDEN, _df); fclose(_df); }
+            }
             {
                 float *txn = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
                 wubumm_vk_buf_download(m->vk, m->gpu_xn, txn, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
@@ -866,6 +878,25 @@ int main(int argc, char **argv) {
                     double sf = 0; for (size_t i = 0; i < (size_t)m->seq_len * QWEN_HIDDEN; i++) sf += (double)tf[i] * tf[i];
                     fprintf(stderr, "TRACE layer %d q_rms=%.4f ffn_tmp_rms=%.4f\n", l,
                             sqrt(sq / ((double)m->seq_len * QD)), sqrt(sf / ((double)m->seq_len * QWEN_HIDDEN)));
+                    if (getenv("H3_DUMP_LAYERS") && l == 0) {
+                        struct { wubumm_vk_buf_t *b; const char *n; size_t elems; } dumps[] = {
+                            {m->gpu_q, "build/enc_q_l0.bin", (size_t)m->seq_len * QD},
+                            {m->gpu_k, "build/enc_k_l0.bin", (size_t)m->seq_len * KVD},
+                            {m->gpu_v, "build/enc_v_l0.bin", (size_t)m->seq_len * KVD},
+                            {m->gpu_attn_out, "build/enc_attnout_l0.bin", (size_t)m->seq_len * QD},
+                            {m->gpu_gate_buf, "build/enc_ff_l0.bin", (size_t)m->seq_len * 25600},
+                            {m->gpu_ffn_tmp, "build/enc_downout_l0.bin", (size_t)m->seq_len * QWEN_HIDDEN},
+                            {m->gpu_xn, "build/enc_xn2_l0.bin", (size_t)m->seq_len * QWEN_HIDDEN},
+                        };
+                        for (int di = 0; di < 7; di++) {
+                            float *db = malloc(dumps[di].elems * sizeof(float));
+                            wubumm_vk_buf_download(m->vk, dumps[di].b, db, dumps[di].elems * sizeof(float));
+                            FILE *df = fopen(dumps[di].n, "wb");
+                            if (df) { fwrite(db, sizeof(float), dumps[di].elems, df); fclose(df); }
+                            free(db);
+                        }
+                        fprintf(stderr, "TRACE layer0 dumps written\n");
+                    }
                     free(tq); free(tf);
                 }
             }
