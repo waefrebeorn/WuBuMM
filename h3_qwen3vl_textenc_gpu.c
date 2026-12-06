@@ -187,6 +187,27 @@ static int parse_manifest(QwenModel *m, const char *mp) {
 static TensorInfo* find_tensor(QwenModel *m, const char *name) {
     for (int i = 0; i < m->n_tinfos; i++)
         if (strcmp(m->tinfos[i].name, name) == 0) return &m->tinfos[i];
+    /* Prefix-variant fallback: checkpoints/manifests variously name the language tower
+       "language_model.*" or "model.*" and the vision tower "visual.*" or "model.visual.*".
+       Dying on a naming prefix is a hardcode, not a feature. */
+    char alt[512];
+    const char *pre = NULL, *altpre = NULL;
+    if (strncmp(name, "language_model.", 15) == 0) { pre = "language_model."; altpre = "model."; }
+    else if (strncmp(name, "model.", 6) == 0) { pre = "model."; altpre = "language_model."; }
+    if (pre) {
+        snprintf(alt, sizeof alt, "%s%s", altpre, name + strlen(pre));
+        for (int i = 0; i < m->n_tinfos; i++)
+            if (strcmp(m->tinfos[i].name, alt) == 0) return &m->tinfos[i];
+    }
+    if (strncmp(name, "visual.", 7) == 0) {
+        snprintf(alt, sizeof alt, "model.%s", name);
+        for (int i = 0; i < m->n_tinfos; i++)
+            if (strcmp(m->tinfos[i].name, alt) == 0) return &m->tinfos[i];
+    } else if (strncmp(name, "model.visual.", 13) == 0) {
+        snprintf(alt, sizeof alt, "%s", name + 6);
+        for (int i = 0; i < m->n_tinfos; i++)
+            if (strcmp(m->tinfos[i].name, alt) == 0) return &m->tinfos[i];
+    }
     return NULL;
 }
 
