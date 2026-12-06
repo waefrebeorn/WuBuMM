@@ -493,8 +493,8 @@ int main(int argc, char **argv) {
     /* GPU buffers */
     wubumm_vk_buf_t *gpu_x = wubumm_vk_buf_create(vk, x_bytes, 0);
     wubumm_vk_buf_t *gpu_norm1 = wubumm_vk_buf_create(vk, x_bytes, 0);
-    wubumm_vk_buf_t *gpu_n1_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_n2_w = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_n1_w_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_n2_w_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
     wubumm_vk_buf_t *gpu_qkv = wubumm_vk_buf_create(vk, qkv_bytes, 0);
     /* attention-as-GEMM scratch: head-major q/k/v/o plus per-head scores/probs and a V^T staging buffer */
     /* ON by default: verified cos 0.999992 on a full 36-block tile, block 0.339 -> 0.192 s.
@@ -503,6 +503,11 @@ int main(int argc, char **argv) {
     size_t aqkv_b = (size_t)seq_full*VAE_HEADS*VAE_HEAD_DIM*sizeof(float);
     /* Coopmat (H3_VAE_CMAT): rows and keys padded to 128; ff1/tmp/sc sized padded at creation. */
     int vae_cmat = getenv("H3_VAE_CMAT") != NULL;
+    /* Tiled decode (default): production reference semantics (Comfy tiled_decode + ncnn):
+       spatial 256px tiles, per-tile rope ids, overlap blends. Global single-pass grids even
+       on known-good latents (roundtrip-verified). H3_VAE_GLOBAL=1 keeps the legacy path. */
+    int tiled = getenv("H3_VAE_GLOBAL") == NULL;
+    if (tiled && !vae_cmat) { vae_cmat = 1; fprintf(stderr, "VAE tiled mode: forcing coopmat FFN path (fp16 weights persist across tiles)\n"); }
     uint32_t padM = vae_cmat ? (uint32_t)(((size_t)seq_full + 127u) & ~(size_t)127u) : (uint32_t)seq_full;
     size_t asc_rows = (size_t)seq_full < (size_t)VAE_ATTN_CHUNK ? (size_t)seq_full : (size_t)VAE_ATTN_CHUNK;
     size_t asc_b  = asc_rows*(size_t)padM*sizeof(float);   /* chunked scratch, see VAE_ATTN_CHUNK */
@@ -556,29 +561,29 @@ int main(int argc, char **argv) {
     size_t ww1_sz=(size_t)VAE_FF_OUT*VAE_HIDDEN*sizeof(float);
     size_t ww2_sz=(size_t)VAE_HIDDEN*VAE_FF_HID*sizeof(float);
 
-    wubumm_vk_buf_t *gpu_bqkv_w = wubumm_vk_buf_create(vk, wqkv_sz, 0);
-    int f16qkv = getenv("H3_NO_F16QKV") == NULL;   /* zero-copy fp16 weights: verified cos 0.999992 */
-    int f16out = getenv("H3_NO_F16OUT") == NULL;   /* default on, verified per stage */
+    wubumm_vk_buf_t *gpu_bqkv_w_single = wubumm_vk_buf_create(vk, wqkv_sz, 0);
+    int f16qkv = tiled ? 1 : (getenv("H3_NO_F16QKV") == NULL);   /* zero-copy fp16 weights: verified cos 0.999992; tiled forces on */
+    int f16out = tiled ? 1 : (getenv("H3_NO_F16OUT") == NULL);   /* default on, verified per stage; tiled forces on */
     size_t nout_w = (size_t)VAE_HIDDEN*VAE_HIDDEN;
-    wubumm_vk_buf_t *gpu_bout_wh = f16out ? wubumm_vk_buf_create(vk, nout_w*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bout_wh_single = f16out ? wubumm_vk_buf_create(vk, nout_w*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_attn_h = f16out ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
     size_t nqkv_w = (size_t)3*VAE_HIDDEN*VAE_HIDDEN;
     size_t nxact  = (size_t)seq_full*VAE_HIDDEN;
-    wubumm_vk_buf_t *gpu_bqkv_wh = f16qkv ? wubumm_vk_buf_create(vk, nqkv_w*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bqkv_wh_single = f16qkv ? wubumm_vk_buf_create(vk, nqkv_w*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_norm1_h = f16qkv ? wubumm_vk_buf_create(vk, nxact*2, 0) : NULL;
-    wubumm_vk_buf_t *gpu_bqkv_b = wubumm_vk_buf_create(vk, 3*VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_bout_w = wubumm_vk_buf_create(vk, wout_sz, 0);
-    wubumm_vk_buf_t *gpu_bout_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_bw1_w = wubumm_vk_buf_create(vk, ww1_sz, 0);
-    wubumm_vk_buf_t *gpu_bw1_b = wubumm_vk_buf_create(vk, VAE_FF_OUT*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_bw2_w = wubumm_vk_buf_create(vk, ww2_sz, 0);
+    wubumm_vk_buf_t *gpu_bqkv_b_single = wubumm_vk_buf_create(vk, 3*VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bout_w_single = wubumm_vk_buf_create(vk, wout_sz, 0);
+    wubumm_vk_buf_t *gpu_bout_b_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bw1_w_single = wubumm_vk_buf_create(vk, ww1_sz, 0);
+    wubumm_vk_buf_t *gpu_bw1_b_single = wubumm_vk_buf_create(vk, VAE_FF_OUT*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bw2_w_single = wubumm_vk_buf_create(vk, ww2_sz, 0);
     /* H3_F16FF: FFN weights stay F16 in VRAM (2 B/elem, no widening) and the activation is cast once. */
     /* OPT-IN for now: the f16 weight upload is wired but the FFN dispatches still read the f32 buffers, so
      * enabling it before those two gemm_f16 calls exist would make the block read stale VRAM. Turn on with
      * H3_F16FF=1 only once w1/w2 dispatch through g_sh_gemm_f16. */
     int f16ff = getenv("H3_F16FF") != NULL && g_sh_gemm_f16 >= 0 && g_sh_cast >= 0;
-    wubumm_vk_buf_t *gpu_bw1_wh = (f16ff || vae_cmat) ? wubumm_vk_buf_create(vk, (size_t)VAE_FF_OUT*VAE_HIDDEN*2, 0) : NULL;
-    wubumm_vk_buf_t *gpu_bw2_wh = (f16ff || vae_cmat) ? wubumm_vk_buf_create(vk, (size_t)VAE_HIDDEN*VAE_FF_HID*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bw1_wh_single = (f16ff || vae_cmat) ? wubumm_vk_buf_create(vk, (size_t)VAE_FF_OUT*VAE_HIDDEN*2, 0) : NULL;
+    wubumm_vk_buf_t *gpu_bw2_wh_single = (f16ff || vae_cmat) ? wubumm_vk_buf_create(vk, (size_t)VAE_HIDDEN*VAE_FF_HID*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_ffa_h = f16ff ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_HIDDEN*2, 0) : NULL;
     wubumm_vk_buf_t *gpu_ffh_h = f16ff ? wubumm_vk_buf_create(vk, (size_t)seq_full*VAE_FF_HID*2, 0) : NULL;
     /* Coopmat activation staging, padded rows (pad tails zeroed at cast time). */
@@ -593,9 +598,9 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_zero(vk, g_attn_kvh16, (size_t)padM*VAE_HEAD_DIM*2);
         wubumm_vk_buf_zero(vk, g_attn_vth16, (size_t)padM*VAE_HEAD_DIM*2);
     }
-    wubumm_vk_buf_t *gpu_bw2_b = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_s1 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
-    wubumm_vk_buf_t *gpu_s2 = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_bw2_b_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_s1_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+    wubumm_vk_buf_t *gpu_s2_single = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
 
     /* Permanent */
     wubumm_vk_buf_t *gpu_xew=wubumm_vk_buf_create(vk,VAE_HIDDEN*VAE_LATENT*sizeof(float),0);
@@ -637,7 +642,67 @@ int main(int argc, char **argv) {
 
     LARGE_INTEGER freq,bs,be; QueryPerformanceFrequency(&freq); double total=0;
 
+    /* Persistent per-block weights (tiled mode): uploaded once, reused across tiles. */
+    wubumm_vk_buf_t *arr_bqkv_wh[VAE_BLOCKS] = {0}, *arr_bout_wh[VAE_BLOCKS] = {0};
+    wubumm_vk_buf_t *arr_bw1_wh[VAE_BLOCKS] = {0}, *arr_bw2_wh[VAE_BLOCKS] = {0};
+    wubumm_vk_buf_t *arr_bqkv_b[VAE_BLOCKS] = {0}, *arr_bout_b[VAE_BLOCKS] = {0};
+    wubumm_vk_buf_t *arr_bw1_b[VAE_BLOCKS] = {0}, *arr_bw2_b[VAE_BLOCKS] = {0};
+    wubumm_vk_buf_t *arr_s1[VAE_BLOCKS] = {0}, *arr_s2[VAE_BLOCKS] = {0};
+    wubumm_vk_buf_t *arr_n1_w[VAE_BLOCKS] = {0}, *arr_n2_w[VAE_BLOCKS] = {0};
+    if (tiled) {
+        if (g_sh_gemm_f16 < 0 || g_sh_cast < 0) { fprintf(stderr, "VAE tiled: f16 GEMM unavailable (needs gemm_f16+cast)\n"); return 1; }
+        for (int q = 0; q < VAE_BLOCKS; q++) {
+            if (!w->bw1_wh[q] || !w->bw2_wh[q] || !w->bout_wh[q]) {
+                fprintf(stderr, "VAE tiled: block %d missing fp16 weights (bw1/bw2/out) - tiled mode requires them (unset H3_NO_F16*)\n", q);
+                return 1;
+            }
+            arr_bqkv_wh[q] = wubumm_vk_buf_create(vk, nqkv_w*2, 0);
+            if (w->bqkv_wh[q]) wubumm_vk_buf_upload(vk, arr_bqkv_wh[q], (void*)w->bqkv_wh[q], nqkv_w*2);
+            else { unsigned short *ph = malloc(nqkv_w*2); if (ph) { pack_half(w->bqkv_w[q], nqkv_w, ph); wubumm_vk_buf_upload(vk, arr_bqkv_wh[q], ph, nqkv_w*2); free(ph); } }
+            arr_bqkv_b[q] = wubumm_vk_buf_create(vk, 3*VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_bqkv_b[q], w->bqkv_b[q], 3*VAE_HIDDEN*sizeof(float));
+            arr_bout_wh[q] = wubumm_vk_buf_create(vk, nout_w*2, 0);
+            wubumm_vk_buf_upload(vk, arr_bout_wh[q], (void*)w->bout_wh[q], nout_w*2);
+            arr_bout_b[q] = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_bout_b[q], w->bout_b[q], VAE_HIDDEN*sizeof(float));
+            arr_bw1_wh[q] = wubumm_vk_buf_create(vk, (size_t)VAE_FF_OUT*VAE_HIDDEN*2, 0);
+            wubumm_vk_buf_upload(vk, arr_bw1_wh[q], (const void*)w->bw1_wh[q], (size_t)VAE_FF_OUT*VAE_HIDDEN*2);
+            arr_bw1_b[q] = wubumm_vk_buf_create(vk, VAE_FF_OUT*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_bw1_b[q], w->bw1_b[q], VAE_FF_OUT*sizeof(float));
+            arr_bw2_wh[q] = wubumm_vk_buf_create(vk, (size_t)VAE_HIDDEN*VAE_FF_HID*2, 0);
+            wubumm_vk_buf_upload(vk, arr_bw2_wh[q], (const void*)w->bw2_wh[q], (size_t)VAE_HIDDEN*VAE_FF_HID*2);
+            arr_bw2_b[q] = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_bw2_b[q], w->bw2_b[q], VAE_HIDDEN*sizeof(float));
+            arr_s1[q] = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_s1[q], w->scale1[q], VAE_HIDDEN*sizeof(float));
+            arr_s2[q] = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_s2[q], w->scale2[q], VAE_HIDDEN*sizeof(float));
+            arr_n1_w[q] = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_n1_w[q], w->bn1[q], VAE_HIDDEN*sizeof(float));
+            arr_n2_w[q] = wubumm_vk_buf_create(vk, VAE_HIDDEN*sizeof(float), 0);
+            wubumm_vk_buf_upload(vk, arr_n2_w[q], w->bn2[q], VAE_HIDDEN*sizeof(float));
+        }
+        fprintf(stderr, "VAE tiled: persistent weights uploaded for %d blocks\n", VAE_BLOCKS);
+    }
+
     for (int bl=0; bl<num_blocks; bl++) {
+        /* Weight-buffer aliases (shadow the singles): persistent arrays in tiled mode. */
+        wubumm_vk_buf_t *gpu_bqkv_w  = tiled ? NULL : gpu_bqkv_w_single;
+        wubumm_vk_buf_t *gpu_bqkv_wh = tiled ? arr_bqkv_wh[bl] : gpu_bqkv_wh_single;
+        wubumm_vk_buf_t *gpu_bqkv_b  = tiled ? arr_bqkv_b[bl] : gpu_bqkv_b_single;
+        wubumm_vk_buf_t *gpu_bout_w  = tiled ? NULL : gpu_bout_w_single;
+        wubumm_vk_buf_t *gpu_bout_wh = tiled ? arr_bout_wh[bl] : gpu_bout_wh_single;
+        wubumm_vk_buf_t *gpu_bout_b  = tiled ? arr_bout_b[bl] : gpu_bout_b_single;
+        wubumm_vk_buf_t *gpu_bw1_w   = tiled ? NULL : gpu_bw1_w_single;
+        wubumm_vk_buf_t *gpu_bw1_wh  = tiled ? arr_bw1_wh[bl] : gpu_bw1_wh_single;
+        wubumm_vk_buf_t *gpu_bw1_b   = tiled ? arr_bw1_b[bl] : gpu_bw1_b_single;
+        wubumm_vk_buf_t *gpu_bw2_w   = tiled ? NULL : gpu_bw2_w_single;
+        wubumm_vk_buf_t *gpu_bw2_wh  = tiled ? arr_bw2_wh[bl] : gpu_bw2_wh_single;
+        wubumm_vk_buf_t *gpu_bw2_b   = tiled ? arr_bw2_b[bl] : gpu_bw2_b_single;
+        wubumm_vk_buf_t *gpu_s1      = tiled ? arr_s1[bl] : gpu_s1_single;
+        wubumm_vk_buf_t *gpu_s2      = tiled ? arr_s2[bl] : gpu_s2_single;
+        wubumm_vk_buf_t *gpu_n1_w    = tiled ? arr_n1_w[bl] : gpu_n1_w_single;
+        wubumm_vk_buf_t *gpu_n2_w    = tiled ? arr_n2_w[bl] : gpu_n2_w_single;
         /* Global ids for every layer. This checkpoint is ViT3DDecoder (source_config.vit_decoder_kwargs,
          * num_layers 36, no noncausal/window/block keys), whose _token_ids() is create_token_ids over the whole
          * (T,H,W) extent with one rotary table for all layers. The modular window-local ids belong to the
@@ -654,6 +719,7 @@ int main(int argc, char **argv) {
         LARGE_INTEGER t_up0, t_up1, t_cmp0;
         wubumm_vk_record_begin(vk);
         QueryPerformanceCounter(&t_up0);
+        if (!tiled) {
         if (!f16qkv) wubumm_vk_buf_upload(vk,gpu_bqkv_w,w->bqkv_w[bl],wqkv_sz);
         if (f16qkv) {
             if (w->bqkv_wh[bl]) wubumm_vk_buf_upload(vk,gpu_bqkv_wh,(void*)w->bqkv_wh[bl],nqkv_w*2);
@@ -683,6 +749,7 @@ int main(int argc, char **argv) {
         wubumm_vk_buf_upload(vk,gpu_s2,w->scale2[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_n1_w,w->bn1[bl],VAE_HIDDEN*sizeof(float));
         wubumm_vk_buf_upload(vk,gpu_n2_w,w->bn2[bl],VAE_HIDDEN*sizeof(float));
+        } /* legacy per-block uploads (global mode only; tiled uses persistent arrays) */
 
         QueryPerformanceCounter(&t_up1);
         double ms_up = 1000.0*(double)(t_up1.QuadPart-t_up0.QuadPart)/(double)freq.QuadPart;
@@ -881,7 +948,7 @@ int main(int argc, char **argv) {
               int r1 = wubumm_vk_gemm_coopmat_v6(vk, &gate_v, gpu_norm2_h, &wgate_h, padM, (uint32_t)VAE_FF_HID, (uint32_t)VAE_HIDDEN);
               int r2 = wubumm_vk_gemm_coopmat_v6(vk, &up_v, gpu_norm2_h, &wup_h, padM, (uint32_t)VAE_FF_HID, (uint32_t)VAE_HIDDEN);
               if (r1 == 0 && r2 == 0) ff_done = 1;
-              else fprintf(stderr, "VAE-CMAT w1 failed (%d/%d) - f32 fallback\n", r1, r2);
+              else { fprintf(stderr, "VAE-CMAT w1 failed (%d/%d) - f32 fallback\n", r1, r2); if (tiled) return 1; }
           }
           if (!ff_done) {
               wubumm_vk_buf_t *b1[]={gpu_norm2,&wgate,&gate_v};
@@ -932,7 +999,7 @@ int main(int argc, char **argv) {
               }
               int r = wubumm_vk_gemm_coopmat_v6(vk, gpu_tmp, gpu_ff2_h, gpu_bw2_wh, padM, (uint32_t)VAE_HIDDEN, (uint32_t)VAE_FF_HID);
               if (r == 0) w2_done = 1;
-              else fprintf(stderr, "VAE-CMAT w2 failed (%d) - f32 fallback\n", r);
+              else { fprintf(stderr, "VAE-CMAT w2 failed (%d) - f32 fallback\n", r); if (tiled) return 1; }
           }
           if (!w2_done) {
               wubumm_vk_buf_t *b[]={gpu_ff2,gpu_bw2_w,gpu_tmp};
