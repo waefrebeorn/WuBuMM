@@ -34,15 +34,17 @@ static int g_qd, g_kvd;
 #define QD  (g_qd)
 #define KVD (g_kvd)
 
-/* Shader IDs */
-#define SHADER_GEMM_TILED  33
-#define SHADER_RMSNORM_V2  18
-#define SHADER_GEMM_I8_TILED 38
-#define SHADER_QWEN3_ROPE  40
-#define SHADER_QWEN3_ATTN  41
-#define SHADER_SWIGLU      21
-#define SHADER_H3_RESIDUAL 26
-#define SHADER_ELEM_ADD    9
+/* Shader ids resolved BY NAME at first use (wubumm_vk_shader_id). Literal positional ids
+   rot silently when a registration is inserted mid-list — measured: every literal id that
+   used to live here had drifted (e.g. 38 ran a VAE transpose kernel instead of the INT8
+   GEMM, so QKV/FFN GEMMs never wrote outputs and the residual stream stayed frozen). */
+static int S_RMSV2 = -1, S_GEMMI8 = -1, S_ROPE = -1, S_ATTN = -1, S_SWIGLU = -1, S_ELEMADD = -1;
+#define SHADER_RMSNORM_V2  (S_RMSV2)
+#define SHADER_GEMM_I8_TILED (S_GEMMI8)
+#define SHADER_QWEN3_ROPE  (S_ROPE)
+#define SHADER_QWEN3_ATTN  (S_ATTN)
+#define SHADER_SWIGLU      (S_SWIGLU)
+#define SHADER_ELEM_ADD    (S_ELEMADD)
 
 typedef struct {
     char    name[256];
@@ -79,6 +81,7 @@ typedef struct {
 
     /* GPU activation buffers (persistent) */
     wubumm_vk_buf_t *gpu_hidden;
+    wubumm_vk_buf_t *gpu_xn;   /* RMSNorm output MUST NOT alias the residual stream */
     wubumm_vk_buf_t *gpu_q, *gpu_k, *gpu_v;
     wubumm_vk_buf_t *gpu_attn_out;
     wubumm_vk_buf_t *gpu_gate_buf, *gpu_up_buf;
@@ -648,31 +651,68 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
     int KVH = QWEN_KV_HEADS;
     int HD = QWEN_HEAD_DIM;
     int IH = QWEN_INTERMEDIATE;
+    /* Separate-output RMSNorm (DiT-proven h3_rmsnorm3): buffers in/weight/out.
+       The 2-buffer v2 norm is in-place; using it on gpu_hidden replaced the residual
+       stream with its normalized copy every sub-block, pinning stream RMS near 1
+       (measured: layer-50 tap rms 1.05 vs the ~13 unnormalized reference scale). */
+    static int sh_rmsnorm3 = -1;
+    if (sh_rmsnorm3 < 0) {
+        sh_rmsnorm3 = wubumm_vk_shader_id(m->vk, "h3_rmsnorm3_shader");
+        struct { const char *name; int *id; } want[] = {
+            { "rmsnorm_v2_shader", &S_RMSV2 },
+            { "gemm_i8_tiled_shader", &S_GEMMI8 },
+            { "qwen3_rope_shader", &S_ROPE },
+            { "qwen3_gqa_attention_shader", &S_ATTN },
+            { "swiglu_shader", &S_SWIGLU },
+            { "elementwise_add_shader", &S_ELEMADD },
+        };
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+            *want[i].id = wubumm_vk_shader_id(m->vk, want[i].name);
+        if (sh_rmsnorm3 < 0 || S_RMSV2 < 0 || S_GEMMI8 < 0 || S_ROPE < 0 || S_ATTN < 0 ||
+            S_SWIGLU < 0 || S_ELEMADD < 0) {
+            fprintf(stderr, "FATAL: shader resolution: rmsnorm3=%d rmsv2=%d gemmi8=%d rope=%d attn=%d swiglu=%d elemadd=%d\n",
+                    sh_rmsnorm3, S_RMSV2, S_GEMMI8, S_ROPE, S_ATTN, S_SWIGLU, S_ELEMADD);
+            exit(1);
+        }
+        fprintf(stderr, "SHADERS: rmsnorm3=%d rmsv2=%d gemmi8=%d rope=%d attn=%d swiglu=%d elemadd=%d\n",
+                sh_rmsnorm3, S_RMSV2, S_GEMMI8, S_ROPE, S_ATTN, S_SWIGLU, S_ELEMADD);
+    }
 
-    /* 1. RMSNorm (input_layernorm) */
+    /* 1. RMSNorm (input_layernorm) into gpu_xn; gpu_hidden (residual) stays untouched */
     { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n1};
-      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S, 1, 1); }
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n1, m->gpu_xn};
+      wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
 
-    /* 2. QKV INT8 GEMM: hidden @ W^T -> q/k/v */
+    /* 2. QKV INT8 GEMM: xn @ W^T -> q/k/v */
     /* Q: [S, H] @ [QD, H]^T -> [S, QD] */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)QD, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_q, m->gpu_s_q, m->gpu_q};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_q, m->gpu_s_q, m->gpu_q};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QD+15)/16, 1); }
 
     /* K: [S, H] @ [KVD, H]^T -> [S, KVD] */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)KVD, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_k, m->gpu_s_k, m->gpu_k};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_k, m->gpu_s_k, m->gpu_k};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (KVD+15)/16, 1); }
 
     /* V: [S, H] @ [KVD, H]^T -> [S, KVD] */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)KVD, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_v, m->gpu_s_v, m->gpu_v};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_v, m->gpu_s_v, m->gpu_v};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (KVD+15)/16, 1); }
 
     wubumm_vk_wait(m->vk);
 
-    /* 3. RoPE on Q and K */
+    /* 3. QK Norm BEFORE RoPE (reference order: norm_q/norm_k, then rotary).
+       Per-element norm weights do not commute with rotation, so the swapped order
+       (the old code) computed a different attention operator. In-place on the
+       q/k activations is correct here (they are not the residual stream). */
+    { uint32_t p[] = {(uint32_t)(S * QH), HD, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_w_qn};
+      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*QH, 1, 1); }
+    { uint32_t p[] = {(uint32_t)(S * KVH), HD, 0};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_k, m->gpu_w_kn};
+      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*KVH, 1, 1); }
+
+    /* 4. RoPE on Q and K */
     /* Upload cos/sin for this sequence length */
     /* cos/sin are [S, HD] but we only need [S, HD/2] for our shader */
     /* Actually our shader uses [S, half_dim] */
@@ -709,15 +749,7 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
 
     wubumm_vk_wait(m->vk);
 
-    /* 4. QK Norm (per-head RMSNorm on Q and K) */
-    /* Q: [S*QH, HD] with q_norm weight [HD] */
-    { uint32_t p[] = {(uint32_t)(S * QH), HD, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_w_qn};
-      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*QH, 1, 1); }
-    /* K: [S*KVH, HD] with k_norm weight [HD] */
-    { uint32_t p[] = {(uint32_t)(S * KVH), HD, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_k, m->gpu_w_kn};
-      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*KVH, 1, 1); }
+    /* (QK-norm moved above RoPE — see step 3.) */
 
     /* 5. GQA Attention on GPU */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)QH, (uint32_t)KVH, HD};
@@ -735,18 +767,18 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_ffn_tmp, m->gpu_hidden};
       wubumm_vk_dispatch(m->vk, SHADER_ELEM_ADD, bufs, 3, p, 4, (S*QWEN_HIDDEN+63)/64, 1, 1); }
 
-    /* 8. RMSNorm (post_attention_layernorm) */
+    /* 8. RMSNorm (post_attention_layernorm) into gpu_xn; residual untouched */
     { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n2};
-      wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S, 1, 1); }
+      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n2, m->gpu_xn};
+      wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
 
-    /* 9. MLP: gate = hidden @ W_gate^T, up = hidden @ W_up^T */
+    /* 9. MLP: gate = xn @ W_gate^T, up = xn @ W_up^T */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_gate, m->gpu_s_gate, m->gpu_gate_buf};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_gate, m->gpu_s_gate, m->gpu_gate_buf};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (IH+15)/16, 1); }
 
     { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
-      wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_up, m->gpu_s_up, m->gpu_up_buf};
+      wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_up, m->gpu_s_up, m->gpu_up_buf};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (IH+15)/16, 1); }
 
     /* 10. SwiGLU: gate = silu(gate) * up */
@@ -777,6 +809,7 @@ int main(int argc, char **argv) {
     if (derive_dims(m) != 0) return 1;
 
     m->vk = wubumm_vk2_create();
+    wubumm_vk_set_strict(1);   /* rejected dispatches are fatal here, never silent */
     if (!m->vk) { fprintf(stderr, "Failed to create Vulkan context\n"); return 1; }
     fprintf(stderr, "[Qwen3-VL GPU] VK device: %s\n", wubumm_vk_device_name(m->vk));
 
@@ -845,6 +878,7 @@ int main(int argc, char **argv) {
 
     /* Allocate persistent GPU activation buffers */
     m->gpu_hidden   = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
+    m->gpu_xn       = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QWEN_HIDDEN * sizeof(float), 0);
     m->gpu_q        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * QD * sizeof(float), 0);
     m->gpu_k        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * KVD * sizeof(float), 0);
     m->gpu_v        = wubumm_vk_buf_create(m->vk, (size_t)MAX_SEQ_LEN * KVD * sizeof(float), 0);
@@ -895,6 +929,24 @@ int main(int argc, char **argv) {
             double ss = 0; for (size_t i = 0; i < (size_t)m->seq_len * QWEN_HIDDEN; i++) ss += (double)tmp[i] * tmp[i];
             double s0 = 0; for (int i = 0; i < QWEN_HIDDEN; i++) s0 += (double)tmp[i] * tmp[i];
             fprintf(stderr, "TRACE layer %d rms=%.4f tok0rms=%.4f\n", l, sqrt(ss / ((double)m->seq_len * QWEN_HIDDEN)), sqrt(s0 / QWEN_HIDDEN));
+            {
+                float *txn = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+                wubumm_vk_buf_download(m->vk, m->gpu_xn, txn, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+                double sx = 0; for (size_t i = 0; i < (size_t)m->seq_len * QWEN_HIDDEN; i++) sx += (double)txn[i] * txn[i];
+                fprintf(stderr, "TRACE layer %d xn_rms=%.4f xn0=%.4f\n", l, sqrt(sx / ((double)m->seq_len * QWEN_HIDDEN)), txn[0]);
+                free(txn);
+                if (l < 3) {
+                    float *tq = malloc((size_t)m->seq_len * QD * sizeof(float));
+                    wubumm_vk_buf_download(m->vk, m->gpu_q, tq, (size_t)m->seq_len * QD * sizeof(float));
+                    double sq = 0; for (size_t i = 0; i < (size_t)m->seq_len * QD; i++) sq += (double)tq[i] * tq[i];
+                    float *tf = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+                    wubumm_vk_buf_download(m->vk, m->gpu_ffn_tmp, tf, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+                    double sf = 0; for (size_t i = 0; i < (size_t)m->seq_len * QWEN_HIDDEN; i++) sf += (double)tf[i] * tf[i];
+                    fprintf(stderr, "TRACE layer %d q_rms=%.4f ffn_tmp_rms=%.4f\n", l,
+                            sqrt(sq / ((double)m->seq_len * QD)), sqrt(sf / ((double)m->seq_len * QWEN_HIDDEN)));
+                    free(tq); free(tf);
+                }
+            }
             free(tmp);
         }
         if (l + 1 == tap_layer && !tap_hidden) {
@@ -945,6 +997,7 @@ int main(int argc, char **argv) {
     free(result);
     free_layer_buffers_gpu(m);
     wubumm_vk_buf_destroy(m->vk, m->gpu_hidden);
+    wubumm_vk_buf_destroy(m->vk, m->gpu_xn);
     wubumm_vk_buf_destroy(m->vk, m->gpu_q);
     wubumm_vk_buf_destroy(m->vk, m->gpu_k);
     wubumm_vk_buf_destroy(m->vk, m->gpu_v);
