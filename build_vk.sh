@@ -38,13 +38,14 @@ cd "D:/WuBu/WuBuMM" || exit 1
 python tools/check_shaders.py || exit 1
 
 echo "BUILD (vulkan-only): LATENT_T=$T LATENT_H=$TH LATENT_W=$TW -> $SUF"
+export MSYS2_ARG_CONV_EXCL="/*"   # without this, MSYS2 rewrites /nologo etc. to C:/msys64/... and cl sees garbage argv
 CL="$MSVC/bin/Hostx64/x64/cl.exe"
 "$CL" /nologo /O2 /std:c11 /W0 /openmp /arch:AVX2 /Zi \
    /DLATENT_T="$T" /DLATENT_H="$TH" /DLATENT_W="$TW" /DH3_VULKAN_ONLY=1 ${EXTRA_DEFS:-} \
    "/Fe:build/h3vk2_pi_tiled${SUF}.exe" "/Fdbuild/h3vk2_pi_tiled${SUF}.pdb" \
    h3vk2_safetensors_v2.c \
    src/h3vk2_phase.c src/h3vk2_rng.c src/h3vk2_f16.c src/h3vk2_pi3.c src/h3_geom.c \
-   src/h3vk2_wload.c src/h3vk2_blockw.c src/h3vk2_ubatch.c src/wubu_hive.c \
+   src/h3vk2_wload.c src/h3vk2_blockw.c src/h3vk2_ubatch.c src/h3vk2_i4pack.c src/wubu_hive.c \
    src/wubumm_vk_arena.c src/wubumm_vk2.c src/wubumm_safetensors.c src/wubumm_convrot.c \
    src/wubumm_h3_text.c src/wubu_sha256.c src/h3_text_cache.c src/h3_linear.c \
    src/wubu_crt_guard.c \

@@ -208,8 +208,13 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
 **Status:** LOGGED, no adoption; Motion Context repo is the one to read for continuation semantics.
 
 ### AgentSparko (X 2129273505774551079) + Kamimoto/sep_is_heim (X 2129452828515246373)
-- AgentSparko: "video compressors that make videos 1000X smaller" - root post only retrieved; the quoted
-  post + blog/paper link sit in replies, NOT yet fetched. **Status:** UNRETRIEVED primary, no verdict.
+- AgentSparko: "video compressors that make videos 1000X smaller" - primary RETRIEVED 2026-12-06:
+  Wenhao Chai blog "Vision Generators Are Super Compressors" (wenhaochai.com/blogs/ddcm-video.html),
+  Turbo-DDCM (arXiv 2511.06424) on MiniMax H3: seed-shared codebook (K=16384, M=256 picks/step,
+  20 steps = 40,926 bits = 5,116 bytes/clip) + caption as free side info. Measured vs x264/x265/AV1
+  lowest rates on 4 Blender clips (LPIPS parity at 88-99% fewer bits; AV1 keeps PSNR edge).
+  Decode cost is the catch: 20 full H3 forwards (H100: 10-20 s @672x384, 5.3-8 min @1344x768);
+  on our 2080S that is archive-only. **Status:** LOGGED - archive niche, not adopted (decode cost).
 - Kamimoto re Kijai PR Comfy-Org/ComfyUI#17993: Context Windows node gains sequential generation for
   long H3 takes (carries previous segment video+audio forward, fixes boundary composition shift/doubling,
   officially verified 3-minute continuous generation, no extra model, merged to master).
