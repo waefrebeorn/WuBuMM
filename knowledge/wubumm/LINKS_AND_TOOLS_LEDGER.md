@@ -221,6 +221,9 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
   Relevant to us: our decoder is single-pass global-attention; reference decode windows attention per
   temporal clip. For T>7 takes our attention context differs from reference chunking by construction.
   **Status:** SPEC'D - read PR #17993 before any long-take work; do not claim long-take parity today.
+- tazmannner (X 2129487045831578105): "H3 + Motion Dials: Tuning Individual Layers of a Scene" -
+  background and subject rendered as separate H3 clips with per-layer motion settings, then composited.
+  **Status:** LOGGED - workflow reference for scene layering (WuBuTV), not engine code.
 - CuteGuy (X 2129335008376615327): AnyFlow 2.0 distributional trajectory regression - 4-step BF16 LoRAs
   for FLUX.1 Dev / FLUX.3 Klein / Wan2.1 T2V 14B / MiniMax H3 T2VA + Ref2VA 33B (HF folders per base +
   inference configs, GitHub training code, 16xGB200 runs). Alternative 4-step distillation line to

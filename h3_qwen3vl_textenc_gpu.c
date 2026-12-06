@@ -852,7 +852,14 @@ int main(int argc, char **argv) {
     free(init_hidden);
 
     /* Forward pass: layer-by-layer load + GPU compute */
-    fprintf(stderr, "[Qwen3-VL GPU] Forward pass (50 layers)...\n");
+    /* ClipProj conditioning contract (predecessor parity): RAW residual stream after layer
+       QWEN_TAP (default 24; the ClipProj matrices were fitted on tap 24 of the 4B encoder),
+       no final norm. Saved to build/qwen3vl_4b_embeds_tap.f32 with an [seq][hidden] header. */
+    const char *tap_env = getenv("QWEN_TAP");
+    int tap_layer = tap_env ? atoi(tap_env) : 24;
+    if (tap_layer < 1 || tap_layer > G_LAYERS) tap_layer = G_LAYERS;
+    float *tap_hidden = NULL;
+    fprintf(stderr, "[Qwen3-VL GPU] Forward pass (%d layers, tap %d)...\n", G_LAYERS, tap_layer);
     DWORD t0 = GetTickCount();
 
     for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
@@ -865,6 +872,14 @@ int main(int argc, char **argv) {
         upload_layer_gpu(m, l);
         fprintf(stderr, "  Layer %d/50: compute...\n", l); fflush(stderr);
         transformer_layer_gpu(m, l);
+        if (l + 1 == tap_layer && !tap_hidden) {
+            tap_hidden = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+            if (tap_hidden) {
+                wubumm_vk_buf_download(m->vk, m->gpu_hidden, tap_hidden, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
+                fprintf(stderr, "  tap %d captured (raw residual stream, no final norm)\n", tap_layer);
+                fflush(stderr);
+            }
+        }
         free_single_layer(m, l);
         if (l % 10 == 0) {
             DWORD elapsed = GetTickCount() - t0;
@@ -884,6 +899,22 @@ int main(int argc, char **argv) {
     fwrite(result, sizeof(float), (size_t)m->seq_len * QWEN_HIDDEN, f);
     fclose(f);
     fprintf(stderr, "[Qwen3-VL GPU] Saved embeddings: [%d, %d] -> build/qwen3vl_text_embeds.bin\n", m->seq_len, QWEN_HIDDEN);
+
+    /* Tap file: [int32 seq][int32 hidden][f32 seq*hidden] -- what render_take.sh copies to
+       embeds.f32 and ClipProj consumes. Falls back to final hidden with a loud warning. */
+    {
+        const float *tap_src = tap_hidden ? tap_hidden : result;
+        if (!tap_hidden) fprintf(stderr, "WARNING: tap %d not captured -- tap file falls back to FINAL hidden state\n", tap_layer);
+        FILE *tf = fopen("build/qwen3vl_4b_embeds_tap.f32", "wb");
+        if (!tf) { fprintf(stderr, "FATAL: cannot open tap file for writing\n"); return 1; }
+        int hdr[2] = { m->seq_len, G_HIDDEN };
+        fwrite(hdr, sizeof(int), 2, tf);
+        fwrite(tap_src, sizeof(float), (size_t)m->seq_len * QWEN_HIDDEN, tf);
+        fclose(tf);
+        fprintf(stderr, "[Qwen3-VL GPU] Saved tap embeds: [%d, %d] (layer %d raw) -> build/qwen3vl_4b_embeds_tap.f32\n",
+                m->seq_len, G_HIDDEN, tap_hidden ? tap_layer : G_LAYERS);
+        free(tap_hidden);
+    }
 
     /* Cleanup */
     free(result);

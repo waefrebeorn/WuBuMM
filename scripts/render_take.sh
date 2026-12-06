@@ -40,6 +40,7 @@ cd "$ENGINE_DIR"
 export PATH="/c/msys64/mingw64/bin:$PATH"
 
 echo "[take] 1/4 text encode (tap 24)"
+rm -f build/qwen3vl_4b_embeds_tap.f32   # never let a stale tap file through again
 ./build/h3_textenc_gpu.exe "$MANIFEST" "$TEXTENC" "$PROMPT" > "$OUTDIR/encode.log" 2>&1
 cp build/qwen3vl_4b_embeds_tap.f32 "$OUTDIR/embeds.f32"
 
