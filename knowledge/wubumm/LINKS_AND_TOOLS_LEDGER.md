@@ -221,6 +221,16 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
   Relevant to us: our decoder is single-pass global-attention; reference decode windows attention per
   temporal clip. For T>7 takes our attention context differs from reference chunking by construction.
   **Status:** SPEC'D - read PR #17993 before any long-take work; do not claim long-take parity today.
+  Field validation (superfang119, X 2129603814600929554, 9-group same-seed A/B at 480p + 1344x768):
+  30s 768p take - old (seq=0): 328s, subject teleports back to origin at 19s ("ghost wall"); new
+  sequential windows (4+2 steps, carry_frames=5 video / full audio overlap): 340s fully continuous,
+  overlap-region sharpness retention 81.5% -> 96.1% at ~equal compute, tail color-overflow stable
+  12.0-12.9%. Best schedules: 6-step pika6 (4+2) and Turbo8 (5+3); Turbo4 (3+1) for fast drafts
+  (86.6% retention, 16s 768p in 127s). I2VA first-frame lock anchors exposure/skin across windows
+  (highlight drift halved). split_conds_to_windows chains multi-act prompts; camera flips hard-cut
+  at window boundaries. Siblings merged same day: #17989 long-reference slicing, #17971 accumulator
+  VRAM saving, #18248 legacy workflow compat. Our VAE decode already chunk-matches (5+2 latents);
+  DiT-side context windows are the missing half for T>157 frames.
 - eternityspring (X 2129544355312709885): CodecOPSD (Adobe Research + UVA) for MiniMax-H3
   multi-reference generation - automatically prunes ~70% of reference tokens, avg 1.87x speedup,
   up to 8.4x for 3-video references, near-identical quality. HF: HikariDawn/CodecOPSD-H3-Ref2VA.
