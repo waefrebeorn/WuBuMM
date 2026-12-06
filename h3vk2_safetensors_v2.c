@@ -537,11 +537,19 @@ static int g_dump_seq = 0;
  *
  * Defaults preserve shift 12 / 3 exactly, so existing renders are byte-identical.
  */
+static int g_sched_mode = 1;   /* set at schedule selection; h3_shift_video reads it */
 static float h3_shift_video(void)
 {
     static int init = 0; static float v = -1.0f;
     if (!init) { const char *e = getenv("H3_SHIFT_VIDEO");
                  if (e && *e) v = (float)atof(e);
+                 /* The pi-Flow grid is DEFINED at shift 12 (ModelSamplingPiFlow, shift=12):
+                    its raw_t table (0.93/0.96) only reproduces the reference sigmas under
+                    warp-12. The <=8-step -> 6 heuristic is for the simple/turbo schedules
+                    whose students were trained at shift 6; applying it to the pi grid
+                    silently re-grids the student (measured: 0.9876/0.7626 instead of the
+                    reference 0.99377/0.86534 at 2 steps). */
+                 else if (g_sched_mode == 3) v = 12.0f;
                  else v = (g_run_steps > 0 && g_run_steps <= 8) ? 6.0f : 12.0f; init = 1; }
     return v;
 }
@@ -2284,7 +2292,19 @@ int main(int argc, char **argv) {
             }
             fprintf(stderr, "DEBUG: seq_len=%d\n", seq_len);
             fflush(stderr);
-            if (seq_len > 0) {
+            /* Size wins over the meta copy: a stale cond file from an older prompt silently
+               binds the run to that prompt's length and rows (measured: a Dec-5 seq_len=128
+               file hijacked a 14-token run). Derived count must match the meta exactly or the
+               cond path is skipped loudly and the raw path below takes over. */
+            int cond_ok = 0;
+            if (seq_len > 0 && fseek(f_text, 0, SEEK_END) == 0) {
+                long long bytes = _ftelli64(f_text);
+                long long derived = (H > 0) ? bytes / ((long long)H * 4) : 0;
+                if (derived == seq_len && bytes == derived * (long long)H * 4) cond_ok = 1;
+                else fprintf(stderr, "TEXT_EMBED: stale text_embeds_cond.bin (meta seq_len=%d, file holds %lld rows) -- ignoring, falling back to raw\n", seq_len, derived);
+                fseek(f_text, 0, SEEK_SET);
+            }
+            if (cond_ok) {
                 text_len = seq_len;
                 size_t embed_size = (size_t)text_len * H * sizeof(float);
                 text_emb = malloc(embed_size);
@@ -2485,7 +2505,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    int audio_rows = 0;
+    int audio_rows = AUDIO_ROWS;   /* compiled lattice default; env overrides (loudly, above) */
     { const char *ea = getenv("H3_AUDIO_ROWS");
       if (ea) {
           int want = atoi(ea);
@@ -3569,6 +3589,7 @@ int main(int argc, char **argv) {
     else if (sched_env && *sched_env)
         fprintf(stderr, "H3 WARNING: unknown H3_SCHED='%s' (valid: simple, sigma, lowbias, pi); using pi\n",
                 sched_env);
+    g_sched_mode = sched_mode;
     if (sched_mode == 3) {
         /* The pi grid is built FOR the distilled adapters. Selecting it with no adapter loaded silently
          * pairs the base model with a grid it was never trained on -- a whole session of step-count
@@ -3629,6 +3650,7 @@ int main(int argc, char **argv) {
             sigmas[i] = (sched_mode == 2) ? (1.0f - ts) : ts;
         }
     }
+    fprintf(stderr, "H3: shift_video=%.2f shift_audio=%.2f sched_mode=%d\n", h3_shift_video(), h3_shift_audio(), sched_mode);
     fprintf(stderr, "Sigmas: ");
     for (int i = 0; i <= t_count; i++) fprintf(stderr, "%.4f ", sigmas[i]);
     fprintf(stderr, "\n");

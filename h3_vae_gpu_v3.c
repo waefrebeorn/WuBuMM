@@ -736,6 +736,8 @@ int main(int argc, char **argv) {
     int nseg = 0, total_frames = 0;
     float *out_frames = NULL, *pending = NULL;
     int pending_n = 0, write_pos = 0;
+    long seg_global = 0;   /* segment frames seen in order (written + pad-duplicates) */
+    int pad_skipped = 0;
     h3v_tile_span_t *ytiles = NULL, *xtiles = NULL;
     int nytiles = 1, nxtiles = 1;
     if (tiled) {
@@ -1276,6 +1278,11 @@ int main(int argc, char **argv) {
                 }
                 for (int f = 0; f < nfr; f++) {
                     int sf = sg->raw_f0 + f;
+                    /* Frames past total_frames are the padded-tail duplicates the reference
+                       discards (h3v_temporal_pad_frames): the plan counts them out of the total
+                       but segments still enumerate them. Skip loudly-counted, never write. */
+                    if (seg_global >= total_frames) { pad_skipped++; seg_global++; continue; }
+                    seg_global++;
                     if (write_pos >= total_frames) { fprintf(stderr, "VAE tiled: frame overflow at %d/%d\n", write_pos, total_frames); return 1; }
                     float *dstf = out_frames + (size_t)write_pos*3*PH*PW;
                     for (int c = 0; c < 3; c++) {
@@ -1318,6 +1325,11 @@ int main(int argc, char **argv) {
             pending_n = 0;
         }
         if (write_pos != total_frames) { fprintf(stderr, "VAE tiled: wrote %d frames, plan says %d\n", write_pos, total_frames); return 1; }
+        {
+            int want_skip = h3v_temporal_pad_frames(lt, pad_tokens);
+            if (pad_skipped != want_skip) { fprintf(stderr, "VAE tiled: discarded %d pad frames, plan says %d\n", pad_skipped, want_skip); return 1; }
+            if (pad_skipped > 0) fprintf(stderr, "VAE tiled: discarded %d pad-duplicate tail frames (reference semantics)\n", pad_skipped);
+        }
         FILE *out = fopen(argv[3], "wb");
         if (!out) { fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
         fwrite(out_frames, sizeof(float), (size_t)total_frames*3*PH*PW, out); fclose(out);
