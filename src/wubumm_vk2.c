@@ -3755,6 +3755,14 @@ static int register_shader(wubumm_vk_ctx_t *ctx, const void *spirv, size_t spirv
         fprintf(stderr, "VK: shader table full (%d); this shader will not be dispatchable\n", MAX_SHADERS);
         return -1;
     }
+    if (num_buffers > MAX_BUFFERS) {
+        fprintf(stderr, "VK: shader %d buffers %u exceeds MAX_BUFFERS %d\n", id, num_buffers, MAX_BUFFERS);
+        return -1;
+    }
+    if (push_size > PUSH_CONST_SIZE) {
+        fprintf(stderr, "VK: shader %d push_size %u exceeds batch push capacity %d words\n", id, push_size, PUSH_CONST_SIZE);
+        return -1;
+    }
     
     fprintf(stderr, "VK: registering shader %d (size %zu, buffers %u)...\n", id, spirv_size, num_buffers);
     VkShaderModule mod = create_shader_mod(ctx->device, spirv, spirv_size);
@@ -4014,14 +4022,14 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
     enum { DEV_EXTS_MAX = 8 };
     const char *dev_exts[DEV_EXTS_MAX];
     uint32_t n_dev_exts = 0;
-    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
-    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
-    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME;
+    if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME;
+    if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+    if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME;
     /* Zero-copy weight import. Verified present on this NVIDIA Windows driver (revision 1) by
      * build/spike_zerocopy.c - do NOT assume it is missing because it is Windows. */
     if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
-    dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
-    dev_exts[n_dev_exts++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+    if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+    if (n_dev_exts < DEV_EXTS_MAX) dev_exts[n_dev_exts++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
     /* Host-memory import: lets the copy engine DMA straight out of the page-cached
      * safetensors mapping, so the CPU never stages the weights at all. */
     int have_emh = 0;
@@ -5125,7 +5133,7 @@ struct wubumm_vk_batch {
     int n, cap;
     int *shader_id;
     int *n_buffers;
-    uint32_t (*push)[16];
+    uint32_t (*push)[PUSH_CONST_SIZE];
     uint32_t *gx, *gy, *gz;
     VkDescriptorSet *ds_list;
 };
@@ -5178,12 +5186,16 @@ void wubumm_vk_batch_add(wubumm_vk_batch_t *b, int shader_id,
         void *p;
         p = realloc(b->shader_id, sizeof(int) * ncap);          if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->shader_id = p;
         p = realloc(b->n_buffers, sizeof(int) * ncap);          if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->n_buffers = p;
-        p = realloc(b->push, sizeof(uint32_t[16]) * ncap);      if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->push = p;
+        p = realloc(b->push, sizeof(uint32_t[PUSH_CONST_SIZE]) * ncap);      if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->push = p;
         p = realloc(b->gx, sizeof(uint32_t) * ncap);            if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->gx = p;
         p = realloc(b->gy, sizeof(uint32_t) * ncap);            if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->gy = p;
         p = realloc(b->gz, sizeof(uint32_t) * ncap);            if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->gz = p;
         p = realloc(b->ds_list, sizeof(VkDescriptorSet) * ncap); if (!p) { fprintf(stderr, "BATCH: grow FAIL at n=%d cap=%d\n", b->n, b->cap); return; } b->ds_list = p;
         b->cap = ncap;
+    }
+    if (push_count > PUSH_CONST_SIZE) {
+        fprintf(stderr, "BATCH: push_count %u exceeds batch push capacity %d words (shader %d)\n", push_count, PUSH_CONST_SIZE, shader_id);
+        return;
     }
     wubumm_vk_ctx_t *ctx = b->ctx;
     int id = b->n;

@@ -2,7 +2,8 @@
 // n64 design: CPU manages weight loading/streaming, GPU computes
 // Uses same Vulkan backend as DiT (wubumm_vk2.c)
 //
-// Build: cl /O2 /std:c11 /I src /I src/vulkan /Fe:build/h3_vae_gpu.exe h3_vae_gpu.c src/wubumm_vk2.c src/wubumm_safetensors.c /link vulkan-1.lib
+// LEGACY (2026-09): superseded by h3_vae_gpu_v3.c at repo root, the live producer of build/h3_vae_gpu.exe.
+// Build (legacy only): cl /O2 /std:c11 /I src /I src/vulkan /Fe:build/h3_vae_gpu_legacy.exe h3_vae_gpu.c src/wubumm_vk2.c src/wubumm_safetensors.c /link vulkan-1.lib
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,7 +87,10 @@ int main(int argc, char **argv) {
     const char *latents_file = argv[2];
     const char *output_file = argv[3];
     int num_blocks = argc > 4 ? atoi(argv[4]) : VAE_BLOCKS;
-    if (num_blocks > VAE_BLOCKS) num_blocks = VAE_BLOCKS;
+    if (num_blocks < 1 || num_blocks > VAE_BLOCKS) {
+        fprintf(stderr, "bad block count %d: checkpoint has %d decoder blocks\n", num_blocks, VAE_BLOCKS);
+        return 1;
+    }
     
     // Load safetensors
     wubumm_st_t *st = wubumm_st_open(st_path);

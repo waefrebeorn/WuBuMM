@@ -392,7 +392,10 @@ static void h3_attn_gemm_block(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *q, wubumm_v
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "Usage: %s <safetensors> <latents> <output> [nblocks]\n", argv[0]); return 1; }
     int num_blocks = 1; if (argc > 4) num_blocks = atoi(argv[4]);
-    if (num_blocks > VAE_BLOCKS) num_blocks = VAE_BLOCKS;
+    if (num_blocks < 1 || num_blocks > VAE_BLOCKS) {
+        fprintf(stderr, "bad block count %d: checkpoint has %d decoder blocks\n", num_blocks, VAE_BLOCKS);
+        return 1;
+    }
 
     VAEWeights *w = calloc(1, sizeof(VAEWeights));
     if (vae_load(w, argv[1]) != 0) return 1;
