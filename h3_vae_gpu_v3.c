@@ -499,7 +499,7 @@ int main(int argc, char **argv) {
      * tile silently overflowed every tile buffer ~4x (cos 0.689 vs the 256px output). */
     int tile_px = 256;
     { const char *e = getenv("H3_VAE_TILE_PX"); if (e && atoi(e) > 0) tile_px = atoi(e); }
-    if (tile_px % 16 != 0) { fprintf(stderr, "H3_VAE_TILE_PX=%d not a multiple of 16\n", tile_px); return 1; }
+    if (tile_px % 16 != 0 || tile_px <= 64) { fprintf(stderr, "H3_VAE_TILE_PX=%d invalid (multiple of 16 and >64 required; overlap is 64px)\n", tile_px); return 1; }
     int seq_alloc = tiled_pre ? (7*(tile_px/16)*(tile_px/16) + VAE_SUFFIX) : seq_full;
     size_t xa_bytes = (size_t)seq_alloc*VAE_HIDDEN*sizeof(float);
     size_t x_bytes=(size_t)seq_full*VAE_HIDDEN*sizeof(float);
@@ -754,11 +754,12 @@ int main(int argc, char **argv) {
         out_frames = malloc((size_t)total_frames*3*PH*PW*sizeof(float));
         pending = malloc((size_t)H3V_FRAME_OVERLAP*3*PH*PW*sizeof(float));
         if (!out_frames || !pending) { fprintf(stderr, "frame buffers: malloc failed\n"); return 1; }
-        /* tile_px derived above (shared with seq_alloc sizing). */
-        ytiles = malloc(((size_t)PH/tile_px + 3) * sizeof *ytiles);
-        xtiles = malloc(((size_t)PW/tile_px + 3) * sizeof *xtiles);
-        nytiles = h3v_split_tiles(PH, tile_px, 64, 16, ytiles, PH/tile_px + 3);
-        nxtiles = h3v_split_tiles(PW, tile_px, 64, 16, xtiles, PW/tile_px + 3);
+        /* tile_px derived above (shared with seq_alloc sizing). Tile count bound: each step
+         * advances tile_px-overlap(64) px, so n <= len/(tile_px-64) + slack. */
+        ytiles = malloc(((size_t)(PH/(tile_px-64)) + 3) * sizeof *ytiles);
+        xtiles = malloc(((size_t)(PW/(tile_px-64)) + 3) * sizeof *xtiles);
+        nytiles = h3v_split_tiles(PH, tile_px, 64, 16, ytiles, PH/(tile_px-64) + 3);
+        nxtiles = h3v_split_tiles(PW, tile_px, 64, 16, xtiles, PW/(tile_px-64) + 3);
         if (nytiles < 0 || nxtiles < 0) { fprintf(stderr, "split_tiles failed\n"); return 1; }
     } else {
         ytiles = malloc(sizeof *ytiles); xtiles = malloc(sizeof *xtiles);
