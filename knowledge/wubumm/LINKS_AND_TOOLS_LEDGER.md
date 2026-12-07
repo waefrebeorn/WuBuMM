@@ -236,9 +236,20 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
   up to 8.4x for 3-video references, near-identical quality. HF: HikariDawn/CodecOPSD-H3-Ref2VA.
   Checkpoint ALREADY on disk: D:/models/h3_refs/codecopsd/codecopsd_minimax_h3_ref2va.safetensors.
   **Status:** LOGGED/SPEC'D - relevant when ref2va/multi-ref work starts (current chain is t2v).
+  pixelaigc (X 2129509561300369426) adds the training/inference repo:
+  https://github.com/Kiteretsu77/CodecOPSD ("H3 local 4x faster LoRA" - read the repo before
+  wiring: pruning is a learned scorer, needs its weights + the token-selection contract).
 - tazmannner (X 2129487045831578105): "H3 + Motion Dials: Tuning Individual Layers of a Scene" -
   background and subject rendered as separate H3 clips with per-layer motion settings, then composited.
   **Status:** LOGGED - workflow reference for scene layering (WuBuTV), not engine code.
+- doodi_dev (X 2129459573404868709): ComfyUI Motion Previs Studio
+  (github.com/navarisun1982/comfyui-motion-previs-studio, MIT) - 3D previs stage (200+ assets,
+  20+ motions, 14-135mm lens framing, 60fps preview, video->3D motion extraction) whose
+  "Render in ComfyUI" hands shape/color/**depth**/**pose** passes to H3.
+  **WuBuMM needs:** the pass-conditioning contract (depth/pose as extra condition tokens is the
+  same plumbing as G1 ref2va -- one mask/token path serves refs AND control passes). The 3D
+  staging itself is an external creative tool (orchestrator-side), not engine code.
+  **Status:** LOGGED/SPEC'D - revisit with G1; read the repo's pass formats before designing.
 - PRODUCTION TEXT PATH (found while fixing takes): Comfy minimax.py uses Qwen3-VL-32B truncated to
   50 layers, unnormalized final hidden state (5120 wide), raw prompt (no chat template, no special
   tokens for t2va). The on-disk checkpoint `D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/

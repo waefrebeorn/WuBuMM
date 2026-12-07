@@ -4647,6 +4647,17 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
     register_shader_named(ctx, "h3_vae_transpose_k_f16_shader", h3_vae_transpose_k_f16_shader,
                           sizeof(h3_vae_transpose_k_f16_shader), 2, 3);
 
+    /* VAE encoder FCN kernels (appended: shader ids are positional, never insert above). */
+    #include "vulkan/h3_conv3d_shader.h"
+    register_shader_named(ctx, "h3_conv3d_shader", h3_conv3d_shader,
+                          sizeof(h3_conv3d_shader), 4, 14);
+    #include "vulkan/h3_gnorm3d_stats_shader.h"
+    register_shader_named(ctx, "h3_gnorm3d_stats_shader", h3_gnorm3d_stats_shader,
+                          sizeof(h3_gnorm3d_stats_shader), 3, 5);
+    #include "vulkan/h3_gnorm3d_apply_shader.h"
+    register_shader_named(ctx, "h3_gnorm3d_apply_shader", h3_gnorm3d_apply_shader,
+                          sizeof(h3_gnorm3d_apply_shader), 6, 7);
+
     return ctx;
     
 fail:
