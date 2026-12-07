@@ -1778,13 +1778,16 @@ if (wubumm_vk_r2x_mode == 1) return;   /* stage pass: stop before widen/parity *
         wubumm_vk_r2x_wait(bl & 1);
         wubumm_vk_queue_wait(vk);
     }
-/* Widening runs after the copies land (ub_end waited on the fence). */
-if (bw->qkv_f16) {
+/* Widening runs after the copies land (ub_end waited on the fence). SKIPPED in the f16
+ * tensor-core path: it binds scratch_f16 (gpu_qkw views) and never reads bq..bo, so the
+ * widen was pure dead work -- measured 73.5% of GPU time at 480p (473 s of 680 s) because
+ * the f32 destination buffers fought activations for residency. Gate matches fc1/fc2 below. */
+if (!h3_f16 && bw->qkv_f16) {
     wubumm_vk_widen_f16(vk, scratch_f16, bq, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src, 0);
     wubumm_vk_widen_f16(vk, scratch_f16, bk, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src + (uint32_t)((size_t)IH * H), 0);
     wubumm_vk_widen_f16(vk, scratch_f16, bv, (uint32_t)((size_t)IH * H), PAR_EL(bl) + qkv_src + (uint32_t)(2 * (size_t)IH * H), 0);
 }
-if (bw->out_f16)
+if (!h3_f16 && bw->out_f16)
     wubumm_vk_widen_f16(vk, scratch_f16, bo, (uint32_t)((size_t)H * IH), PAR_EL(bl) + out_src, 0);
 if (bw->fc1_f16 && !h3_f16) {
     wubumm_vk_widen_f16(vk, scratch_f16, bfg, (uint32_t)((size_t)FD * H), PAR_EL(bl) + fc1_src, 0);
