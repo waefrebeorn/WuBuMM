@@ -6783,7 +6783,14 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
     /* Save output in VAE format: [3136, 24] */
     const char *out_file = (argc > 3) ? argv[3] : "build/h3_dit_output_vae_format.bin";
     FILE *f = fopen(out_file, "wb");
-    if (f) {
+    if (!f) {
+        /* A take that cannot write its latent must fail HERE, loudly -- the old
+         * silent `if (f)` discarded 83 s of DiT compute when an MSYS path did
+         * not resolve for the native exe, exiting 0 with no output. */
+        fprintf(stderr, "FATAL: cannot open latent output '%s' for writing (path resolution?)\n", out_file);
+        return 1;
+    }
+    {
         int od[] = {seq, LATENT_C};
         fwrite(od, sizeof(int), 2, f);
         fwrite(vae_input, sizeof(float), (size_t)seq * LATENT_C, f);

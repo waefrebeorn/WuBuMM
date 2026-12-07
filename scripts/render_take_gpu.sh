@@ -154,13 +154,15 @@ export H3_I4_CACHE="${H3_I4_CACHE:-$PWD/build/i4cache}"        # i4 pack cache d
 mkdir -p "$H3_I4_CACHE"
 if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
 S=$(date +%s)
-timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR/latent.bin" > "$OUTDIR/dit.log" 2>&1
+# Native exes need C:/-style paths (MSYS /c/... does not resolve through `timeout`); shell keeps $OUTDIR.
+OUTDIR_WIN=$(cygpath -m "$OUTDIR" 2>/dev/null || echo "$OUTDIR")
+timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR_WIN/latent.bin" > "$OUTDIR/dit.log" 2>&1
 echo "[take-gpu] DiT done in $(( $(date +%s) - S ))s"
 grep -E "Sigmas:|text_len=" "$OUTDIR/dit.log" | sed 's/^/[take-gpu]   /' || true
 
 # ---- 3. VAE decode (tiled default; frame count parsed from its own log) ----
 echo "[take-gpu] 3/4 VAE tiled decode"
-timeout 900 ./build/h3_vae_gpu.exe "$VAE_CKPT" "$OUTDIR/latent.bin" "$OUTDIR/frames.f32" 36 "$T" "$LH" "$LW" > "$OUTDIR/vae.log" 2>&1
+timeout 900 ./build/h3_vae_gpu.exe "$VAE_CKPT" "$OUTDIR_WIN/latent.bin" "$OUTDIR_WIN/frames.f32" 36 "$T" "$LH" "$LW" > "$OUTDIR/vae.log" 2>&1
 NFRAMES=$(grep 'Done (tiled' "$OUTDIR/vae.log" | grep -oE '\([0-9]+ frames\)' | tr -d '()' | awk '{print $1}')
 [ -n "${NFRAMES:-}" ] || { echo "[take-gpu] FAIL: frame count not in vae.log" >&2; tail -5 "$OUTDIR/vae.log" >&2; exit 3; }
 echo "[take-gpu] decoded $NFRAMES frames"
@@ -168,9 +170,9 @@ echo "[take-gpu] decoded $NFRAMES frames"
 # ---- 4. frames -> MP4 + provenance ----
 echo "[take-gpu] 4/4 MP4"
 mkdir -p "$OUTDIR/ppm"
-./build/frames_to_ppm.exe "$OUTDIR/frames.f32" "$NFRAMES" "$H" "$W" "$(cygpath -w "$OUTDIR")/ppm/f" 0 > "$OUTDIR/frames.log" 2>&1
+./build/frames_to_ppm.exe "$OUTDIR_WIN/frames.f32" "$NFRAMES" "$H" "$W" "$(cygpath -w "$OUTDIR")/ppm/f" 0 > "$OUTDIR/frames.log" 2>&1
 ffmpeg -y -loglevel error -framerate 24 -i "$(cygpath -w "$OUTDIR")/ppm/f_%03d.ppm" \
-  -c:v libx264 -crf 14 -pix_fmt yuv420p "$OUTDIR/take.mp4"
+  -c:v libx264 -crf 14 -pix_fmt yuv420p "$OUTDIR_WIN/take.mp4"
 {
   echo "prompt: $PROMPT"
   echo "geometry: ${W}x${H} T=$T (latent ${T}x${LH}x${LW}, $NFRAMES frames)"

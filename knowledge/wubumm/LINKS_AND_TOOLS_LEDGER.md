@@ -223,6 +223,18 @@ the model's own output (oracle identical), not a port bug. Geometry derived from
 (nonexistent relative dir) so every take re-packed 50 blocks + ate cold mmap faults (665 s
 weights phase @720p). Cache packs (6.1 GB, build/i4cache) existed all along. Fixed script
 default + i4c_dir() legacy guard: PHASE weights 24 s -> 0.2 s/block, latent bit-identical.
+**Long-form H3 measured** (X @sep_is_heim 2129865923691741380, RTX 4070 12GB): 30 s video,
+ComfyUI-Kijai 933 s vs tela 508 s incl. loads; quality on par, NO seam steps at joins, audio
+natural, little drift (tela composition drifts profile->frontal early). GAPS for us:
+(1) single-segment 5 s only -> segment chaining w/ FL2VA last-frame lock + seam QC;
+(2) audio-duration scaling over long form unverified (H3_AUDIO_ROWS runtime-derived);
+(3) per-clip time: our 720p take now ~83 s DiT + ~40 s VAE + encode (cache-dependent).
+**Audio layering comparison** (X @noorwithwifi 2129642756511572039): same H3 footage, native
+H3 audio = flat/even, limited depth; Seed Audio 1.5 (closed external) regenerates dialogue/
+emotion/ambience/SFX/music from video ref with split stems + timestamp control. GAP for us:
+our take chain is video-only — DiT writes audio latents (build/h3_dit_audio_latent.bin,
+H3_AUDIO_ROWS derived) but nothing decodes/muxes them. Closeable part = H3 audio VAE decode
++ MP4 mux; Seed-style stem separation is external/post, noted not adopted.
 nihui/h3-ncnn-vulkan (already WIRED above), SparkStreamer-H3 (Alibaba, 4-step+sparse+FP8),
 OrbitQuant-W4A8, MiniMini-H3. **MiniMini size VERIFIED on HF:** `OrientLuna/MiniMini-H3-FL2VA` single
 safetensors 9,971,432,872 B = 9.29 GiB exactly as claimed; 4090 speed/residency numbers unverified
