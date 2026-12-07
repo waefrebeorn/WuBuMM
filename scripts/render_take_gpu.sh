@@ -63,15 +63,16 @@ fi
 rm -f build/text_embeds_raw_meta.txt   # DiT derives token count from file size; no stale meta
 
 # ---- 2. DiT (per-geometry exe, built on first use) ----
-DIT_EXE="build/h3vk2_pi_tiled_t${T}_h${LH}_w${LW}.exe"
+DIT_EXE="build/h3vk2_pi_tiled_vk.exe"
+export H3_LATENT_T="$T" H3_LATENT_H="$LH" H3_LATENT_W="$LW"   # runtime geometry (one exe, all shapes)
 if [ ! -f "$DIT_EXE" ]; then
   echo "[take-gpu] building DiT for geometry T=$T ${LH}x${LW} (one-time)"
-  bash build_vk.sh "$T" "$LH" "$LW" "_t${T}_h${LH}_w${LW}" > "$OUTDIR/dit_build.log" 2>&1
+  bash build_vk.sh "$T" "$LH" "$LW" "_vk" > "$OUTDIR/dit_build.log" 2>&1
 fi
 echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
 warmup "$DIT_CKPT"
 cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
-export H3_WS_MIN_MB="${H3_WS_MIN_MB:-8192}"   # pin working set against balance-set trim (H3_STAGE_MT removed: measured velocity corruption)
+export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"  # pin working set against balance-set trim (8192 was not enough: measured 1183s thrash vs 82s at 45000; H3_STAGE_MT removed: measured velocity corruption)
 export H3_I4_CACHE="${H3_I4_CACHE:-1}"        # i4 pack cache: first run packs, later runs stream ~17GB not 40GB (H3_DIT_I4=0 -> fp16 path)
 if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
 S=$(date +%s)

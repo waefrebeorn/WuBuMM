@@ -102,17 +102,14 @@ static wubumm_vk_buf_t *h3_buf_at(wubumm_vk_ctx_t *vk, size_t sz, int flags, int
  * and the seed wrote the picture. The conclusion is therefore not evidence: re-test any
  * geometry change only with a verified conditioner. */
 #define LATENT_C 24
-#ifndef LATENT_T
-#define LATENT_T 7    /* 7 latent frames -> 22 pixel frames */
-#endif
-#ifndef LATENT_H
-#define LATENT_H 16
-#endif
-#ifndef LATENT_W
-#define LATENT_W 28
-#endif
-/* THE TEMPORAL LATTICE IS 5k+2, AND THIS IS A COMPILE GATE.
- *
+/* Runtime geometry (was compile-time -DLATENT_T/H/W; per-geometry rebuilds are gone).
+   Set from H3_LATENT_T/H/W env in h3_geometry_init() at main entry; defaults preserve the
+   old verified 7/16/28 small geometry. The take script sets 7/44/78 explicitly. */
+static int g_lat_t = 7, g_lat_h = 16, g_lat_w = 28;
+#define LATENT_T g_lat_t
+#define LATENT_H g_lat_h
+#define LATENT_W g_lat_w
+/* THE TEMPORAL LATTICE IS 5k+2 (validated at runtime in h3_geometry_init, was a compile gate).
  * The reference derives the video latent count from the pixel frame count
  * (comfy_extras/nodes_minimax_h3.py):
  *     frame_count  = align_frame_count(n)      # smallest n' >= n with n' % 17 == 5
@@ -124,12 +121,20 @@ static wubumm_vk_buf_t *h3_buf_at(wubumm_vk_ctx_t *vk, size_t sz, int flags, int
  * "the model rejects the extended frame grid". 13 is not in this lattice at all, so the run
  * was out of distribution by construction -- a build that cannot be expressed is a build that
  * should not compile. Keep the gate: it turns that session's confusion into a one-line error. */
-#if (LATENT_T) < 2 || (((LATENT_T) - 2) % 5) != 0
-#error "LATENT_T must be 5k+2 (2,7,12,17,22,27,32,37,...): that is the H3 temporal lattice"
-#endif
-#if ((LATENT_H) % 2) || ((LATENT_W) % 2)
-#error "LATENT_H and LATENT_W must be even: video patches are 2x2 latent cells"
-#endif
+static void h3_geometry_init(void) {
+    const char *e;
+    if ((e = getenv("H3_LATENT_T"))) g_lat_t = atoi(e);
+    if ((e = getenv("H3_LATENT_H"))) g_lat_h = atoi(e);
+    if ((e = getenv("H3_LATENT_W"))) g_lat_w = atoi(e);
+    if (g_lat_t < 2 || (((g_lat_t) - 2) % 5) != 0) {
+        fprintf(stderr, "FATAL: LATENT_T=%d must be 5k+2 (2,7,12,17,22,27,32,37,...): that is the H3 temporal lattice\n", g_lat_t);
+        exit(1);
+    }
+    if ((g_lat_h % 2) || (g_lat_w % 2) || g_lat_h <= 0 || g_lat_w <= 0) {
+        fprintf(stderr, "FATAL: LATENT_H=%d LATENT_W=%d must be positive and even: video patches are 2x2 latent cells\n", g_lat_h, g_lat_w);
+        exit(1);
+    }
+}
 #define H3_PIXEL_FRAMES (17 * (((LATENT_T) - 2) / 5) + 5)
 #define H3_PIXEL_W ((LATENT_W) * 16)
 #define H3_PIXEL_H ((LATENT_H) * 16)
@@ -1817,6 +1822,7 @@ int main(int argc, char **argv) {
         }
     }
     wubu_crt_guard_install();  /* must be first: a silent CRT fastfail is unreadable from outside */
+    h3_geometry_init();        /* runtime geometry from H3_LATENT_T/H/W (was compile-time) */
     phase_mark("start");   /* so text/weights show a split instead of the first mark reading 0.0 */
     /* Geometry banner. A geometry experiment must be identifiable from the run's own output,
      * not from which .bat was typed -- the T=13 rejection lived only in a doc comment and cost
@@ -3275,16 +3281,19 @@ int main(int argc, char **argv) {
         const int nh = LATENT_H / 2, nw = LATENT_W / 2;
         const double area = sqrt((double)LATENT_H * (double)LATENT_W);
         const double hr = (double)LATENT_H / area, wr = (double)LATENT_W / area;
-        /* Sized by the compiled geometry, not a magic 64. The latent halves are LATENT_H/2 and LATENT_W/2, so a
+        /* Runtime-sized (geometry is runtime now; MSVC /std:c11 rejects VLAs). Sized by the
+         * geometry, not a magic 64 -- the latent halves are LATENT_H/2 and LATENT_W/2, so a
          * fixed 64 capped the engine at a 1024 px axis even though the model officially renders up to 2K. */
-        double hpos[LATENT_H / 2 + 2], wpos[LATENT_W / 2 + 2], tpos[LATENT_T + 2];
+        double *hpos = malloc((LATENT_H / 2 + 2) * sizeof(double));
+        double *wpos = malloc((LATENT_W / 2 + 2) * sizeof(double));
+        double *tpos = malloc((LATENT_T + 2) * sizeof(double));
         for (int i = 0; i < nh; i++) hpos[i] = ((double)i * (hr / nh) + (1.0 - hr) / 2.0) * 32.0;
         for (int i = 0; i < nw; i++) wpos[i] = ((double)i * (wr / nw) + (1.0 - wr) / 2.0) * 32.0;
         static const double frame_per_token[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
         const double frame_rescale = 5.0 / 3.0;
         const double cursor = (double)text_len;
         double acc = cursor;
-        for (int k = 0; k < LATENT_T && k < 64; k++) {
+        for (int k = 0; k < LATENT_T; k++) {
             tpos[k] = acc;
             acc += frame_rescale * frame_per_token[k % 5];
         }
@@ -3327,6 +3336,7 @@ int main(int argc, char **argv) {
                 dit_rope_cos_sin[n * 96 + 48 + i] = sinf(angles[i]);
             }
         }
+        free(hpos); free(wpos); free(tpos);
     }
     if (audio_rows > 0 && getenv("H3_SPEC_ROPE")) {
         FILE *fsp = fopen("build/c_cos_sin_spec.bin", "rb");

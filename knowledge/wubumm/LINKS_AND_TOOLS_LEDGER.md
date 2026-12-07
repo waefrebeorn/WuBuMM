@@ -272,3 +272,48 @@ C11 decoder now defaults to tiled (H3_VAE_GLOBAL=1 = legacy): cos 0.999419 vs Co
 55 s for 720p 36-block decode. Also fixed en route: rope coord [64] table UB at W=78 (self-consistent
 here, md5-identical), sigmas[64]/scores[64]/scores[256] capacity hardcodes. Burn-inspector bilateral
 metrics improve on the gridded frames but do not fix the grid (upstream semantics were the bug).
+
+---
+
+## F. GAP REGISTER (2026-12-06, full-ledger audit — everything we cannot do yet)
+
+Current shipping chain: 32B-direct textenc -> pi2step DiT (compile-time geometry 7x44x78) -> tiled VAE.
+T2V only. Every gap below is a capability/feature of the sent links that the engine lacks. Fix order is
+foundation-first; each item lands gated (md5/cosine vs reference) and Vulkan-only.
+
+- **G18 Runtime geometry in DiT** (foundation): LATENT_T/H/W are compile-time defines (build_vk.sh args,
+  per-geometry rebuild 66 s). Other engines are runtime-generic. Blocks cheap testing of G1/G2 at multiple
+  sizes. Rope tables already malloc-sized; audit every LATENT_* use.
+- **G4 VAE encode** (foundation): our VAE is decode-only. Ref2VA, FL2VA first-frame lock and Motion-Context
+  continuation all need image/video -> latent. Encoder weights exist in the fp16 video-VAE checkpoint.
+- **G20 Textenc residency**: per-encode 26 GB stream (110 s warm). --serve loop: weights host-resident after
+  first load, per-prompt layer-stream from RAM (page cache). Raw-byte upload landed (no CPU pack).
+- **G2 Long-take context windows** (PR #17993): >157 frames needs sequential windows (4+2 steps,
+  carry_frames=5 video, full audio overlap, 81.5%->96.1% sharpness retention). VAE side already chunk-matches
+  (5+2 latents); DiT side missing.
+- **G3 Motion-Context chaining**: latent-tail slicing continuation (bit-exact, no pixel roundtrip),
+  backward audio window, masked-hold. Reference cloned (GPL, read-only). Shares G2 plumbing.
+- **G1 Ref2VA/I2VA/FL2VA conditioning**: reference image/video condition tokens in DiT pack; first-frame
+  lock anchors exposure/skin (drift halved). CodecOPSD pruning ckpt on disk (70% ref-token prune, 1.87x).
+- **G17 Audio decode + mux**: DiT generates audio rows (74) but nothing decodes/muxes them. Audio VAE
+  weights referenced in Wan2GP minimax_h3 components.
+- **G5/G7/G8 LoRA applicator** (shared machinery): AnyFlow 4-step LoRAs (T2VA + Ref2VA 33B stereo);
+  masked per-character LoRA (spatial mask at forward, bf16/fp8/int8-safe); Variable Clock LoRA
+  (per-latent seconds conditioning). Today pi2step is a merged checkpoint; no runtime LoRA path exists.
+- **G6 MiniMini-H3 option**: 9.29 GiB DiT (size verified on HF). Resident-light fast path; license `other`
+  — read LICENSE before any use.
+- **G11 Burn-inspector finishing**: bilateral chroma fix as a Vulkan kernel + stripe/chroma metrics as a
+  take-script QC gate. Upstream-staleness check first (grid fixed upstream; this is now finishing only).
+- **G13 CODA epilogue fusion**: residual/bias/swiglu into GEMM epilogues (speed; VAE FFN is the hot spot).
+- **G12 ZenAttention 4-bit KV**: 4-bit attention + KV cache (speed at long T; pairs with G2).
+- **G19 DiT residency/server**: load once per geometry, loop takes (kills cold-start 333 s class entirely).
+- **G10 Orchestrator**: RefMod scene-lock iteration (render -> lock good scenes -> re-render unlocked ->
+  concat), RefPacks encode cache keyed (reference, geometry), prompt formatter. Script-level, no engine change.
+- **G9 Kandinsky ImageSR 2.0**: 768p -> 2K stage (pruned+distilled 2.7B). Whole-model Vulkan port; last.
+- **G16 Turbo-DDCM decode**: 20-step codebook sampler (archive niche, 5,116 B/clip). Decoder harness only.
+- **G15 SparkStreamer / OrbitQuant**: fast-engine/quant references; loader candidates if checkpoints appear.
+- **G14 Seed-faithfulness**: paper read; our chain is run-to-run deterministic (proven). The frame-12 drift
+  symptom predates the conditioning fix — retest before any sampler work.
+
+Status of the two conditioning-era bugs found by this audit's predecessor work: gemm_i8_tiled tile-transpose
+(cos 0.007 -> 0.998) and gpu_attn_out undersize — WIRED/fixed 2026-12-06 (commit e465bb7).

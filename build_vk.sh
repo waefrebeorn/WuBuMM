@@ -20,9 +20,10 @@
 # /Zi + a PDB on every build is deliberate: tools/h3_dbg.c is a minimal C debugger that needs
 # symbols to name a frame, and a build you cannot symbolize is a build you cannot debug.
 #
-# Args: [LATENT_T] [LATENT_H] [LATENT_W] [exe_suffix]   (defaults 107 16 28 "" )
+# Args: [ignored] [ignored] [ignored] [exe_suffix]   geometry is RUNTIME (H3_LATENT_T/H/W env),
+# not compile-time any more; the first three args are accepted for old callers' compatibility.
 set -u
-T="${1:-107}"; TH="${2:-16}"; TW="${3:-28}"; SUF="${4:-_vk}"
+T="107"; TH="16"; TW="28"; SUF="${4:-_vk}"
 MSVC="C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.42.34433"
 KITS="C:/Program Files (x86)/Windows Kits/10"; KVER="10.0.22621.0"
 VK="C:/VulkanSDK/1.4.357.0"
@@ -37,11 +38,11 @@ cd "D:/WuBu/WuBuMM" || exit 1
 # computes nonsense (measured once: tile-0-only attention). Gate on it in every build.
 python tools/check_shaders.py || exit 1
 
-echo "BUILD (vulkan-only): LATENT_T=$T LATENT_H=$TH LATENT_W=$TW -> $SUF"
+echo "BUILD (vulkan-only): runtime geometry via H3_LATENT_T/H/W env -> $SUF"
 export MSYS2_ARG_CONV_EXCL="/*"   # without this, MSYS2 rewrites /nologo etc. to C:/msys64/... and cl sees garbage argv
 CL="$MSVC/bin/Hostx64/x64/cl.exe"
 "$CL" /nologo /O2 /std:c11 /W0 /openmp /arch:AVX2 /Zi \
-   /DLATENT_T="$T" /DLATENT_H="$TH" /DLATENT_W="$TW" /DH3_VULKAN_ONLY=1 ${EXTRA_DEFS:-} \
+   /DH3_VULKAN_ONLY=1 ${EXTRA_DEFS:-} \
    "/Fe:build/h3vk2_pi_tiled${SUF}.exe" "/Fdbuild/h3vk2_pi_tiled${SUF}.pdb" \
    h3vk2_safetensors_v2.c \
    src/h3vk2_phase.c src/h3vk2_rng.c src/h3vk2_f16.c src/h3vk2_pi3.c src/h3_geom.c \

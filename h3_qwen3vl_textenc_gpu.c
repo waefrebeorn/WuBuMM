@@ -509,48 +509,38 @@ static void free_layer_buffers_gpu(QwenModel *m) {
     wubumm_vk_buf_destroy(m->vk, m->gpu_w_down); wubumm_vk_buf_destroy(m->vk, m->gpu_s_down);
 }
 
-/* Upload one layer's weights to GPU */
+/* Upload one layer's weights to GPU.
+   The int8 weights go up RAW: the GEMM kernel unpacks bytes on-GPU (uint32 view of the
+   same little-endian bytes), so the old CPU pack_int8 byte loop (~13 GB of RMW ops plus a
+   malloc/free per tensor per layer) was pure waste. Sizes here are multiples of 4 by
+   construction (all K dims are); fall back to packing if one ever is not. */
+static void upload_i8_raw(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *dst_w, wubumm_vk_buf_t *dst_s,
+                          const I8Weight *w) {
+    int64_t bytes = (int64_t)w->n * w->k;
+    if ((bytes & 3) == 0) {
+        wubumm_vk_buf_upload(vk, dst_w, w->data, (size_t)bytes);
+    } else {
+        uint32_t *pq = pack_int8(w->data, bytes);
+        wubumm_vk_buf_upload(vk, dst_w, pq, ((bytes + 3) / 4) * sizeof(uint32_t));
+        free(pq);
+    }
+    wubumm_vk_buf_upload(vk, dst_s, w->scale, (size_t)w->n * sizeof(float));
+}
+
 static void upload_layer_gpu(QwenModel *m, int l) {
-    /* Pack INT8 and upload */
-    uint32_t *pq = pack_int8(m->q_proj[l].data, (int64_t)m->q_proj[l].n * m->q_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_q, pq, ((int64_t)m->q_proj[l].n * m->q_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_q, m->q_proj[l].scale, m->q_proj[l].n * sizeof(float));
-    free(pq);
-
-    uint32_t *pk = pack_int8(m->k_proj[l].data, (int64_t)m->k_proj[l].n * m->k_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_k, pk, ((int64_t)m->k_proj[l].n * m->k_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_k, m->k_proj[l].scale, m->k_proj[l].n * sizeof(float));
-    free(pk);
-
-    uint32_t *pv = pack_int8(m->v_proj[l].data, (int64_t)m->v_proj[l].n * m->v_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_v, pv, ((int64_t)m->v_proj[l].n * m->v_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_v, m->v_proj[l].scale, m->v_proj[l].n * sizeof(float));
-    free(pv);
-
-    uint32_t *po = pack_int8(m->o_proj[l].data, (int64_t)m->o_proj[l].n * m->o_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_o, po, ((int64_t)m->o_proj[l].n * m->o_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_o, m->o_proj[l].scale, m->o_proj[l].n * sizeof(float));
-    free(po);
+    upload_i8_raw(m->vk, m->gpu_w_q, m->gpu_s_q, &m->q_proj[l]);
+    upload_i8_raw(m->vk, m->gpu_w_k, m->gpu_s_k, &m->k_proj[l]);
+    upload_i8_raw(m->vk, m->gpu_w_v, m->gpu_s_v, &m->v_proj[l]);
+    upload_i8_raw(m->vk, m->gpu_w_o, m->gpu_s_o, &m->o_proj[l]);
 
     wubumm_vk_buf_upload(m->vk, m->gpu_w_qn, m->q_norm[l], QWEN_HEAD_DIM * sizeof(float));
     wubumm_vk_buf_upload(m->vk, m->gpu_w_kn, m->k_norm[l], QWEN_HEAD_DIM * sizeof(float));
     wubumm_vk_buf_upload(m->vk, m->gpu_w_n1, m->norm1[l], QWEN_HIDDEN * sizeof(float));
     wubumm_vk_buf_upload(m->vk, m->gpu_w_n2, m->norm2[l], QWEN_HIDDEN * sizeof(float));
 
-    uint32_t *pg = pack_int8(m->gate_proj[l].data, (int64_t)m->gate_proj[l].n * m->gate_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_gate, pg, ((int64_t)m->gate_proj[l].n * m->gate_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_gate, m->gate_proj[l].scale, m->gate_proj[l].n * sizeof(float));
-    free(pg);
-
-    uint32_t *pu = pack_int8(m->up_proj[l].data, (int64_t)m->up_proj[l].n * m->up_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_up, pu, ((int64_t)m->up_proj[l].n * m->up_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_up, m->up_proj[l].scale, m->up_proj[l].n * sizeof(float));
-    free(pu);
-
-    uint32_t *pd = pack_int8(m->down_proj[l].data, (int64_t)m->down_proj[l].n * m->down_proj[l].k);
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_down, pd, ((int64_t)m->down_proj[l].n * m->down_proj[l].k + 3) / 4 * sizeof(uint32_t));
-    wubumm_vk_buf_upload(m->vk, m->gpu_s_down, m->down_proj[l].scale, m->down_proj[l].n * sizeof(float));
-    free(pd);
+    upload_i8_raw(m->vk, m->gpu_w_gate, m->gpu_s_gate, &m->gate_proj[l]);
+    upload_i8_raw(m->vk, m->gpu_w_up, m->gpu_s_up, &m->up_proj[l]);
+    upload_i8_raw(m->vk, m->gpu_w_down, m->gpu_s_down, &m->down_proj[l]);
 
     wubumm_vk_wait(m->vk);
 }
@@ -725,21 +715,73 @@ int main(int argc, char **argv) {
     fread(&hs, 8, 1, m->fp);
     m->data_start = 8 + (int64_t)hs;
 
+    /* Serve mode (H3_TEXTENC_SERVE=1): preload every layer's host weights ONCE (13 GB int8
+       in RAM -- the 64 GB rig holds it easily), then encode prompts from stdin lines
+       "<out_tap_path>\t<prompt>" forever, answering "OK <seq>" per line. One-shot path is
+       byte-identical (same code, loop runs once). The per-encode 26 GB disk stream was the
+       encode cost (282 s on a sick disk vs seconds of RAM->PCIe uploads when resident). */
+    const int serve_res = getenv("H3_TEXTENC_SERVE") != NULL;
+    if (serve_res) {
+        DWORD t_pre = GetTickCount();
+        for (int l = 0; l < QWEN_NUM_LAYERS; l++)
+            if (load_single_layer(m, l) != 0) { fprintf(stderr, "FAIL preload layer %d\n", l); return 1; }
+        /* Pin the resident set (pattern from wubuwizard wubu_pinned_pool.c): raise the
+           working-set floor and VirtualLock every tensor buffer so the balance-set manager
+           cannot trim 13 GB back to disk between prompts (the trim-thrash measured on the
+           DiT's 40 GB mapping). Best-effort: unpinned pages still work, just slower. */
+        {
+            size_t total = 0;
+            for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
+                I8Weight *ws[7] = {&m->q_proj[l], &m->k_proj[l], &m->v_proj[l], &m->o_proj[l],
+                                   &m->gate_proj[l], &m->up_proj[l], &m->down_proj[l]};
+                for (int w = 0; w < 7; w++) total += (size_t)ws[w]->n * ws[w]->k + (size_t)ws[w]->n * sizeof(float);
+            }
+            SIZE_T lo = 0, hi = 0;
+            if (GetProcessWorkingSetSize(GetCurrentProcess(), &lo, &hi))
+                SetProcessWorkingSetSize(GetCurrentProcess(), lo + total, hi + total);
+            int pinned = 0, tried = 0;
+            for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
+                I8Weight *ws[7] = {&m->q_proj[l], &m->k_proj[l], &m->v_proj[l], &m->o_proj[l],
+                                   &m->gate_proj[l], &m->up_proj[l], &m->down_proj[l]};
+                for (int w = 0; w < 7; w++) {
+                    size_t nb = (size_t)ws[w]->n * ws[w]->k, ns = (size_t)ws[w]->n * sizeof(float);
+                    tried += 2;
+                    if (VirtualLock(ws[w]->data, nb)) pinned++;
+                    if (VirtualLock(ws[w]->scale, ns)) pinned++;
+                }
+            }
+            fprintf(stderr, "[serve] resident %.2f GB, VirtualLock %d/%d buffers, WS floor raised\n",
+                    total / 1073741824.0, pinned, tried);
+        }
+        fprintf(stderr, "[serve] %d layers resident in RAM (%d ms); reading prompts on stdin\n", QWEN_NUM_LAYERS, (int)(GetTickCount() - t_pre));
+        fflush(stderr);
+    }
+    int _iter = 0;
+    for (;;) {
+        char _serve_line[8192]; const char *prompt; const char *tap_path = "build/qwen3vl_4b_embeds_tap.f32";
+        if (serve_res) {
+            if (!fgets(_serve_line, sizeof _serve_line, stdin)) break;
+            char *_tab = strchr(_serve_line, '\t');
+            if (!_tab) { printf("ERR bad-line\n"); fflush(stdout); continue; }
+            *_tab = 0; tap_path = _serve_line; prompt = _tab + 1;
+            { char *_pp = (char*)prompt; size_t _pl = strlen(_pp); while (_pl && (_pp[_pl-1]=='\n' || _pp[_pl-1]=='\r')) _pp[--_pl] = 0; }
+        } else prompt = argv[3];
+
     /* Tokenize FIRST (needs only the tokenizer file): embedding rows are then loaded
        only for the tokens this prompt actually uses. */
-    int *tok = malloc((strlen(argv[3]) + 16) * sizeof(int));
+    int *tok = malloc((strlen(prompt) + 16) * sizeof(int));
     if (!tok) { fprintf(stderr, "tok: malloc failed\n"); return 1; }
     {
         const char *tj = getenv("H3_TOKENIZER_JSON");
         if (!tj) tj = "D:/models/qwen3vl_4b/tokenizer.json";
         wubumm_bpe *bpe = wubumm_bpe_load(tj);
         if (bpe) {
-            m->seq_len = wubumm_bpe_encode(bpe, argv[3], tok, (int)(strlen(argv[3]) + 16));
+            m->seq_len = wubumm_bpe_encode(bpe, prompt, tok, (int)(strlen(prompt) + 16));
             if (m->seq_len <= 0) { fprintf(stderr, "FATAL: BPE encode failed for tokenizer %s\n", tj); return 1; }
             fprintf(stderr, "[Qwen3-VL GPU] BPE tokens: %d (tokenizer %s)\n", m->seq_len, tj);
             wubumm_bpe_free(bpe);
         } else {
-            const unsigned char *p = (const unsigned char*)argv[3];
+            const unsigned char *p = (const unsigned char*)prompt;
             m->seq_len = 0;
             while (*p) tok[m->seq_len++] = (int)(*p++);
             fprintf(stderr, "WARNING: BPE tokenizer %s unavailable - BYTE fallback (wrong tokens, take will be poor)\n", tj);
@@ -779,6 +821,7 @@ int main(int argc, char **argv) {
     /* Skip final norm — this model doesn't have one */
     /* (Tokenization + embedding rows moved above: tokenize first, load only used rows.) */
 
+    if (_iter == 0) {
     /* Initialize RoPE tables */
     float *cos_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
     float *sin_data = (float*)malloc((size_t)MAX_SEQ_LEN * QWEN_HEAD_DIM * sizeof(float));
@@ -823,6 +866,7 @@ int main(int argc, char **argv) {
 
     /* Allocate per-layer weight buffers */
     alloc_layer_buffers_gpu(m);
+    } /* first-iteration allocations (serve mode reuses them) */
 
     /* Initialize hidden state from embeddings */
     float *init_hidden = calloc((size_t)MAX_SEQ_LEN * QWEN_HIDDEN, sizeof(float));
@@ -844,7 +888,7 @@ int main(int argc, char **argv) {
 
     for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
         fprintf(stderr, "  Layer %d/50: loading...\n", l); fflush(stderr);
-        if (load_single_layer(m, l) != 0) {
+        if (!serve_res && load_single_layer(m, l) != 0) {
             fprintf(stderr, "FAIL: load layer %d\n", l);
             return 1;
         }
@@ -910,7 +954,7 @@ int main(int argc, char **argv) {
                 fflush(stderr);
             }
         }
-        free_single_layer(m, l);
+        if (!serve_res) free_single_layer(m, l);
         if (l % 10 == 0) {
             DWORD elapsed = GetTickCount() - t0;
             fprintf(stderr, "  Layer %d/50 done (%d ms)\n", l, elapsed);
@@ -935,19 +979,26 @@ int main(int argc, char **argv) {
     {
         const float *tap_src = tap_hidden ? tap_hidden : result;
         if (!tap_hidden) fprintf(stderr, "WARNING: tap %d not captured -- tap file falls back to FINAL hidden state\n", tap_layer);
-        FILE *tf = fopen("build/qwen3vl_4b_embeds_tap.f32", "wb");
+        FILE *tf = fopen(tap_path, "wb");
         if (!tf) { fprintf(stderr, "FATAL: cannot open tap file for writing\n"); return 1; }
         int hdr[2] = { m->seq_len, G_HIDDEN };
         fwrite(hdr, sizeof(int), 2, tf);
         fwrite(tap_src, sizeof(float), (size_t)m->seq_len * QWEN_HIDDEN, tf);
         fclose(tf);
-        fprintf(stderr, "[Qwen3-VL GPU] Saved tap embeds: [%d, %d] (layer %d raw) -> build/qwen3vl_4b_embeds_tap.f32\n",
-                m->seq_len, G_HIDDEN, tap_hidden ? tap_layer : G_LAYERS);
+        fprintf(stderr, "[Qwen3-VL GPU] Saved tap embeds: [%d, %d] (layer %d raw) -> %s\n",
+                m->seq_len, G_HIDDEN, tap_hidden ? tap_layer : G_LAYERS, tap_path);
         free(tap_hidden);
     }
 
-    /* Cleanup */
     free(result);
+    if (!serve_res) break;
+    printf("OK %d\n", m->seq_len); fflush(stdout);
+    free(m->embed); m->embed = NULL;
+    free(tok);
+    _iter++;
+    } /* serve loop */
+
+    /* Cleanup */
     free_layer_buffers_gpu(m);
     wubumm_vk_buf_destroy(m->vk, m->gpu_hidden);
     wubumm_vk_buf_destroy(m->vk, m->gpu_xn);
