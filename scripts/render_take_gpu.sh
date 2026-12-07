@@ -158,16 +158,18 @@ S=$(date +%s)
 # Native exes need C:/-style paths (MSYS /c/... does not resolve through `timeout`); shell keeps $OUTDIR.
 OUTDIR_WIN=$(cygpath -m "$OUTDIR" 2>/dev/null || echo "$OUTDIR")
 if [ "${H3_LBH:-0}" = "1" ]; then
-  # Two-stage LBH: step 1 at low latent res (H3_LBH_H/W, default 30x54), bilinear latent
-  # resize, step 2 resumed at target res. Machinery bit-identical at same-res (md5 gate).
+  # Two-stage LBH v2: FULL low-res sampling (step 1+2, clean x0) -> bilinear latent
+  # resize -> re-noise to sigma1 (0.8653; mid-state resize destroys the noise spectrum
+  # and melts, measured) -> resume step 2 at target res. Audio renoised identically.
   LBH_H="${H3_LBH_H:-30}"; LBH_W="${H3_LBH_W:-54}"
-  echo "[take-gpu] LBH phase 1: step 1 at latent ${LBH_H}x${LBH_W} (target ${LH}x${LW})"
-  H3_LATENT_H="$LBH_H" H3_LATENT_W="$LBH_W" H3_DIT_EXIT_AFTER_STEP=1 H3_DIT_STATE_OUT="$OUTDIR_WIN/lbh_" \
+  echo "[take-gpu] LBH phase 1: full sampling at latent ${LBH_H}x${LBH_W} (target ${LH}x${LW})"
+  H3_LATENT_H="$LBH_H" H3_LATENT_W="$LBH_W" H3_DIT_EXIT_AFTER_STEP=2 H3_DIT_STATE_OUT="$OUTDIR_WIN/lbh_" \
     timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR_WIN/latent_unused.bin" > "$OUTDIR/dit_p1.log" 2>&1 \
     || { echo "[take-gpu] FAIL: LBH phase 1 (see dit_p1.log)" >&2; tail -5 "$OUTDIR/dit_p1.log" >&2; exit 3; }
-  ./build/h3_latent_resize.exe "$OUTDIR_WIN/lbh_patches.f32" "$OUTDIR_WIN/lbhr_patches.f32" "$LH" "$LW" \
+  ./build/h3_latent_resize.exe "$OUTDIR_WIN/lbh_patches.f32" "$OUTDIR_WIN/lbhr_patches.f32" "$LH" "$LW" 0.8653 "${H3_LBH_SEED:-777}" \
     || { echo "[take-gpu] FAIL: latent resize" >&2; exit 3; }
-  cp "$OUTDIR/lbh_audio.f32" "$OUTDIR/lbhr_audio.f32"
+  ./build/h3_latent_resize.exe --audio "$OUTDIR_WIN/lbh_audio.f32" "$OUTDIR_WIN/lbhr_audio.f32" 0.8653 "${H3_LBH_SEED:-777}" \
+    || { echo "[take-gpu] FAIL: audio renoise" >&2; exit 3; }
   echo "[take-gpu] LBH phase 2: resume step 2 at latent ${LH}x${LW}"
   H3_DIT_RESUME_STATE="$OUTDIR_WIN/lbhr" H3_DIT_START_STEP=1 \
     timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR_WIN/latent.bin" > "$OUTDIR/dit.log" 2>&1
