@@ -93,6 +93,7 @@ int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/gemm_coopmat_v6_shader.h"
 #include "vulkan/gemm_coopmat_v9_shader.h"
 #include "vulkan/gemm_coopmat_v10_shader.h"
+#include "vulkan/gemm_coopmat_v10s_shader.h"
 #include "vulkan/gemm_coopmat_i8raw_shader.h"
 #include "vulkan/gemm_coopmat_i4raw_shader.h"   /* int4 sibling: same tiling, nibbles expanded in shared */
 #include "vulkan/gemm_coopmat_i4g_shader.h"     /* int4 + group-wise scales (4.5 bits/weight) */
@@ -2091,6 +2092,7 @@ static int s_gemm_v5_id = -1;      /* cooperative-matrix GEMM, 4 warps, vectoris
 static int s_gemm_v6_id = -1;      /* as v5, accumulator initialised in-register */
 static int s_gemm_v9_id = -1;      /* 8 warps, 128x64 tile: more work in flight */
 static int s_gemm_v10_id = -1;
+static int s_gemm_v10s_id = -1;    /* v10 math, L2 band-swizzled tile assignment */
 static int s_gemm_i8cm_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
 static int s_gemm_i8cm_probe_id = -1;
 static int s_gemm_f16cm_id = -1;   /* source-built f16 coopmat kernel */
@@ -2765,6 +2767,15 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
         uint32_t p11[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b11[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
         return wubumm_vk_dispatch(ctx, s_gemm_v11_id, b11, 5, p11, 4, N / 128u, M / 256u, 1);
+    }
+    static int use_v10s = -1;
+    /* v10s: v10 math with L2 band-swizzled tile assignment (bit-identical output by
+     * construction). Opt-in H3_CMAT_V10S=1 until measured at target shapes. */
+    if (use_v10s < 0) use_v10s = (getenv("H3_CMAT_V10S") && getenv("H3_CMAT_V10S")[0] != '0') ? 1 : 0;
+    if (use_v10s && s_gemm_v10s_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
+        uint32_t p10s[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b10s[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v10s_id, b10s, 5, p10s, 4, N / 128u, M / 128u, 1);
     }
     if (want_v10 && s_gemm_v10_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
         uint32_t p10[4] = { M, N, K, 0 };
@@ -4510,6 +4521,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                            gemm_coopmat_v9_shader_size, 5, 4);
             s_gemm_v10_id = register_shader(ctx, gemm_coopmat_v10_shader,
                                             gemm_coopmat_v10_shader_size, 5, 4);
+            s_gemm_v10s_id = register_shader(ctx, gemm_coopmat_v10s_shader,
+                                             gemm_coopmat_v10s_shader_size, 5, 4);
             /* 6 bindings (A f16, W int8 words, C, A uvec4, unused, scale) and a 5-word push that
              * carries scale_row_offset: the per-row scale table is sliced for q/k/v, so the row base
              * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */

@@ -3007,11 +3007,11 @@ int main(int argc, char **argv) {
      * This has to be done HERE because the buffers are created below, while pad_rows appears 200
      * lines later. Every consumer of qkv_bytes either sizes a buffer (bigger is fine) or
      * downloads/uploads the whole buffer, so a padded allocation is consistent. */
-    /* 128-aligned, not 64: the int8 and int4 "raw" GEMMs (gemm_coopmat_i8raw / i4raw / i4g) are
-     * dispatched with M = pad_rows and each of them rejects M % 128 != 0 outright. At a 64-row pad
-     * the real token count (e.g. 800 -> 832) silently failed the guard and every low-VRAM GEMM fell
-     * back to coopmat_v6, which is what made the int8 tier look slow rather than broken. */
-    const int pad_rows_qkv = ((total_tokens + 127) / 128) * 128;
+    /* 256-aligned: the int8/int4 raw GEMMs need M % 128, and the v13 coopmat GEMM
+     * (256x128 tile, DEFAULT in vk2 dispatch when tileable) needs M % 256 -- at a
+     * 128-row pad every real token count silently fell through to v10 (~24% slower
+     * GEMM, author-measured at T=11984). Extra rows are never read downstream. */
+    const int pad_rows_qkv = ((total_tokens + 255) / 256) * 256;
     size_t qkv_bytes = (size_t)pad_rows_qkv * IH * sizeof(float);
     int wq_bytes = IH * H, wf_bytes = FD * H;
 
@@ -3277,7 +3277,7 @@ int main(int argc, char **argv) {
           else if (wubumm_vk_r2x_reserve(vk, (size_t)820 * 2 << 20) == 0) r2x_on = 1;
           else fprintf(stderr, "R2X: staging reserve failed, staying immediate\n");
       } }
-    int pad_rows = ((total_tokens + 127) / 128) * 128;   /* 128-aligned: see pad_rows_qkv above */
+    int pad_rows = ((total_tokens + 255) / 256) * 256;   /* 256-aligned: v13 GEMM tile (see pad_rows_qkv) */
 
     /* Activation buffers NEVER grow with the block: their size is a function of total_tokens
      * alone, which is fixed for the whole run. They were allocated per block and never destroyed,
