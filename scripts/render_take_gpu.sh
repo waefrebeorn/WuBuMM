@@ -150,7 +150,9 @@ echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
 warmup "$DIT_CKPT"
 cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
 export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"  # pin working set against balance-set trim (8192 was not enough: measured 1183s thrash vs 82s at 45000; H3_STAGE_MT removed: measured velocity corruption)
-export H3_R2X="${H3_R2X:-1}"        # hive-staged weight uploads (worker memcpy-stage + replay DMA overlap); gated bit-identical @256p/720p 2026-12-07
+export H3_R2X="${H3_R2X:-0}"        # hive-staged weight uploads; OPT-IN: intermittent livelock observed
+                                      # (native480gtr step2 blk28: worker/main ready-flag race, 300s fence
+                                      # waits stack -> 1500s timeout). Bit-identical when it completes.
 export H3_I4_CACHE="${H3_I4_CACHE:-$PWD/build/i4cache}"        # i4 pack cache dir: first run packs, later runs stream ~6GB not 40GB (H3_DIT_I4=0 -> fp16 path)
 mkdir -p "$H3_I4_CACHE"
 if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
