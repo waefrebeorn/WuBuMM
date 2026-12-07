@@ -215,6 +215,14 @@ Untagged engines column is the fast-growing part: tela (C++20/CUDA — reference
 without the dedicated LoRA drops actions (open-mouth punch) -> native prune + dedicated LoRA
 required, matching our CodecOPSD pairing. tela v0.4.21 Windows build lacks H.264 pruning,
 use its native pruning),
+**Sol-H3-VAE BUILT + VERIFIED** (this repo, tools/h3_sol_dec.c, commit eee5be8): noncausal
+24-layer ViT decoder in Vulkan, frames cos 0.99984 vs torch oracle @64² / 0.99999 @256²-crop.
+720p = 80 s (FCN tiled = 40 s, stays default). Sol's patch-scale texture on pi-DiT latents is
+the model's own output (oracle identical), not a port bug. Geometry derived from ckpt shapes.
+**DiT i4 pack cache env bug** (commit d34fbd8): H3_I4_CACHE is a directory; scripts set =1
+(nonexistent relative dir) so every take re-packed 50 blocks + ate cold mmap faults (665 s
+weights phase @720p). Cache packs (6.1 GB, build/i4cache) existed all along. Fixed script
+default + i4c_dir() legacy guard: PHASE weights 24 s -> 0.2 s/block, latent bit-identical.
 nihui/h3-ncnn-vulkan (already WIRED above), SparkStreamer-H3 (Alibaba, 4-step+sparse+FP8),
 OrbitQuant-W4A8, MiniMini-H3. **MiniMini size VERIFIED on HF:** `OrientLuna/MiniMini-H3-FL2VA` single
 safetensors 9,971,432,872 B = 9.29 GiB exactly as claimed; 4090 speed/residency numbers unverified
