@@ -17,11 +17,11 @@ REM        build_engine.bat stale      list build/ artefacts NOT produced by thi
 setlocal
 set FAIL=0
 
-call build_tiled.bat || set FAIL=1
-call build_h3_vae_st.bat || set FAIL=1
-call bt_frames.bat || set FAIL=1
-call build_textenc.bat || set FAIL=1
-call bt_kokoro.bat || set FAIL=1
+call attic\build-bat\build_tiled.bat || set FAIL=1
+call attic\build-bat\build_h3_vae_st.bat || set FAIL=1
+call attic\build-bat\bt_frames.bat || set FAIL=1
+call attic\build-bat\build_textenc.bat || set FAIL=1
+call attic\build-bat\bt_kokoro.bat || set FAIL=1
 
 set CANON=build\h3vk2_pi_tiled.exe build\h3_vae_st.exe build\h3_vae_frames_c11.exe build\wubumm_qwen3vl_textenc.exe build\c_kokoro_bert_st.exe build\c_kokoro_voice_st.exe
 echo.

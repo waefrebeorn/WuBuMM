@@ -209,6 +209,12 @@ stage (C11 port) only after upstream is fixed; do not claim the grid solved by t
 ### Phantom derivatives map (X @Phantom_202601 2129306682593534342 -> make-profit.net genai-lab-153)
 HF counts 12/5: 234 LoRA / 290 finetune / 107 quantized, base weights unchanged since Aug.
 Untagged engines column is the fast-growing part: tela (C++20/CUDA — reference only, we are Vulkan),
+**measured** (X @fanju_ai 2129747767807643981, RTX 5090, 5 s 768p: ComfyUI 318.4 s / 51.6 GiB
+-> tela 86.7 s same-ref-res / 23-24 GiB -> 40.2 s hot-cache tier; 16 GB cap 42.8 s, 12 GB cap
+60 s via streaming swap. Quality notes: DnA cache alone drops details (red wristband), pruning
+without the dedicated LoRA drops actions (open-mouth punch) -> native prune + dedicated LoRA
+required, matching our CodecOPSD pairing. tela v0.4.21 Windows build lacks H.264 pruning,
+use its native pruning),
 nihui/h3-ncnn-vulkan (already WIRED above), SparkStreamer-H3 (Alibaba, 4-step+sparse+FP8),
 OrbitQuant-W4A8, MiniMini-H3. **MiniMini size VERIFIED on HF:** `OrientLuna/MiniMini-H3-FL2VA` single
 safetensors 9,971,432,872 B = 9.29 GiB exactly as claimed; 4090 speed/residency numbers unverified
