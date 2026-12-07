@@ -19,8 +19,47 @@
 
 static void die(const char *m) { fprintf(stderr, "FATAL: %s\n", m); exit(1); }
 
+/* x = (1-sigma)*x + sigma*eps, eps iid N(0,1), seeded Box-Muller/LCG. Shared by the
+ * video repack renoise and the --audio mode below. */
+static void renoise_inplace(float *v, size_t n, double sigma, uint64_t *st) {
+    double a = 1.0 - sigma, b = sigma;
+    double spare = 0.0; int have_spare = 0;
+    for (size_t i = 0; i < n; i++) {
+        double g;
+        if (have_spare) { g = spare; have_spare = 0; }
+        else {
+            double u1, u2;
+            do { *st = *st * 6364136223846793005ULL + 1442695040888963407ULL; u1 = (double)(*st >> 11) * (1.0 / 9007199254740992.0); } while (u1 <= 0.0);
+            *st = *st * 6364136223846793005ULL + 1442695040888963407ULL; u2 = (double)(*st >> 11) * (1.0 / 9007199254740992.0);
+            double r = sqrt(-2.0 * log(u1)), th = 6.283185307179586 * u2;
+            g = r * cos(th); spare = r * sin(th); have_spare = 1;
+        }
+        v[i] = (float)(a * v[i] + b * g);
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc < 5) { fprintf(stderr, "usage: %s <in.f32> <out.f32> <new_latent_h> <new_latent_w> [sigma seed]\n", argv[0]); return 1; }
+    if (argc < 5) { fprintf(stderr, "usage: %s <in.f32> <out.f32> <new_latent_h> <new_latent_w> [sigma seed]\n       %s --audio <in_audio.f32> <out_audio.f32> <sigma> <seed>\n", argv[0], argv[0]); return 1; }
+    if (argc >= 6 && strcmp(argv[1], "--audio") == 0) {
+        /* LBH v2: audio state from a full low-res run is CLEAN (sigma=0); the resume step
+         * expects the sigma-level mid-state. Re-noise identically to the video latent. */
+        double sigma = atof(argv[4]);
+        uint64_t st = strtoull(argv[5], NULL, 10);
+        FILE *fi = fopen(argv[2], "rb"); if (!fi) die("audio open in");
+        int ah[2] = {0, 0};
+        if (fread(ah, 4, 2, fi) != 2) die("audio header");
+        if (ah[1] != 32 || ah[0] <= 0) die("audio shape");
+        float *buf = malloc((size_t)ah[0] * 32 * 4);
+        if (fread(buf, 4, (size_t)ah[0] * 32, fi) != (size_t)ah[0] * 32) die("audio read");
+        fclose(fi);
+        renoise_inplace(buf, (size_t)ah[0] * 32, sigma, &st);
+        FILE *fo = fopen(argv[3], "wb"); if (!fo) die("audio open out");
+        fwrite(ah, 4, 2, fo);
+        fwrite(buf, 4, (size_t)ah[0] * 32, fo);
+        fclose(fo);
+        fprintf(stderr, "[resize] audio renoised to sigma=%.4f rows=%d\n", sigma, ah[0]);
+        return 0;
+    }
     const char *inpath = argv[1], *outpath = argv[2];
     int LH2 = atoi(argv[3]), LW2 = atoi(argv[4]);
     double renoise_sigma = (argc > 5) ? atof(argv[5]) : 0.0;
@@ -75,24 +114,10 @@ int main(int argc, char **argv) {
         }
     free(img1);
     if (renoise_sigma > 0.0) {
-        /* x = (1-sigma)*x + sigma*eps, eps iid N(0,1) via Box-Muller on an LCG (seeded,
-         * reproducible). Restores the sigma-level noise spectrum bilinear resize removes. */
-        double a = 1.0 - renoise_sigma, b = renoise_sigma;
+        /* x = (1-sigma)*x + sigma*eps. Restores the sigma-level noise spectrum bilinear resize removes. */
         size_t n = (size_t)T * 24 * H2 * W2;
-        double spare = 0.0; int have_spare = 0;
-        for (size_t i = 0; i < n; i++) {
-            double g;
-            if (have_spare) { g = spare; have_spare = 0; }
-            else {
-                double u1, u2;
-                do { rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL; u1 = (double)(rng_state >> 11) * (1.0 / 9007199254740992.0); } while (u1 <= 0.0);
-                rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL; u2 = (double)(rng_state >> 11) * (1.0 / 9007199254740992.0);
-                double r = sqrt(-2.0 * log(u1)), th = 6.283185307179586 * u2;
-                g = r * cos(th); spare = r * sin(th); have_spare = 1;
-            }
-            img2[i] = (float)(a * img2[i] + b * g);
-        }
-        fprintf(stderr, "[resize] renoised to sigma=%.4f (seed %llu)\n", renoise_sigma, (unsigned long long)rng_state);
+        renoise_inplace(img2, n, renoise_sigma, &rng_state);
+        fprintf(stderr, "[resize] renoised to sigma=%.4f\n", renoise_sigma);
     }
     int Hp2 = LH2 / 2, Wp2 = LW2 / 2;
     float *out = malloc((size_t)T * Hp2 * Wp2 * 96 * 4);
