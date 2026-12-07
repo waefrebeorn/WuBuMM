@@ -4684,6 +4684,9 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                           (size_t)h3_frame_stack_shader_size, 2, 6);
     register_shader_named(ctx, "h3_relu_shader", h3_relu_shader,
                           (size_t)h3_relu_shader_size, 1, 1);
+    #include "vulkan/h3_clamp3_shader.h"
+    register_shader_named(ctx, "h3_clamp3_shader", h3_clamp3_shader,
+                          (size_t)h3_clamp3_shader_size, 1, 1);
 
     return ctx;
     

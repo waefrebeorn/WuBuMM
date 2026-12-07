@@ -118,6 +118,23 @@ as the authors' own verdict; the diagnostic point is usable immediately.
 
 ## B. Attention / kernel engineering (researched, with numbers)
 
+### Sol-H3-VAE — noncausal 24-layer decoder (Efficient-Large-Model)
+Apache-2.0 code (`code/sol_h3_vae/model.py`), weights MiniMax-H3 license
+(`sol_h3_vae.safetensors` 6.47 GB, 1.62B params). Distilled from the released 36-layer
+decoder: whole-clip windowed attention (16x16-token spatial windows, 5-latent temporal
+windows, odd-layer shifts, per-block global tokens), NO tiling/overlap recompute.
+PSNR 45.4 dB vs released on held-out latents. 720p 5 s clip: 12.5 s -> 5.0 s on RTX 5090
+eager. KEEP_24 = [0..17,19,20,21,31,32,35], time_norm=5 window-local rope ids.
+**Status:** SPEC'D, port queued after DiT upload profile (our decoder block kernels
+reusable; driver becomes a window loop instead of tile/clip plan; expect ~2-3x decode
+on RTX 2080S, 40 s -> ~15 s, windowed so it fits 8 GB).
+
+### TAEH3 decoder — draft/preview decode (madebyollin/taehv, MIT)
+Weights already in hand (`decoder.*` in `taeh3.safetensors`): 64-channel conv +
+MemBlock + TGrow decoder, ~1.8 ms/frame class. **Status:** SPEC'D, port queued
+(reuse TAE encoder conv2/stack kernels; TGrow = inverse tpool-stack). Use: per-step
+previews + fast QC; final renders stay on released/Sol decoder.
+
 ### ZenAttention — 4-bit attention + 4-bit KV, training-free
 Referenced in the prior session. 628 TOPS on a 5090, 1.45x over SageAttention2++, KV cache cut 3x.
 **WuBuMM needs:** with attention as GEMM (see below) the KV tensors are the traffic; 4-bit KV is the next

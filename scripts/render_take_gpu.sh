@@ -104,18 +104,26 @@ if [ ! -f "$RAW" ]; then
   echo "[take-gpu] 1/4 text encode (32B, tap 50) prompt=$HASH"
   rm -f build/qwen3vl_4b_embeds_tap.f32   # never let a stale tap through (loud at the cp)
   if [ -n "${H3_TEXTENC_SERVE:-}" ]; then
-    PIDF=build/textenc_serve.pid; FIFO=build/textenc_fifo
+    PIDF=build/textenc_serve.pid; PF=build/textenc_prompts.txt
     if [ ! -f "$PIDF" ] || ! kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
-      [ -p "$FIFO" ] || mkfifo "$FIFO"
-      H3_TEXTENC_SERVE=1 nohup ./build/h3_textenc_gpu.exe "$MANIFEST32" "$TEXTENC_CKPT" \
-        < "$FIFO" > build/textenc_serve.log 2>&1 &
+      touch "$PF"
+      H3_TEXTENC_SERVE=1 H3_TEXTENC_PROMPT_FILE="$PF" nohup ./build/h3_textenc_gpu.exe "$MANIFEST32" "$TEXTENC_CKPT" \
+        < /dev/null > build/textenc_serve.log 2>&1 &
       echo $! > "$PIDF"; echo "[take-gpu] textenc serve daemon started (pid $(cat "$PIDF"), preload ~90 s)"
     fi
     rm -f "$OUTDIR/tap_raw.f32"
-    printf '%s\t%s\n' "$OUTDIR/tap_raw.f32" "$PROMPT" > "$FIFO"
+    # The daemon is a native Windows exe: the tap path in the prompt line must be C:/ style
+    # (an MSYS /c/ path fails its fopen and the daemon exits silently). Prompts go through
+    # a regular appended file (MSYS FIFOs read as EOF for native exes).
+    TAPW=$(printf '%s' "$OUTDIR/tap_raw.f32" | sed 's|^/c/|C:/|; s|^/d/|D:/|')
+    printf '%s\t%s\n' "$TAPW" "$PROMPT" >> "$PF"
     for _ in $(seq 1 600); do [ -s "$OUTDIR/tap_raw.f32" ] && break; sleep 1; done
     [ -s "$OUTDIR/tap_raw.f32" ] || { echo "[take-gpu] FAIL: serve daemon produced no tap (see build/textenc_serve.log)" >&2; exit 2; }
     cp "$OUTDIR/tap_raw.f32" build/qwen3vl_4b_embeds_tap.f32
+    # Stop the daemon before the DiT: its 22.7 GB VirtualLock'd resident set starves the
+    # DiT's streaming (measured: block loads 0.5 s -> 25 s under RAM pressure). Next take
+    # pays a ~12 s warm-cache preload -- far cheaper than the thrash.
+    kill "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null || true; rm -f "$PIDF"
   else
     ./build/h3_textenc_gpu.exe "$MANIFEST32" "$TEXTENC_CKPT" "$PROMPT" > "$OUTDIR/encode.log" 2>&1
   fi

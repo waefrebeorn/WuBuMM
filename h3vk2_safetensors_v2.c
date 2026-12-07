@@ -1196,9 +1196,11 @@ static void h3_lora_add_cm(wubumm_vk_ctx_t *vk, const float *A, const float *B, 
     wubumm_vk_buf_t *gy = wubumm_vk_buf_create(vk, (size_t)in * r * sizeof(uint16_t), 0);
     wubumm_vk_buf_upload(vk, gy, Ah, (size_t)in * r * sizeof(uint16_t));
     free(Ah);
-    /* Single GEMM per matrix (the earlier 1024-row chunking was caution from a misdiagnosed
-     * OOM whose real cause was batch-record capture, fixed by the suspend above). */
-    const int CH = 1 << 30;
+    /* Single GEMM per matrix by default (the earlier 1024-row chunking was caution from a
+     * misdiagnosed OOM whose real cause was batch-record capture, fixed by the suspend
+     * above). H3_LORA_CHUNK rows overrides (diagnostic A/B vs numpy reference). */
+    const int CH = (getenv("H3_LORA_CHUNK") && atoi(getenv("H3_LORA_CHUNK")) > 0)
+                   ? atoi(getenv("H3_LORA_CHUNK")) : (1 << 30);
     for (int m0 = 0; m0 < out; m0 += CH) {
         int rows = out - m0 < CH ? out - m0 : CH;
         uint16_t *Bh = malloc((size_t)rows * r * sizeof(uint16_t));
@@ -1332,6 +1334,12 @@ static void h3_lora_fold_block(wubumm_vk_ctx_t *vk, wubumm_st_t *st, int bi, Blo
     }
     if (bi < 2 || getenv("H3_LORA_DEBUG"))
         fprintf(stderr, "LORA: folded block %d (scale=%.4f)\n", bi, s);
+    if (bi == 0 && getenv("H3_LORA_DUMP")) {
+        /* dump folded qkv f16 rows [0..1024) for numpy-reference adjudication */
+        const char *dp = getenv("H3_LORA_DUMP");
+        FILE *df = fopen(dp, "wb");
+        if (df) { fwrite(bw->qkv_f16, sizeof(uint16_t), (size_t)1024 * H, df); fclose(df); }
+    }
     bw->lora_folded = 1;
     wubumm_vk_batch_suspend(0);
     LeaveCriticalSection(&g_lora_lock);

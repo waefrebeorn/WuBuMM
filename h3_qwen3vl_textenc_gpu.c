@@ -727,7 +727,8 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "Usage: %s <manifest> <safetensors> <prompt>\n", argv[0]); return 1; }
+    /* Serve mode reads prompts from stdin: prompt argv not required there. */
+    if (argc < 3 || (argc < 4 && !getenv("H3_TEXTENC_SERVE"))) { fprintf(stderr, "Usage: %s <manifest> <safetensors> <prompt>\n", argv[0]); return 1; }
 
     QwenModel *m = calloc(1, sizeof(QwenModel));
 
@@ -788,11 +789,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[serve] %d layers resident in RAM (%d ms); reading prompts on stdin\n", QWEN_NUM_LAYERS, (int)(GetTickCount() - t_pre));
         fflush(stderr);
     }
+    /* Prompt source: stdin (real pipes OK) or a prompt FILE polled for appended lines
+     * (H3_TEXTENC_PROMPT_FILE) -- MSYS FIFOs are not readable by this native exe (EOF),
+     * so the take script appends "tap_path\tprompt" lines to a regular file instead. */
+    FILE *pin = NULL;
+    if (serve_res && getenv("H3_TEXTENC_PROMPT_FILE")) {
+        pin = fopen(getenv("H3_TEXTENC_PROMPT_FILE"), "r");
+        if (!pin) { fprintf(stderr, "[serve] cannot open prompt file %s\n", getenv("H3_TEXTENC_PROMPT_FILE")); return 1; }
+    }
     int _iter = 0;
     for (;;) {
         char _serve_line[8192]; const char *prompt; const char *tap_path = "build/qwen3vl_4b_embeds_tap.f32";
         if (serve_res) {
-            if (!fgets(_serve_line, sizeof _serve_line, stdin)) break;
+            FILE *_src = pin ? pin : stdin;
+            if (!fgets(_serve_line, sizeof _serve_line, _src)) {
+                if (pin) { clearerr(_src); Sleep(100); continue; }
+                break;
+            }
             char *_tab = strchr(_serve_line, '\t');
             if (!_tab) { printf("ERR bad-line\n"); fflush(stdout); continue; }
             *_tab = 0; tap_path = _serve_line; prompt = _tab + 1;
