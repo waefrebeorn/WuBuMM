@@ -1222,9 +1222,11 @@ int main(int argc, char **argv) {
     for(int i=0;i<seq_full*VAE_OUT;i++) output[i]+=w->proj_out_b[i%VAE_OUT];
 
     if (tiled) {
-        /* Unpatchify tile tokens into the chunk canvas with separable overlap ramps. */
-        float wy[256], wx[256];
-        if (th_px > 256 || tw_px > 256) { fprintf(stderr, "VAE tile: oversize tile %dx%d\n", th_px, tw_px); return 1; }
+        /* Unpatchify tile tokens into the chunk canvas with separable overlap ramps.
+         * Ramp arrays sized from the actual tile extent (no fixed cap). */
+        float *wy = malloc((size_t)th_px * sizeof(float));
+        float *wx = malloc((size_t)tw_px * sizeof(float));
+        if (!wy || !wx) { fprintf(stderr, "VAE tile: ramp alloc failed (%dx%d px)\n", th_px, tw_px); free(wy); free(wx); return 1; }
         int ov_py = tyi > 0 ? ytiles[tyi-1].overlap : 0;
         int ov_ny = ytiles[tyi].overlap;
         int ov_px = txi > 0 ? xtiles[txi-1].overlap : 0;
@@ -1255,6 +1257,7 @@ int main(int argc, char **argv) {
                         }
                     }
             }
+        free(wy); free(wx);
     }
         } /* txi */
         } /* tyi */

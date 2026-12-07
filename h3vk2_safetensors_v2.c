@@ -2078,8 +2078,10 @@ int main(int argc, char **argv) {
     const char *st_path = argv[1];
     int num_steps = atoi(argv[2]);
     g_run_steps = num_steps;   /* the schedule getters below read this */
-    if (num_steps < 1) num_steps = 1;
-    if (num_steps > 63) num_steps = 63;
+    if (num_steps < 1 || num_steps > 63) {
+        fprintf(stderr, "FATAL: steps=%d out of supported range [1,63] (schedule tables are built for <=63 steps)\n", num_steps);
+        return 1;
+    }
     /* Tensor-core flash attention is the default: 1,344 ms vs 33,017 ms for the SIMT
      * tiled kernel at T=13190/H=56/D=128, cos 0.99999997 against it.
      * H3_ATTN_VK=1 forces the Vulkan shader; H3_CUDA_ATTN=2 selects the old tiled kernel,
@@ -2605,6 +2607,17 @@ int main(int argc, char **argv) {
                     }
                     fclose(f_sz);
                 }
+            }
+            if (seq_len == 0) {
+                /* A present-but-unreadable conditioning file must never degrade to a
+                 * textless run: that exact silent path produced a "reference" latent
+                 * conditioned on nothing. Refuse loudly with both sizes. */
+                long long fbytes = 0;
+                if (fseek(f_raw, 0, SEEK_END) == 0) { fbytes = _ftelli64(f_raw); fseek(f_raw, 0, SEEK_SET); }
+                fprintf(stderr, "FATAL: text_embeds_raw.bin present (%lld bytes) but token count could not be derived "
+                                "(meta missing/stale and size not a multiple of %d bytes -- tap header left in?) -- refusing a textless run\n",
+                        fbytes, 5120 * (int)sizeof(float));
+                return 1;
             }
             if (seq_len > 0) {
                 float *raw_emb = malloc((size_t)seq_len * 5120 * sizeof(float));
@@ -4718,10 +4731,11 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "BPP: blocks-per-pass %d (from env)\n", block_split);
             }
         }
-        int drop[64] = {0};
-        int phys[64];
+        int *drop = calloc(LAYERS, sizeof(int));
+        int *phys = malloc(LAYERS * sizeof(int));
+        if (!drop || !phys) { fprintf(stderr, "FATAL: block map alloc (%d layers)\n", LAYERS); return 1; }
         const char *drop_spec = getenv("H3_DROP_BLOCKS");
-        int n_phys = h3_build_block_map(drop_spec, LAYERS, 64, drop, phys);
+        int n_phys = h3_build_block_map(drop_spec, LAYERS, LAYERS, drop, phys);
         int n_layers = n_phys;
         int start_bl = 0;
         { const char *env_nb = getenv("H3_NBLOCKS");
