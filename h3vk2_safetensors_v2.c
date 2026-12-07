@@ -1436,7 +1436,9 @@ if (gpu_dequant && bw->qkv_i8) {
         bq = sh_bq; bk = sh_bk; bv = sh_bv; bo = sh_bo;
         bfg = sh_bfg; bf1 = sh_bf1; bf2 = sh_bf2;
         scratch_f16 = sh_scratch_f16; gpu_qkw = sh_gpu_qkw;
-        norm1_w = sh_norm1_w; norm2_w = sh_norm2_w;
+        /* norm1_w/norm2_w intentionally NOT assigned here: entry bind (h3_bind_block_tls)
+         * already set the parity-correct buffers; forcing sh_ (parity 0) here corrupted
+         * odd blocks' norm uploads (caught by LBH identity gate). */
         fg16 = sh_fg16; f1_16 = sh_f1_16; f2_16 = sh_f2_16;
         i8_qkv = (bl & 1) ? i8_qkv_p1 : sh_i8_qkv; sc_qkv = (bl & 1) ? c_sc_qkv_p1 : sh_sc_qkv;
         i8_out = (bl & 1) ? i8_out_p1 : sh_i8_out; sc_out = (bl & 1) ? c_sc_out_p1 : sh_sc_out;
@@ -3504,6 +3506,26 @@ int main(int argc, char **argv) {
     float *patches_cpu = malloc((size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
     memcpy(patches_cpu, patches, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
     free(patches);
+    /* LBH resume: replace the fresh noise with a saved mid-sampling state (written by a
+     * low-res phase-1 run, spatially resized by tools/h3_latent_resize). Header {T,Hp,Wp,CH}. */
+    if (getenv("H3_DIT_RESUME_STATE")) {
+        char path[512];
+        snprintf(path, sizeof path, "%s_patches.f32", getenv("H3_DIT_RESUME_STATE"));
+        FILE *fr = fopen(path, "rb");
+        if (!fr) { fprintf(stderr, "FATAL: resume state %s missing\n", path); return 1; }
+        int rh[4] = {0, 0, 0, 0};
+        if (fread(rh, sizeof(int), 4, fr) != 4) { fprintf(stderr, "FATAL: resume header\n"); return 1; }
+        if (rh[0] != LATENT_T || rh[1] != LATENT_H / 2 || rh[2] != LATENT_W / 2 || rh[3] != VIDEO_CH) {
+            fprintf(stderr, "FATAL: resume geometry {%d,%d,%d,%d} != current {%d,%d,%d,%d} (resize the state first)\n",
+                    rh[0], rh[1], rh[2], rh[3], LATENT_T, LATENT_H / 2, LATENT_W / 2, VIDEO_CH);
+            return 1;
+        }
+        if (fread(patches_cpu, sizeof(float), (size_t)NUM_PATCHES * VIDEO_CH, fr) != (size_t)NUM_PATCHES * VIDEO_CH) {
+            fprintf(stderr, "FATAL: resume patches short read\n"); return 1;
+        }
+        fclose(fr);
+        fprintf(stderr, "LBH: resumed video state %s (step %s)\n", path, getenv("H3_DIT_START_STEP") ? getenv("H3_DIT_START_STEP") : "1");
+    }
 
     /* Debug: check input patches */
     {
@@ -3735,6 +3757,22 @@ int main(int argc, char **argv) {
                 }
             }
         h3_phase("  E2: patch_w upload");
+        if (getenv("H3_DIT_RESUME_STATE") && audio_latents) {
+            char path[512];
+            snprintf(path, sizeof path, "%s_audio.f32", getenv("H3_DIT_RESUME_STATE"));
+            FILE *fr = fopen(path, "rb");
+            if (!fr) { fprintf(stderr, "FATAL: resume audio state %s missing\n", path); return 1; }
+            int rh[2] = {0, 0};
+            if (fread(rh, sizeof(int), 2, fr) != 2 || rh[0] != audio_rows || rh[1] != AUDIO_CH) {
+                fprintf(stderr, "FATAL: resume audio header {%d,%d} != {%d,%d}\n", rh[0], rh[1], audio_rows, AUDIO_CH);
+                return 1;
+            }
+            if (fread(audio_latents, sizeof(float), (size_t)audio_rows * AUDIO_CH, fr) != (size_t)audio_rows * AUDIO_CH) {
+                fprintf(stderr, "FATAL: resume audio short read\n"); return 1;
+            }
+            fclose(fr);
+            fprintf(stderr, "LBH: resumed audio state %s\n", path);
+        }
         tstamp("audio get + noise gen");
         audio_noise_done:
             { FILE *f = fopen("build/audio_noise.bin", "wb");
@@ -4555,7 +4593,10 @@ int main(int argc, char **argv) {
 
     tstamp("step loop entry");
     h3_lora_open_once();   /* eager: prefetch workers must not race the lazy open */
-    for (int step = 0; step < t_count; step++) {
+    int start_step = 0;
+    { const char *ss = getenv("H3_DIT_START_STEP"); if (ss) start_step = atoi(ss); }
+    if (start_step < 0 || start_step >= t_count) { fprintf(stderr, "FATAL: H3_DIT_START_STEP=%d outside [0,%d)\n", start_step, t_count); return 1; }
+    for (int step = start_step; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];
         /* AdaLN curve timestep. The reference feeds t = 1 - sigma (sampler_core:
@@ -6764,6 +6805,32 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
         if (getenv("H3_TIMING"))
             fprintf(stderr, "    EULER step %d total=%.1f ms\n",
                     step+1, (h3_now_s() - t_eu0) * 1000.0);
+        /* LBH phase split: emit the mid-sampling state and stop (phase 2 resumes at
+         * H3_DIT_START_STEP after a spatial latent resize). */
+        { const char *ex = getenv("H3_DIT_EXIT_AFTER_STEP");
+          if (ex && atoi(ex) == step + 1) {
+            const char *pref = getenv("H3_DIT_STATE_OUT");
+            if (!pref) { fprintf(stderr, "FATAL: H3_DIT_EXIT_AFTER_STEP without H3_DIT_STATE_OUT\n"); return 1; }
+            char path[512];
+            snprintf(path, sizeof path, "%spatches.f32", pref);
+            FILE *fw = fopen(path, "wb");
+            if (!fw) { fprintf(stderr, "FATAL: cannot write state %s\n", path); return 1; }
+            int hd[4] = {LATENT_T, LATENT_H / 2, LATENT_W / 2, VIDEO_CH};
+            fwrite(hd, sizeof(int), 4, fw);
+            fwrite(patches_cpu, sizeof(float), (size_t)NUM_PATCHES * VIDEO_CH, fw);
+            fclose(fw);
+            if (audio_latents && audio_rows > 0) {
+                snprintf(path, sizeof path, "%saudio.f32", pref);
+                fw = fopen(path, "wb");
+                if (!fw) { fprintf(stderr, "FATAL: cannot write state %s\n", path); return 1; }
+                int ah[2] = {audio_rows, AUDIO_CH};
+                fwrite(ah, sizeof(int), 2, fw);
+                fwrite(audio_latents, sizeof(float), (size_t)audio_rows * AUDIO_CH, fw);
+                fclose(fw);
+            }
+            fprintf(stderr, "LBH: state written after step %d (prefix %s); exiting for phase 2\n", step + 1, pref);
+            return 0;
+          } }
     } /* end outer step loop */
     tstamp("loop exit");
     h3_phase("diffusion loop");
