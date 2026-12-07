@@ -3757,26 +3757,29 @@ int main(int argc, char **argv) {
                 }
             }
         h3_phase("  E2: patch_w upload");
-        if (getenv("H3_DIT_RESUME_STATE") && audio_latents) {
-            char path[512];
-            snprintf(path, sizeof path, "%s_audio.f32", getenv("H3_DIT_RESUME_STATE"));
-            FILE *fr = fopen(path, "rb");
-            if (!fr) { fprintf(stderr, "FATAL: resume audio state %s missing\n", path); return 1; }
-            int rh[2] = {0, 0};
-            if (fread(rh, sizeof(int), 2, fr) != 2 || rh[0] != audio_rows || rh[1] != AUDIO_CH) {
-                fprintf(stderr, "FATAL: resume audio header {%d,%d} != {%d,%d}\n", rh[0], rh[1], audio_rows, AUDIO_CH);
-                return 1;
-            }
-            if (fread(audio_latents, sizeof(float), (size_t)audio_rows * AUDIO_CH, fr) != (size_t)audio_rows * AUDIO_CH) {
-                fprintf(stderr, "FATAL: resume audio short read\n"); return 1;
-            }
-            fclose(fr);
-            fprintf(stderr, "LBH: resumed audio state %s\n", path);
-        }
         tstamp("audio get + noise gen");
         audio_noise_done:
             { FILE *f = fopen("build/audio_noise.bin", "wb");
               fwrite(an, sizeof(float), (size_t)audio_rows * AUDIO_CH, f); fclose(f); }
+            /* LBH resume (MUST sit below the goto landing pad: the noise-file branch jumps
+             * straight here, and an earlier placement above the label was silently skipped
+             * whenever build/c_noise_audio.bin existed -- audio then resumed from noise). */
+            if (getenv("H3_DIT_RESUME_STATE")) {
+                char path[512];
+                snprintf(path, sizeof path, "%s_audio.f32", getenv("H3_DIT_RESUME_STATE"));
+                FILE *fr = fopen(path, "rb");
+                if (!fr) { fprintf(stderr, "FATAL: resume audio state %s missing\n", path); return 1; }
+                int rh[2] = {0, 0};
+                if (fread(rh, sizeof(int), 2, fr) != 2 || rh[0] != audio_rows || rh[1] != AUDIO_CH) {
+                    fprintf(stderr, "FATAL: resume audio header {%d,%d} != {%d,%d}\n", rh[0], rh[1], audio_rows, AUDIO_CH);
+                    return 1;
+                }
+                if (fread(audio_latents, sizeof(float), (size_t)audio_rows * AUDIO_CH, fr) != (size_t)audio_rows * AUDIO_CH) {
+                    fprintf(stderr, "FATAL: resume audio short read\n"); return 1;
+                }
+                fclose(fr);
+                fprintf(stderr, "LBH: resumed audio state %s\n", path);
+            }
             float *ae = calloc((size_t)audio_rows * H, sizeof(float));
             /* Loop order swapped to (r, i, c). Each element still accumulates in ASCENDING c, so the
              * arithmetic - and therefore the output - is bit-identical; MSVC does not reassociate
