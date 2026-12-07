@@ -1,10 +1,16 @@
 /* h3_latent_resize.c -- spatial resize of a DiT patch latent state (LBH phase split).
  *
- * Usage: h3_latent_resize <in_patches.f32> <out_patches.f32> <new_latent_h> <new_latent_w>
+ * Usage: h3_latent_resize <in_patches.f32> <out_patches.f32> <new_latent_h> <new_latent_w> [sigma seed]
  * In/out format: header int32 {T, Hp, Wp, 96} + f32 [T*Hp*Wp][96], where 96 = 24ch x 2x2
  * patch (channel-major within patch: c*4 + (py*2+px), matching the DiT unpatchify).
  * Resize happens in image space: unpack [T,24,2Hp,2Wp], bilinear to [T,24,2Hp2,2Wp2],
- * repack. T and channels unchanged. Audio state files pass through via `cp` in scripts. */
+ * repack. T and channels unchanged. Audio state files pass through via `cp` in scripts.
+ *
+ * LBH v2 (correct form): resize the CLEAN x0 latent (full low-res sampling), then
+ * re-noise to the resume sigma: x = (1-sigma)*x + sigma*eps (flow-matching state at
+ * sigma). Resizing a mid-sampling sigma-state instead destroys its noise spectrum
+ * (measured: rms 0.92->0.66, neighbour corr 0.05->0.69) and step 2 melts.
+ * Pass sigma (e.g. 0.8653) + seed to enable; omit for plain resize (identity gates). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,9 +20,11 @@
 static void die(const char *m) { fprintf(stderr, "FATAL: %s\n", m); exit(1); }
 
 int main(int argc, char **argv) {
-    if (argc < 5) { fprintf(stderr, "usage: %s <in.f32> <out.f32> <new_latent_h> <new_latent_w>\n", argv[0]); return 1; }
+    if (argc < 5) { fprintf(stderr, "usage: %s <in.f32> <out.f32> <new_latent_h> <new_latent_w> [sigma seed]\n", argv[0]); return 1; }
     const char *inpath = argv[1], *outpath = argv[2];
     int LH2 = atoi(argv[3]), LW2 = atoi(argv[4]);
+    double renoise_sigma = (argc > 5) ? atof(argv[5]) : 0.0;
+    uint64_t rng_state = (argc > 6) ? (uint64_t)strtoull(argv[6], NULL, 10) : 12345ULL;
     if (LH2 <= 0 || LW2 <= 0 || (LH2 % 2) || (LW2 % 2)) die("new latent dims must be positive even");
     FILE *fi = fopen(inpath, "rb");
     if (!fi) die("open in");
@@ -66,6 +74,26 @@ int main(int argc, char **argv) {
             }
         }
     free(img1);
+    if (renoise_sigma > 0.0) {
+        /* x = (1-sigma)*x + sigma*eps, eps iid N(0,1) via Box-Muller on an LCG (seeded,
+         * reproducible). Restores the sigma-level noise spectrum bilinear resize removes. */
+        double a = 1.0 - renoise_sigma, b = renoise_sigma;
+        size_t n = (size_t)T * 24 * H2 * W2;
+        double spare = 0.0; int have_spare = 0;
+        for (size_t i = 0; i < n; i++) {
+            double g;
+            if (have_spare) { g = spare; have_spare = 0; }
+            else {
+                double u1, u2;
+                do { rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL; u1 = (double)(rng_state >> 11) * (1.0 / 9007199254740992.0); } while (u1 <= 0.0);
+                rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL; u2 = (double)(rng_state >> 11) * (1.0 / 9007199254740992.0);
+                double r = sqrt(-2.0 * log(u1)), th = 6.283185307179586 * u2;
+                g = r * cos(th); spare = r * sin(th); have_spare = 1;
+            }
+            img2[i] = (float)(a * img2[i] + b * g);
+        }
+        fprintf(stderr, "[resize] renoised to sigma=%.4f (seed %llu)\n", renoise_sigma, (unsigned long long)rng_state);
+    }
     int Hp2 = LH2 / 2, Wp2 = LW2 / 2;
     float *out = malloc((size_t)T * Hp2 * Wp2 * 96 * 4);
     for (int t = 0; t < T; t++)
