@@ -162,6 +162,8 @@ static void h3_geometry_init(void) {
 /* Row-mode elementwise shader ids: assigned at registration (positional), not hardcoded. */
 extern int wubumm_vk_mul_rows_id;
 extern int wubumm_vk_add_rows_id;   /* elementwise_add: c = a + b, 3 buffers, push{4} */
+extern int wubumm_vk_mul_rows_seg_id;
+extern int wubumm_vk_add_rows_seg_id;
 #define SHADER_ELEMWISE_MUL   8   /* elementwise_mul: c = a * b, 3 buffers, push{4} */
 #define SHADER_ADALN_MOD      17  /* adaln_modulate: rmsnorm(x)*gamma+beta, 3 buffers, push{5} */
 #define SHADER_H3_ATTN_V6     24  /* h3_attention_v6: chunked attention, 4 buffers, push{4} */
@@ -658,16 +660,38 @@ static void h3_bcast_gpu(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *dst, const float 
 #define MOD_SC_MLP 4
 #define MOD_G_MLP  5
 #define MOD_MID    ((audio_rows > 0) ? video_start : text_len)
+/* AdaLN tag count: 3 legacy (video/text/audio); 4 when reference rows are packed
+ * (tag 3 = ref params at t=0.999). Set once at pack time, before the step loop. */
+static int g_mod_ntags = 3;
+static int g_ref_rows_on = 0;
+static wubumm_vk_buf_t *g_gpu_tags = NULL;   /* per-token AdaLN tags (seg kernels), refs only */
 static wubumm_vk_buf_t *g_mod_rows = NULL;
 static float *g_mod_host = NULL;
-/* A view of one 3-row table inside the staged buffer (same idiom as the fg16 offset copies). */
+/* A view of one table inside the staged buffer (same idiom as the fg16 offset copies). */
 static wubumm_vk_buf_t h3_mod_slice(int m, int hdim) {
     wubumm_vk_buf_t b = *g_mod_rows;
-    b.offset += (uint32_t)((size_t)m * 3 * hdim * sizeof(float));
+    b.offset += (uint32_t)((size_t)m * g_mod_ntags * hdim * sizeof(float));
     return b;
 }
+/* Modulate-row dispatch: legacy 3-range kernels when no refs (bit-identical path), else the
+ * segment-tag kernels with the per-token tag buffer. is_mul: 1=multiply rows, 0=add rows. */
+static void h3_mod_rows_op(wubumm_vk_ctx_t *vk, int is_mul, wubumm_vk_buf_t *a,
+                           wubumm_vk_buf_t *rows_slice, wubumm_vk_buf_t *out,
+                           int total_tokens, int hdim, int text_len, int mid_end) {
+    if (g_ref_rows_on) {
+        uint32_t p[] = {(uint32_t)((int64_t)total_tokens * hdim), (uint32_t)hdim, (uint32_t)total_tokens};
+        wubumm_vk_buf_t *bufs[] = {a, rows_slice, out, g_gpu_tags};
+        wubumm_vk_dispatch(vk, is_mul ? wubumm_vk_mul_rows_seg_id : wubumm_vk_add_rows_seg_id,
+                           bufs, 4, p, 3, (uint32_t)(((int64_t)total_tokens * hdim + 255) / 256), 1, 1);
+    } else {
+        uint32_t p[] = {(uint32_t)((int64_t)total_tokens * hdim), (uint32_t)hdim, (uint32_t)text_len, (uint32_t)mid_end};
+        wubumm_vk_buf_t *bufs[] = {a, rows_slice, out};
+        wubumm_vk_dispatch(vk, is_mul ? wubumm_vk_mul_rows_id : wubumm_vk_add_rows_id,
+                           bufs, 3, p, 4, (uint32_t)(((int64_t)total_tokens * hdim + 255) / 256), 1, 1);
+    }
+}
 static void h3_mod_stage(wubumm_vk_ctx_t *vk, const float *params, int hdim) {
-    const size_t bytes = (size_t)6 * 3 * hdim * sizeof(float);
+    const size_t bytes = (size_t)6 * g_mod_ntags * hdim * sizeof(float);
     if (!g_mod_rows) g_mod_rows = wubumm_vk_buf_create(vk, bytes, 1);
     if (!g_mod_rows) return;
     if (!g_mod_host) g_mod_host = (float *)malloc(bytes);
@@ -678,14 +702,14 @@ static void h3_mod_stage(wubumm_vk_ctx_t *vk, const float *params, int hdim) {
      * out. Table m occupies [m*3*H, (m+1)*3*H) and holds three rows: t=0 video, t=1 text, t=2 audio,
      * exactly like h3_bcast's rows[] layout. Offsets into params: scale=1(+1.0), shift=0, gate=2,
      * scale_mlp=4(+1.0), shift_mlp=3, gate_mlp=5. */
-    for (int t = 0; t < 3; t++) {
+    for (int t = 0; t < g_mod_ntags; t++) {
         const float *S = params + (size_t)t * 6 * hdim;
         float *d0 = D + (size_t)t * hdim;
-        float *d1 = D + ((size_t)3 + t) * hdim;
-        float *d2 = D + ((size_t)6 + t) * hdim;
-        float *d3 = D + ((size_t)9 + t) * hdim;
-        float *d4 = D + ((size_t)12 + t) * hdim;
-        float *d5 = D + ((size_t)15 + t) * hdim;
+        float *d1 = D + ((size_t)g_mod_ntags + t) * hdim;
+        float *d2 = D + ((size_t)2 * g_mod_ntags + t) * hdim;
+        float *d3 = D + ((size_t)3 * g_mod_ntags + t) * hdim;
+        float *d4 = D + ((size_t)4 * g_mod_ntags + t) * hdim;
+        float *d5 = D + ((size_t)5 * g_mod_ntags + t) * hdim;
         const float *p1 = S + hdim;
         const float *p4 = S + (size_t)4 * hdim;
         const float *p3 = S + (size_t)3 * hdim;
@@ -2531,7 +2555,89 @@ int main(int argc, char **argv) {
                               "must agree with this number\n", want, want / 2, AUDIO_ROWS);
           audio_rows = want;
       } }
-    int video_start = text_len + audio_rows;
+    /* Reference conditioning (G1 ref2va): optional encoded latent packed between text and
+       audio, exactly as comfy/ldm/minimax/model.py PackedLayout: [text | ref | audio | video].
+       H3_REF_LATENT=<f32 [24,RT,RH,RW]> + H3_REF_T/H/W (required, loud); H3_REF_KIND=image|video
+       (default: image iff RT==1). Ref rows: AdaLN tag 3 at t=max(t_v,0.999), rope cursor spans
+       per _ref_t_span (image 1.0; video sum of FRAME_RESCALE*FRAME_PER_TOKEN). */
+    float *ref_latent = NULL;
+    int ref_T = 0, ref_H = 0, ref_W = 0, ref_rows = 0, ref_is_video = 0;
+    double ref_span = 0.0;
+    {
+        const char *rp = getenv("H3_REF_LATENT");
+        if (rp) {
+            const char *et = getenv("H3_REF_T"), *eh = getenv("H3_REF_H"), *ew = getenv("H3_REF_W");
+            if (!et || !eh || !ew) { fprintf(stderr, "FATAL: H3_REF_LATENT requires H3_REF_T/H/W (latent dims are not guessable)\n"); return 2; }
+            ref_T = atoi(et); ref_H = atoi(eh); ref_W = atoi(ew);
+            const char *ek = getenv("H3_REF_KIND");
+            ref_is_video = ek ? (strcmp(ek, "video") == 0) : (ref_T > 1);
+            if (ek && strcmp(ek, "image") && strcmp(ek, "video")) { fprintf(stderr, "FATAL: H3_REF_KIND=%s (want image|video)\n", ek); return 2; }
+            if (ref_T < 1 || ref_H < 2 || ref_W < 2 || (ref_H % 2) || (ref_W % 2)) { fprintf(stderr, "FATAL: bad ref dims %dx%dx%d (H,W even, T>=1)\n", ref_T, ref_H, ref_W); return 2; }
+            const int64_t want = (int64_t)24 * ref_T * ref_H * ref_W;
+            ref_latent = malloc((size_t)want * sizeof(float));
+            FILE *fr = fopen(rp, "rb");
+            if (!fr || fread(ref_latent, sizeof(float), (size_t)want, fr) != (size_t)want || fgetc(fr) != EOF) {
+                fprintf(stderr, "FATAL: H3_REF_LATENT=%s size != 24*%d*%d*%d floats\n", rp, ref_T, ref_H, ref_W);
+                return 2;
+            }
+            fclose(fr);
+            ref_rows = ref_T * (ref_H / 2) * (ref_W / 2);
+            if (ref_is_video) {
+                static const double FPT[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
+                for (int k = 0; k < ref_T; k++) ref_span += (5.0 / 3.0) * FPT[k % 5];
+            } else ref_span = 1.0;
+            g_mod_ntags = 4;
+            g_ref_rows_on = 1;
+            fprintf(stderr, "REF: %s kind=%s latent %dx%dx%d rows=%d span=%.3f\n",
+                    rp, ref_is_video ? "video" : "image", ref_T, ref_H, ref_W, ref_rows, ref_span);
+        }
+    }
+    int audio_start = text_len + ref_rows;
+    /* FL2VA keyframe conditioning (production path): cond latent rows pack between text and
+       refs, sharing the TARGET spatial grid, at t = target_origin + FRAME_RESCALE*frame_idx.
+       Target rows in cond frames get the pinned timestep (tag 3 params at max(t_v,0.999))
+       via the denoise mask -- same params row as refs. H3_COND_LATENT=<f32 [24,1,LH,LW]>
+       (target-grid latent, e.g. from our VAE encoder) + H3_COND_FRAME (default 0); optional
+       second keyframe H3_COND_LATENT2/H3_COND_FRAME2 (last-frame follower). */
+    float *cond_latent = NULL, *cond_latent2 = NULL;
+    int cond_rows = 0, cond_frame = 0, cond_frame2 = -1;
+    double cond_span = 0.0;   /* cursor does NOT advance for cond rows (Comfy: cond_t from target origin) */
+    {
+        const char *cp = getenv("H3_COND_LATENT");
+        if (cp) {
+            cond_frame = getenv("H3_COND_FRAME") ? atoi(getenv("H3_COND_FRAME")) : 0;
+            const int64_t want = (int64_t)24 * 1 * LATENT_H * LATENT_W;
+            cond_latent = malloc((size_t)want * sizeof(float));
+            FILE *fc = fopen(cp, "rb");
+            if (!fc || fread(cond_latent, sizeof(float), (size_t)want, fc) != (size_t)want || fgetc(fc) != EOF) {
+                fprintf(stderr, "FATAL: H3_COND_LATENT=%s size != 24*1*%d*%d floats (must be target-grid single-frame latent)\n", cp, LATENT_H, LATENT_W);
+                return 2;
+            }
+            fclose(fc);
+            if (cond_frame < 0 || cond_frame >= LATENT_T) { fprintf(stderr, "FATAL: H3_COND_FRAME=%d outside [0,%d)\n", cond_frame, LATENT_T); return 2; }
+            cond_rows += (LATENT_H / 2) * (LATENT_W / 2);
+            const char *cp2 = getenv("H3_COND_LATENT2");
+            if (cp2) {
+                cond_frame2 = getenv("H3_COND_FRAME2") ? atoi(getenv("H3_COND_FRAME2")) : (LATENT_T - 1);
+                cond_latent2 = malloc((size_t)want * sizeof(float));
+                FILE *fc2 = fopen(cp2, "rb");
+                if (!fc2 || fread(cond_latent2, sizeof(float), (size_t)want, fc2) != (size_t)want || fgetc(fc2) != EOF) {
+                    fprintf(stderr, "FATAL: H3_COND_LATENT2=%s size != 24*1*%d*%d floats\n", cp2, LATENT_H, LATENT_W);
+                    return 2;
+                }
+                fclose(fc2);
+                if (cond_frame2 < 0 || cond_frame2 >= LATENT_T) { fprintf(stderr, "FATAL: H3_COND_FRAME2=%d outside [0,%d)\n", cond_frame2, LATENT_T); return 2; }
+                cond_rows += (LATENT_H / 2) * (LATENT_W / 2);
+            }
+            g_mod_ntags = 4;
+            g_ref_rows_on = 1;
+            fprintf(stderr, "COND: first_frame=%s @frame %d rows=%d (latent2 @%d)\n", cp, cond_frame, cond_rows, cond_frame2);
+        }
+    }
+    int cond_start = text_len;
+    int ref_start = cond_start + cond_rows;
+    audio_start = ref_start + ref_rows;
+    int video_start = audio_start + audio_rows;
     float *audio_latents = NULL;  /* [AUDIO_ROWS,AUDIO_CH], Euler-updated */
     /* audio_patch_proj kept alive: the audio rows must be re-projected into the residual
      * stream every step, see the REPACK block in the step loop. */
@@ -2540,6 +2646,25 @@ int main(int argc, char **argv) {
     fflush(stderr);
 
     int total_tokens = NUM_PATCHES + video_start;
+    if (g_ref_rows_on) {
+        uint32_t *tags = malloc((size_t)total_tokens * sizeof(uint32_t));
+        for (int i = 0; i < text_len; i++) tags[i] = 1;
+        for (int i = cond_start; i < ref_start; i++) tags[i] = 3;
+        for (int i = ref_start; i < audio_start; i++) tags[i] = 3;
+        for (int i = audio_start; i < video_start; i++) tags[i] = 2;
+        for (int i = video_start; i < total_tokens; i++) tags[i] = 0;
+        if (cond_latent) {
+            const int pf = (LATENT_H / 2) * (LATENT_W / 2);
+            for (int i = 0; i < pf; i++) tags[video_start + cond_frame * pf + i] = 3;
+            if (cond_latent2)
+                for (int i = 0; i < pf; i++) tags[video_start + cond_frame2 * pf + i] = 3;
+        }
+        g_gpu_tags = wubumm_vk_buf_create(vk, (size_t)total_tokens * sizeof(uint32_t), 0);
+        if (!g_gpu_tags) { fprintf(stderr, "FATAL: tags buf_create failed\n"); return 2; }
+        wubumm_vk_buf_upload(vk, g_gpu_tags, tags, (size_t)total_tokens * sizeof(uint32_t));
+        free(tags);
+        fprintf(stderr, "REF: tags uploaded (%d tokens: text=1 ref=3 audio=2 video=0)\n", total_tokens);
+    }
     size_t x_bytes = (size_t)total_tokens * H * sizeof(float);
     /* Size the qkv buffers at the 64-row padding the cooperative-matrix path requires (M % 64 == 0,
      * so 860 -> 896) even though the shader-33 path only writes total_tokens rows. The extra rows
@@ -2682,6 +2807,31 @@ int main(int argc, char **argv) {
                 pidx++;
             }
     free(latent);
+    /* FL2VA: initialize the target keyframe patches from the encoded cond latent (Comfy
+       re-injects cond rows every step; target rows keep the clean init via pinned timestep). */
+    float *cond_patches_host = NULL;
+    if (cond_latent) {
+        const int pf = (LATENT_H / 2) * (LATENT_W / 2);
+        cond_patches_host = malloc((size_t)cond_rows * VIDEO_CH * sizeof(float));
+        for (int kk2 = 0; kk2 < (cond_latent2 ? 2 : 1); kk2++) {
+            const float *cl = kk2 ? cond_latent2 : cond_latent;
+            int fidx = kk2 ? cond_frame2 : cond_frame;
+            int base = kk2 * pf;
+            float *dst = cond_patches_host + (size_t)base * VIDEO_CH;
+            int pi2 = 0;
+            for (int h = 0; h < LATENT_H; h += 2)
+                for (int w = 0; w < LATENT_W; w += 2) {
+                    int idx = 0;
+                    for (int c = 0; c < LATENT_C; c++)
+                        for (int dh = 0; dh < 2; dh++)
+                            for (int dw = 0; dw < 2; dw++)
+                                dst[pi2 * VIDEO_CH + idx++] = cl[((size_t)c * LATENT_H + (h + dh)) * LATENT_W + (w + dw)];
+                    pi2++;
+                }
+            memcpy(patches + (size_t)fidx * pf * VIDEO_CH, dst, (size_t)pf * VIDEO_CH * sizeof(float));
+            fprintf(stderr, "COND: target latent frame %d initialized from cond latent\n", fidx);
+        }
+    }
 
     // Save patches for Python reference comparison
     FILE *f_patches = fopen("build/c_patches.bin", "wb");
@@ -3112,6 +3262,64 @@ int main(int argc, char **argv) {
         free(dbg);
     }
 
+    /* Reference rows: patchify the encoded ref latent and project with the SAME patch embed
+       (shader 33, no bias -- exactly the video path). Rows land in gpu_x[text_len..audio_start)
+       during the CPU assembly below and persist across steps (REPACK/Euler never touch them). */
+    float *ref_emb_host = NULL;
+    if (ref_rows > 0) {
+        float *rpatches = malloc((size_t)ref_rows * VIDEO_CH * sizeof(float));
+        int rpidx = 0;
+        for (int t = 0; t < ref_T; t++)
+            for (int h = 0; h < ref_H; h += 2)
+                for (int w = 0; w < ref_W; w += 2) {
+                    int idx = 0;
+                    for (int c = 0; c < LATENT_C; c++)
+                        for (int dh = 0; dh < 2; dh++)
+                            for (int dw = 0; dw < 2; dw++)
+                                rpatches[rpidx * VIDEO_CH + idx++] = ref_latent[((size_t)c * ref_T + t) * ref_H * ref_W + (h+dh) * ref_W + (w+dw)];
+                    rpidx++;
+                }
+        wubumm_vk_buf_t *gpu_rpatches = wubumm_vk_buf_create(vk, (size_t)ref_rows * VIDEO_CH * sizeof(float), 0);
+        wubumm_vk_buf_upload(vk, gpu_rpatches, rpatches, (size_t)ref_rows * VIDEO_CH * sizeof(float));
+        free(rpatches);
+        wubumm_vk_buf_t *gpu_refemb = wubumm_vk_buf_create(vk, (size_t)ref_rows * H * sizeof(float), 0);
+        { uint32_t p[] = {(uint32_t)ref_rows, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
+          wubumm_vk_buf_t *bufs[] = {gpu_rpatches, gpu_patch_w, gpu_refemb};
+          wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (ref_rows + 63) / 64, 1); }
+        wubumm_vk_wait(vk);
+        ref_emb_host = malloc((size_t)ref_rows * H * sizeof(float));
+        wubumm_vk_buf_download(vk, gpu_refemb, ref_emb_host, (size_t)ref_rows * H * sizeof(float));
+        wubumm_vk_buf_destroy(vk, gpu_rpatches);
+        wubumm_vk_buf_destroy(vk, gpu_refemb);
+        fprintf(stderr, "REF: projected %d ref rows -> host staging\n", ref_rows);
+    }
+
+    /* FL2VA cond rows: same patch-proj GEMM on the (already patchified) cond patches. */
+    if (cond_rows > 0 && cond_patches_host) {
+        wubumm_vk_buf_t *gpu_cpatches = wubumm_vk_buf_create(vk, (size_t)cond_rows * VIDEO_CH * sizeof(float), 0);
+        wubumm_vk_buf_upload(vk, gpu_cpatches, cond_patches_host, (size_t)cond_rows * VIDEO_CH * sizeof(float));
+        wubumm_vk_buf_t *gpu_condemb = wubumm_vk_buf_create(vk, (size_t)cond_rows * H * sizeof(float), 0);
+        { uint32_t p[] = {(uint32_t)cond_rows, (uint32_t)H, (uint32_t)VIDEO_CH, 0, 0, 0};
+          wubumm_vk_buf_t *bufs[] = {gpu_cpatches, gpu_patch_w, gpu_condemb};
+          wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (cond_rows + 63) / 64, 1); }
+        wubumm_vk_wait(vk);
+        float *cond_emb_host = malloc((size_t)cond_rows * H * sizeof(float));
+        wubumm_vk_buf_download(vk, gpu_condemb, cond_emb_host, (size_t)cond_rows * H * sizeof(float));
+        wubumm_vk_buf_destroy(vk, gpu_cpatches);
+        wubumm_vk_buf_destroy(vk, gpu_condemb);
+        /* insert into gpu_x at cond_start (own cycle; disjoint from ref/audio regions) */
+        float *cpu_x = malloc(x_bytes);
+        wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
+        memcpy(cpu_x + (size_t)cond_start * H, cond_emb_host, (size_t)cond_rows * H * sizeof(float));
+        memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
+        wubumm_vk_buf_flush(vk, gpu_x_staging);
+        wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+        free(cpu_x);
+        free(cond_emb_host);
+        fprintf(stderr, "COND: projected %d cond rows into gpu_x\n", cond_rows);
+    }
+
     /* Add text embeddings to gpu_x at the beginning (text tokens come first) */
     if (text_emb && text_len > 0) {
         float *cpu_x = malloc(x_bytes);
@@ -3136,6 +3344,20 @@ int main(int argc, char **argv) {
           for (size_t ii = 0; ii < (size_t)text_len * H; ii++) { acc += (double)cpu_x[ii]*cpu_x[ii]; if (fabsf(cpu_x[ii])>amx) amx=cpu_x[ii]; }
           fprintf(stderr, "Added %d text tokens (scale=%.4f) rms=%.4f absmax=%.2f\n", text_len, text_scale, sqrt(acc/((double)text_len*H)), amx); }
         free(cpu_x);
+    }
+
+    /* Insert reference rows between text and audio (pack order [text | ref | audio | video]). */
+    if (ref_rows > 0 && ref_emb_host) {
+        float *cpu_x = malloc(x_bytes);
+        wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
+        memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
+        memcpy(cpu_x + (size_t)ref_start * H, ref_emb_host, (size_t)ref_rows * H * sizeof(float));
+        memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
+        wubumm_vk_buf_flush(vk, gpu_x_staging);
+        wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
+        free(cpu_x);
+        free(ref_emb_host); ref_emb_host = NULL;
+        fprintf(stderr, "Added %d reference rows\n", ref_rows);
     }
 
     /* Optional H3 audio rows: channel-major noise projected by audio_patch_proj.
@@ -3203,7 +3425,7 @@ int main(int argc, char **argv) {
             memcpy(cpu_x, gpu_x_staging->mapped, x_bytes);
             h3_phase("  E3: gpu_x copy + back");
             for (int r = 0; r < audio_rows; r++)
-                memcpy(cpu_x + (size_t)(text_len + r) * H, ae + (size_t)r * H, H * sizeof(float));
+                memcpy(cpu_x + (size_t)(audio_start + r) * H, ae + (size_t)r * H, H * sizeof(float));
             memcpy(gpu_x_staging->mapped, cpu_x, x_bytes);
             wubumm_vk_buf_flush(vk, gpu_x_staging);
             wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
@@ -3291,11 +3513,27 @@ int main(int argc, char **argv) {
         for (int i = 0; i < nw; i++) wpos[i] = ((double)i * (wr / nw) + (1.0 - wr) / 2.0) * 32.0;
         static const double frame_per_token[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
         const double frame_rescale = 5.0 / 3.0;
-        const double cursor = (double)text_len;
+        const double cursor = (double)text_len + ref_span;   /* audio/video origin (ref span advances it) */
         double acc = cursor;
         for (int k = 0; k < LATENT_T; k++) {
             tpos[k] = acc;
             acc += frame_rescale * frame_per_token[k % 5];
+        }
+        /* Reference grids (own latent dims -> own sqrt-area axes), per PackedLayout. */
+        double *rhpos = NULL, *rwpos = NULL, *rtpos = NULL;
+        if (ref_rows > 0) {
+            const int rnh = ref_H / 2, rnw = ref_W / 2;
+            const double rarea = sqrt((double)ref_H * (double)ref_W);
+            const double rhr = (double)ref_H / rarea, rwr = (double)ref_W / rarea;
+            rhpos = malloc((rnh + 2) * sizeof(double));
+            rwpos = malloc((rnw + 2) * sizeof(double));
+            for (int i = 0; i < rnh; i++) rhpos[i] = ((double)i * (rhr / rnh) + (1.0 - rhr) / 2.0) * 32.0;
+            for (int i = 0; i < rnw; i++) rwpos[i] = ((double)i * (rwr / rnw) + (1.0 - rwr) / 2.0) * 32.0;
+            if (ref_is_video) {
+                rtpos = malloc((ref_T + 1) * sizeof(double));
+                double racc = (double)text_len;
+                for (int k = 0; k < ref_T; k++) { rtpos[k] = racc; racc += frame_rescale * frame_per_token[k % 5]; }
+            }
         }
         if (getenv("H3_DEBUG_POS")) {
             fprintf(stderr, "POS: h[0..%d]=%.3f..%.3f w[0..%d]=%.3f..%.3f t[0..%d]=%.3f..%.3f cursor=%.1f\n",
@@ -3306,8 +3544,29 @@ int main(int argc, char **argv) {
             double pos[3] = {0.0, 0.0, 0.0};
             if (n < text_len) {
                 pos[0] = (double)n;
+            } else if (n < ref_start) {
+                /* FL2VA cond rows: target grid, pinned at the keyframe's target-timeline slot */
+                const int pf = (LATENT_H / 2) * (LATENT_W / 2);
+                int cn = n - cond_start;
+                int kf = cn / pf;
+                int rem = cn % pf;
+                int fidx = (kf == 0) ? cond_frame : cond_frame2;
+                pos[0] = cursor + frame_rescale * (double)fidx;
+                pos[1] = hpos[rem / (LATENT_W / 2)];
+                pos[2] = wpos[rem % (LATENT_W / 2)];
+            } else if (n < audio_start) {
+                /* reference rows: image = single t step at the text cursor; video = frame spans */
+                const int rnh = ref_H / 2, rnw = ref_W / 2;
+                int rn = n - ref_start;
+                int per_frame = rnh * rnw;
+                int k = rn / per_frame;
+                int rem = rn % per_frame;
+                if (k >= ref_T) k = ref_T - 1;
+                pos[0] = ref_is_video ? rtpos[k] : (double)text_len;
+                pos[1] = rhpos[rem / rnw];
+                pos[2] = rwpos[rem % rnw];
             } else if (n < video_start) {
-                int ai = n - text_len;
+                int ai = n - audio_start;
                 /* per-channel count is a RUNTIME quantity: H3_AUDIO_ROWS rows are split into two
                  * channel-major halves. Using the compile-time AUDIO_LATENTS here made a
                  * non-default row count rotate every audio row onto the wrong frame. */
@@ -3337,6 +3596,67 @@ int main(int argc, char **argv) {
             }
         }
         free(hpos); free(wpos); free(tpos);
+        free(rhpos); free(rwpos); free(rtpos);
+    }
+    if (getenv("H3_DUMP_POS")) {
+        /* Position-id dump for PackedLayout oracle compares (ref-segment verification). */
+        FILE *fp_ = fopen("build/c_pos.bin", "wb");
+        if (fp_) {
+            /* recompute per-token positions with the same branch logic as the builder above */
+            const int nh_ = LATENT_H / 2, nw_ = LATENT_W / 2;
+            const double area_ = sqrt((double)LATENT_H * (double)LATENT_W);
+            const double hr_ = (double)LATENT_H / area_, wr_ = (double)LATENT_W / area_;
+            static const double FPT_[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
+            double *hp_ = malloc((nh_+2)*sizeof(double)), *wp_ = malloc((nw_+2)*sizeof(double));
+            for (int i=0;i<nh_;i++) hp_[i] = ((double)i*(hr_/nh_) + (1.0-hr_)/2.0)*32.0;
+            for (int i=0;i<nw_;i++) wp_[i] = ((double)i*(wr_/nw_) + (1.0-wr_)/2.0)*32.0;
+            double *rp_h = NULL, *rp_w = NULL, *rp_t = NULL;
+            if (ref_rows > 0) {
+                const int rnh_ = ref_H/2, rnw_ = ref_W/2;
+                const double ra_ = sqrt((double)ref_H*(double)ref_W);
+                const double rhr_ = (double)ref_H/ra_, rwr_ = (double)ref_W/ra_;
+                rp_h = malloc((rnh_+2)*sizeof(double)); rp_w = malloc((rnw_+2)*sizeof(double));
+                for (int i=0;i<rnh_;i++) rp_h[i] = ((double)i*(rhr_/rnh_) + (1.0-rhr_)/2.0)*32.0;
+                for (int i=0;i<rnw_;i++) rp_w[i] = ((double)i*(rwr_/rnw_) + (1.0-rwr_)/2.0)*32.0;
+                if (ref_is_video) {
+                    rp_t = malloc((ref_T+1)*sizeof(double));
+                    double ra2_ = (double)text_len;
+                    for (int k=0;k<ref_T;k++) { rp_t[k]=ra2_; ra2_ += (5.0/3.0)*FPT_[k%5]; }
+                }
+            }
+            double acc_ = (double)text_len + ref_span;
+            for (int n = 0; n < total_tokens; n++) {
+                double pos[3] = {0.0, 0.0, 0.0};
+                if (n < text_len) {
+                    pos[0] = (double)n;
+                } else if (n < audio_start) {
+                    const int rnh_ = ref_H/2, rnw_ = ref_W/2;
+                    int rn = n - text_len, pf = rnh_*rnw_;
+                    int k = rn/pf, rem = rn%pf;
+                    if (k >= ref_T) k = ref_T-1;
+                    pos[0] = ref_is_video ? rp_t[k] : (double)text_len;
+                    pos[1] = rp_h[rem/rnw_]; pos[2] = rp_w[rem%rnw_];
+                } else if (n < video_start) {
+                    int ai = n - audio_start;
+                    int per_ch = audio_rows/2 > 0 ? audio_rows/2 : 1;
+                    pos[0] = acc_ + (double)(ai % per_ch);
+                    pos[2] = (ai/per_ch == 0) ? wp_[0] : wp_[nw_-1];
+                } else {
+                    int vn = n - video_start, pf = nh_*nw_;
+                    int k = vn/pf, rem = vn%pf;
+                    if (k >= LATENT_T) k = LATENT_T-1;
+                    double tp = acc_;
+                    for (int kk = 0; kk < k; kk++) tp += (5.0/3.0)*FPT_[kk%5];
+                    pos[0] = tp;
+                    pos[1] = hp_[rem/nw_]; pos[2] = wp_[rem%nw_];
+                }
+                float pf3[3] = {(float)pos[0], (float)pos[1], (float)pos[2]};
+                fwrite(pf3, sizeof(float), 3, fp_);
+            }
+            fclose(fp_);
+            free(hp_); free(wp_); free(rp_h); free(rp_w); free(rp_t);
+            fprintf(stderr, "POSDUMP: %d tokens -> build/c_pos.bin\n", total_tokens);
+        }
     }
     if (audio_rows > 0 && getenv("H3_SPEC_ROPE")) {
         FILE *fsp = fopen("build/c_cos_sin_spec.bin", "rb");
@@ -3951,14 +4271,14 @@ int main(int argc, char **argv) {
             wubumm_vk_buf_copy(vk, gpu_x_staging, gpu_x, x_bytes);
             memcpy(cx2, gpu_x_staging->mapped, x_bytes);
             for (int r = 0; r < audio_rows; r++)
-                memcpy(cx2 + (size_t)(text_len + r) * H, ae + (size_t)r * H, H * sizeof(float));
+                memcpy(cx2 + (size_t)(audio_start + r) * H, ae + (size_t)r * H, H * sizeof(float));
             memcpy(gpu_x_staging->mapped, cx2, x_bytes);
             wubumm_vk_buf_flush(vk, gpu_x_staging);
             wubumm_vk_buf_copy(vk, gpu_x, gpu_x_staging, x_bytes);
             free(cx2); free(ae);
             if (getenv("H3_AUDIO_REPACK_DEBUG"))
                 fprintf(stderr, "    AUDIO-REPACK step %d: rows %d..%d re-projected\n",
-                        step, text_len, text_len + audio_rows - 1);
+                        step, audio_start, audio_start + audio_rows - 1);
         }
         float t_norm = 1.0f - sigma;
         if (t_norm < 0.0f) t_norm = 0.0f;
@@ -4292,7 +4612,7 @@ int main(int argc, char **argv) {
             if (getenv("H3_BLOCK_BATCH")) wubumm_vk_record_begin(vk);
 
             /* Compute AdaLN params: params[i] = adaln_b[i] + sum_k adaln_w[i*TE+k]*emb[k] */
-            float *params = malloc(ADALN_SZ * sizeof(float));
+            float *params = malloc((ADALN_SZ + (g_ref_rows_on ? 6 * H : 0)) * sizeof(float));
             float *params_a = NULL;   /* audio-modality rows use the audio timestep */
             for (int i = 0; i < ADALN_SZ; i++) {
                 float sum = bw.adaln_b[i];
@@ -4314,6 +4634,33 @@ int main(int argc, char **argv) {
                 memcpy(params + 2 * 6 * H, params_a + 2 * 6 * H, 6 * H * sizeof(float));
                 free(params_a);
                 params_a = NULL;
+            }
+            if (g_ref_rows_on) {
+                /* Reference rows: tag-3 params = tag-0 block at t_ref = max(t_v, 0.999)
+                 * (comfy seg_t: ref_img -> max(t_v, VISUAL_COND_TIMESTEP)). Same adaln
+                 * linear, evaluated at the ref timestep embedding. */
+                float emb_r[TE];
+                {
+                    float tr = t_norm > 0.999f ? t_norm : 0.999f;
+                    float pos_r = tr * 1024.0f;
+                    int ir = (int)floorf(pos_r);
+                    if (ir > 1023) ir = 1023;
+                    if (ir < 0) ir = 0;
+                    float wr = pos_r - (float)ir;
+                    if (wr > 1.0f) wr = 1.0f;
+                    const float *r0 = adaln_table + (size_t)ir * TE;
+                    const float *r1 = r0 + TE;
+                    for (int i = 0; i < TE; i++) emb_r[i] = r0[i] + (r1[i] - r0[i]) * wr;
+                }
+                float *params_r = malloc(ADALN_SZ * sizeof(float));
+                for (int i = 0; i < ADALN_SZ; i++) {
+                    float sum = bw.adaln_b[i];
+                    for (int k = 0; k < TE; k++)
+                        sum += bw.adaln_w[i * TE + k] * emb_r[k];
+                    params_r[i] = sum;
+                }
+                memcpy(params + 3 * 6 * H, params_r, 6 * H * sizeof(float));
+                free(params_r);
             }
             /* Debug: check AdaLN params */
             if (do_debug) {
@@ -4479,13 +4826,9 @@ int main(int argc, char **argv) {
             /* 1b. Modulate: x = x * (1 + scale_msa) + shift_msa */
             /* First: x *= (1 + scale) using elementwise_mul with (1+scale) */
             { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_S_MSA, H);
-              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
-              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              h3_mod_rows_op(vk, 1, gpu_x, &ms_, gpu_x, total_tokens, H, text_len, MOD_MID); }
             { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_SC_MSA, H);
-              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
-              wubumm_vk_dispatch(vk, wubumm_vk_add_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              h3_mod_rows_op(vk, 0, gpu_x, &ms_, gpu_x, total_tokens, H, text_len, MOD_MID); }
 
             /* H3_XH1=1: dump h1, the attention branch's modulated input (the tensor the QKV GEMM consumes).
              * This is the last uncompared tensor in the block: h2 (MLP modulation) was proven exact, rope and
@@ -5216,9 +5559,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             /* 5. Gated residual: x += gate * o */
             /* multiply is commutative, so the table takes the b slot and o the a slot */
             { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_G_MSA, H);
-              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
-              wubumm_vk_buf_t *bufs[] = {gpu_o, &ms_, gpu_temp};
-              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              h3_mod_rows_op(vk, 1, gpu_o, &ms_, gpu_temp, total_tokens, H, text_len, MOD_MID); }
             { uint32_t p[] = {(uint32_t)(total_tokens * H), 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_res, gpu_temp, gpu_x};
               wubumm_vk_dispatch(vk, SHADER_ELEMWISE_ADD, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
@@ -5269,13 +5610,9 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             { wubumm_vk_buf_t *tmp = gpu_x; gpu_x = gpu_rms_out; gpu_rms_out = tmp; }
             /* 6b. Modulate: x = x * (1 + scale_mlp) + shift_mlp */
             { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_S_MLP, H);
-              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
-              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              h3_mod_rows_op(vk, 1, gpu_x, &ms_, gpu_x, total_tokens, H, text_len, MOD_MID); }
             { wubumm_vk_buf_t ms_ = h3_mod_slice(MOD_SC_MLP, H);
-              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
-              wubumm_vk_buf_t *bufs[] = {gpu_x, &ms_, gpu_x};
-              wubumm_vk_dispatch(vk, wubumm_vk_add_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              h3_mod_rows_op(vk, 0, gpu_x, &ms_, gpu_x, total_tokens, H, text_len, MOD_MID); }
 
             /* Debug: after second AdaLN modulate */
             if (do_debug) {
@@ -5607,9 +5944,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             /* 10. Gated residual */
             /* multiply is commutative, so the table takes the b slot and o the a slot */
             { wubumm_vk_buf_t ms_g_mlp = h3_mod_slice(MOD_G_MLP, H);
-              uint32_t p[] = {(uint32_t)(total_tokens * H), (uint32_t)H, (uint32_t)text_len, (uint32_t)MOD_MID};
-              wubumm_vk_buf_t *bufs[] = {gpu_o, &ms_g_mlp, gpu_temp};
-              wubumm_vk_dispatch(vk, wubumm_vk_mul_rows_id, bufs, 3, p, 4, (total_tokens*H+255)/256, 1, 1); }
+              h3_mod_rows_op(vk, 1, gpu_o, &ms_g_mlp, gpu_temp, total_tokens, H, text_len, MOD_MID); }
             /* H3_XDL=1: dump the stage-10 multiply's inputs and output so the gate's INDEXING can be
              * settled by arithmetic instead of inference. The gated residual is x = res + gate*o, and
              * the measured effective gate is ~1 for text rows and ~2e-3 for video rows in one dispatch,
@@ -5917,7 +6252,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                 }
             }
             tstamp("audio readback done");
-            const float *audio_xv = audio_x + (size_t)text_len * H;
+            const float *audio_xv = audio_x + (size_t)audio_start * H;
 
             /* ---- VIDEO HEAD: identical reference FinalLayer math to the audio head ---- */
             { FILE *f1=fopen("build/c_fm.bin","wb"); if(f1){ fwrite(fm,sizeof(float),2*H,f1); fclose(f1);}
@@ -6087,6 +6422,20 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             if (use_res) memcpy(old_denoised, denoised, (size_t)NUM_PATCHES * VIDEO_CH * sizeof(float));
         }
         free(velocity);
+
+        /* FL2VA frame lock: re-inject the cond latent into the target keyframe rows after
+           every step. Comfy relies on the pinned timestep alone (many small steps); with
+           2-step pi the sigma jumps are too large for that -- the rows drift (measured:
+           frame0 rms 1.0 -> 3.2, cos vs cond 0.76). Re-injection makes frame 0 exact by
+           construction (decode = VAE roundtrip of the cond image). H3_COND_REINJECT=0 opts out. */
+        if (cond_latent && cond_patches_host && !(getenv("H3_COND_REINJECT") && strcmp(getenv("H3_COND_REINJECT"), "0") == 0)) {
+            const int pf = (LATENT_H / 2) * (LATENT_W / 2);
+            memcpy(patches_cpu + (size_t)cond_frame * pf * VIDEO_CH,
+                   cond_patches_host, (size_t)pf * VIDEO_CH * sizeof(float));
+            if (cond_latent2)
+                memcpy(patches_cpu + (size_t)cond_frame2 * pf * VIDEO_CH,
+                       cond_patches_host + (size_t)pf * VIDEO_CH, (size_t)pf * VIDEO_CH * sizeof(float));
+        }
 
         /* Debug: check Euler output */
         {

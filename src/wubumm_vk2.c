@@ -67,6 +67,8 @@ static double up_now_ms(void) {
  * existing #define SHADER_* ordinal moves; hardcoding the numbers here would rot on the next insert. */
 int wubumm_vk_mul_rows_id = -1;
 int wubumm_vk_add_rows_id = -1;
+int wubumm_vk_mul_rows_seg_id = -1;
+int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/layernorm_shader.h"
 #include "vulkan/bf16_read_shader.h"
 #include "vulkan/f16_to_f32_shader.h"
@@ -4657,6 +4659,14 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
     #include "vulkan/h3_gnorm3d_apply_shader.h"
     register_shader_named(ctx, "h3_gnorm3d_apply_shader", h3_gnorm3d_apply_shader,
                           sizeof(h3_gnorm3d_apply_shader), 6, 7);
+
+    /* Segment-tagged row ops (ref2va conditioning): tag buffer instead of fixed ranges. */
+    #include "vulkan/h3_rows_mul_seg_shader.h"
+    #include "vulkan/h3_rows_add_seg_shader.h"
+    wubumm_vk_mul_rows_seg_id = register_shader(ctx, h3_rows_mul_seg_shader,
+                          (size_t)h3_rows_mul_seg_shader_size, 4, 3);
+    wubumm_vk_add_rows_seg_id = register_shader(ctx, h3_rows_add_seg_shader,
+                          (size_t)h3_rows_add_seg_shader_size, 4, 3);
 
     return ctx;
     

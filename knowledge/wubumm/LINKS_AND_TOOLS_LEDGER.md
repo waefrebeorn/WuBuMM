@@ -250,6 +250,17 @@ for H3 (lighter encoder idea). Rest is ecosystem news (Runway/Blender/OTIO/fal).
   same plumbing as G1 ref2va -- one mask/token path serves refs AND control passes). The 3D
   staging itself is an external creative tool (orchestrator-side), not engine code.
   **Status:** LOGGED/SPEC'D - revisit with G1; read the repo's pass formats before designing.
+- forever7943 (X 2129620181190365368) + zxcHolmes/minimax-h3-studio doc
+  `fast-episodic-i2v-workflow.md`: production episodic pipeline on **first-frame I2V only**
+  (pi-H3 1.5 2-step DWD sparse, 768p, 5-15 s clips, batches <= 300 s, 1:4 speed ratio claimed),
+  pre-video gate with 3x3 contact-sheet QC of every first_frame.png, mandatory RelayVSR 2x
+  upscale per clip, unified Qwen3-ASR subs after assembly. Ming Image 0.2 for turnarounds +
+  first-frame i2i composition.
+  **WuBuMM needs:** (a) FL2VA/first-frame conditioning is the production path -- prioritise it
+  in G1 (cond segment + denoise mask) over multi-ref; (b) contact-sheet QC = the batch-QC shape
+  for G10/G11 (one grid per 9 clips, not per-frame inspection); (c) RelayVSR joins Kandinsky
+  as a G9 upscaler candidate (compare when G9 starts).
+  **Status:** LOGGED/SPEC'D - workflow reference for the orchestrator (G10); FL2VA in G1.
 - PRODUCTION TEXT PATH (found while fixing takes): Comfy minimax.py uses Qwen3-VL-32B truncated to
   50 layers, unnormalized final hidden state (5120 wide), raw prompt (no chat template, no special
   tokens for t2va). The on-disk checkpoint `D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/
