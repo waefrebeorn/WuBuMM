@@ -1,0 +1,29 @@
+// h3_rows_mul_seg.comp — y = a * table[tag[token]], table = per-tag modulation rows.
+// Segment-aware sibling of elementwise_mul_rows: instead of hard-coded (text_len, mid_end)
+// ranges, the caller uploads a per-token tag buffer (binding 3, uint per token) built from
+// the segment table -- this is what lets reference/cond segments carry their own AdaLN tag
+// (ref rows use tag 3 = params at t=0.999) without touching the legacy 3-range kernels.
+// Push: { num_elements, hdim, total_tokens }.
+
+#version 450
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P {
+    uint num_elements;
+    uint hdim;
+    uint total_tokens;
+};
+
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Tags { uint tags[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= num_elements) return;
+    uint t = idx / hdim;
+    uint i = idx - t * hdim;
+    uint w = (t < total_tokens) ? tags[t] : 0u;
+    y[idx] = a[idx] * b[w * hdim + i];
+}

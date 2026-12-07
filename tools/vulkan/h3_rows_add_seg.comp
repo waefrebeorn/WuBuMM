@@ -1,0 +1,25 @@
+// h3_rows_add_seg.comp — y = a + table[tag[token]] (segment-aware sibling of
+// elementwise_add_rows; see h3_rows_mul_seg.comp for the contract).
+
+#version 450
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P {
+    uint num_elements;
+    uint hdim;
+    uint total_tokens;
+};
+
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Tags { uint tags[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= num_elements) return;
+    uint t = idx / hdim;
+    uint i = idx - t * hdim;
+    uint w = (t < total_tokens) ? tags[t] : 0u;
+    y[idx] = a[idx] + b[w * hdim + i];
+}
