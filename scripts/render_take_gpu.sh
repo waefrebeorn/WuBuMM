@@ -8,11 +8,19 @@
 #
 # Every width/height/count below is DERIVED (from the prompt, the tap header, the file sizes,
 # the VAE log) — nothing about a specific checkpoint or geometry is compiled in here.
-# The DiT bakes latent geometry at build time (build_vk.sh -D), so exes are cached per
-# geometry under build/h3vk2_pi_tiled_t<T>_h<LH>_w<LW>.exe and built on first use.
+# The DiT takes latent geometry at RUNTIME (H3_LATENT_T/H/W env, one exe for all shapes).
 #
 # Env overrides: H3_TEXTENC_CKPT, H3_DIT_CKPT, H3_VAE_CKPT, H3_TEXT_SCALE (default 1),
 #                H3_TOKENIZER_JSON (default D:/models/qwen3vl_4b/tokenizer.json)
+# Conditioning (all optional, passed to the DiT):
+#   H3_TEXTENC_SERVE=1     resident text-encoder daemon (preload once, ~6 s/prompt after;
+#                          pidfile build/textenc_serve.pid, FIFO build/textenc_fifo)
+#   H3_REF_PIXELS=f32      reference pixels [T,3,H,W] 0..1 (GPU-encoded here; kind=image iff
+#                          T==1) + H3_REF_PIXELS_T/H/W (required loud); H3_REF_PRUNE=rate
+#                          (CodecOPSD priority drop for video refs, default 0.7; "-" = off)
+#   H3_REF_LATENT/...      pre-encoded ref latent(s) instead (comma lists; see DiT env docs)
+#   H3_COND_PIXELS=f32     first-frame pixels [1,3,H,W] + H3_COND_PIXELS_DIMS=HxW (FL2VA lock)
+#   H3_LORA=path           CodecOPSD LoRA fold (f32 path only: H3_DIT_I4=0)
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -43,13 +51,74 @@ export PATH="/c/msys64/mingw64/bin:$PATH"
 warmup() { dd if="$1" of=/dev/null bs=4M status=none 2>/dev/null || true; }
 warmup "$TEXTENC_CKPT"
 
+# ---- 0. reference / keyframe conditioning (optional): pixels -> GPU VAE encode -> DiT envs ----
+build_enc_tools() {
+  if [ ! -f ./build/h3_vae_enc_gpu.exe ]; then
+    echo "[take-gpu] building VAE encoder (one-time)"
+    PATH="/c/msys64/mingw64/bin:$PATH" TMP="$PWD/build/tmp" TEMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp" \
+      cc -O2 -mavx2 -Isrc -Iinclude -o build/h3_vae_enc_gpu.exe tools/h3_vae_enc_gpu.c src/wubumm_vk2.c \
+      src/wubumm_safetensors.c src/h3vk2_wload.c src/wubumm_vk_arena.c src/wubumm_convrot.c \
+      src/wubumm_vae_temporal.c src/wubumm_vae_tiles.c -lvulkan-1 -lwinmm -lm \
+      > "$OUTDIR/enc_build.log" 2>&1 || { echo "[take-gpu] FAIL: encoder build (see $OUTDIR/enc_build.log)" >&2; exit 4; }
+  fi
+  if [ ! -f ./build/h3_ref_prune.exe ]; then
+    PATH="/c/msys64/mingw64/bin:$PATH" TMP="$PWD/build/tmp" TEMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp" \
+      cc -O2 -std=c11 -o build/h3_ref_prune.exe tools/h3_ref_prune.c -lm \
+      > "$OUTDIR/prune_build.log" 2>&1 || { echo "[take-gpu] FAIL: prune build" >&2; exit 4; }
+  fi
+}
+if [ -n "${H3_REF_PIXELS:-}" ]; then
+  build_enc_tools
+  : "${H3_REF_PIXELS_T:?H3_REF_PIXELS requires H3_REF_PIXELS_T/H/W (latent dims are not guessable)}"
+  : "${H3_REF_PIXELS_H:?H3_REF_PIXELS requires H3_REF_PIXELS_T/H/W}"
+  : "${H3_REF_PIXELS_W:?H3_REF_PIXELS requires H3_REF_PIXELS_T/H/W}"
+  if [ "$H3_REF_PIXELS_T" = "1" ]; then KIND=image; DROP="-"; else KIND=video; DROP="${H3_REF_PRUNE:-0.7}"; fi
+  if [ "$DROP" != "-" ]; then
+    ./build/h3_ref_prune.exe "$H3_REF_PIXELS" "$H3_REF_PIXELS_T" "$H3_REF_PIXELS_H" "$H3_REF_PIXELS_W" \
+      "$KIND" "$DROP" "$OUTDIR/ref_mask.u8" > "$OUTDIR/prune.log" 2>&1 \
+      || { echo "[take-gpu] FAIL: ref prune (see $OUTDIR/prune.log)" >&2; exit 4; }
+    export H3_REF_MASK="$OUTDIR/ref_mask.u8"
+  fi
+  LT=$(( 1 + (H3_REF_PIXELS_T - 1 + 3) / 4 )); LH2=$(( H3_REF_PIXELS_H / 16 )); LW2=$(( H3_REF_PIXELS_W / 16 ))
+  timeout 1800 ./build/h3_vae_enc_gpu.exe "$VAE_CKPT" "$H3_REF_PIXELS" "$OUTDIR/ref_latent.f32" \
+    "$H3_REF_PIXELS_T" "$H3_REF_PIXELS_H" "$H3_REF_PIXELS_W" > "$OUTDIR/ref_encode.log" 2>&1 \
+    || { echo "[take-gpu] FAIL: ref encode (see $OUTDIR/ref_encode.log)" >&2; exit 4; }
+  export H3_REF_LATENT="$OUTDIR/ref_latent.f32" H3_REF_KIND="$KIND" H3_REF_DIMS="${LT}x${LH2}x${LW2}"
+  echo "[take-gpu] 0/4 ref conditioning: kind=$KIND latent ${LT}x${LH2}x${LW2} mask=${H3_REF_MASK:-none}"
+fi
+if [ -n "${H3_COND_PIXELS:-}" ]; then
+  build_enc_tools
+  : "${H3_COND_PIXELS_DIMS:?H3_COND_PIXELS requires H3_COND_PIXELS_DIMS=HxW}"
+  CH=${H3_COND_PIXELS_DIMS%x*}; CW=${H3_COND_PIXELS_DIMS##*x}
+  timeout 600 ./build/h3_vae_enc_gpu.exe "$VAE_CKPT" "$H3_COND_PIXELS" "$OUTDIR/cond_latent.f32" \
+    1 "$CH" "$CW" > "$OUTDIR/cond_encode.log" 2>&1 \
+    || { echo "[take-gpu] FAIL: cond encode (see $OUTDIR/cond_encode.log)" >&2; exit 4; }
+  export H3_COND_LATENT="$OUTDIR/cond_latent.f32"
+  echo "[take-gpu] 0/4 keyframe conditioning: frame ${H3_COND_FRAME:-0} (${CH}x${CW})"
+fi
+
 # ---- 1. text encode (cached by prompt hash; header stripped to DiT raw format) ----
 HASH=$(printf '%s|%s' "$PROMPT" "$(md5sum build/h3_textenc_gpu.exe 2>/dev/null | cut -c1-12)" | sha256sum | cut -c1-16)
 RAW="build/embed_cache/${HASH}_x${H3_TEXT_SCALE:-1}.rawbin"
 if [ ! -f "$RAW" ]; then
   echo "[take-gpu] 1/4 text encode (32B, tap 50) prompt=$HASH"
   rm -f build/qwen3vl_4b_embeds_tap.f32   # never let a stale tap through (loud at the cp)
-  ./build/h3_textenc_gpu.exe "$MANIFEST32" "$TEXTENC_CKPT" "$PROMPT" > "$OUTDIR/encode.log" 2>&1
+  if [ -n "${H3_TEXTENC_SERVE:-}" ]; then
+    PIDF=build/textenc_serve.pid; FIFO=build/textenc_fifo
+    if [ ! -f "$PIDF" ] || ! kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+      [ -p "$FIFO" ] || mkfifo "$FIFO"
+      H3_TEXTENC_SERVE=1 nohup ./build/h3_textenc_gpu.exe "$MANIFEST32" "$TEXTENC_CKPT" \
+        < "$FIFO" > build/textenc_serve.log 2>&1 &
+      echo $! > "$PIDF"; echo "[take-gpu] textenc serve daemon started (pid $(cat "$PIDF"), preload ~90 s)"
+    fi
+    rm -f "$OUTDIR/tap_raw.f32"
+    printf '%s\t%s\n' "$OUTDIR/tap_raw.f32" "$PROMPT" > "$FIFO"
+    for _ in $(seq 1 600); do [ -s "$OUTDIR/tap_raw.f32" ] && break; sleep 1; done
+    [ -s "$OUTDIR/tap_raw.f32" ] || { echo "[take-gpu] FAIL: serve daemon produced no tap (see build/textenc_serve.log)" >&2; exit 2; }
+    cp "$OUTDIR/tap_raw.f32" build/qwen3vl_4b_embeds_tap.f32
+  else
+    ./build/h3_textenc_gpu.exe "$MANIFEST32" "$TEXTENC_CKPT" "$PROMPT" > "$OUTDIR/encode.log" 2>&1
+  fi
   dd if=build/qwen3vl_4b_embeds_tap.f32 of=build/text_embeds_raw.bin bs=4 skip=2 2>/dev/null
   if [ "${H3_TEXT_SCALE:-1}" != "1" ]; then
     ./build/scale_f32.exe build/text_embeds_raw.bin "$RAW" "${H3_TEXT_SCALE}"
@@ -98,6 +167,7 @@ ffmpeg -y -loglevel error -framerate 24 -i "$(cygpath -w "$OUTDIR")/ppm/f_%03d.p
   echo "geometry: ${W}x${H} T=$T (latent ${T}x${LH}x${LW}, $NFRAMES frames)"
   echo "text_scale: ${H3_TEXT_SCALE:-1}  embed_cache: $RAW"
   grep -E "Sigmas:|shift_video" "$OUTDIR/dit.log" || true
+  grep -E "REF:|COND:|LORA:" "$OUTDIR/dit.log" || true
   grep -E "VAE tiled: .* frames|Done \(tiled" "$OUTDIR/vae.log" || true
 } > "$OUTDIR/provenance.txt"
 echo "[take-gpu] done: $OUTDIR/take.mp4 ($NFRAMES frames)"

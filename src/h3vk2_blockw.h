@@ -25,6 +25,8 @@ typedef struct {
     float *adaln_w, *adaln_b;
     float *norm1, *norm2;  /* RMSNorm weights */
     float *norm_q, *norm_k; /* QK per-head-dim RMSNorm weights */
+    int lora_folded;       /* CodecOPSD LoRA already folded into the host arrays (once per load) */
+    uint32_t lora_owned_mask; /* families whose *_f16 pointer is a fold-owned malloc (free before replace) */
 } BlockWeights;
 
 /* Load block `bi` from `st` (with the INT8 overlay applied when `wl` carries one).

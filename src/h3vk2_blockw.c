@@ -50,6 +50,8 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     /* Load weights as INT8, then dequantize to FP32 */
     bw->qkv_i8 = bw->out_i8 = bw->fc1_i8 = bw->fc2_i8 = NULL;
     bw->qkv_f16 = bw->out_f16 = bw->fc1_f16 = bw->fc2_f16 = NULL;
+    bw->lora_folded = 0;
+    bw->lora_owned_mask = 0;
     bw->qkv = malloc(3 * wq_bytes * sizeof(float));
     if (!bw->qkv) { fprintf(stderr, "FAIL: malloc qkv failed (need %zu MB)\n", 3 * wq_bytes * sizeof(float) / 1024 / 1024); return -1; }
     bw->out = malloc(wq_bytes * sizeof(float));
@@ -372,6 +374,10 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
 
 void h3vk2_blockw_free(BlockWeights *bw) {
     free(bw->qkv); free(bw->out); free(bw->fc1); free(bw->fc2);
+    if (bw->lora_owned_mask & 1u) free((void *)bw->qkv_f16);
+    if (bw->lora_owned_mask & 2u) free((void *)bw->out_f16);
+    if (bw->lora_owned_mask & 4u) free((void *)bw->fc1_f16);
+    if (bw->lora_owned_mask & 8u) free((void *)bw->fc2_f16);
     free(bw->qkv_scale); free(bw->out_scale);
     free(bw->fc1_scale); free(bw->fc2_scale);
     free(bw->adaln_w); free(bw->adaln_b);

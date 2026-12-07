@@ -1154,9 +1154,196 @@ static void h3_bind_block_tls(int bl) {
 /* Weight preparation for one block: INT8+GPU-dequant branch, or the F16/F32 branch plus
  * the widening passes. Extracted verbatim from the block loop so the same code path can
  * run on the prefetch thread (R2X stage/replay) instead of only inline under compute. */
+/* ---- CodecOPSD LoRA fold (H3_LORA=<safetensors>): W += (alpha/r) * B@A per targeted linear ---- */
+static wubumm_st_t *g_lora_st = NULL;
+static float g_lora_scale = 1.0f;
+static float g_lora_alpha_v = 128.0f;
+static int g_lora_tried = 0;
+static void h3_lora_open_once(void) {
+    if (g_lora_tried) return;
+    g_lora_tried = 1;
+    const char *lp = getenv("H3_LORA");
+    if (!lp || !*lp) return;
+    float alpha = 128.0f;
+    FILE *fh = fopen(lp, "rb");
+    if (fh) {
+        uint64_t hlen = 0;
+        if (fread(&hlen, 8, 1, fh) == 1 && hlen < (1u << 24)) {
+            char *hdr = malloc((size_t)hlen + 1);
+            if (hdr && fread(hdr, 1, (size_t)hlen, fh) == (size_t)hlen) {
+                hdr[hlen] = 0;
+                const char *m = strstr(hdr, "\"lora_alpha\"");
+                if (m) { const char *c = strchr(m, ':'); if (c) { c++; while (*c == ' ' || *c == '"' || *c == '\t') c++; alpha = (float)atof(c); } }
+            }
+            free(hdr);
+        }
+        fclose(fh);
+    }
+    g_lora_st = wubumm_st_open(lp);
+    if (!g_lora_st) { fprintf(stderr, "FATAL: H3_LORA=%s cannot open\n", lp); exit(2); }
+    const char *sc = getenv("H3_LORA_SCALE");
+    float mult = sc ? atof(sc) : 1.0f;
+    fprintf(stderr, "LORA: %s alpha=%.1f mult=%.3f (scale=alpha/r per tensor)\n", lp, alpha, mult);
+    g_lora_scale = mult;
+    g_lora_alpha_v = alpha;
+}
+/* delta = B_lora[out,r] @ A_lora[r,in]; W += scale*delta. Coopmat f16cm (C=A*B^T, f32 out)
+ * with shader-33 fallback; fc1's 2*FD rows split in half when the %128 guard needs it. */
+static void h3_lora_add_cm(wubumm_vk_ctx_t *vk, const float *A, const float *B, float *W, int out, int in, int r, float scale) {
+    uint16_t *Ah = malloc((size_t)in * r * sizeof(uint16_t));
+    for (int i = 0; i < in; i++)
+        for (int k = 0; k < r; k++) Ah[(size_t)i * r + k] = f2h(A[(size_t)k * in + i]);
+    wubumm_vk_buf_t *gy = wubumm_vk_buf_create(vk, (size_t)in * r * sizeof(uint16_t), 0);
+    wubumm_vk_buf_upload(vk, gy, Ah, (size_t)in * r * sizeof(uint16_t));
+    free(Ah);
+    /* Single GEMM per matrix (the earlier 1024-row chunking was caution from a misdiagnosed
+     * OOM whose real cause was batch-record capture, fixed by the suspend above). */
+    const int CH = 1 << 30;
+    for (int m0 = 0; m0 < out; m0 += CH) {
+        int rows = out - m0 < CH ? out - m0 : CH;
+        uint16_t *Bh = malloc((size_t)rows * r * sizeof(uint16_t));
+        for (int64_t i = 0; i < (int64_t)rows * r; i++) Bh[i] = f2h(B[(size_t)m0 * r + i]);
+        wubumm_vk_buf_t *gx = wubumm_vk_buf_create(vk, (size_t)rows * r * sizeof(uint16_t), 0);
+        wubumm_vk_buf_t *gc = wubumm_vk_buf_create(vk, (size_t)rows * in * sizeof(float), 0);
+        if (!gx || !gc) { fprintf(stderr, "FATAL: LoRA fold buffer alloc failed (rows=%d)\n", rows); exit(2); }
+        wubumm_vk_buf_upload(vk, gx, Bh, (size_t)rows * r * sizeof(uint16_t));
+        free(Bh);
+        int rc = wubumm_vk_gemm_coopmat_v6(vk, gc, gx, gy, (uint32_t)rows, (uint32_t)in, (uint32_t)r);
+        wubumm_vk_buf_destroy(vk, gx);
+        if (rc != 0) { wubumm_vk_buf_destroy(vk, gc); fprintf(stderr, "FATAL: LoRA fold GEMM rc=%d (rows=%d)\n", rc, rows); exit(2); }
+        wubumm_vk_wait(vk);
+        float *delta = malloc((size_t)rows * in * sizeof(float));
+        wubumm_vk_buf_download(vk, gc, delta, (size_t)rows * in * sizeof(float));
+        wubumm_vk_buf_destroy(vk, gc);
+        float *Wt = W + (size_t)m0 * in;
+        for (int64_t i = 0; i < (int64_t)rows * in; i++) Wt[i] += scale * delta[i];
+        free(delta);
+    }
+    wubumm_vk_buf_destroy(vk, gy);
+}
+static void h3_lora_add(wubumm_vk_ctx_t *vk, const float *A, const float *B, float *W, int out, int in, int r, float scale) {
+    if ((out % 128) == 0 && (in % 128) == 0 && (r % 16) == 0) {
+        h3_lora_add_cm(vk, A, B, W, out, in, r, scale);
+        return;
+    }
+    if ((out % 2) == 0 && ((out / 2) % 128) == 0 && (in % 128) == 0) {
+        h3_lora_add_cm(vk, A, B, W, out / 2, in, r, scale);
+        h3_lora_add_cm(vk, A, B + (size_t)(out / 2) * r, W + (size_t)(out / 2) * in, out / 2, in, r, scale);
+        return;
+    }
+    /* shader-33 fallback (any shape) */
+    float *At = malloc((size_t)in * r * sizeof(float));
+    for (int i = 0; i < in; i++)
+        for (int k = 0; k < r; k++) At[(size_t)i * r + k] = A[(size_t)k * in + i];
+    wubumm_vk_buf_t *gx = wubumm_vk_buf_create(vk, (size_t)out * r * sizeof(float), 0);
+    wubumm_vk_buf_t *gy = wubumm_vk_buf_create(vk, (size_t)in * r * sizeof(float), 0);
+    wubumm_vk_buf_t *gc = wubumm_vk_buf_create(vk, (size_t)out * in * sizeof(float), 0);
+    wubumm_vk_buf_upload(vk, gx, B, (size_t)out * r * sizeof(float));
+    wubumm_vk_buf_upload(vk, gy, At, (size_t)in * r * sizeof(float));
+    free(At);
+    { uint32_t p[] = {(uint32_t)out, (uint32_t)in, (uint32_t)r, 0, 0, 0};
+      wubumm_vk_buf_t *bufs[] = {gx, gy, gc};
+      wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (in + 63) / 64, (out + 63) / 64, 1); }
+    wubumm_vk_wait(vk);
+    float *delta = malloc((size_t)out * in * sizeof(float));
+    wubumm_vk_buf_download(vk, gc, delta, (size_t)out * in * sizeof(float));
+    wubumm_vk_buf_destroy(vk, gx); wubumm_vk_buf_destroy(vk, gy); wubumm_vk_buf_destroy(vk, gc);
+    for (int64_t i = 0; i < (int64_t)out * in; i++) W[i] += scale * delta[i];
+    free(delta);
+}
+static float *h3_lora_get(const char *nm, int64_t want, const char *what) {
+    int64_t cnt = 0;
+    float *t = wubumm_st_get_f32(g_lora_st, nm, &cnt);
+    if (!t && cnt == 0) return NULL;   /* tensor absent in this LoRA (partial block coverage): skip */
+    if (!t || cnt != want) {
+        fprintf(stderr, "FATAL: LoRA %s (%s) want %lld elems got %lld -- tensor map mismatch\n", what, nm, (long long)want, (long long)cnt);
+        exit(2);
+    }
+    return t;
+}
+static void h3_lora_fold_block(wubumm_vk_ctx_t *vk, wubumm_st_t *st, int bi, BlockWeights *bw) {
+    h3_lora_open_once();
+    if (!g_lora_st || bw->lora_folded) return;
+    /* Serialize folds: the prefetch worker and the main thread can prepare different blocks
+     * concurrently; simultaneous fold GEMM buffer churn corrupted the allocator (SEGV). */
+    static volatile long g_lora_lock_init = 0;
+    static CRITICAL_SECTION g_lora_lock;
+    if (InterlockedCompareExchange(&g_lora_lock_init, 1, 0) == 0) InitializeCriticalSection(&g_lora_lock);
+    EnterCriticalSection(&g_lora_lock);
+    wubumm_vk_batch_suspend(1);   /* fold GEMMs must execute now, not land in another thread's record batch */
+    if (bw->qkv_i8 || bw->out_i8 || bw->fc1_i8 || bw->fc2_i8) {
+        fprintf(stderr, "FATAL: H3_LORA requires the f32/f16 weight path (raw i8 buffers present for block %d; unset H3_DIT_I4 / gpu_dequant envs)\n", bi);
+        exit(2);
+    }
+    char nm[256];
+    const int R = 128;
+    const float s = g_lora_scale * (g_lora_alpha_v / (float)R);
+    /* Each family folds on a host f32 array: bw->* directly on the f32 path, or a fresh
+     * f32 copy of the checkpoint tensor on the f16-widen path (converted back to a NEW
+     * f16 buffer, the sim_i8_roundtrip precedent -- the mmap view itself is never written). */
+    struct { const char *mod; const char *suffix; float *W; const uint16_t *W16; uint16_t **W16p; int out, in; } jobs[] = {
+        { "attn.to_q", "attn.qkv_proj.weight", bw->qkv, bw->qkv_f16, (uint16_t **)&bw->qkv_f16, IH, H },
+        { "attn.to_k", "attn.qkv_proj.weight", bw->qkv + (size_t)IH * H, bw->qkv_f16, NULL, IH, H },
+        { "attn.to_v", "attn.qkv_proj.weight", bw->qkv + (size_t)2 * IH * H, bw->qkv_f16, NULL, IH, H },
+        { "attn.to_out.0", "attn.out_proj.weight", bw->out, bw->out_f16, (uint16_t **)&bw->out_f16, H, IH },
+        { "ff.net.0.proj", "mlp.fc1.weight", bw->fc1, bw->fc1_f16, (uint16_t **)&bw->fc1_f16, 2 * FD, H },
+        { "ff.net.2", "mlp.fc2.weight", bw->fc2, bw->fc2_f16, (uint16_t **)&bw->fc2_f16, H, FD },
+    };
+    float *owned32[4] = {0, 0, 0, 0}; /* per-family f32 copies (qkv, out, fc1, fc2) */
+    const int fam_of[6] = {0, 0, 0, 1, 2, 3};
+    const int64_t fam_elems[4] = {(int64_t)3 * IH * H, (int64_t)H * IH, (int64_t)2 * FD * H, (int64_t)H * FD};
+    for (size_t j = 0; j < sizeof jobs / sizeof jobs[0]; j++) {
+        int fam = fam_of[j];
+        float *W = jobs[j].W;
+        if (jobs[j].W16 && !owned32[fam]) {
+            /* first slice of this family: materialize the whole family in f32 */
+            snprintf(nm, sizeof nm, "blocks.%d.%s", bi, jobs[j].suffix);
+            int64_t cnt = 0;
+            owned32[fam] = wubumm_st_get_f32(st, nm, &cnt);
+            if (!owned32[fam] || cnt != fam_elems[fam]) {
+                fprintf(stderr, "FATAL: LoRA fold: base tensor %s want %lld elems got %lld\n", nm, (long long)fam_elems[fam], (long long)cnt);
+                exit(2);
+            }
+        }
+        if (owned32[fam]) {
+            size_t off = (j <= 2) ? (size_t)j * IH * H : 0;   /* q=0, k=IH*H, v=2*IH*H slices */
+            W = owned32[fam] + off;
+        }
+        snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.lora_A.weight", bi, jobs[j].mod);
+        float *A = h3_lora_get(nm, (int64_t)R * jobs[j].in, jobs[j].mod);
+        if (!A) { if (getenv("H3_LORA_DEBUG")) fprintf(stderr, "LORA: block %d %s absent, skipped\n", bi, jobs[j].mod); continue; }
+        snprintf(nm, sizeof nm, "transformer_blocks.%d.%s.lora_B.weight", bi, jobs[j].mod);
+        float *B = h3_lora_get(nm, (int64_t)jobs[j].out * R, jobs[j].mod);
+        if (!B) { free(A); continue; }
+        h3_lora_add(vk, A, B, W, jobs[j].out, jobs[j].in, R, s);
+        free(A); free(B);
+    }
+    for (int fam = 0; fam < 4; fam++) {
+        if (!owned32[fam]) continue;
+        uint16_t **dst = fam == 0 ? (uint16_t **)&bw->qkv_f16 : fam == 1 ? (uint16_t **)&bw->out_f16
+                       : fam == 2 ? (uint16_t **)&bw->fc1_f16 : (uint16_t **)&bw->fc2_f16;
+        uint16_t *nh = malloc((size_t)fam_elems[fam] * sizeof(uint16_t));
+        if (!nh) { fprintf(stderr, "FATAL: LoRA fold: OOM converting family %d (%lld elems)\n", fam, (long long)fam_elems[fam]); exit(2); }
+        for (int64_t i = 0; i < fam_elems[fam]; i++) nh[i] = f2h(owned32[fam][i]);
+        if (bw->lora_owned_mask & (1u << fam)) free(*dst);   /* previous folded generation */
+        *dst = nh;
+        bw->lora_owned_mask |= (1u << fam);
+        free(owned32[fam]);
+    }
+    if (bi < 2 || getenv("H3_LORA_DEBUG"))
+        fprintf(stderr, "LORA: folded block %d (scale=%.4f)\n", bi, s);
+    bw->lora_folded = 1;
+    wubumm_vk_batch_suspend(0);
+    LeaveCriticalSection(&g_lora_lock);
+}
+
 static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const BlockWeights *bw,
                                   int bl, const int *phys, int h3_f16) {
     double _ub_t0 = 0.0, _ub_t1 = 0.0;   /* H3_WLOAD_SPLIT: split the weight phase */
+    if (getenv("H3_LORA")) {
+        /* bw is const here; the fold mutates the host dequantized arrays the uploads below read. */
+        h3_lora_fold_block(vk, st, phys[bl], (BlockWeights *)bw);
+    }
     /* Per-thread arena: the setup path creates the main thread's one; a prefetch worker calls this
      * first on its own thread and must get its own. */
     if (!ub) ub = h3vk2_ubatch_create();
@@ -2560,36 +2747,128 @@ int main(int argc, char **argv) {
        H3_REF_LATENT=<f32 [24,RT,RH,RW]> + H3_REF_T/H/W (required, loud); H3_REF_KIND=image|video
        (default: image iff RT==1). Ref rows: AdaLN tag 3 at t=max(t_v,0.999), rope cursor spans
        per _ref_t_span (image 1.0; video sum of FRAME_RESCALE*FRAME_PER_TOKEN). */
-    float *ref_latent = NULL;
-    int ref_T = 0, ref_H = 0, ref_W = 0, ref_rows = 0, ref_is_video = 0;
-    double ref_span = 0.0;
+    /* Reference latents + kept-row table (multi-ref + codec pruning, G1):
+       H3_REF_LATENT="f1,f2,..." H3_REF_KIND="image,video,..." H3_REF_DIMS="TxHxW,..."
+       (legacy single-ref H3_REF_T/H/W/KIND still accepted). Optional H3_REF_MASK=<u8 file>
+       with one keep-flag per UNPRUNED row (concatenated refs, t-major) -- written by
+       tools/h3_ref_prune (CodecOPSD-style codec pruning). The kept-row table carries each
+       row's rope (t,h,w) and its source patch index; rope builder and pack both iterate it,
+       so pruning/multi-ref need no other changes downstream. */
+    float **ref_latents = NULL;
+    int ref_nrefs = 0;
+    int *ref_patch_off = NULL;      /* per-ref start index in the concatenated patch array */
+    int ref_dims[16][3];            /* per-ref (T,H,W) latent dims */
+    int ref_rows_total = 0;         /* unpruned row count */
+    int ref_rows = 0;               /* kept row count */
+    double ref_span = 0.0;          /* total cursor advance over all refs */
+    float *g_refrow_pos = NULL;     /* [kept][3] rope (t,h,w) */
+    int *g_refrow_src = NULL;       /* [kept] source patch index */
     {
         const char *rp = getenv("H3_REF_LATENT");
         if (rp) {
-            const char *et = getenv("H3_REF_T"), *eh = getenv("H3_REF_H"), *ew = getenv("H3_REF_W");
-            if (!et || !eh || !ew) { fprintf(stderr, "FATAL: H3_REF_LATENT requires H3_REF_T/H/W (latent dims are not guessable)\n"); return 2; }
-            ref_T = atoi(et); ref_H = atoi(eh); ref_W = atoi(ew);
+            /* split comma lists (files, kinds, dims) */
+            static char rpbuf[8192];
+            snprintf(rpbuf, sizeof rpbuf, "%s", rp);
+            char *files[16]; int nfiles = 0;
+            for (char *tk = strtok(rpbuf, ","); tk && nfiles < 16; tk = strtok(NULL, ",")) files[nfiles++] = tk;
             const char *ek = getenv("H3_REF_KIND");
-            ref_is_video = ek ? (strcmp(ek, "video") == 0) : (ref_T > 1);
-            if (ek && strcmp(ek, "image") && strcmp(ek, "video")) { fprintf(stderr, "FATAL: H3_REF_KIND=%s (want image|video)\n", ek); return 2; }
-            if (ref_T < 1 || ref_H < 2 || ref_W < 2 || (ref_H % 2) || (ref_W % 2)) { fprintf(stderr, "FATAL: bad ref dims %dx%dx%d (H,W even, T>=1)\n", ref_T, ref_H, ref_W); return 2; }
-            const int64_t want = (int64_t)24 * ref_T * ref_H * ref_W;
-            ref_latent = malloc((size_t)want * sizeof(float));
-            FILE *fr = fopen(rp, "rb");
-            if (!fr || fread(ref_latent, sizeof(float), (size_t)want, fr) != (size_t)want || fgetc(fr) != EOF) {
-                fprintf(stderr, "FATAL: H3_REF_LATENT=%s size != 24*%d*%d*%d floats\n", rp, ref_T, ref_H, ref_W);
-                return 2;
+            const char *ed = getenv("H3_REF_DIMS");
+            char ekbuf[512] = "", edbuf[1024] = "";
+            const char *ek_all = ek ? ek : "";
+            const char *ed_all = ed ? ed : "";
+            if (ek) snprintf(ekbuf, sizeof ekbuf, "%s", ek);
+            if (ed) snprintf(edbuf, sizeof edbuf, "%s", ed);
+            char *kinds[16]; int nkinds = 0;
+            if (ek) for (char *tk = strtok(ekbuf, ","); tk && nkinds < 16; tk = strtok(NULL, ",")) kinds[nkinds++] = tk;
+            int dims[16][3]; int ndims = 0;
+            if (ed) {
+                for (char *tk = strtok(edbuf, ","); tk && ndims < 16; tk = strtok(NULL, ",")) {
+                    int a = 0, b = 0, c = 0;
+                    if (sscanf(tk, "%dx%dx%d", &a, &b, &c) != 3) { fprintf(stderr, "FATAL: H3_REF_DIMS entry '%s' not TxHxW\n", tk); return 2; }
+                    dims[ndims][0] = a; dims[ndims][1] = b; dims[ndims][2] = c; ndims++;
+                }
             }
-            fclose(fr);
-            ref_rows = ref_T * (ref_H / 2) * (ref_W / 2);
-            if (ref_is_video) {
-                static const double FPT[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
-                for (int k = 0; k < ref_T; k++) ref_span += (5.0 / 3.0) * FPT[k % 5];
-            } else ref_span = 1.0;
+            if (nfiles == 1 && ndims == 0) {
+                /* legacy single-ref env */
+                const char *et = getenv("H3_REF_T"), *eh = getenv("H3_REF_H"), *ew = getenv("H3_REF_W");
+                if (!et || !eh || !ew) { fprintf(stderr, "FATAL: H3_REF_LATENT requires H3_REF_DIMS or H3_REF_T/H/W\n"); return 2; }
+                dims[0][0] = atoi(et); dims[0][1] = atoi(eh); dims[0][2] = atoi(ew); ndims = 1;
+            }
+            if (ndims != nfiles) { fprintf(stderr, "FATAL: H3_REF_LATENT lists %d files but H3_REF_DIMS lists %d (kinds='%s')\n", nfiles, ndims, ek_all); return 2; }
+            if (nkinds != 0 && nkinds != nfiles) { fprintf(stderr, "FATAL: H3_REF_KIND lists %d but %d files\n", nkinds, nfiles); return 2; }
+            (void)ed_all;
+            ref_nrefs = nfiles;
+            memcpy(ref_dims, dims, sizeof dims);
+            ref_latents = calloc(ref_nrefs, sizeof(float *));
+            ref_patch_off = calloc(ref_nrefs + 1, sizeof(int));
+            static const double FPT[5] = {1.0, 4.0, 4.0, 4.0, 4.0};
+            for (int ri = 0; ri < ref_nrefs; ri++) {
+                int RT = dims[ri][0], RH = dims[ri][1], RW = dims[ri][2];
+                int is_video = nkinds ? (strcmp(kinds[ri], "video") == 0) : (RT > 1);
+                if (nkinds && strcmp(kinds[ri], "image") && strcmp(kinds[ri], "video")) { fprintf(stderr, "FATAL: H3_REF_KIND[%d]=%s (want image|video)\n", ri, kinds[ri]); return 2; }
+                if (RT < 1 || RH < 2 || RW < 2 || (RH % 2) || (RW % 2)) { fprintf(stderr, "FATAL: ref %d bad dims %dx%dx%d\n", ri, RT, RH, RW); return 2; }
+                const int64_t want = (int64_t)24 * RT * RH * RW;
+                ref_latents[ri] = malloc((size_t)want * sizeof(float));
+                FILE *fr = fopen(files[ri], "rb");
+                if (!fr || fread(ref_latents[ri], sizeof(float), (size_t)want, fr) != (size_t)want || fgetc(fr) != EOF) {
+                    fprintf(stderr, "FATAL: ref %d (%s) size != 24*%d*%d*%d floats\n", ri, files[ri], RT, RH, RW);
+                    return 2;
+                }
+                fclose(fr);
+                ref_patch_off[ri] = ref_rows_total;
+                ref_rows_total += RT * (RH / 2) * (RW / 2);
+                if (is_video) { for (int k = 0; k < RT; k++) ref_span += (5.0 / 3.0) * FPT[k % 5]; }
+                else ref_span += 1.0;
+                fprintf(stderr, "REF[%d]: %s kind=%s latent %dx%dx%d rows=%d\n", ri, files[ri], is_video ? "video" : "image", RT, RH, RW, RT * (RH / 2) * (RW / 2));
+            }
+            ref_patch_off[ref_nrefs] = ref_rows_total;
+            /* optional pruning mask */
+            uint8_t *mask = NULL;
+            const char *mp = getenv("H3_REF_MASK");
+            if (mp) {
+                mask = malloc(ref_rows_total);
+                FILE *fm = fopen(mp, "rb");
+                if (!fm || fread(mask, 1, ref_rows_total, fm) != (size_t)ref_rows_total || fgetc(fm) != EOF) {
+                    fprintf(stderr, "FATAL: H3_REF_MASK=%s size != %d bytes (one keep-flag per ref row)\n", mp, ref_rows_total);
+                    return 2;
+                }
+                fclose(fm);
+            }
+            g_refrow_pos = malloc((size_t)(ref_rows_total ? ref_rows_total : 1) * 3 * sizeof(float));
+            g_refrow_src = malloc((size_t)(ref_rows_total ? ref_rows_total : 1) * sizeof(int));
+            double cursor_r = (double)text_len;
+            for (int ri = 0; ri < ref_nrefs; ri++) {
+                int RT = dims[ri][0], RH = dims[ri][1], RW = dims[ri][2];
+                int is_video = nkinds ? (strcmp(kinds[ri], "video") == 0) : (RT > 1);
+                const int rnh = RH / 2, rnw = RW / 2;
+                const double rarea = sqrt((double)RH * (double)RW);
+                const double rhr = (double)RH / rarea, rwr = (double)RW / rarea;
+                double *rhpos = malloc((rnh + 2) * sizeof(double));
+                double *rwpos = malloc((rnw + 2) * sizeof(double));
+                for (int i = 0; i < rnh; i++) rhpos[i] = ((double)i * (rhr / rnh) + (1.0 - rhr) / 2.0) * 32.0;
+                for (int i = 0; i < rnw; i++) rwpos[i] = ((double)i * (rwr / rnw) + (1.0 - rwr) / 2.0) * 32.0;
+                double rt0 = cursor_r;
+                for (int k = 0; k < RT; k++) {
+                    double tk = is_video ? rt0 : cursor_r;
+                    if (is_video && k > 0) { /* exclusive cumsum */ tk = rt0; for (int j = 0; j < k; j++) tk += (5.0 / 3.0) * FPT[j % 5]; }
+                    for (int rem = 0; rem < rnh * rnw; rem++) {
+                        int src = ref_patch_off[ri] + k * rnh * rnw + rem;
+                        if (mask && !mask[src]) continue;
+                        g_refrow_pos[(size_t)ref_rows * 3 + 0] = (float)tk;
+                        g_refrow_pos[(size_t)ref_rows * 3 + 1] = (float)rhpos[rem / rnw];
+                        g_refrow_pos[(size_t)ref_rows * 3 + 2] = (float)rwpos[rem % rnw];
+                        g_refrow_src[ref_rows] = src;
+                        ref_rows++;
+                    }
+                }
+                free(rhpos); free(rwpos);
+                if (is_video) { for (int k = 0; k < RT; k++) cursor_r += (5.0 / 3.0) * FPT[k % 5]; }
+                else cursor_r += 1.0;
+            }
+            free(mask);
             g_mod_ntags = 4;
             g_ref_rows_on = 1;
-            fprintf(stderr, "REF: %s kind=%s latent %dx%dx%d rows=%d span=%.3f\n",
-                    rp, ref_is_video ? "video" : "image", ref_T, ref_H, ref_W, ref_rows, ref_span);
+            fprintf(stderr, "REF: %d refs, %d/%d rows kept, total span %.3f\n", ref_nrefs, ref_rows, ref_rows_total, ref_span);
         }
     }
     int audio_start = text_len + ref_rows;
@@ -3267,18 +3546,28 @@ int main(int argc, char **argv) {
        during the CPU assembly below and persist across steps (REPACK/Euler never touch them). */
     float *ref_emb_host = NULL;
     if (ref_rows > 0) {
+        /* patchify ALL refs concatenated, then gather the kept rows */
+        float *allp = malloc((size_t)ref_rows_total * VIDEO_CH * sizeof(float));
+        for (int ri = 0; ri < ref_nrefs; ri++) {
+            const int RT = ref_dims[ri][0], RH = ref_dims[ri][1], RW = ref_dims[ri][2];
+            const float *rlat = ref_latents[ri];
+            int base = ref_patch_off[ri];
+            int lp = 0;
+            for (int t = 0; t < RT; t++)
+                for (int h = 0; h < RH; h += 2)
+                    for (int w = 0; w < RW; w += 2) {
+                        int idx = 0;
+                        for (int c = 0; c < LATENT_C; c++)
+                            for (int dh = 0; dh < 2; dh++)
+                                for (int dw = 0; dw < 2; dw++)
+                                    allp[(base + lp) * VIDEO_CH + idx++] = rlat[((size_t)c * RT + t) * RH * RW + (h+dh) * RW + (w+dw)];
+                        lp++;
+                    }
+        }
         float *rpatches = malloc((size_t)ref_rows * VIDEO_CH * sizeof(float));
-        int rpidx = 0;
-        for (int t = 0; t < ref_T; t++)
-            for (int h = 0; h < ref_H; h += 2)
-                for (int w = 0; w < ref_W; w += 2) {
-                    int idx = 0;
-                    for (int c = 0; c < LATENT_C; c++)
-                        for (int dh = 0; dh < 2; dh++)
-                            for (int dw = 0; dw < 2; dw++)
-                                rpatches[rpidx * VIDEO_CH + idx++] = ref_latent[((size_t)c * ref_T + t) * ref_H * ref_W + (h+dh) * ref_W + (w+dw)];
-                    rpidx++;
-                }
+        for (int i = 0; i < ref_rows; i++)
+            memcpy(rpatches + (size_t)i * VIDEO_CH, allp + (size_t)g_refrow_src[i] * VIDEO_CH, VIDEO_CH * sizeof(float));
+        free(allp);
         wubumm_vk_buf_t *gpu_rpatches = wubumm_vk_buf_create(vk, (size_t)ref_rows * VIDEO_CH * sizeof(float), 0);
         wubumm_vk_buf_upload(vk, gpu_rpatches, rpatches, (size_t)ref_rows * VIDEO_CH * sizeof(float));
         free(rpatches);
@@ -3519,22 +3808,7 @@ int main(int argc, char **argv) {
             tpos[k] = acc;
             acc += frame_rescale * frame_per_token[k % 5];
         }
-        /* Reference grids (own latent dims -> own sqrt-area axes), per PackedLayout. */
-        double *rhpos = NULL, *rwpos = NULL, *rtpos = NULL;
-        if (ref_rows > 0) {
-            const int rnh = ref_H / 2, rnw = ref_W / 2;
-            const double rarea = sqrt((double)ref_H * (double)ref_W);
-            const double rhr = (double)ref_H / rarea, rwr = (double)ref_W / rarea;
-            rhpos = malloc((rnh + 2) * sizeof(double));
-            rwpos = malloc((rnw + 2) * sizeof(double));
-            for (int i = 0; i < rnh; i++) rhpos[i] = ((double)i * (rhr / rnh) + (1.0 - rhr) / 2.0) * 32.0;
-            for (int i = 0; i < rnw; i++) rwpos[i] = ((double)i * (rwr / rnw) + (1.0 - rwr) / 2.0) * 32.0;
-            if (ref_is_video) {
-                rtpos = malloc((ref_T + 1) * sizeof(double));
-                double racc = (double)text_len;
-                for (int k = 0; k < ref_T; k++) { rtpos[k] = racc; racc += frame_rescale * frame_per_token[k % 5]; }
-            }
-        }
+        /* Reference rope positions come from the kept-row table built at load time. */
         if (getenv("H3_DEBUG_POS")) {
             fprintf(stderr, "POS: h[0..%d]=%.3f..%.3f w[0..%d]=%.3f..%.3f t[0..%d]=%.3f..%.3f cursor=%.1f\n",
                     nh - 1, hpos[0], hpos[nh - 1], nw - 1, wpos[0], wpos[nw - 1],
@@ -3555,16 +3829,11 @@ int main(int argc, char **argv) {
                 pos[1] = hpos[rem / (LATENT_W / 2)];
                 pos[2] = wpos[rem % (LATENT_W / 2)];
             } else if (n < audio_start) {
-                /* reference rows: image = single t step at the text cursor; video = frame spans */
-                const int rnh = ref_H / 2, rnw = ref_W / 2;
+                /* reference rows: kept-row table (multi-ref + pruning aware) */
                 int rn = n - ref_start;
-                int per_frame = rnh * rnw;
-                int k = rn / per_frame;
-                int rem = rn % per_frame;
-                if (k >= ref_T) k = ref_T - 1;
-                pos[0] = ref_is_video ? rtpos[k] : (double)text_len;
-                pos[1] = rhpos[rem / rnw];
-                pos[2] = rwpos[rem % rnw];
+                pos[0] = g_refrow_pos[(size_t)rn * 3 + 0];
+                pos[1] = g_refrow_pos[(size_t)rn * 3 + 1];
+                pos[2] = g_refrow_pos[(size_t)rn * 3 + 2];
             } else if (n < video_start) {
                 int ai = n - audio_start;
                 /* per-channel count is a RUNTIME quantity: H3_AUDIO_ROWS rows are split into two
@@ -3596,7 +3865,6 @@ int main(int argc, char **argv) {
             }
         }
         free(hpos); free(wpos); free(tpos);
-        free(rhpos); free(rwpos); free(rtpos);
     }
     if (getenv("H3_DUMP_POS")) {
         /* Position-id dump for PackedLayout oracle compares (ref-segment verification). */
@@ -3610,32 +3878,24 @@ int main(int argc, char **argv) {
             double *hp_ = malloc((nh_+2)*sizeof(double)), *wp_ = malloc((nw_+2)*sizeof(double));
             for (int i=0;i<nh_;i++) hp_[i] = ((double)i*(hr_/nh_) + (1.0-hr_)/2.0)*32.0;
             for (int i=0;i<nw_;i++) wp_[i] = ((double)i*(wr_/nw_) + (1.0-wr_)/2.0)*32.0;
-            double *rp_h = NULL, *rp_w = NULL, *rp_t = NULL;
-            if (ref_rows > 0) {
-                const int rnh_ = ref_H/2, rnw_ = ref_W/2;
-                const double ra_ = sqrt((double)ref_H*(double)ref_W);
-                const double rhr_ = (double)ref_H/ra_, rwr_ = (double)ref_W/ra_;
-                rp_h = malloc((rnh_+2)*sizeof(double)); rp_w = malloc((rnw_+2)*sizeof(double));
-                for (int i=0;i<rnh_;i++) rp_h[i] = ((double)i*(rhr_/rnh_) + (1.0-rhr_)/2.0)*32.0;
-                for (int i=0;i<rnw_;i++) rp_w[i] = ((double)i*(rwr_/rnw_) + (1.0-rwr_)/2.0)*32.0;
-                if (ref_is_video) {
-                    rp_t = malloc((ref_T+1)*sizeof(double));
-                    double ra2_ = (double)text_len;
-                    for (int k=0;k<ref_T;k++) { rp_t[k]=ra2_; ra2_ += (5.0/3.0)*FPT_[k%5]; }
-                }
-            }
+            double *rp_h = NULL, *rp_w = NULL, *rp_t = NULL; (void)rp_h; (void)rp_w; (void)rp_t;
             double acc_ = (double)text_len + ref_span;
             for (int n = 0; n < total_tokens; n++) {
                 double pos[3] = {0.0, 0.0, 0.0};
                 if (n < text_len) {
                     pos[0] = (double)n;
+                } else if (n < ref_start) {
+                    const int pf_ = (LATENT_H/2)*(LATENT_W/2);
+                    int cn = n - cond_start;
+                    int fidx = (cn/pf_ == 0) ? cond_frame : cond_frame2;
+                    pos[0] = acc_ + (5.0/3.0) * (double)fidx;
+                    pos[1] = hp_[(cn%pf_)/(LATENT_W/2)];
+                    pos[2] = wp_[(cn%pf_)%(LATENT_W/2)];
                 } else if (n < audio_start) {
-                    const int rnh_ = ref_H/2, rnw_ = ref_W/2;
-                    int rn = n - text_len, pf = rnh_*rnw_;
-                    int k = rn/pf, rem = rn%pf;
-                    if (k >= ref_T) k = ref_T-1;
-                    pos[0] = ref_is_video ? rp_t[k] : (double)text_len;
-                    pos[1] = rp_h[rem/rnw_]; pos[2] = rp_w[rem%rnw_];
+                    int rn = n - ref_start;
+                    pos[0] = g_refrow_pos[(size_t)rn*3+0];
+                    pos[1] = g_refrow_pos[(size_t)rn*3+1];
+                    pos[2] = g_refrow_pos[(size_t)rn*3+2];
                 } else if (n < video_start) {
                     int ai = n - audio_start;
                     int per_ch = audio_rows/2 > 0 ? audio_rows/2 : 1;
@@ -4241,6 +4501,7 @@ int main(int argc, char **argv) {
       } }
 
     tstamp("step loop entry");
+    h3_lora_open_once();   /* eager: prefetch workers must not race the lazy open */
     for (int step = 0; step < t_count; step++) {
         float sigma = sigmas[step];
         float sigma_next = sigmas[step + 1];

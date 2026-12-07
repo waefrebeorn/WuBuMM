@@ -4668,6 +4668,23 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
     wubumm_vk_add_rows_seg_id = register_shader(ctx, h3_rows_add_seg_shader,
                           (size_t)h3_rows_add_seg_shader_size, 4, 3);
 
+    /* VAE encoder im2col + bias/repack (conv3d GEMM path). */
+    #include "vulkan/h3_im2col3d_shader.h"
+    #include "vulkan/h3_conv_bias_repack_shader.h"
+    register_shader_named(ctx, "h3_im2col3d_shader", h3_im2col3d_shader,
+                          (size_t)h3_im2col3d_shader_size, 2, 15);
+    register_shader_named(ctx, "h3_conv_bias_repack_shader", h3_conv_bias_repack_shader,
+                          (size_t)h3_conv_bias_repack_shader_size, 3, 4);
+    #include "vulkan/h3_im2col3d2_shader.h"
+    register_shader_named(ctx, "h3_im2col3d2_shader", h3_im2col3d2_shader,
+                          (size_t)h3_im2col3d2_shader_size, 2, 15);
+    #include "vulkan/h3_frame_stack_shader.h"
+    #include "vulkan/h3_relu_shader.h"
+    register_shader_named(ctx, "h3_frame_stack_shader", h3_frame_stack_shader,
+                          (size_t)h3_frame_stack_shader_size, 2, 6);
+    register_shader_named(ctx, "h3_relu_shader", h3_relu_shader,
+                          (size_t)h3_relu_shader_size, 1, 1);
+
     return ctx;
     
 fail:
@@ -4861,12 +4878,19 @@ void wubumm_vk_record_flush(wubumm_vk_ctx_t *ctx) {
     wubumm_vk_batch_submit(b);
 }
 
+/* Thread-local escape from batch recording: a worker thread doing its own immediate
+ * dispatches (e.g. LoRA fold GEMMs in prepare_block_weights) must not have them captured
+ * into the main thread's record batch -- the buffers are destroyed right after, which
+ * faults the later batch submit (device lost). Suspend around such sequences. */
+static _Thread_local int tl_batch_off = 0;
+void wubumm_vk_batch_suspend(int off) { tl_batch_off = off; }
+
 int wubumm_vk_dispatch(wubumm_vk_ctx_t *ctx, int shader_id,
                        wubumm_vk_buf_t **buffers, int n_buffers,
                        const uint32_t *push_constants, uint32_t push_count,
                        uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_dispatch_count++;
-    if (g_rec) {   /* batch mode: record into the phase's command buffer */
+    if (g_rec && !tl_batch_off) {   /* batch mode: record into the phase's command buffer */
         wubumm_vk_batch_add(g_rec, shader_id, buffers, n_buffers, push_constants, push_count, gx, gy, gz);
         return 0;
     }

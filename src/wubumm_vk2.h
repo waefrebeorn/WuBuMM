@@ -321,6 +321,7 @@ int wubumm_vk_batch_submit(wubumm_vk_batch_t *b);  /* submits + waits + frees */
  * kernel's standalone time (out-proj 5.08 ms) and its in-block phase time (84.5 ms). Flush before anything
  * that needs results on the host (downloads, readbacks). */
 void wubumm_vk_record_begin(wubumm_vk_ctx_t *ctx);
+void wubumm_vk_batch_suspend(int off);  /* thread-local: force immediate dispatch on this thread */
 void wubumm_vk_record_flush(wubumm_vk_ctx_t *ctx);
 void wubumm_vk_batch_abort(wubumm_vk_batch_t *b);  /* frees without submit */
 

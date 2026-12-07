@@ -22,12 +22,13 @@
 #include <math.h>
 #include "wubumm_vk2.h"
 #include "wubumm_safetensors.h"
+#include "h3vk2_f16.h"   /* f2h host conversion for the GEMM weight path */
 
 typedef struct { wubumm_vk_buf_t *b; int C, T, H, W; } Tensor;
 
 static wubumm_vk_ctx_t *VK;
 static wubumm_st_t *ST;
-static int SH_CONV, SH_GNS, SH_GNA, SH_ADD;
+static int SH_CONV, SH_GNS, SH_GNA, SH_ADD, SH_IM2COL, SH_BIASREP, SH_IM2COL2;
 
 static void die(const char *m) { fprintf(stderr, "FATAL: %s\n", m); exit(1); }
 
@@ -79,6 +80,71 @@ static void tfree(Tensor *t) { if (t->b) wubumm_vk_buf_destroy(VK, t->b); t->b =
 /* Causal conv3d. wname/bname from checkpoint; shapes derived from the weight tensor.
    mode0: symmetric reflect pad (padS) + temporal front pad padTF.
    mode1: downsample semantics (right/bottom reflect +1, temporal front pad padTF). */
+/* GEMM conv path (im2col + coopmat): weight/bias buffers cached by tensor name across
+ * clips (the direct path re-uploaded them per call). Returns 1 if handled. */
+typedef struct { char name[320]; wubumm_vk_buf_t *wf16; wubumm_vk_buf_t *bias; } WCacheEnt;
+static WCacheEnt g_wcache[256];
+static int g_wcache_n = 0;
+static Tensor conv3d_gemm(Tensor x, const char *wname, const char *bname,
+                          int sT, int sH, int sW, int padTF, int padS, int spatMode,
+                          int Cout, int Cin, int kT, int kH, int kW, int oT, int oH, int oW) {
+    const int K = Cin * kT * kH * kW;
+    const int total_pos = oT * oH * oW;
+    Tensor o = talloc(Cout, oT, oH, oW);
+    WCacheEnt *ce = NULL;
+    for (int i = 0; i < g_wcache_n; i++)
+        if (!strcmp(g_wcache[i].name, wname)) { ce = &g_wcache[i]; break; }
+    if (!ce) {
+        if (g_wcache_n >= 256) die("weight cache full");
+        ce = &g_wcache[g_wcache_n++];
+        snprintf(ce->name, sizeof ce->name, "%s", wname);
+        char wb[320], bb[320];
+        snprintf(wb, sizeof wb, "%s.weight", wname);
+        snprintf(bb, sizeof bb, "%s.bias", bname);
+        float *wf = load_f32(wb, NULL);
+        float *bf = load_f32(bb, NULL);
+        const int64_t nw = (int64_t)Cout * K;
+        uint16_t *wh = malloc((size_t)nw * sizeof(uint16_t));
+        for (int64_t i = 0; i < nw; i++) wh[i] = f2h(wf[i]);
+        ce->wf16 = wubumm_vk_buf_create(VK, (size_t)nw * sizeof(uint16_t), 0);
+        wubumm_vk_buf_upload(VK, ce->wf16, wh, (size_t)nw * sizeof(uint16_t));
+        free(wh); free(wf);
+        ce->bias = wubumm_vk_buf_create(VK, (size_t)Cout * sizeof(float), 0);
+        wubumm_vk_buf_upload(VK, ce->bias, bf, (size_t)Cout * sizeof(float));
+        free(bf);
+    }
+    const int CH = 32768;
+    wubumm_vk_buf_t *col = wubumm_vk_buf_create(VK, (size_t)(CH + 128) * K * sizeof(uint16_t), 0);
+    wubumm_vk_buf_t *gc = wubumm_vk_buf_create(VK, (size_t)Cout * (CH + 128) * sizeof(float), 0);
+    if (!col || !gc) die("conv gemm scratch alloc");
+    for (int pos0 = 0; pos0 < total_pos; pos0 += CH) {
+        int real = total_pos - pos0 < CH ? total_pos - pos0 : CH;
+        int chunk = (real + 127) & ~127;
+        uint32_t pc[] = {(uint32_t)Cin, (uint32_t)x.T, (uint32_t)x.H, (uint32_t)x.W,
+                         (uint32_t)sT, (uint32_t)sH, (uint32_t)sW,
+                         (uint32_t)kT, (uint32_t)kH, (uint32_t)kW,
+                         (uint32_t)padTF, (uint32_t)padS, (uint32_t)spatMode,
+                         (uint32_t)pos0, (uint32_t)real};
+        wubumm_vk_buf_t *bc[] = {x.b, col};
+        if (SH_IM2COL2 >= 0 && !getenv("H3_ENC_IM2COL1"))
+            wubumm_vk_dispatch(VK, SH_IM2COL2, bc, 2, pc, 15,
+                               (uint32_t)((real + 255u) / 256u), 1, (uint32_t)(kT * kH * kW));
+        else
+            wubumm_vk_dispatch(VK, SH_IM2COL, bc, 2, pc, 15,
+                               (uint32_t)(((int64_t)real * K + 255) / 256), 1, 1);
+        int rc = wubumm_vk_gemm_coopmat_v6(VK, gc, ce->wf16, col, (uint32_t)Cout, (uint32_t)chunk, (uint32_t)K);
+        if (rc != 0) die("conv gemm coopmat failed");
+        uint32_t pb[] = {(uint32_t)pos0, (uint32_t)chunk, (uint32_t)total_pos, (uint32_t)real};
+        wubumm_vk_buf_t *br[] = {gc, ce->bias, o.b};
+        wubumm_vk_dispatch(VK, SH_BIASREP, br, 3, pb, 4,
+                           (uint32_t)(((int64_t)Cout * chunk + 255) / 256), 1, 1);
+    }
+    wubumm_vk_wait(VK);
+    wubumm_vk_buf_destroy(VK, col);
+    wubumm_vk_buf_destroy(VK, gc);
+    return o;
+}
+
 static Tensor conv3d(Tensor x, const char *wname, const char *bname,
                      int sT, int sH, int sW, int padTF, int padS, int spatMode) {
     char wb[320], bb[320];
@@ -94,6 +160,14 @@ static Tensor conv3d(Tensor x, const char *wname, const char *bname,
     const int oH = (x.H + padHtot - kH) / sH + 1;
     const int oW = (x.W + padHtot - kW) / sW + 1;
     if (oT <= 0 || oH <= 0 || oW <= 0) die("conv output dim <= 0");
+    /* GEMM path is opt-in (H3_ENC_GEMM=1): at 720p it produced wrong latents (cos 0.36 vs
+     * direct, root cause open) and TAEH3 is the fast ref path now. Direct kernel default. */
+    if (getenv("H3_ENC_GEMM") && !getenv("H3_ENC_DIRECT")) {
+        const int K = Cin * kT * kH * kW;
+        if ((K % 16) == 0 && (Cout % 64) == 0)
+            return conv3d_gemm(x, wname, bname, sT, sH, sW, padTF, padS, spatMode,
+                               Cout, Cin, kT, kH, kW, oT, oH, oW);
+    }
     Tensor o = talloc(Cout, oT, oH, oW);
     float *wf = load_f32(wb, NULL);
     float *bf = load_f32(bb, NULL);
@@ -171,46 +245,12 @@ static void pjoin(char *dst, size_t cap, const char *pre, const char *suf) {
     snprintf(dst, cap, "%s.%s", pre, suf);
 }
 
-int main(int argc, char **argv) {
-    if (argc < 7) {
-        fprintf(stderr, "usage: %s <vae.safetensors> <in.f32 [3,T,H,W] 0..1> <out_latent.f32> <T> <H> <W>\n", argv[0]);
-        return 2;
-    }
-    const char *ckpt = argv[1], *inpath = argv[2], *outpath = argv[3];
-    const int T = atoi(argv[4]), H = atoi(argv[5]), W = atoi(argv[6]);
-    if (T < 1 || H < 16 || W < 16 || (H % 16) || (W % 16)) die("bad geometry (H,W multiples of 16)");
-
-    ST = wubumm_st_open(ckpt);
-    if (!ST) die("st_open failed");
-    VK = wubumm_vk2_create();
-    if (!VK) die("vk create failed");
-    SH_CONV = wubumm_vk_shader_id(VK, "h3_conv3d_shader");
-    SH_GNS = wubumm_vk_shader_id(VK, "h3_gnorm3d_stats_shader");
-    SH_GNA = wubumm_vk_shader_id(VK, "h3_gnorm3d_apply_shader");
-    SH_ADD = wubumm_vk_shader_id(VK, "elementwise_add_shader");
-    if (SH_CONV < 0 || SH_GNS < 0 || SH_GNA < 0 || SH_ADD < 0) die("shader resolution failed");
-
-    /* input pixels [0,1] -> _normalize_pixels: (x - ImageNet mean)/std per channel */
-    static const float PM[3] = {0.485f, 0.456f, 0.406f};
-    static const float PS[3] = {0.229f, 0.224f, 0.225f};
-    const int64_t in_elems = (int64_t)3 * T * H * W;
-    float *host = malloc((size_t)in_elems * sizeof(float));
-    FILE *fi = fopen(inpath, "rb");
-    if (!fi) die("open input");
-    if (fread(host, sizeof(float), (size_t)in_elems, fi) != (size_t)in_elems) die("short input read");
-    fclose(fi);
-    for (int c = 0; c < 3; c++)
-        for (int64_t i = 0; i < (int64_t)T * H * W; i++) {
-            float v = host[(size_t)c * T * H * W + i];
-            host[(size_t)c * T * H * W + i] = (v - PM[c]) / PS[c];
-        }
-    Tensor x = talloc(3, T, H, W);
-    wubumm_vk_buf_upload(VK, x.b, host, (size_t)in_elems * sizeof(float));
-    free(host);
-
+/* One 17-frame clip: conv_in .. quant_conv moments. Caller owns/free x; returned Tensor is
+ * the moments [48,5,lh,lw] (download + denormalize in main). Clip chunking mirrors Comfy
+ * encode_temporal: 17-px clips, last clip repeat-padded, latents concatenated, tail dropped. */
+static Tensor enc_pipeline(Tensor x) {
     /* conv_in: k=3 causal (temporal front pad 2, spatial reflect 1) */
     Tensor cur = conv3d(x, "encoder.conv_in", "encoder.conv_in", 1, 1, 1, 2, 1, 0);
-    tfree(&x);
     dump_stage("conv_in", cur);
     fprintf(stderr, "[enc] conv_in -> C%d T%d %dx%d\n", cur.C, cur.T, cur.H, cur.W);
 
@@ -288,27 +328,90 @@ int main(int argc, char **argv) {
     tfree(&mo);
     dump_stage("moments", mq);
     if (mq.C != 48) die("moments channels != 48");
+    return mq;
+}
 
-    const int oT = mq.T, oH = mq.H, oW = mq.W;
-    const int64_t mn = (int64_t)48 * oT * oH * oW;
-    float *mh = malloc((size_t)mn * sizeof(float));
-    wubumm_vk_buf_download(VK, mq.b, mh, (size_t)mn * sizeof(float));
-    tfree(&mq);
+int main(int argc, char **argv) {
+    if (argc < 7) {
+        fprintf(stderr, "usage: %s <vae.safetensors> <in.f32 [3,T,H,W] 0..1> <out_latent.f32> <T> <H> <W>\n", argv[0]);
+        return 2;
+    }
+    const char *ckpt = argv[1], *inpath = argv[2], *outpath = argv[3];
+    const int T = atoi(argv[4]), H = atoi(argv[5]), W = atoi(argv[6]);
+    if (T < 1 || H < 16 || W < 16 || (H % 16) || (W % 16)) die("bad geometry (H,W multiples of 16)");
 
-    static const float LM[24] = {0.858090341091156f, -0.9606591463088989f, 1.0661640167236328f, -0.5090325474739075f, -0.2727581858634949f, -1.3675414323806763f, -0.2553254961967468f, -0.26907554268836975f, -0.5376840829849243f, -0.0464097298681736f, 0.6657370328903198f, 0.19690127670764923f, -0.5460608005523682f, -0.4035342037677765f, -0.23683024942874908f, 0.25928452610969543f, -0.30133944749832153f, 0.211341992020607f, -1.1206848621368408f, 0.3581933379173279f, -0.04225143790245056f, 0.2604829967021942f, 0.22864092886447906f, 0.7056031823158264f};
-    static const float LS[24] = {1.2223774194717407f, 1.2767263650894165f, 1.68317747116088865f, 1.7549455165863037f, 1.5636216402053833f, 2.194143533706665f, 0.9653137922286987f, 1.0569885969161987f, 0.841948926448822f, 0.7729952931404114f, 1.8955937623977661f, 0.946841835975647f, 0.7996809482574463f, 0.44988900423049927f, 0.7197399735450745f, 0.6936293244361877f, 2.961095094680786f, 2.7694199085235596f, 3.0496184825897217f, 2.1088054180145265f, 3.276226282119751f, 3.1627357006073f, 2.2816812992095947f, 2.6127843856811525f};
-    float *lat = malloc((size_t)24 * oT * oH * oW * sizeof(float));
-    for (int c = 0; c < 24; c++)
-        for (int64_t i = 0; i < (int64_t)oT * oH * oW; i++) {
-            float mean = mh[(size_t)c * oT * oH * oW + i];
-            lat[(size_t)c * oT * oH * oW + i] = (mean - LM[c]) / LS[c];
+    ST = wubumm_st_open(ckpt);
+    if (!ST) die("st_open failed");
+    VK = wubumm_vk2_create();
+    if (!VK) die("vk create failed");
+    SH_CONV = wubumm_vk_shader_id(VK, "h3_conv3d_shader");
+    SH_GNS = wubumm_vk_shader_id(VK, "h3_gnorm3d_stats_shader");
+    SH_GNA = wubumm_vk_shader_id(VK, "h3_gnorm3d_apply_shader");
+    SH_ADD = wubumm_vk_shader_id(VK, "elementwise_add_shader");
+    SH_IM2COL = wubumm_vk_shader_id(VK, "h3_im2col3d_shader");
+    SH_IM2COL2 = wubumm_vk_shader_id(VK, "h3_im2col3d2_shader");
+    SH_BIASREP = wubumm_vk_shader_id(VK, "h3_conv_bias_repack_shader");
+    if (SH_CONV < 0 || SH_GNS < 0 || SH_GNA < 0 || SH_ADD < 0 || SH_IM2COL < 0 || SH_BIASREP < 0) die("shader resolution failed");
+
+    static const float PM[3] = {0.485f, 0.456f, 0.406f};
+    static const float PS[3] = {0.229f, 0.224f, 0.225f};
+    const int64_t in_elems = (int64_t)3 * T * H * W;
+    float *host = malloc((size_t)in_elems * sizeof(float));
+    FILE *fi = fopen(inpath, "rb");
+    if (!fi) die("open input");
+    if (fread(host, sizeof(float), (size_t)in_elems, fi) != (size_t)in_elems) die("short input read");
+    fclose(fi);
+    for (int c = 0; c < 3; c++)
+        for (int64_t i = 0; i < (int64_t)T * H * W; i++) {
+            float v = host[(size_t)c * T * H * W + i];
+            host[(size_t)c * T * H * W + i] = (v - PM[c]) / PS[c];
         }
-    free(mh);
+
+    static const float LM[24] = {0.858090341091156f, -0.9606591463088989f, 1.0661640167236328f, -0.5090325474739075f, -0.2727581858634949f, -1.3675414323806763f, -0.2553254961967468f, -0.26907554268836975f, -0.5376840829849243f, -0.0464097298681736f, 0.6657370328903198f, 0.19690127670764923f, -0.5460608005523682f, -0.4035342034677787f, -0.23683024942874908f, 0.25928452610969543f, -0.30133944749832153f, 0.211341992020607f, -1.1206848621368408f, 0.3581933379173279f, -0.04225143790245056f, 0.2604829967021942f, 0.22864092886447906f, 0.7056031823158264f};
+    static const float LS[24] = {1.2223774194717407f, 1.2767263650894165f, 1.68317747116088865f, 1.7549455165863037f, 1.5636216402053833f, 2.194143533706665f, 0.9653137922286987f, 1.0569885969161987f, 0.841948926448822f, 0.7729952931404114f, 1.8955937729135761f, 0.946841835975647f, 0.7996809482574463f, 0.44988900423049927f, 0.7197399735450745f, 0.6936293244361877f, 2.961095094680786f, 2.7694199085235596f, 3.0496184825897217f, 2.1088054180145265f, 3.276226282119751f, 3.1627357006073f, 2.2816812992095947f, 2.6127843856811525f};
+    const int lh = H / 16, lw = W / 16;
+    const int total_lat = 1 + (T - 1 + 3) / 4;
+    float *out_lat = malloc((size_t)24 * total_lat * lh * lw * sizeof(float));
+    int done_lat = 0;
+    for (int start = 0; start < T; start += 17) {
+        int clip_px = T - start < 17 ? T - start : 17;
+        float *chost = malloc((size_t)3 * 17 * H * W * sizeof(float));
+        for (int c = 0; c < 3; c++)
+            for (int t = 0; t < 17; t++) {
+                int src = start + (t < clip_px ? t : clip_px - 1);
+                memcpy(chost + ((size_t)c * 17 + t) * H * W,
+                       host + ((size_t)c * T + src) * H * W, (size_t)H * W * sizeof(float));
+            }
+        Tensor cx = talloc(3, 17, H, W);
+        wubumm_vk_buf_upload(VK, cx.b, chost, (size_t)3 * 17 * H * W * sizeof(float));
+        free(chost);
+        Tensor mq = enc_pipeline(cx);
+        tfree(&cx);
+        if (mq.T != 5) die("clip latent frames != 5 (17px clip)");
+        const int oT = mq.T, oH = mq.H, oW = mq.W;
+        const int64_t mn = (int64_t)48 * oT * oH * oW;
+        float *mh = malloc((size_t)mn * sizeof(float));
+        wubumm_vk_buf_download(VK, mq.b, mh, (size_t)mn * sizeof(float));
+        tfree(&mq);
+        int keep_lat = 1 + (clip_px - 1 + 3) / 4;
+        if (keep_lat > oT) keep_lat = oT;
+        for (int c = 0; c < 24; c++)
+            for (int64_t i = 0; i < (int64_t)keep_lat * oH * oW; i++) {
+                int64_t src_i = ((int64_t)c * oT * oT * 0 + (int64_t)c * oT * oH * oW) + i;
+                float mean = mh[src_i];
+                out_lat[((size_t)c * total_lat + done_lat) * oH * oW + i] = (mean - LM[c]) / LS[c];
+            }
+        free(mh);
+        done_lat += keep_lat;
+        fprintf(stderr, "[enc] clip @%d (%dpx) -> %d latent frames (done %d/%d)\n", start, clip_px, keep_lat, done_lat, total_lat);
+    }
+    free(host);
+    if (done_lat != total_lat) die("latent frame accounting mismatch");
     FILE *fo = fopen(outpath, "wb");
     if (!fo) die("open output");
-    fwrite(lat, sizeof(float), (size_t)24 * oT * oH * oW, fo);
+    fwrite(out_lat, sizeof(float), (size_t)24 * total_lat * lh * lw, fo);
     fclose(fo);
-    free(lat);
-    fprintf(stderr, "[enc] latent [24][%d][%d][%d] -> %s\n", oT, oH, oW, outpath);
+    free(out_lat);
+    fprintf(stderr, "[enc] latent [24][%d][%d][%d] -> %s\n", total_lat, lh, lw, outpath);
     return 0;
 }

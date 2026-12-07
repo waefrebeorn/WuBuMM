@@ -72,7 +72,11 @@ void main() {
             if (it < 0 || it >= int(pc.inT)) continue;
             for (uint ky = 0; ky < pc.kH; ky++) {
                 int sy;
-                if (pc.spatMode == 1u) {
+                if (pc.spatMode == 2u) {          /* zero padding (TAEH3 Conv2d pad=1) */
+                    int p = int(y * pc.sH) + int(ky) - int(pc.padS);
+                    if (p < 0 || p >= int(pc.inH)) continue;
+                    sy = p;
+                } else if (pc.spatMode == 1u) {
                     int p = int(y * pc.sH) + int(ky);
                     sy = (p < int(pc.inH)) ? p : (pc.inH > 1 ? int(pc.inH) - 2 : 0);
                 } else {
@@ -80,7 +84,11 @@ void main() {
                 }
                 for (uint kx = 0; kx < pc.kW; kx++) {
                     int sx;
-                    if (pc.spatMode == 1u) {
+                    if (pc.spatMode == 2u) {
+                        int p = int(x * pc.sW) + int(kx) - int(pc.padS);
+                        if (p < 0 || p >= int(pc.inW)) continue;
+                        sx = p;
+                    } else if (pc.spatMode == 1u) {
                         int p = int(x * pc.sW) + int(kx);
                         sx = (p < int(pc.inW)) ? p : (pc.inW > 1 ? int(pc.inW) - 2 : 0);
                     } else {
