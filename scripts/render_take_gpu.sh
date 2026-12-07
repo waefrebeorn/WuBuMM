@@ -150,7 +150,8 @@ echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
 warmup "$DIT_CKPT"
 cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
 export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"  # pin working set against balance-set trim (8192 was not enough: measured 1183s thrash vs 82s at 45000; H3_STAGE_MT removed: measured velocity corruption)
-export H3_I4_CACHE="${H3_I4_CACHE:-1}"        # i4 pack cache: first run packs, later runs stream ~17GB not 40GB (H3_DIT_I4=0 -> fp16 path)
+export H3_I4_CACHE="${H3_I4_CACHE:-$PWD/build/i4cache}"        # i4 pack cache dir: first run packs, later runs stream ~6GB not 40GB (H3_DIT_I4=0 -> fp16 path)
+mkdir -p "$H3_I4_CACHE"
 if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
 S=$(date +%s)
 timeout 1800 "$DIT_EXE" "$DIT_CKPT" 2 "$OUTDIR/latent.bin" > "$OUTDIR/dit.log" 2>&1

@@ -879,6 +879,7 @@ static uint8_t *g_i4c_pk[2][2];        /* [bl & 1][tidx]; tidx 0 = fc1, 1 = fc2 
 static float   *g_i4c_sc[2][2];
 static size_t   g_i4c_pkc[2][2], g_i4c_scc[2][2];
 static void i4c_cache_path(char *out, size_t cap, const char *cdir, int bl, int N, int K);
+static const char *i4c_dir(void);
 
 /* CODES READ-AHEAD. Reads block n+1's codes into the parity buffers while block n computes.
  * Protocol is deliberately dumb so it cannot repeat the earlier failure: state is PER PARITY and
@@ -893,8 +894,8 @@ static int g_i4c_dim[2][2];            /* [tidx] = {N, K}, set on first use */
 static DWORD WINAPI i4c_pre_worker(LPVOID pv) {
     int bl = (int)(intptr_t)pv;
     int par = bl & 1;
-    const char *cdir = getenv("H3_I4_CACHE");
-    if (!cdir || !*cdir) return 0;
+    const char *cdir = i4c_dir();
+    if (!cdir) return 0;
     for (int t = 0; t < 2; t++) {
         int N = g_i4c_dim[t][0], K = g_i4c_dim[t][1];
         if (N <= 0 || K <= 0) return 0;
@@ -933,6 +934,14 @@ static int i4c_pre_take(int bl) {
  * flight together: ub_add memcpys synchronously inside the block). One change at a time: the
  * preload thread and the cache-path helper are NOT reintroduced here. */
 /* Path construction, factored out and already hash-verified in isolation. */
+/* H3_I4_CACHE is a DIRECTORY. Legacy boolean values "0"/"1" (old scripts) mean
+ * unset -- treating "1" as a relative dir silently disabled the cache for every
+ * take (555 ms/block pack + 24 s/block cold mmap faults in step 1). */
+static const char *i4c_dir(void) {
+    const char *d = getenv("H3_I4_CACHE");
+    if (!d || !*d || !strcmp(d, "0") || !strcmp(d, "1")) return NULL;
+    return d;
+}
 static void i4c_cache_path(char *out, size_t cap, const char *cdir, int bl, int N, int K) {
     const char *stamp = getenv("H3_I4_CACHE_STAMP");
     snprintf(out, cap, "%s/i4_%s_bl%03d_N%d_K%d_G%u.bin", cdir,
@@ -977,10 +986,10 @@ static void h3_i4g_pack_upload(h3vk2_ubatch *ub, wubumm_vk_ctx_t *vk, wubumm_vk_
      * The codes depend only on (block, N, K, G) and the checkpoint, so they belong on disk, exactly
      * like tela's quantize.py / Nunchaku's pre-packed checkpoints. Key includes bl so blocks never
      * alias; a truncated or absent file simply falls through to pack+write. */
-    const char *cdir = getenv("H3_I4_CACHE");
+    const char *cdir = i4c_dir();
     char cpath[600];
     int from_cache = 0;
-    if (cdir && *cdir) {
+    if (cdir) {
         i4c_cache_path(cpath, sizeof cpath, cdir, bl, N, K);
         if (getenv("H3_ZC")) {
             /* ZERO-COPY: bind the pack file directly as the GEMM's weight buffers. Removes the
@@ -2031,7 +2040,7 @@ int main(int argc, char **argv) {
     /* CHECKPOINT STAMP for H3_I4_CACHE. The pack cache is keyed by block geometry, which is identical
      * across checkpoints, so a cache built for a different model would silently load foreign codes.
      * Publish size+mtime of the model once; both the packer and the loader fold it into the filename. */
-    if (argc > 1 && getenv("H3_I4_CACHE")) {
+    if (argc > 1 && i4c_dir()) {
         struct _stat64 _sb;
         if (_stat64(argv[1], &_sb) == 0) {
             char _b[64];
