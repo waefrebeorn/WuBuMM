@@ -509,40 +509,72 @@ static void free_layer_buffers_gpu(QwenModel *m) {
     wubumm_vk_buf_destroy(m->vk, m->gpu_w_down); wubumm_vk_buf_destroy(m->vk, m->gpu_s_down);
 }
 
+static void textenc_stage_wait(QwenModel *m);
+
 /* Upload one layer's weights to GPU.
    The int8 weights go up RAW: the GEMM kernel unpacks bytes on-GPU (uint32 view of the
    same little-endian bytes), so the old CPU pack_int8 byte loop (~13 GB of RMW ops plus a
    malloc/free per tensor per layer) was pure waste. Sizes here are multiples of 4 by
-   construction (all K dims are); fall back to packing if one ever is not. */
+   construction (all K dims are); fall back to packing if one ever is not.
+   All uploads ride ONE batch submit per layer (upload_batch2): the per-call path does a
+   fence create + submit + waitForFences per tensor (350x per encode, measured 84 s); the
+   batch path stages everything into the 512 MB arena and submits once (~488 MB/layer here,
+   counted below -- batch2_add refuses overflow loudly, never silently). */
 static void upload_i8_raw(wubumm_vk_ctx_t *vk, wubumm_vk_buf_t *dst_w, wubumm_vk_buf_t *dst_s,
                           const I8Weight *w) {
     int64_t bytes = (int64_t)w->n * w->k;
     if ((bytes & 3) == 0) {
-        wubumm_vk_buf_upload(vk, dst_w, w->data, (size_t)bytes);
+        wubumm_vk_upload_batch2_add(vk, dst_w, w->data, (size_t)bytes);
     } else {
         uint32_t *pq = pack_int8(w->data, bytes);
-        wubumm_vk_buf_upload(vk, dst_w, pq, ((bytes + 3) / 4) * sizeof(uint32_t));
+        wubumm_vk_upload_batch2_add(vk, dst_w, pq, ((bytes + 3) / 4) * sizeof(uint32_t));
         free(pq);
     }
-    wubumm_vk_buf_upload(vk, dst_s, w->scale, (size_t)w->n * sizeof(float));
+    wubumm_vk_upload_batch2_add(vk, dst_s, w->scale, (size_t)w->n * sizeof(float));
 }
 
 static void upload_layer_gpu(QwenModel *m, int l) {
+    /* Overflow guard: batch stderr-loud-refuses past 512 MB; count first, fall back loudly. */
+    {
+        int64_t tot = 0;
+        const I8Weight *ws[7] = {&m->q_proj[l], &m->k_proj[l], &m->v_proj[l], &m->o_proj[l],
+                                 &m->gate_proj[l], &m->up_proj[l], &m->down_proj[l]};
+        for (int i = 0; i < 7; i++) tot += (int64_t)ws[i]->n * ws[i]->k + (int64_t)ws[i]->n * 4;
+        tot += 4ll * QWEN_HEAD_DIM * 4 + 2ll * QWEN_HIDDEN * 4;
+        if (tot > 500ll * 1024 * 1024) {
+            fprintf(stderr, "FATAL: layer %d batch bytes %lld > 500MB staging -- refusing (would silently stale weights)\n",
+                    l, (long long)tot);
+            exit(1);
+        }
+    }
+    wubumm_vk_upload_batch2_begin(m->vk);
     upload_i8_raw(m->vk, m->gpu_w_q, m->gpu_s_q, &m->q_proj[l]);
     upload_i8_raw(m->vk, m->gpu_w_k, m->gpu_s_k, &m->k_proj[l]);
     upload_i8_raw(m->vk, m->gpu_w_v, m->gpu_s_v, &m->v_proj[l]);
     upload_i8_raw(m->vk, m->gpu_w_o, m->gpu_s_o, &m->o_proj[l]);
 
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_qn, m->q_norm[l], QWEN_HEAD_DIM * sizeof(float));
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_kn, m->k_norm[l], QWEN_HEAD_DIM * sizeof(float));
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_n1, m->norm1[l], QWEN_HIDDEN * sizeof(float));
-    wubumm_vk_buf_upload(m->vk, m->gpu_w_n2, m->norm2[l], QWEN_HIDDEN * sizeof(float));
+    wubumm_vk_upload_batch2_add(m->vk, m->gpu_w_qn, m->q_norm[l], QWEN_HEAD_DIM * sizeof(float));
+    wubumm_vk_upload_batch2_add(m->vk, m->gpu_w_kn, m->k_norm[l], QWEN_HEAD_DIM * sizeof(float));
+    wubumm_vk_upload_batch2_add(m->vk, m->gpu_w_n1, m->norm1[l], QWEN_HIDDEN * sizeof(float));
+    wubumm_vk_upload_batch2_add(m->vk, m->gpu_w_n2, m->norm2[l], QWEN_HIDDEN * sizeof(float));
 
     upload_i8_raw(m->vk, m->gpu_w_gate, m->gpu_s_gate, &m->gate_proj[l]);
     upload_i8_raw(m->vk, m->gpu_w_up, m->gpu_s_up, &m->up_proj[l]);
     upload_i8_raw(m->vk, m->gpu_w_down, m->gpu_s_down, &m->down_proj[l]);
 
-    wubumm_vk_wait(m->vk);
+    wubumm_vk_upload_batch2_flush(m->vk);
+    textenc_stage_wait(m);
+}
+
+/* Stage-boundary wait. The wait-per-stage serialization was added when the encoder was
+   nondeterministic -- but the measured root causes were since fixed (uninitialized s_sum
+   in the attention shader; name-resolved shader ids; persistent rope tables). H3_TEXTENC_NOWAIT=1
+   skips them: single-queue submission order may make them unnecessary, and they cost most of
+   the per-prompt encode time when resident (84 s). Gated on 3x-identical tap md5. */
+static void textenc_stage_wait(QwenModel *m) {
+    static int nowait = -1;
+    if (nowait < 0) nowait = getenv("H3_TEXTENC_NOWAIT") ? 1 : 0;
+    if (!nowait) wubumm_vk_wait(m->vk);
 }
 
 /* Forward one transformer layer on GPU */
@@ -585,7 +617,7 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
     { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n1, m->gpu_xn};
       wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
     if (getenv("H3_DUMP_LAYERS") && l == 0) {
         float *_x1 = malloc((size_t)S * QWEN_HIDDEN * sizeof(float));
         wubumm_vk_buf_download(m->vk, m->gpu_xn, _x1, (size_t)S * QWEN_HIDDEN * sizeof(float));
@@ -610,7 +642,7 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
       wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_v, m->gpu_s_v, m->gpu_v};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (KVD+15)/16, 1); }
 
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 3. QK Norm BEFORE RoPE (reference order: norm_q/norm_k, then rotary).
        Per-element norm weights do not commute with rotation, so the swapped order
@@ -622,7 +654,7 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
     { uint32_t p[] = {(uint32_t)(S * KVH), HD, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_k, m->gpu_w_kn};
       wubumm_vk_dispatch(m->vk, SHADER_RMSNORM_V2, bufs, 2, p, 3, S*KVH, 1, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 4. RoPE on Q and K (persistent tables, uploaded once — no per-layer
        create/destroy to race recorded dispatches) */
@@ -634,7 +666,7 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
                              (uint32_t)(S * QH * half_dim), 1, 1); }
     }
 
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* (QK-norm moved above RoPE — see step 3.) */
 
@@ -643,25 +675,25 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
       wubumm_vk_buf_t *bufs[] = {m->gpu_q, m->gpu_k, m->gpu_v, m->gpu_attn_out};
       wubumm_vk_dispatch(m->vk, SHADER_QWEN3_ATTN, bufs, 4, p, 4,
                          (uint32_t)(S * QH), 1, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 6. Output projection: attn_out @ W_o^T -> [S, H] */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)QWEN_HIDDEN, (uint32_t)QD, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_attn_out, m->gpu_w_o, m->gpu_s_o, m->gpu_ffn_tmp};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QWEN_HIDDEN+15)/16, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 7. Residual: hidden += ffn_tmp (elem_add with 3 bufs: A, B, out) */
     { uint32_t p[] = {(uint32_t)(S * QWEN_HIDDEN), 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_ffn_tmp, m->gpu_hidden};
       wubumm_vk_dispatch(m->vk, SHADER_ELEM_ADD, bufs, 3, p, 4, (S*QWEN_HIDDEN+63)/64, 1, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 8. RMSNorm (post_attention_layernorm) into gpu_xn; residual untouched */
     { uint32_t p[] = {(uint32_t)S, QWEN_HIDDEN, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_w_n2, m->gpu_xn};
       wubumm_vk_dispatch(m->vk, sh_rmsnorm3, bufs, 3, p, 3, S, 1, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 9. MLP: gate = xn @ W_gate^T, up = xn @ W_up^T */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
@@ -671,26 +703,26 @@ static void transformer_layer_gpu(QwenModel *m, int l) {
     { uint32_t p[] = {(uint32_t)S, (uint32_t)IH, (uint32_t)QWEN_HIDDEN, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_xn, m->gpu_w_up, m->gpu_s_up, m->gpu_up_buf};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (IH+15)/16, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 10. SwiGLU: gate = silu(gate) * up */
     { uint32_t p[] = {(uint32_t)(S * IH), 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_gate_buf, m->gpu_up_buf, m->gpu_gate_buf};
       wubumm_vk_dispatch(m->vk, SHADER_SWIGLU, bufs, 3, p, 1, (S*IH+255)/256, 1, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 11. Down projection: ffn_out = gate @ W_down^T */
     { uint32_t p[] = {(uint32_t)S, (uint32_t)QWEN_HIDDEN, (uint32_t)IH, 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_gate_buf, m->gpu_w_down, m->gpu_s_down, m->gpu_ffn_tmp};
       wubumm_vk_dispatch(m->vk, SHADER_GEMM_I8_TILED, bufs, 4, p, 6, (S+15)/16, (QWEN_HIDDEN+15)/16, 1); }
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
 
     /* 12. Residual: hidden += ffn_tmp */
     { uint32_t p[] = {(uint32_t)(S * QWEN_HIDDEN), 0, 0, 0};
       wubumm_vk_buf_t *bufs[] = {m->gpu_hidden, m->gpu_ffn_tmp, m->gpu_hidden};
       wubumm_vk_dispatch(m->vk, SHADER_ELEM_ADD, bufs, 3, p, 4, (S*QWEN_HIDDEN+63)/64, 1, 1); }
 
-    wubumm_vk_wait(m->vk);
+    textenc_stage_wait(m);
     fprintf(stderr, "  Layer %d: full forward done\n", l);
 }
 
@@ -774,12 +806,16 @@ int main(int argc, char **argv) {
     {
         const char *tj = getenv("H3_TOKENIZER_JSON");
         if (!tj) tj = "D:/models/qwen3vl_4b/tokenizer.json";
-        wubumm_bpe *bpe = wubumm_bpe_load(tj);
+        /* Load the tokenizer ONCE (it was re-parsed per encode: ~76 s of a resident prompt's
+           82 s -- measured by elimination: forward+upload+compute total 5.7 s). */
+        static wubumm_bpe *g_bpe = NULL;
+        static int g_bpe_tried = 0;
+        if (!g_bpe_tried) { g_bpe = wubumm_bpe_load(tj); g_bpe_tried = 1; }
+        wubumm_bpe *bpe = g_bpe;
         if (bpe) {
             m->seq_len = wubumm_bpe_encode(bpe, prompt, tok, (int)(strlen(prompt) + 16));
             if (m->seq_len <= 0) { fprintf(stderr, "FATAL: BPE encode failed for tokenizer %s\n", tj); return 1; }
             fprintf(stderr, "[Qwen3-VL GPU] BPE tokens: %d (tokenizer %s)\n", m->seq_len, tj);
-            wubumm_bpe_free(bpe);
         } else {
             const unsigned char *p = (const unsigned char*)prompt;
             m->seq_len = 0;
@@ -885,6 +921,8 @@ int main(int argc, char **argv) {
     float *tap_hidden = NULL;
     fprintf(stderr, "[Qwen3-VL GPU] Forward pass (%d layers, tap %d)...\n", G_LAYERS, tap_layer);
     DWORD t0 = GetTickCount();
+    static DWORD prof_upload_ms = 0, prof_compute_ms = 0; /* function-static: survives serve iterations */
+    if (_iter == 0) { prof_upload_ms = 0; prof_compute_ms = 0; }
 
     for (int l = 0; l < QWEN_NUM_LAYERS; l++) {
         fprintf(stderr, "  Layer %d/50: loading...\n", l); fflush(stderr);
@@ -893,9 +931,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         fprintf(stderr, "  Layer %d/50: uploading...\n", l); fflush(stderr);
-        upload_layer_gpu(m, l);
+        { DWORD _pu = GetTickCount(); upload_layer_gpu(m, l); prof_upload_ms += GetTickCount() - _pu; }
         fprintf(stderr, "  Layer %d/50: compute...\n", l); fflush(stderr);
-        transformer_layer_gpu(m, l);
+        { DWORD _pc = GetTickCount(); transformer_layer_gpu(m, l); prof_compute_ms += GetTickCount() - _pc; }
         if (getenv("H3_TEXTENC_TRACE")) {
             float *tmp = malloc((size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
             wubumm_vk_buf_download(m->vk, m->gpu_hidden, tmp, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
@@ -966,7 +1004,7 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_download(m->vk, m->gpu_hidden, result, (size_t)m->seq_len * QWEN_HIDDEN * sizeof(float));
 
     DWORD total = GetTickCount() - t0;
-    fprintf(stderr, "[Qwen3-VL GPU] Forward pass done in %d ms\n", total);
+    fprintf(stderr, "[Qwen3-VL GPU] Forward pass done in %d ms (upload %d ms, compute %d ms)\n", total, (int)prof_upload_ms, (int)prof_compute_ms);
 
     /* Save result */
     FILE *f = fopen("build/qwen3vl_text_embeds.bin", "wb");

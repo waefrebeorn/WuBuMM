@@ -80,7 +80,12 @@ static char *json_string(const char **pp)
     const char *p = *pp;
     if (*p != '"') return NULL;
     p++;
-    size_t cap = strlen(p) + 1, n = 0;
+    /* Exact-size allocation: cap by scanning to the closing quote first. The old
+       strlen(p)+1 sized EVERY token's buffer by the rest of the file (~17 MB x 300k
+       tokens of malloc/page-fault churn -- measured ~76 s of every encode). */
+    const char *qscan = p;
+    while (*qscan && *qscan != '"') { if (*qscan == '\\' && qscan[1]) qscan += 2; else qscan++; }
+    size_t cap = (size_t)(qscan - p) + 1, n = 0;
     char *out = malloc(cap);
     if (!out) return NULL;
     while (*p && *p != '"') {
