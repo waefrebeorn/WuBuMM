@@ -101,7 +101,7 @@ int h3_up_full_length(int T, int ratio, int kernel_size) {
     return (L - 1) * ratio + kernel_size;      /* conv_transpose1d output length */
 }
 
-void h3_upsample(const float *x, float *y, int ch, int T, int ratio, int kernel_size) {
+void h3_upsample(const float *x, float *y, int ch, int T, int ratio, int kernel_size, const float *filt_in) {
     /* Ported 1:1 from MiniMaxH3AudioUpSample1d.forward:
      *   pad = kernel_size//ratio - 1
      *   x   = F.pad(x, (pad, pad), mode="replicate")          <- REPLICATE, not zeros
@@ -110,7 +110,8 @@ void h3_upsample(const float *x, float *y, int ch, int T, int ratio, int kernel_
      * The convolution output is (T + 2*pad - 1)*ratio + kernel_size long - the old code sized
      * the buffer T*ratio + 2*pad, which TRUNCATED real samples and then cropped past the end. */
     float filt[64];
-    h3_kaiser_sinc_filter(filt, kernel_size, 0.5f / ratio, 0.6f / ratio);
+    if (filt_in) memcpy(filt, filt_in, (size_t)kernel_size * sizeof(float));
+    else h3_kaiser_sinc_filter(filt, kernel_size, 0.5f / ratio, 0.6f / ratio);
 
     const int pad = kernel_size / ratio - 1;
     const int pad_left = pad * ratio + (kernel_size - ratio) / 2;
@@ -138,9 +139,10 @@ void h3_upsample(const float *x, float *y, int ch, int T, int ratio, int kernel_
 }
 
 /* ---- Anti-aliased downsample (ratio x) using strided conv with Kaiser-sinc ---- */
-void h3_downsample(const float *x, float *y, int ch, int T, int ratio, int kernel_size) {
+void h3_downsample(const float *x, float *y, int ch, int T, int ratio, int kernel_size, const float *filt_in) {
     float filt[64];
-    h3_kaiser_sinc_filter(filt, kernel_size, 0.5f / ratio, 0.6f / ratio);
+    if (filt_in) memcpy(filt, filt_in, (size_t)kernel_size * sizeof(float));
+    else h3_kaiser_sinc_filter(filt, kernel_size, 0.5f / ratio, 0.6f / ratio);
 
     int pad_left = kernel_size / 2 - (kernel_size % 2 == 0 ? 1 : 0);
     int pad_right = kernel_size / 2;
@@ -171,7 +173,8 @@ void h3_downsample(const float *x, float *y, int ch, int T, int ratio, int kerne
 /* ---- anti-aliased activation: upsample -> activate -> downsample ---- */
 void h3_alias_free_activation(const float *x, float *y, int ch, int T,
                               const float *alpha, const float *beta,
-                              int ratio, int kernel_size) {
+                              int ratio, int kernel_size,
+                              const float *up_filt, const float *down_filt) {
     /* h3_upsample internally computes out_T = T*ratio + 2*pad and then CROPS IN PLACE to
      * exactly T*ratio (see the memmove at its tail). So its output stride is T*ratio, NOT
      * T*ratio + 2*pad - reading the padded length here walked into the neighbouring channel and
@@ -187,9 +190,9 @@ void h3_alias_free_activation(const float *x, float *y, int ch, int T,
     float *tmp_dn = (float *)malloc((size_t)ch * out_T * sizeof(float));
     if (!tmp_up || !tmp_dn) { free(tmp_up); free(tmp_dn); return; }
 
-    h3_upsample(x, tmp_up, ch, T, ratio, kernel_size);          /* -> T_up per channel */
+    h3_upsample(x, tmp_up, ch, T, ratio, kernel_size, up_filt);          /* -> T_up per channel */
     h3_snake_beta_forward(tmp_up, tmp_up, alpha, beta, ch, T_up);   /* in place */
-    h3_downsample(tmp_up, tmp_dn, ch, T_up, ratio, kernel_size);    /* -> out_T per channel */
+    h3_downsample(tmp_up, tmp_dn, ch, T_up, ratio, kernel_size, down_filt);    /* -> out_T per channel */
 
     /* An anti-aliased activation is LENGTH-PRESERVING: hand back exactly T per channel. */
     const int n = (out_T < T) ? out_T : T;

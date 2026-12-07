@@ -79,12 +79,29 @@ static void h3_amp_block_forward(h3_amp_block_t *blk, const float *x, float *y,
         const int pad2 = (ksize - 1) / 2;
 
         h3_alias_free_activation(y, tmp1, C, T,
-                                  blk->act_alpha[k * 2], blk->act_beta[k * 2], 2, 12);
+                                  blk->act_alpha[k * 2], blk->act_beta[k * 2], 2, 12,
+                                  blk->up_filt[k * 2], blk->down_filt[k * 2]);
+        if (getenv("H3_AUDIO_SUBDUMP") && blk->channels == 512 && k == 0) {
+            static int once0 = 0;
+            if (!once0) { once0 = 1; FILE *df = fopen("build/c_amp_act0.bin", "wb");
+                if (df) { int hd[2] = {C, T}; fwrite(hd, 4, 2, df); fwrite(tmp1, 4, (size_t)n, df); fclose(df); } }
+        }
         h3_conv1d_weight_norm_forward(tmp1, blk->c1_w[k], blk->c1_wg[k], blk->c1_b[k],
                                        tmp2, C, C, ksize, 1, pad, 1, T, dil);
+        if (getenv("H3_AUDIO_SUBDUMP") && blk->channels == 512 && k == 0) {
+            static int once1 = 0;
+            if (!once1) { once1 = 1; FILE *df = fopen("build/c_amp_conv1.bin", "wb");
+                if (df) { int hd[2] = {C, T}; fwrite(hd, 4, 2, df); fwrite(tmp2, 4, (size_t)n, df); fclose(df); } }
+        }
 
         h3_alias_free_activation(tmp2, tmp1, C, T,
-                                  blk->act_alpha[k * 2 + 1], blk->act_beta[k * 2 + 1], 2, 12);
+                                  blk->act_alpha[k * 2 + 1], blk->act_beta[k * 2 + 1], 2, 12,
+                                  blk->up_filt[k * 2 + 1], blk->down_filt[k * 2 + 1]);
+        if (getenv("H3_AUDIO_SUBDUMP") && blk->channels == 512 && k == 0) {
+            static int once2 = 0;
+            if (!once2) { once2 = 1; FILE *df = fopen("build/c_amp_act1.bin", "wb");
+                if (df) { int hd[2] = {C, T}; fwrite(hd, 4, 2, df); fwrite(tmp1, 4, (size_t)n, df); fclose(df); } }
+        }
         h3_conv1d_weight_norm_forward(tmp1, blk->c2_w[k], blk->c2_wg[k], blk->c2_b[k],
                                        tmp2, C, C, ksize, 1, pad2, 1, T, 1);
 
@@ -164,7 +181,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     /* dec_in_proj: 32 -> 2048 */
     h3_conv1d_forward(z, dec->dec_in_w, dec->dec_in_b, x, 32, 2048, 1, 1, 0, 1, T);
     if (getenv("H3_AUDIO_DUMP")) {
-        FILE *df = fopen("build/c_decinproj.bin", "wbx");
+        FILE *df = fopen("build/c_decinproj.bin", "wb");
         if (df) { int hd[2] = {2048, T}; fwrite(hd, sizeof(int), 2, df);
                   fwrite(x, sizeof(float), (size_t)2048 * T, df); fclose(df); }
     }
@@ -178,7 +195,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     h3_conv1d_weight_norm_forward(x, dec->conv_pre_w, dec->conv_pre_wg,
                                    dec->conv_pre_b, buf, 2048, 1024, 7, 1, 3, 1, T_pre, 1);
     if (getenv("H3_AUDIO_DUMP")) {
-        FILE *df = fopen("build/c_convpre.bin", "wbx");
+        FILE *df = fopen("build/c_convpre.bin", "wb");
         if (df) { int hd[2] = {1024, T_pre}; fwrite(hd, sizeof(int), 2, df);
                   fwrite(buf, sizeof(float), (size_t)1024 * T_pre, df); fclose(df); }
     }
@@ -203,7 +220,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
                                      next, (s == 0) ? 1024 : dec->stages[s-1].channels,
                                      C, ksize, rate, (ksize - rate) / 2, T_in);
         if (getenv("H3_AUDIO_DUMP") && s == 0) {
-            FILE *df = fopen("build/c_up0.bin", "wbx");
+            FILE *df = fopen("build/c_up0.bin", "wb");
             if (df) { int hd[2] = {C, T_out}; fwrite(hd, sizeof(int), 2, df);
                       fwrite(next, sizeof(float), (size_t)C * T_out, df); fclose(df); }
         }
@@ -236,7 +253,7 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
             for (int i = 0; i < N; i++) cur[i] = acc[i] * (1.0f / 3.0f);
         }
         if (getenv("H3_AUDIO_DUMP") && s == 0) {
-            FILE *df = fopen("build/c_stage0.bin", "wbx");
+            FILE *df = fopen("build/c_stage0.bin", "wb");
             if (df) { int hd[2] = {C, T_out}; fwrite(hd, sizeof(int), 2, df);
                       fwrite(cur, sizeof(float), (size_t)C * T_out, df); fclose(df); }
         }
@@ -245,7 +262,8 @@ int h3_audio_decode(h3_audio_decoder_t *dec, const float *latent, float *audio,
     }
 
     /* activation_post: SnakeBeta with anti-aliased resampling */
-    h3_alias_free_activation(cur, next, 8, T_pre, dec->post_alpha, dec->post_beta, 2, 12);
+    h3_alias_free_activation(cur, next, 8, T_pre, dec->post_alpha, dec->post_beta, 2, 12,
+                             dec->post_up_filt, dec->post_down_filt);
 
     /* conv_post: 8 -> 1, k=7 */
     int T_out = T_pre;

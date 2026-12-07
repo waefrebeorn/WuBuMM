@@ -52,7 +52,7 @@ static const int UKERN[7] = {9, 9, 4, 4, 4, 4, 4};
 /* Release checkpoint: ALL resunit convs are k=3 (verified shapes [C,C,3]); the (3,7,11)
  * effective spans come from dilations (1,3,5), NOT from kernel sizes. Passing k=7/11 made
  * the weight-norm reader run past the tensor allocation (gdb: conv.c:33). */
-static const int RKERN[3] = {3, 3, 3};
+static const int RKERN[3] = {3, 7, 11};
 static const int RDIL[3] = {1, 3, 5};
 
 static void put_u32le(FILE *f, uint32_t v) { unsigned char b[4] = {v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255}; fwrite(b, 1, 4, f); }
@@ -86,7 +86,12 @@ int main(int argc, char **argv) {
             h3_amp_block_t *b = &dec.stages[s].blocks[j];
             b->channels = channels;
             for (int u = 0; u < 3; u++) {
-                b->kernels[u] = RKERN[u];
+                /* Vendor AMPBlock1(channels, kernel_size): ONE kernel size per BLOCK
+                 * (3/7/11 by block index j), dilations (1,3,5) across the 3 sub-convs.
+                 * The old code indexed RKERN by sub-conv u instead of block j, so every
+                 * block used kernels {3,7,11} -- only block0/sub0 (k=3,dil=1) happened
+                 * to match the oracle; everything downstream was garbage-conv. */
+                b->kernels[u] = RKERN[j];
                 b->dilations[u] = RDIL[u];
                 snprintf(nm, sizeof nm, "decoder.resblocks.%d.convs1.%d.weight_v", rb, u); b->c1_w[u] = T(nm);
                 snprintf(nm, sizeof nm, "decoder.resblocks.%d.convs1.%d.weight_g", rb, u); b->c1_wg[u] = T(nm);
