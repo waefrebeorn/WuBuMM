@@ -2721,6 +2721,17 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
         wubumm_vk_buf_t *b14[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
         return wubumm_vk_dispatch(ctx, s_gemm_v14_id, b14, 5, p14, 4, N / 128u, M / 256u, 1);
     }
+    static int use_v10s = -1;
+    /* v10s (v10 math + L2 band swizzle) is the DEFAULT for tileable shapes: bit-identical
+     * to v10/v13 at every gated shape (256p/480p full + 720p step1 state), and fastest
+     * where it matters -- 720p step1 595s vs v13 748s vs v10 ~870s (est). H3_NO_CMAT_V10S=1
+     * restores the v13-first order below. */
+    if (use_v10s < 0) use_v10s = getenv("H3_NO_CMAT_V10S") ? 0 : 1;
+    if (use_v10s && s_gemm_v10s_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
+        uint32_t p10s[4] = { M, N, K, 0 };
+        wubumm_vk_buf_t *b10s[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+        return wubumm_vk_dispatch(ctx, s_gemm_v10s_id, b10s, 5, p10s, 4, N / 128u, M / 128u, 1);
+    }
     static int use_v13 = -1;
     /* DEFAULT ON. Five interleaved runs each, ranges NON-OVERLAPPING, all bit-identical to a26
      * (cos 1.000000000 / maxabs 0.000e+00):
@@ -2767,15 +2778,6 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
         uint32_t p11[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b11[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
         return wubumm_vk_dispatch(ctx, s_gemm_v11_id, b11, 5, p11, 4, N / 128u, M / 256u, 1);
-    }
-    static int use_v10s = -1;
-    /* v10s: v10 math with L2 band-swizzled tile assignment (bit-identical output by
-     * construction). Opt-in H3_CMAT_V10S=1 until measured at target shapes. */
-    if (use_v10s < 0) use_v10s = (getenv("H3_CMAT_V10S") && getenv("H3_CMAT_V10S")[0] != '0') ? 1 : 0;
-    if (use_v10s && s_gemm_v10s_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
-        uint32_t p10s[4] = { M, N, K, 0 };
-        wubumm_vk_buf_t *b10s[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
-        return wubumm_vk_dispatch(ctx, s_gemm_v10s_id, b10s, 5, p10s, 4, N / 128u, M / 128u, 1);
     }
     if (want_v10 && s_gemm_v10_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
         uint32_t p10[4] = { M, N, K, 0 };
