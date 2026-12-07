@@ -341,11 +341,11 @@ static DWORD WINAPI prefetch_thread(LPVOID p) {
     if (c->r2x && !(h3_resident_n > 0 && c->bi < h3_resident_n)) {
         double ts0 = h3_now_s();
         g_par_slot = g_hive ? wubu_hive_slot_for(g_hive, (unsigned long long)c->blg) : 0;
+        wubumm_vk_r2x_mode = 1;
+        wubumm_vk_r2x_stage_begin(c->bi & 1);   /* sets this thread's parity FIRST: set_slot indexes by it */
         wubumm_vk_r2x_set_slot(g_par_slot);   /* the read side will use exactly this */
         if (getenv("H3_DUMP_RT"))
             fprintf(stderr, "PF bi=%d parity=%d slot=%d\n", c->bi, c->bi & 1, g_par_slot);
-        wubumm_vk_r2x_mode = 1;
-        wubumm_vk_r2x_stage_begin(c->bi & 1);
         prepare_block_weights(c->vk, c->st, c->bw, c->bi, c->phys, c->h3_f16);
         wubumm_vk_r2x_stage_end(c->bi & 1);
         /* Submit the copy for this block now, into its OWN slot, and do not wait: the main thread is
@@ -783,6 +783,13 @@ static wubumm_vk_buf_t *c_norm1_w_p1, *c_norm2_w_p1, *c_sc_qkv_p1, *c_sc_out_p1,
                        *c_sc_fc1_p1, *c_sc_fc2_p1;
 static wubumm_vk_buf_t *sh_i8_qkv, *sh_sc_qkv, *sh_i8_out, *sh_sc_out,
                        *sh_i8_fc1, *sh_sc_fc1, *sh_i8_fc2, *sh_sc_fc2;
+/* Shared copies of the remaining TLS weight pointers. prepare_block_weights repoints its
+ * thread-local bq..bf2 from sh_* (line ~1418) but FORGOT scratch_f16/gpu_qkw/norm1_w/
+ * norm2_w/fg16/f1_16/f2_16: a prefetch WORKER thread therefore staged uploads into a NULL
+ * scratch_f16 destination and the replay segfaulted reading dst->offset (addr 0x40).
+ * Set once at init (main thread), read-only afterwards. */
+static wubumm_vk_buf_t *sh_scratch_f16, *sh_gpu_qkw, *sh_norm1_w, *sh_norm2_w,
+                       *sh_fg16, *sh_f1_16, *sh_f2_16;
 
 /* H3_GEMM_I4G: W4A8 tier. The int8 checkpoint is repacked on the host into int4 nibbles with
  * group-wise scales (G=64, 4.5 bits/weight) and uploaded into half-size buffers, then the three
@@ -1364,6 +1371,17 @@ static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const Bl
     /* Per-thread arena: the setup path creates the main thread's one; a prefetch worker calls this
      * first on its own thread and must get its own. */
     if (!ub) ub = h3vk2_ubatch_create();
+    /* Bind THIS thread's TLS weight pointers for block bl at entry. The INT8 branch below
+     * repoints bq..bf2/i8/sc from sh_* (and h3_bind_block_tls does norms/scales per parity),
+     * but the F16 branch never repoints anything: on the prefetch WORKER thread every TLS
+     * pointer was still NULL (init ran on main), so stage-mode uploads recorded NULL
+     * destinations and replay segfaulted on dst->offset. Binding here is a no-op on main
+     * (same values its init/direct path already set) and makes worker staging correct. */
+    h3_bind_block_tls(bl);
+    bq = sh_bq; bk = sh_bk; bv = sh_bv; bo = sh_bo;
+    bfg = sh_bfg; bf1 = sh_bf1; bf2 = sh_bf2;
+    scratch_f16 = sh_scratch_f16; gpu_qkw = sh_gpu_qkw;
+    fg16 = sh_fg16; f1_16 = sh_f1_16; f2_16 = sh_f2_16;
     /* Audit range for this block: every large binding must fall inside its own slot. */
     if (g_hive && getenv("H3_R2X_AUDIT")) {
         const size_t sb = (size_t)g_hive_slot_elems * sizeof(uint16_t);
@@ -1417,6 +1435,9 @@ if (gpu_dequant && bw->qkv_i8) {
     } else {
         bq = sh_bq; bk = sh_bk; bv = sh_bv; bo = sh_bo;
         bfg = sh_bfg; bf1 = sh_bf1; bf2 = sh_bf2;
+        scratch_f16 = sh_scratch_f16; gpu_qkw = sh_gpu_qkw;
+        norm1_w = sh_norm1_w; norm2_w = sh_norm2_w;
+        fg16 = sh_fg16; f1_16 = sh_f1_16; f2_16 = sh_f2_16;
         i8_qkv = (bl & 1) ? i8_qkv_p1 : sh_i8_qkv; sc_qkv = (bl & 1) ? c_sc_qkv_p1 : sh_sc_qkv;
         i8_out = (bl & 1) ? i8_out_p1 : sh_i8_out; sc_out = (bl & 1) ? c_sc_out_p1 : sh_sc_out;
         i8_fc1 = sh_i8_fc1; sc_fc1 = sh_sc_fc1;
@@ -4110,6 +4131,8 @@ int main(int argc, char **argv) {
     sh_i8_qkv = i8_qkv; sh_sc_qkv = sc_qkv; sh_i8_out = i8_out; sh_sc_out = sc_out;
     sh_i8_fc1 = i8_fc1; sh_sc_fc1 = sc_fc1; sh_i8_fc2 = i8_fc2; sh_sc_fc2 = sc_fc2;
     sh_bq = bq; sh_bk = bk; sh_bv = bv; sh_bo = bo; sh_bfg = bfg; sh_bf1 = bf1; sh_bf2 = bf2;
+    sh_scratch_f16 = scratch_f16; sh_gpu_qkw = gpu_qkw; sh_norm1_w = norm1_w; sh_norm2_w = norm2_w;
+    sh_fg16 = fg16; sh_f1_16 = f1_16; sh_f2_16 = f2_16;
 
     /* H3_RESIDENT=N: pre-allocate the resident INT8 slots for blocks [0,N). Allocation up front
      * means the first step does not pay a vkCreateBuffer stall mid-block. */

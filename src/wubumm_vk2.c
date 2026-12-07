@@ -1291,6 +1291,7 @@ int wubumm_vk_r2x_chunked(int parity) { return r2x_chunked[parity & 1]; }
 
 int wubumm_vk_r2x_stage_add(wubumm_vk_buf_t *dst, size_t dst_off, const void *data, size_t size) {
     int p = r2x_parity;
+    if (!dst) { fprintf(stderr, "STAGEADD-NULLDST parity=%d size=%llu dst_off=%llu mode=%d\n", p, (unsigned long long)size, (unsigned long long)dst_off, wubumm_vk_r2x_mode); }
     if (r2x_n[p] >= R2X_MAX_ITEMS) { fprintf(stderr, "R2X: plan overflow\n"); return -1; }
     if (r2x_used[p] + size > (size_t)(p + 1) * (r2x_cap / 2)) { fprintf(stderr, "R2X: staging overflow (+%.0f MB)\n", (r2x_used[p] + size) / 1048576.0); return -1; }
     /* 8-worker copy: single-threaded memcpy into host-visible memory measured 288-314 ms
@@ -1411,6 +1412,15 @@ int wubumm_vk_r2x_replay(wubumm_vk_ctx_t *ctx, int parity) {
     vkBeginCommandBuffer(cmd, &bi);
     size_t bytes = 0;
     for (int i = 0; i < r2x_n[p]; i++) {
+        if (!r2x_plan[p][i].dst) {
+            /* NULL dst in plan = a stage-mode upload whose destination buffer pointer was
+             * NULL on the staging (worker) thread. Name the item instead of segfaulting
+             * on dst->offset (the 0x40 read that killed R2X0293 runs). */
+            fprintf(stderr, "R2X-NULLDST: parity %d item %d/%d size=%llu src_off=%llu dst_off=%llu -- SKIPPED (weights missing!)\n",
+                    p, i, r2x_n[p], (unsigned long long)r2x_plan[p][i].size,
+                    (unsigned long long)r2x_plan[p][i].src_off, (unsigned long long)r2x_plan[p][i].dst_off);
+            continue;
+        }
         VkBufferCopy c;
         c.srcOffset = r2x_plan[p][i].src_off;
         /* The destination's OWN offset plus the intra-buffer offset. Without the first term a
