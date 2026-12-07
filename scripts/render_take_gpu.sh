@@ -150,6 +150,7 @@ echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
 warmup "$DIT_CKPT"
 cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
 export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"  # pin working set against balance-set trim (8192 was not enough: measured 1183s thrash vs 82s at 45000; H3_STAGE_MT removed: measured velocity corruption)
+export H3_R2X="${H3_R2X:-1}"        # hive-staged weight uploads (worker memcpy-stage + replay DMA overlap); gated bit-identical @256p/720p 2026-12-07
 export H3_I4_CACHE="${H3_I4_CACHE:-$PWD/build/i4cache}"        # i4 pack cache dir: first run packs, later runs stream ~6GB not 40GB (H3_DIT_I4=0 -> fp16 path)
 mkdir -p "$H3_I4_CACHE"
 if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
@@ -173,6 +174,19 @@ mkdir -p "$OUTDIR/ppm"
 ./build/frames_to_ppm.exe "$OUTDIR_WIN/frames.f32" "$NFRAMES" "$H" "$W" "$(cygpath -w "$OUTDIR")/ppm/f" 0 > "$OUTDIR/frames.log" 2>&1
 ffmpeg -y -loglevel error -framerate 24 -i "$(cygpath -w "$OUTDIR")/ppm/f_%03d.ppm" \
   -c:v libx264 -crf 14 -pix_fmt yuv420p "$OUTDIR_WIN/take.mp4"
+
+# ---- 4b. audio decode + mux (H3 native stereo @32kHz; H3_AUDIO=0 skips) ----
+if [ "${H3_AUDIO:-1}" != "0" ] && [ -f build/h3_dit_audio_latent.bin ]; then
+  cp build/h3_dit_audio_latent.bin "$OUTDIR/audio_latent.bin"
+  if ./build/h3_audio_dec_main.exe "${H3_AUDIO_VAE:-D:/models/h3_refs/MiniMax-H3-audio_vae_fp32.safetensors}" "$OUTDIR_WIN/audio_latent.bin" "$OUTDIR_WIN/audio.wav" > "$OUTDIR/audio.log" 2>&1; then
+    ffmpeg -y -loglevel error -i "$OUTDIR_WIN/take.mp4" -i "$OUTDIR_WIN/audio.wav" \
+      -c:v copy -c:a aac -b:a 128k -shortest "$OUTDIR_WIN/take_mux.mp4" \
+      && mv "$OUTDIR/take_mux.mp4" "$OUTDIR/take.mp4" \
+      && echo "[take-gpu] audio muxed (native stereo)"
+  else
+    echo "[take-gpu] WARN: audio decode failed (see audio.log); video-only take kept" >&2
+  fi
+fi
 {
   echo "prompt: $PROMPT"
   echo "geometry: ${W}x${H} T=$T (latent ${T}x${LH}x${LW}, $NFRAMES frames)"

@@ -235,6 +235,13 @@ emotion/ambience/SFX/music from video ref with split stems + timestamp control. 
 our take chain is video-only — DiT writes audio latents (build/h3_dit_audio_latent.bin,
 H3_AUDIO_ROWS derived) but nothing decodes/muxes them. Closeable part = H3 audio VAE decode
 + MP4 mux; Seed-style stem separation is external/post, noted not adopted.
+**Native duration + long-form** (MiniMax docs + Comfy H3-native tutorial, fetched 2026-12-07):
+H3 single-pass spec = 4–15s @24fps, 32kHz stereo (trained length ~362 frames). Our takes used
+T=7 latent = 22 frames ≈ 0.92s — wrong duration. Beyond 15s the reference method is ComfyUI
+MiniMaxH3ContextWindows: overlapping 362/39-frame windows sampled per step, per-band prompts.
+GAPS: (1) single-pass 5s (T=37→124f) cost at 720p unmeasured (attention quadratic);
+(2) >15s needs ContextWindows-style latent windowing or FL2VA segment chaining;
+(3) per-band prompt scripting. tela 30s=508s on 4070 implies chaining/windowing, not 30s single-pass.
 nihui/h3-ncnn-vulkan (already WIRED above), SparkStreamer-H3 (Alibaba, 4-step+sparse+FP8),
 OrbitQuant-W4A8, MiniMini-H3. **MiniMini size VERIFIED on HF:** `OrientLuna/MiniMini-H3-FL2VA` single
 safetensors 9,971,432,872 B = 9.29 GiB exactly as claimed; 4090 speed/residency numbers unverified
