@@ -229,6 +229,8 @@ natural, little drift (tela composition drifts profile->frontal early). GAPS for
 (1) single-segment 5 s only -> segment chaining w/ FL2VA last-frame lock + seam QC;
 (2) audio-duration scaling over long form unverified (H3_AUDIO_ROWS runtime-derived);
 (3) per-clip time: our 720p take now ~83 s DiT + ~40 s VAE + encode (cache-dependent).
+**ParForce / Particle Forcing** (X @machinedelusion 2129782198496834003, 2026-12-07): physics-aware H3 generation (SJTU/CMU). Teacher = FL2VA + Fun-Controlnet-Union-2.0 + ParForce adapter, conditioned on first frame + prompt + projected particle video + surface-depth video (MuJoCo cloth/pouring/rigid plans via Qwen3.5-122B agent, CPU renderer). Student = distilled 4-step adapter, first-frame+prompt only. Weights out (HF BRADY99/ParForce). Runtime smoke-tested on Ascend 910B×4, not CUDA. GAPS: (1) student = another H3 LoRA (fold path applies) but 4-step schedule ≠ pi 2-step grid and pi base ≠ FL2VA base; (2) teacher Union controlnet ≠ our G1 cond/ref segments (approx only); (3) MuJoCo condition generation is external host pipeline. Ledgered, not adopted.
+
 **Audio layering comparison** (X @noorwithwifi 2129642756511572039): same H3 footage, native
 H3 audio = flat/even, limited depth; Seed Audio 1.5 (closed external) regenerates dialogue/
 emotion/ambience/SFX/music from video ref with split stems + timestamp control. GAP for us:
