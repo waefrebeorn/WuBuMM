@@ -289,6 +289,11 @@ MiniMaxChunkFeedForward(4) + sol-attn. 2-step ~75 s draft (close-up faces cyan-g
 ref-video hangs (26 min at step 0/6, uninterruptible); two chained 5 s segments via last-frame
 relay = 10.3 s near-seamless. Confirms: 8 GB feasibility with offload (user directive), draft/final
 step tiers, and last-frame-relay chaining (our G2/G3 design) over single-pass long takes.
+**CodecOPSD ref-video relay (X @hiwise_aigc 2130127728183771266, 2026-12-08)**: 15 s delivery on
+RTX 5060 8 GB (~15 min serial): character anchors (1:1 headshot + 9:16 locked-face makeup photo),
+action replication as 3x5s relay (extra_flex6, 480x864, 124f, drop_rate=66, chunks=4, peak 7.6G),
+anti-drift relay (frame 120 + headshot + makeup photo fed to next segment — our keystone re-anchor
+design verbatim), RealESRGAN_x2 final upscale to 960x1728. Validates chained-segment production.
 **Geiru Context Suite** (X @lufei1997hb 2129878511452369288): long-video chaining node — 50 segments ≈5m20s tested by author, reduced quality decay/color drift, overlapping-window continuous generation, per-segment redo without regenerating neighbors, no retraining. Another ContextWindows-class reference for our chaining design (overlap windows + seam QC).
 **ComfyUI-H3-Edit** (X @javawock7618 2129956721703760018; github javawock7618/ComfyUI-H3-Edit, v0.1.6): masked H3 editing — SAM3.1 mask manual editing, generation composited OVER excluded regions (edit stays on top, not hidden beneath). Reference for our masked-edit/inpaint gap (G1 cond segments + mask plumbing exist; SAM-driven mask authoring is host-side tooling).
 **H3 multi-person swap workflow** (X @VFXDESK 2130029554366619894): 4 ref images + source video, SAM3 per-person masks (×4), inverted color masks carry original expressions through — group-scene character replacement in ComfyUI. Masked-edit workflow reference (cf. H3-Edit above).
