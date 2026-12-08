@@ -110,6 +110,7 @@ int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/qknorm_rope_v1_shader.h"
 #include "vulkan/flash_attn_cm2_shader.h"
 #include "vulkan/flash_attn_cm4_shader.h"
+#include "vulkan/flash_attn_cm5_shader.h"
 #include "vulkan/flash_attn_cm2b32_shader.h"
 #include "vulkan/flash_attn_cm2h_shader.h"
 #include "vulkan/h3_pack_f16_shader.h"
@@ -4732,6 +4733,8 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                           flash_attn_cm2b32_shader_size, 4, 4);   /* BC=32 variant; select via H3_ATTN_CM_NAME */
     register_shader_named(ctx, "flash_attn_cm4_shader", flash_attn_cm4_shader,
                           flash_attn_cm4_shader_size, 4, 4);   /* register-Q + double-buffered KV; select via H3_ATTN_CM_NAME */
+    register_shader_named(ctx, "flash_attn_cm5_shader", flash_attn_cm5_shader,
+                          flash_attn_cm5_shader_size, 4, 4);   /* cm5: single-buffer KV + register prefetch (2 WG/SM); select via H3_ATTN_CM_NAME */
     fprintf(stderr, "VK: flash_attn_cm2 id=%d (vulkan coopmat attention, 2 wg/SM)\n", s_flash_attn_cm2_id);
     /* Same kernel, K/V bound as packed f16 (-DKV_HALF=1 in attn_kv_decl.glsl). Half the bytes for
      * bit-identical maths: the staging tiles are float16_t in both builds.
