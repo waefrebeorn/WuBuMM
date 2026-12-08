@@ -188,6 +188,15 @@ if [ "${H3_DIT_I4:-1}" = "0" ]; then export H3_I4_CACHE=0; fi
 S=$(date +%s)
 # Native exes need C:/-style paths (MSYS /c/... does not resolve through `timeout`); shell keeps $OUTDIR.
 OUTDIR_WIN=$(cygpath -m "$OUTDIR" 2>/dev/null || echo "$OUTDIR")
+# DWD zero-VAE decode (H3_DWD=1): fold the DWD adapter into the DiT (pi3 path, f32 weights)
+# and dump final-norm features for the Sol-head decoder in section 3. Verified end-to-end
+# @256p (DWD vs FCN cos 0.958 on the folded latent; head vs torch oracle cos 0.999999983).
+if [ "${H3_DWD:-0}" = "1" ]; then
+  export H3_DWD_ADAPTER="${H3_DWD_ADAPTER:-D:/models/h3_refs/dwd/pi_h3_2step_dwd_adapter.safetensors}"
+  export H3_PI3_ADAPTER="$H3_DWD_ADAPTER" H3_PI3_SCALE="${H3_PI3_SCALE:-1.0}"
+  export H3_DWD_FEATURES_OUT="$OUTDIR_WIN/dwd_feat.f32"
+  echo "[take-gpu] DWD mode: adapter fold on (f32 path; i4 packs bypassed)"
+fi
 if [ "${H3_LBH:-0}" = "1" ]; then
   # Two-stage LBH v2: FULL low-res sampling (step 1+2, clean x0) -> bilinear latent
   # resize -> re-noise to sigma1 (0.8653; mid-state resize destroys the noise spectrum
@@ -210,12 +219,29 @@ fi
 echo "[take-gpu] DiT done in $(( $(date +%s) - S ))s"
 grep -E "Sigmas:|text_len=" "$OUTDIR/dit.log" | sed 's/^/[take-gpu]   /' || true
 
-# ---- 3. VAE decode (tiled default; frame count parsed from its own log) ----
-echo "[take-gpu] 3/4 VAE tiled decode"
-timeout 900 ./build/h3_vae_gpu.exe "$VAE_CKPT" "$OUTDIR_WIN/latent.bin" "$OUTDIR_WIN/frames.f32" 36 "$T" "$LH" "$LW" > "$OUTDIR/vae.log" 2>&1
-NFRAMES=$(grep 'Done (tiled' "$OUTDIR/vae.log" | grep -oE '\([0-9]+ frames\)' | tr -d '()' | awk '{print $1}')
-[ -n "${NFRAMES:-}" ] || { echo "[take-gpu] FAIL: frame count not in vae.log" >&2; tail -5 "$OUTDIR/vae.log" >&2; exit 3; }
-echo "[take-gpu] decoded $NFRAMES frames"
+# ---- 3. decode: DWD zero-VAE head (H3_DWD=1) or tiled FCN VAE ----
+if [ "${H3_DWD:-0}" = "1" ]; then
+  echo "[take-gpu] 3/4 DWD zero-VAE decode (Sol head, no video VAE)"
+  if [ ! -f ./build/h3_dwd_sol.exe ]; then
+    echo "[take-gpu] building DWD decoder (one-time)"
+    PATH="/c/msys64/mingw64/bin:$PATH" TMP="$PWD/build/tmp" TEMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp" \
+      /c/msys64/mingw64/bin/gcc -O2 -std=c11 -Isrc tools/h3_dwd_sol.c src/wubumm_vk2.c src/wubumm_safetensors.c \
+      src/h3vk2_f16.c src/wubumm_convrot.c -o build/h3_dwd_sol.exe -lwinmm -L"C:/VulkanSDK/1.4.357.0/Lib" -lvulkan-1 \
+      > "$OUTDIR/dwd_build.log" 2>&1 || { echo "[take-gpu] FAIL: DWD decoder build (see dwd_build.log)" >&2; exit 4; }
+  fi
+  timeout 1200 ./build/h3_dwd_sol.exe "$H3_DWD_ADAPTER" "$OUTDIR_WIN/dwd_feat.f32" "$OUTDIR_WIN/frames.f32" \
+    "$T" "$LH" "$LW" > "$OUTDIR/dwd.log" 2>&1 \
+    || { echo "[take-gpu] FAIL: DWD decode (see dwd.log)" >&2; tail -5 "$OUTDIR/dwd.log" >&2; exit 3; }
+  NFRAMES=$(grep -oE 'frames .3.\[[0-9]+\]' "$OUTDIR/dwd.log" | grep -oE '[0-9]+' | tail -1)
+  [ -n "${NFRAMES:-}" ] || { echo "[take-gpu] FAIL: frame count not in dwd.log" >&2; tail -5 "$OUTDIR/dwd.log" >&2; exit 3; }
+  echo "[take-gpu] decoded $NFRAMES frames (DWD)"
+else
+  echo "[take-gpu] 3/4 VAE tiled decode"
+  timeout 900 ./build/h3_vae_gpu.exe "$VAE_CKPT" "$OUTDIR_WIN/latent.bin" "$OUTDIR_WIN/frames.f32" 36 "$T" "$LH" "$LW" > "$OUTDIR/vae.log" 2>&1
+  NFRAMES=$(grep 'Done (tiled' "$OUTDIR/vae.log" | grep -oE '\([0-9]+ frames\)' | tr -d '()' | awk '{print $1}')
+  [ -n "${NFRAMES:-}" ] || { echo "[take-gpu] FAIL: frame count not in vae.log" >&2; tail -5 "$OUTDIR/vae.log" >&2; exit 3; }
+  echo "[take-gpu] decoded $NFRAMES frames"
+fi
 
 # ---- 4. frames -> MP4 + provenance ----
 echo "[take-gpu] 4/4 MP4"
@@ -242,6 +268,7 @@ fi
   echo "text_scale: ${H3_TEXT_SCALE:-1}  embed_cache: $RAW"
   grep -E "Sigmas:|shift_video" "$OUTDIR/dit.log" || true
   grep -E "REF:|COND:|LORA:" "$OUTDIR/dit.log" || true
-  grep -E "VAE tiled: .* frames|Done \(tiled" "$OUTDIR/vae.log" || true
+  [ -f "$OUTDIR/vae.log" ] && grep -E "VAE tiled: .* frames|Done.tiled" "$OUTDIR/vae.log" || true
+  [ -f "$OUTDIR/dwd.log" ] && grep -E "frames .3." "$OUTDIR/dwd.log" || true
 } > "$OUTDIR/provenance.txt"
 echo "[take-gpu] done: $OUTDIR/take.mp4 ($NFRAMES frames)"
