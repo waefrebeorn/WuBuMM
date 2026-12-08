@@ -119,8 +119,11 @@ int pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int
           }
       } }
     /* ikj order: w[o][:] += scale * b[o][r] * a[r][:] -- sequential in both operands
-     * (vec8: o,i,r order strides a by in_dim per r step and measured ~40 s/block). */
-    for (int o = 0; o < out_dim; o++) {
+     * (vec8: o,i,r order strides a by in_dim per r step and measured ~40 s/block).
+     * Output rows are independent: parallel over rows (memory-bound axpy). */
+    int o;
+    #pragma omp parallel for schedule(static)
+    for (o = 0; o < out_dim; o++) {
         float *wr = w + (size_t)o * in_dim;
         const float *br = b + (size_t)o * rank;
         for (int r = 0; r < rank; r++) {

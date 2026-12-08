@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>      /* fabs: used by the dequant range check; -std=c11 makes the implicit decl an error */
+#if defined(_M_X64)
+#include <immintrin.h> /* F16C conversions in pi3_fold_widen */
+#endif
 #include <time.h>
 /* Per-matrix copy timing. The loader measures 196 ms for 385 MB = 1.88 GB/s, and a single bulk copy of the
  * same bytes measures 59.9 ms = 6.02 GB/s, while two copies measure 188 ms = 1.91 GB/s. So the loader looks
@@ -82,11 +85,31 @@ static int pi3_fold_widen(const uint16_t **viewp, float *arr, const char *lname,
         size_t half = n / 2;
         for (size_t i = 0; i < half; i++) { uint16_t t = copy[i]; copy[i] = copy[i + half]; copy[i + half] = t; }
     }
+#if defined(_M_X64)
+    { size_t i = 0;
+      for (; i + 8 <= n; i += 8) {
+          __m128i hv = _mm_loadu_si128((const __m128i *)(copy + i));
+          _mm256_storeu_ps(tmp + i, _mm256_cvtph_ps(hv));
+      }
+      for (; i < n; i++) tmp[i] = bw_h2f(copy[i]);
+    }
+#else
     for (size_t i = 0; i < n; i++) tmp[i] = bw_h2f(copy[i]);
+#endif
     int rc = pi3_apply_lora(lname, tmp, out_dim, in_dim, 0);
     if (rc < 0) { free(copy); free(tmp); return -1; }
     if (rc == 0 && !swap_halves) { free(copy); free(tmp); return 0; }
+#if defined(_M_X64)
+    { size_t i = 0;
+      for (; i + 8 <= n; i += 8) {
+          __m128i hv = _mm256_cvtps_ph(_mm256_loadu_ps(tmp + i), _MM_FROUND_TO_NEAREST_INT);
+          _mm_storeu_si128((__m128i *)(copy + i), hv);
+      }
+      for (; i < n; i++) copy[i] = f2h(tmp[i]);
+    }
+#else
     for (size_t i = 0; i < n; i++) copy[i] = f2h(tmp[i]);
+#endif
     free(tmp);
     *viewp = copy;
     bw->lora_owned_mask |= bit;
