@@ -2218,7 +2218,7 @@ static int dispatch_attn_cm_vk_named(wubumm_vk_ctx_t *vk, const char *cm_name, i
     /* cm4 reads Q as packed f16 from global (register fragments per K-step; no qs stage).
      * Convert once per dispatch into a cached grow-only buffer. Same rounding as cm2's
      * shared staging cast (f32->f16 RNE), so Q values are bit-identical. */
-    if (!strcmp(cm_name, "flash_attn_cm4_shader") || !strcmp(cm_name, "flash_attn_cm5_shader")) {
+    if (!strcmp(cm_name, "flash_attn_cm4_shader") || !strcmp(cm_name, "flash_attn_cm5_shader") || !strcmp(cm_name, "flash_attn_cm6_shader")) {
         static wubumm_vk_buf_t *s_q16 = NULL;
         static size_t s_q16_bytes = 0;
         static const void *s_q16_vk = NULL;
@@ -3519,13 +3519,23 @@ int main(int argc, char **argv) {
      * Allocate once for the run and reuse for every block. */
     int ffn_chunk_env = 0;
     { const char *_e = getenv("H3_FFN_CHUNK"); int _c = _e ? atoi(_e) : 0; ffn_chunk_env = (_c > 0) ? (_c & ~127) : 0; }
+    /* ALLOC SLACK (2026-12-08): with exact-fit chunk buffers (alloc == run chunk) the
+     * FFN staging contents corrupt deterministically (chunk512/1024 wrong at every
+     * chunk; chunk2048+ clean; x16 convert output itself differs under H3_NO_RECORD).
+     * Some consumer reads/writes past the logical extent and lands in the neighbouring
+     * allocation when there is no slack. Slack on the f16 convert pair (x16/ff16,
+     * +2048 rows) absorbs it at 256p (chunk1024 bit-identical); the f32 gate/up/ff
+     * buffers get +256 rows (720p chunk8192 still diverged with x16/ff16-only slack).
+     * Full +2048 slack everywhere device-loses at 720p (VRAM), hence the split. */
+    int ffn_alloc_rows = (ffn_chunk_env > 0) ? ffn_chunk_env + 2048 : 0;
+    int ffn_alloc_rows_f32 = (ffn_chunk_env > 0) ? ffn_chunk_env + 256 : 0;
     static wubumm_vk_buf_t *s_gpu_temp = NULL, *s_gpu_gate = NULL, *s_gpu_up = NULL, *s_gpu_ff = NULL;
     static size_t s_buf_tokens = 0; static const void *s_buf_vk = NULL;
     if (s_buf_vk != (const void *)vk || s_buf_tokens != (size_t)total_tokens) {
         s_gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
-        s_gpu_gate = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : total_tokens) * FD * sizeof(float), 0);
-        s_gpu_up   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : total_tokens) * FD * sizeof(float), 0);
-        s_gpu_ff   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : total_tokens) * FD * sizeof(float), 0);
+        s_gpu_gate = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows_f32 > 0 ? ffn_alloc_rows_f32 : total_tokens) * FD * sizeof(float), 0);
+        s_gpu_up   = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows_f32 > 0 ? ffn_alloc_rows_f32 : total_tokens) * FD * sizeof(float), 0);
+        s_gpu_ff   = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows_f32 > 0 ? ffn_alloc_rows_f32 : total_tokens) * FD * sizeof(float), 0);
         s_buf_tokens = (size_t)total_tokens; s_buf_vk = (const void *)vk;
     }
     wubumm_vk_buf_t *gpu_temp = s_gpu_temp;
@@ -3672,10 +3682,10 @@ int main(int argc, char **argv) {
         static wubumm_vk_buf_t *s_x16 = NULL, *s_ff16 = NULL, *s_gate_p = NULL, *s_up_p = NULL, *s_o_p = NULL;
         static size_t s_pad_rows = 0; static const void *s_p16_vk = NULL;
         if (s_p16_vk != (const void *)vk || s_pad_rows != (size_t)pad_rows) {
-            s_x16    = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * IH * sizeof(uint16_t), 0);
-            s_ff16   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * FD * sizeof(uint16_t), 0);
-            s_gate_p = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * FD * sizeof(float), 0);
-            s_up_p   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * FD * sizeof(float), 0);
+            s_x16    = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows > 0 ? ffn_alloc_rows : pad_rows) * IH * sizeof(uint16_t), 0);
+            s_ff16   = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows > 0 ? ffn_alloc_rows : pad_rows) * FD * sizeof(uint16_t), 0);
+            s_gate_p = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows_f32 > 0 ? ffn_alloc_rows_f32 : pad_rows) * FD * sizeof(float), 0);
+            s_up_p   = wubumm_vk_buf_create(vk, (size_t)(ffn_alloc_rows_f32 > 0 ? ffn_alloc_rows_f32 : pad_rows) * FD * sizeof(float), 0);
             s_o_p    = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(float), 0);
             s_pad_rows = (size_t)pad_rows; s_p16_vk = (const void *)vk;
         }
@@ -6247,7 +6257,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
              * chunks with offset views so 720p staging drops 5.8 GB -> ~2 GB. All FFN
              * math is row-local, so results are bit-identical per row. do_debug/H3_CANARY
              * force a single chunk (their full-buffer dump/poison paths assume whole rows). */
-            const uint32_t ffn_chunk = (ffn_chunk_env > 0 && !do_debug && !getenv("H3_CANARY"))
+            const uint32_t ffn_chunk = (ffn_chunk_env > 0 && !getenv("H3_CANARY") && !(do_debug && !getenv("H3_FFN_CHUNK")))
                                        ? (uint32_t)ffn_chunk_env : (uint32_t)pad_rows;
             double ff1 = 0, ff2 = 0;  /* declared here: TIMING reads them after the loop */
             for (uint32_t r0 = 0; r0 < (uint32_t)pad_rows; r0 += ffn_chunk) {
@@ -6303,7 +6313,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                       size_t nb = (size_t)FD * H * sizeof(uint16_t);
                       wubumm_vk_queue_wait(vk);   /* instrument validity: read AFTER the work lands */
                       {
-                          size_t xb = (size_t)total_tokens * H * sizeof(uint16_t);
+                          size_t xb = (size_t)real_c * H * sizeof(uint16_t);
                           uint16_t *dx = (uint16_t *)malloc(xb);
                           if (dx) {
                               wubumm_vk_buf_download(vk, x16, dx, xb);
@@ -6474,17 +6484,17 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             /* Debug: after FFN gate/up */
             if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
-                wubumm_vk_buf_download(vk, gpu_gate, dbg, (size_t)total_tokens * FD * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_gate, dbg, (size_t)real_c * FD * sizeof(float));
                 float dmin=1e30f, dmax=-1e30f;
-                for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                for (int i = 0; i < (int)real_c * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After FFN gate: full range=[%.4f, %.4f]\n", dmin, dmax);
                 { FILE *fg = fopen("build/c_ffn_gate.bin", "wb");
-                  fwrite(dbg, sizeof(float), NUM_PATCHES * FD, fg); fclose(fg); }
-                wubumm_vk_buf_download(vk, gpu_up, dbg, (size_t)total_tokens * FD * sizeof(float));
+                  fwrite(dbg, sizeof(float), (size_t)real_c * FD, fg); fclose(fg); }
+                wubumm_vk_buf_download(vk, gpu_up, dbg, (size_t)real_c * FD * sizeof(float));
                 { FILE *fu = fopen("build/c_ffn_up.bin", "wb");
-                  fwrite(dbg, 1, (size_t)total_tokens * FD * sizeof(float), fu); fclose(fu); }
+                  fwrite(dbg, 1, (size_t)real_c * FD * sizeof(float), fu); fclose(fu); }
                 dmin=1e30f; dmax=-1e30f;
-                for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                for (int i = 0; i < (int)real_c * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After FFN up: full range=[%.4f, %.4f]\n", dmin, dmax);
                 free(dbg);
             }
@@ -6499,11 +6509,11 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             /* Debug: after SwiGLU */
             if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
-                wubumm_vk_buf_download(vk, gpu_ff, dbg, (size_t)total_tokens * FD * sizeof(float));
+                wubumm_vk_buf_download(vk, gpu_ff, dbg, (size_t)real_c * FD * sizeof(float));
                 { FILE *fs = fopen("build/c_swiglu.bin", "wb");
-                  fwrite(dbg, 1, (size_t)total_tokens * FD * sizeof(float), fs); fclose(fs); }
+                  fwrite(dbg, 1, (size_t)real_c * FD * sizeof(float), fs); fclose(fs); }
                 float dmin=1e30f, dmax=-1e30f;
-                for (int i = 0; i < NUM_PATCHES * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
+                for (int i = 0; i < (int)real_c * FD; i++) { if (dbg[i]<dmin) dmin=dbg[i]; if (dbg[i]>dmax) dmax=dbg[i]; }
                 fprintf(stderr, "    After SwiGLU: full range=[%.4f, %.4f]\n", dmin, dmax);
                 free(dbg);
             }

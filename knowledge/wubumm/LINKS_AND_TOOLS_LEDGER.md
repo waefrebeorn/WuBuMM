@@ -534,3 +534,15 @@ RAM, activations tiled/windowed, register-blocked coopmat GEMMs). Re-scored feas
 
 Status of the two conditioning-era bugs found by this audit's predecessor work: gemm_i8_tiled tile-transpose
 (cos 0.007 -> 0.998) and gpu_attn_out undersize — WIRED/fixed 2026-12-06 (commit e465bb7).
+
+- **720p kernel verdicts (VKPROF step0-exit, RTX 2080S, 2026-12-08)**: baseline v16 GEMM 332.9s +
+  cm2 attn 190.4s per step. FALSIFIED (all bit-identical @256p): v19 spike_gemm6 port GEMM 606s
+  (spike harness 20.3T @32256 shape does NOT transfer in-engine — constant-fill/warm-L2 artifact;
+  their own doc §8f warns probe≠deliverable); v20 = v16+PAD skew 368.4s (+11%); cm4 double-buffer attn
+  255.5s (occupancy loss); cm5 reg-prefetch attn 193.8s (wash); cm6 exact-skip@100 attn 204.8s (skip~0).
+  WINNERS: full-chunk FFN (H3_FFN_CHUNK=pad_rows) GEMM 294.3s (-11.6%); pf-copy loads + lazy upload
+  fences (bit-identical @256p). ATTN exact-skip margin 30 (cm6) built, unmeasured at time of writing.
+- **720p state divergence**: post-pf/lazy/chunk-binary step0 state (34756e01) differs from pre-pf p0
+  baseline (6d9cf12a) at VELOCITY rms 1.4123 vs 1.4120 (params sane, cos-class ~1). Discriminator
+  H3_WLOAD_PF=1+H3_UPLOAD_PIPE=0 launched 2026-12-08 — see session. Until resolved, 720p exactness
+  claims rest on @256p md5 gates only.

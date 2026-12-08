@@ -98,6 +98,7 @@ int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/gemm_coopmat_v17_shader.h"
 #include "vulkan/gemm_coopmat_v18_shader.h"
 #include "vulkan/gemm_coopmat_v19_shader.h"
+#include "vulkan/gemm_coopmat_v20_shader.h"
 #include "vulkan/gemm_coopmat_i8raw_shader.h"
 #include "vulkan/gemm_coopmat_i4raw_shader.h"   /* int4 sibling: same tiling, nibbles expanded in shared */
 #include "vulkan/gemm_coopmat_i4g_shader.h"     /* int4 + group-wise scales (4.5 bits/weight) */
@@ -111,6 +112,7 @@ int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/flash_attn_cm2_shader.h"
 #include "vulkan/flash_attn_cm4_shader.h"
 #include "vulkan/flash_attn_cm5_shader.h"
+#include "vulkan/flash_attn_cm6_shader.h"
 #include "vulkan/flash_attn_cm2b32_shader.h"
 #include "vulkan/flash_attn_cm2h_shader.h"
 #include "vulkan/h3_pack_f16_shader.h"
@@ -2114,6 +2116,7 @@ static int s_gemm_v16_id = -1;     /* v10s + double-buffered mainloop (latency h
 static int s_gemm_v17_id = -1;     /* v16 at 128x256 tile, env H3_CMAT_V17 */
 static int s_gemm_v18_id = -1;     /* v16 with FP16 accumulate (89T ceiling, draft numerics), env H3_CMAT_V18 */
 static int s_gemm_v19_id = -1;     /* spike_gemm6 port: 64x64 tile, uvec4 staging + skew + reg-prefetch (19.4T measured), env H3_CMAT_V19 */
+static int s_gemm_v20_id = -1;     /* v16 + PAD=8 shared skew (WuBuTiling recipe), env H3_CMAT_V20 */
 static int s_gemm_i8cm_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
 static int s_gemm_i8cm_probe_id = -1;
 static int s_gemm_f16cm_id = -1;   /* source-built f16 coopmat kernel */
@@ -2748,6 +2751,15 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
      * where it matters -- 720p step1 595s vs v13 748s vs v10 ~870s (est). H3_NO_CMAT_V10S=1
      * restores the v13-first order below. */
     if (use_v10s < 0) use_v10s = getenv("H3_NO_CMAT_V10S") ? 0 : 1;
+    {   /* v20: v16 + PAD=8 shared skew (WuBuTiling TENSOR_CORES recipe). Env H3_CMAT_V20. */
+        static int use_v20 = -1;
+        if (use_v20 < 0) use_v20 = (getenv("H3_CMAT_V20") && getenv("H3_CMAT_V20")[0] != '0') ? 1 : 0;
+        if (use_v20 && s_gemm_v20_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
+            uint32_t p20[4] = { M, N, K, 0 };
+            wubumm_vk_buf_t *b20[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+            return wubumm_vk_dispatch(ctx, s_gemm_v20_id, b20, 5, p20, 4, N / 128u, M / 128u, 1);
+        }
+    }
     {   /* v19: spike_gemm6 port (64x64 tile, uvec4 staging, PAD skew, register prefetch;
          * measured 19.4 TFLOPS at fc shapes on this card vs v16 ~3.5-4). Env H3_CMAT_V19. */
         static int use_v19 = -1;
@@ -4613,6 +4625,8 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             gemm_coopmat_v18_shader_size, 5, 4);
             s_gemm_v19_id = register_shader(ctx, gemm_coopmat_v19_shader,
                                             gemm_coopmat_v19_shader_size, 3, 4);
+            s_gemm_v20_id = register_shader(ctx, gemm_coopmat_v20_shader,
+                                            gemm_coopmat_v20_shader_size, 5, 4);
             /* 6 bindings (A f16, W int8 words, C, A uvec4, unused, scale) and a 5-word push that
              * carries scale_row_offset: the per-row scale table is sliced for q/k/v, so the row base
              * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */
@@ -4735,6 +4749,8 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                           flash_attn_cm4_shader_size, 4, 4);   /* register-Q + double-buffered KV; select via H3_ATTN_CM_NAME */
     register_shader_named(ctx, "flash_attn_cm5_shader", flash_attn_cm5_shader,
                           flash_attn_cm5_shader_size, 4, 4);   /* cm5: single-buffer KV + register prefetch (2 WG/SM); select via H3_ATTN_CM_NAME */
+    register_shader_named(ctx, "flash_attn_cm6_shader", flash_attn_cm6_shader,
+                          flash_attn_cm6_shader_size, 4, 4);   /* cm6: cm5 + exact dead-tile skip (tela pattern); select via H3_ATTN_CM_NAME */
     fprintf(stderr, "VK: flash_attn_cm2 id=%d (vulkan coopmat attention, 2 wg/SM)\n", s_flash_attn_cm2_id);
     /* Same kernel, K/V bound as packed f16 (-DKV_HALF=1 in attn_kv_decl.glsl). Half the bytes for
      * bit-identical maths: the staging tiles are float16_t in both builds.
@@ -4986,8 +5002,15 @@ uint32_t wubumm_vk_shader_buffers(wubumm_vk_ctx_t *ctx, int shader_id) {
     return ctx->shaders[shader_id].num_buffers;
 }
 
-/* Record mode: dispatches issued while this is non-NULL are recorded, not submitted. */
-static wubumm_vk_batch_t *g_rec = NULL;
+/* Record mode: dispatches issued while this is non-NULL are recorded, not submitted.
+ * THREAD-LOCAL (2026-12-08): a plain file-scope g_rec let the prefetch/prepare worker's
+ * dispatches (weight converts in prepare_block_weights) be captured into the MAIN
+ * thread's in-progress batch -- two threads recording one VkCommandBuffer is UB and
+ * produced nondeterministic corruption that scaled with dispatch count per block
+ * (FFN chunking crossed the threshold: chunk512/1024 wrong, chunk2048 lucky, single
+ * chunk clean). The thread that calls record_begin owns the batch; every other
+ * thread dispatches immediately (register-stacking doc §8c: bind TLS per thread). */
+static _Thread_local wubumm_vk_batch_t *g_rec = NULL;
 
 static void vk_rec_flush_if_open(wubumm_vk_ctx_t *ctx) {
     if (!g_rec) return;
