@@ -420,5 +420,21 @@ foundation-first; each item lands gated (md5/cosine vs reference) and Vulkan-onl
 - **G14 Seed-faithfulness**: paper read; our chain is run-to-run deterministic (proven). The frame-12 drift
   symptom predates the conditioning fix — retest before any sampler work.
 
+**SIZE-DISMISSAL RE-AUDIT (2026-12-08, user directive)**: everything below was parked as "too large for
+8 GB" — wrong under hive streaming (only the current block resident; weights stream block-by-block from
+RAM, activations tiled/windowed, register-blocked coopmat GEMMs). Re-scored feasible on this rig:
+- **Kandinsky ImageSR 2.0** (G9): 2.7B @fp16 = 5.4 GB streamed per-layer-chunk + tiled activations fits;
+  whole-model Vulkan port unblocked (was "last").
+- **MiniMini-H3** (G6): 9.29 GiB file; hive-streamed blocks ~0.8 GB resident at a time — fits; still
+  needs LICENSE read (custom `other`) before any use.
+- **LBH learned upscaler**: 182M params (~0.4 GB fp16) + conv activations tiled — fits trivially;
+  Vulkan port candidate re-opened (bilinear LBH parked on quality, learned net is the viable form).
+- **DWD head @720p**: adapter blocks ~1.1 GB fp16 total; Sol window buffers sized by window (1280 rows),
+  full-seq feature buffers 24024x2048 f32 = 197 MB each — fits; 720p timing still to measure end-to-end.
+- **4-step pika finals @720p / long-form chaining**: blockers were time/VRAM-residency, not feasibility;
+  hive streaming + v10s GEMM + DWD decode put full-length 720p in reach (user demo claim 2026-12-08).
+- **tela kernels**: "sm_86+ only" dismissal void — source is ours to port (user, 2026-12-07); CUTLASS
+  configs port as tiling constants to Vulkan coopmat (already mined: int8 tile 128x256x64/swizzle8).
+
 Status of the two conditioning-era bugs found by this audit's predecessor work: gemm_i8_tiled tile-transpose
 (cos 0.007 -> 0.998) and gpu_attn_out undersize — WIRED/fixed 2026-12-06 (commit e465bb7).
