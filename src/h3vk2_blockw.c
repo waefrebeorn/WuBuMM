@@ -170,6 +170,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     int8_t *tmp_out = malloc(wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
     char kb_o[256]; const char *k_o = pi3_key(name, kb_o, sizeof kb_o);
+    if (bi >= 46 && getenv("H3_PI3_NO_FULL46")) k_o = NULL;
     const char *nm_o = k_o ? k_o : name;
     wubumm_st_t *st_out = h3vk2_wload_pick(wl, k_o ? pi3_adapter : st, nm_o);
     if (!h3vk2_wload_is_i8(st_out, nm_o)) {
@@ -213,6 +214,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
     char kb_1[256]; const char *k_1 = pi3_key(name, kb_1, sizeof kb_1);
+    if (bi >= 46 && getenv("H3_PI3_NO_FULL46")) k_1 = NULL;
     const char *nm_1 = k_1 ? k_1 : name;
     wubumm_st_t *st_fc1 = h3vk2_wload_pick(wl, k_1 ? pi3_adapter : st, nm_1);
     if (!h3vk2_wload_is_i8(st_fc1, nm_1)) {
@@ -250,6 +252,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     int8_t *tmp_fc2 = malloc(wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
     char kb_2[256]; const char *k_2 = pi3_key(name, kb_2, sizeof kb_2);
+    if (bi >= 46 && getenv("H3_PI3_NO_FULL46")) k_2 = NULL;
     const char *nm_2 = k_2 ? k_2 : name;
     wubumm_st_t *st_fc2 = h3vk2_wload_pick(wl, k_2 ? pi3_adapter : st, nm_2);
     if (!h3vk2_wload_is_i8(st_fc2, nm_2)) {
