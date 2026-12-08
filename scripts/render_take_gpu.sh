@@ -25,6 +25,16 @@ set -eu
 cd "$(dirname "$0")/.."
 
 PROMPT="${1:?prompt required}"
+# Production prompt format (LakonLab/episodic convention), opt-in: bare prompts stay the
+# proven default. H3_SOUNDSCAPE / H3_MUSIC append their sections when set.
+if [ "${H3_PROMPT_FORMAT:-}" = "prod" ]; then
+  PROMPT="integrated_multimodal_description: [Shot 1] $PROMPT"
+  [ -n "${H3_SOUNDSCAPE:-}" ] && PROMPT="$PROMPT
+overall_soundscape: $H3_SOUNDSCAPE"
+  [ -n "${H3_MUSIC:-}" ] && PROMPT="$PROMPT
+non_diegetic_music: $H3_MUSIC"
+  echo "[take-gpu] prompt formatter: prod (integrated_multimodal_description)"
+fi
 OUTDIR="${2:?outdir required}"
 W="${3:-1248}"; H="${4:-704}"; T="${5:-7}"
 

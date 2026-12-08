@@ -410,8 +410,11 @@ foundation-first; each item lands gated (md5/cosine vs reference) and Vulkan-onl
 - **G5/G7/G8 LoRA applicator** (shared machinery): AnyFlow 4-step LoRAs (T2VA + Ref2VA 33B stereo);
   masked per-character LoRA (spatial mask at forward, bf16/fp8/int8-safe); Variable Clock LoRA
   (per-latent seconds conditioning). Today pi2step is a merged checkpoint; no runtime LoRA path exists.
-- **G6 MiniMini-H3 option**: 9.29 GiB DiT (size verified on HF). Resident-light fast path; license `other`
-  — read LICENSE before any use.
+- **G6 MiniMini-H3 option**: 9.29 GiB DiT (size verified on HF). Hive-streamed it fits 8 GB (see
+  size re-audit). LICENSE READ 2026-12-08: file is the MiniMax H3 Community License Agreement —
+  same terms as base H3 (territory-restricted grant: worldwide excl. EU/UK/Korea/USA; derivatives
+  allowed in-territory; >$20M/yr revenue needs separate written authorization). No new restriction
+  beyond base H3; territory applicability is a user-side determination. Not adopted yet.
 - **G11 Burn-inspector finishing**: bilateral chroma fix as a Vulkan kernel + stripe/chroma metrics as a
   take-script QC gate. Upstream-staleness check first (grid fixed upstream; this is now finishing only).
 - **G13 CODA epilogue fusion**: residual/bias/swiglu into GEMM epilogues (speed; VAE FFN is the hot spot).
