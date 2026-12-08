@@ -53,6 +53,11 @@ kernel: `delta *= mask[token]`. For multi-character MV frames it means one model
 model swap and no weight mutation.
 **Status:** SPEC'D — high priority. Kernel shape: for each token in the patch grid, look up a box id, scale the
 per-box LoRA delta. Costs one extra multiply in the LoRA applicator, nothing in storage.
+**MOSS-Image distillation LoRAs** (X @mapte_fireball 2129904965967892877, 2026-12-07): new distilled
+LoRAs cut MOSS-Image 50 steps -> 2 steps (SFT, ~1/19 GPU time) / 4 steps (Base, ~1/17); CFG=1 drops
+evaluations 100 -> 2-4 while keeping fine texture. Adjacent-model reference (still image, not our H3
+stack); corroborates the few-step-LoRA direction (pi-Flow/AnyFlow pattern: CFG=1 + distilled schedule).
+Not adopted (different model family); watch for an H3/MOSS-video equivalent.
 **Deep-research (2026-12-08):** tela ref_branch.cu alpha = metadata lora_alpha else rank (scale 1.0) else
 per-tensor `.alpha` — confirms H3_PI3_SCALE=1.0 for Lakonik adapters (metadata has no lora_alpha).
 **ncnn PR#7308 deep-read (2026-12-08)**: Convolution3D Vulkan branch selection (mirrors Conv2D):

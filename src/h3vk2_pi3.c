@@ -68,6 +68,8 @@ int pi3_has(const char *name) {
 
 int pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int rank) {
     if (!pi3_adapter) return 0;
+    { const char *only = getenv("H3_PI3_ONLY");
+      if (only && *only && !strstr(base_name, only)) return 0; }
     char name[256], kb[256];
     snprintf(name, sizeof(name), "%s.lora_A.weight", base_name);
     const char *ka = pi3_key(name, kb, sizeof(kb));
