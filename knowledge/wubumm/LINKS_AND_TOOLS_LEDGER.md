@@ -53,6 +53,17 @@ kernel: `delta *= mask[token]`. For multi-character MV frames it means one model
 model swap and no weight mutation.
 **Status:** SPEC'D — high priority. Kernel shape: for each token in the patch grid, look up a box id, scale the
 per-box LoRA delta. Costs one extra multiply in the LoRA applicator, nothing in storage.
+**DWD-adapter fold investigation (2026-12-08, open)**: end-to-end folded DiT latent is rainbow-fringed
+(structure coherent) at every constant scale; decoders agree (DWD vs FCN cos 0.958) so fault is DiT-side.
+Matrix (256p, vision): base unfolded COHERENT; overrides-only (scale0/ONLY=zzz) corrupt pre-swap-fix;
++1.0 our-grid fringed; −1.0 our-grid fringed-less (best); −2.0 melt; −1.0 LL-grid melt; +1.0 LL-grid
+fringed (DWD milder). Exonerated by direct tensor compare: adaln overrides (cos 1.0 = identical to base),
+final layer (all cos ~1.0), to_out/fc2-full layouts. Confirmed: adapter fc1 is [up;gate] vs base [gate;up]
+(cos −0.001 → 0.9993 swapped; tela lora_policy.cpp swap=true agrees). Module-only folds (fc1/out/fc2 each
++1.0) ALL fringe equally → global semantics, not one layout. DX policy decoded (ComfyUI-piFlow dx.py):
+sampler-side x0-interpolation; at h=0/N=1 exactly equivalent to Euler on grid points [σ=1.0, 0.8571].
+Remaining suspects: blocks 46-49 full fc2 (cos 0.988, rel-delta ~15%), fold sign/scale interplay, audio-row
+schedule under DX. Next: overrides-only rerun post-swap-fix isolates LoRA-delta vs full-weight corruption.
 **MOSS-Image distillation LoRAs** (X @mapte_fireball 2129904965967892877, 2026-12-07): new distilled
 LoRAs cut MOSS-Image 50 steps -> 2 steps (SFT, ~1/19 GPU time) / 4 steps (Base, ~1/17); CFG=1 drops
 evaluations 100 -> 2-4 while keeping fine texture. Adjacent-model reference (still image, not our H3
@@ -273,6 +284,10 @@ emotion/ambience/SFX/music from video ref with split stems + timestamp control. 
 our take chain is video-only — DiT writes audio latents (build/h3_dit_audio_latent.bin,
 H3_AUDIO_ROWS derived) but nothing decodes/muxes them. Closeable part = H3 audio VAE decode
 + MP4 mux; Seed-style stem separation is external/post, noted not adopted.
+**Audio-duration scaling VERIFIED in code (2026-12-08)**: AUDIO_LATENTS = round(pixel_frames*40/24)
+from the compile-time lattice (40 Hz audio latents; T32/107f -> 178/ch ✓ matches decode;
+T37/124f -> 207/ch flagship). Runtime rows split channel-major halves; env override loud. G17
+duration-scaling sub-gap closed; decode+mux shipped (flagship stereo ✓, decoder cos 0.99999998).
 **Native duration + long-form** (MiniMax docs + Comfy H3-native tutorial, fetched 2026-12-07):
 H3 single-pass spec = 4–15s @24fps, 32kHz stereo (trained length ~362 frames). Our takes used
 T=7 latent = 22 frames ≈ 0.92s — wrong duration. Beyond 15s the reference method is ComfyUI
