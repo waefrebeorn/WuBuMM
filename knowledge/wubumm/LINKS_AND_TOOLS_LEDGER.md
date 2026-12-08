@@ -546,3 +546,14 @@ Status of the two conditioning-era bugs found by this audit's predecessor work: 
   baseline (6d9cf12a) at VELOCITY rms 1.4123 vs 1.4120 (params sane, cos-class ~1). Discriminator
   H3_WLOAD_PF=1+H3_UPLOAD_PIPE=0 launched 2026-12-08 — see session. Until resolved, 720p exactness
   claims rest on @256p md5 gates only.
+- **720p chunk resolution (2026-12-08, measured)**: chunk512/1024 corruption @256p was exact-fit
+  staging allocations (x16 convert output itself wrong under NO_RECORD); alloc slack (+2048 rows
+  x16/ff16, +256 gate/up/ff) makes ALL chunk sizes bit-identical @256p (9c5556e3). @720p DEFAULT
+  (single chunk) state bc4eb3dc reproduced x4 configs — production-safe. @720p chunk8192 still
+  diverges deterministically (ca00a7dc, reproduced x3 incl NO_RECORD — batch/TLS/pf/lazy all
+  exonerated); chunk2048 @720p device-loses at fc2. Do NOT use chunked FFN at 720p until the
+  alloc-layout-sensitive overrun is found. VRAM census @720p: device-local demand >8GB at init;
+  gate_p/up_p/ff16 fall back to host (PCIe GEMM traffic ~3x) — the engine-vs-bench GEMM gap
+  (294s vs ~105s implied) is buffer residency + interleave, NOT clocks (1995MHz sustained) and
+  NOT batch barriers (NO_RECORD same pace). Tight-loop kernel rates: fc1 300ms, qkv 452ms
+  (v16 == v19) = 16.5 TFLOPS both.

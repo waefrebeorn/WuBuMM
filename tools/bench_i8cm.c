@@ -95,8 +95,8 @@ int main(int argc, char **argv) {
     wubumm_vk_buf_upload(vk, bW, W, (size_t)N * K);
     wubumm_vk_wait_uploads(vk);
 
-    int rc = wubumm_vk_gemm_coopmat_i8(vk, bC, bA, bW, M, N, K);
-    if (rc != 0) { printf("int8 coopmat rc=%d (shape not tileable: needs M%%128 N%%128 K%%32)\n", rc); return 1; }
+    int rc = getenv("H3_BENCH_F16ONLY") ? -99 : wubumm_vk_gemm_coopmat_i8(vk, bC, bA, bW, M, N, K);
+    if (rc != 0) { printf("int8 coopmat rc=%d (skipping to f16 bench)\n", rc); goto bench16; }
     wubumm_vk_buf_download(vk, bC, C, sizeof(float) * (size_t)M * N);
 
     /* ---- numeric gate against a double reference over a row/column sample ---- */
@@ -182,6 +182,7 @@ int main(int argc, char **argv) {
     }
     double flops = 2.0 * M * N * (double)K;
 
+bench16: best8 = 1e30;
     uint16_t *Ah = malloc(sizeof(uint16_t) * (size_t)M * K);
     uint16_t *Wh = malloc(sizeof(uint16_t) * (size_t)N * K);
     for (size_t i = 0; i < (size_t)M * K; i++) Ah[i] = f2h((float)A[i]);
@@ -195,7 +196,8 @@ int main(int argc, char **argv) {
         wubumm_vk_wait_uploads(vk);
         wubumm_vk_gemm_force(0);
         best16 = 1e30;
-        for (int r = 0; r < 3; r++) {
+        int reps = getenv("H3_BENCH_REPS") ? atoi(getenv("H3_BENCH_REPS")) : 3;
+        for (int r = 0; r < reps; r++) {
             double t0 = now_ms();
             if (wubumm_vk_gemm_coopmat_v6(vk, bC, hA, hW, M, N, K) != 0) { best16 = -1.0; break; }
             double dt = now_ms() - t0;

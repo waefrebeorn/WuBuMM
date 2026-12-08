@@ -305,7 +305,17 @@ wubumm_vk_buf_t *wubumm_vk_buf_create(wubumm_vk_ctx_t *ctx, size_t size, int hos
     ai.allocationSize = mr.size;
     VkMemoryPropertyFlags props;
     double _a0 = up_now_ms();   /* how long the alloc itself takes; a 1.5 GB commit is not free */
-    if (host_visible) {
+    if (host_visible == 2) {
+        /* HOST-ONLY preference (2026-12-08 VRAM audit): capacity pressure at 720p pushed
+         * the hot FFN staging into host fallbacks when cold buffers grabbed device-local
+         * first. Mode 2 never tries DEVICE_LOCAL (not even BAR). */
+        props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        ai.memoryTypeIndex = find_mem_type(ctx->physical, mr.memoryTypeBits, props);
+        if (vkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS) {
+            vkDestroyBuffer(ctx->device, buf->buffer, NULL); free(buf); return NULL;
+        }
+        host_visible = 1;
+    } else if (host_visible) {
         /* Try DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT first (BAR memory).
          * This gives CPU direct access to GPU VRAM without staging copies.
          * Falls back to plain HOST_VISIBLE if BAR is full/unavailable. */
