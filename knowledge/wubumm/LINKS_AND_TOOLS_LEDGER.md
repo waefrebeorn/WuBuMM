@@ -557,3 +557,8 @@ Status of the two conditioning-era bugs found by this audit's predecessor work: 
   (294s vs ~105s implied) is buffer residency + interleave, NOT clocks (1995MHz sustained) and
   NOT batch barriers (NO_RECORD same pace). Tight-loop kernel rates: fc1 300ms, qkv 452ms
   (v16 == v19) = 16.5 TFLOPS both.
+- **Attn kernel trials @720p (VKPROF step0, all falsified vs cm2 190.4s)**: cm1 BR64 213.0s (loose
+  numerics), cm4 double-buffer 255.5s (occupancy), cm5 reg-prefetch 193.8s (wash), cm6 exact-skip
+  @100 204.8s (skip~0), cm6@30 204.2s AND INEXACT (state 58250afa != bc4eb3dc): skip predicate is
+  per-lane (own-row m) while PV is subgroup-cooperative — mixed skip reads stale P into PV.
+  Correct form needs subgroupMin(m) uniformity; expected gain small (skip fire rate low). Line closed.
