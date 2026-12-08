@@ -44,7 +44,7 @@ LW=$((W / 16)); LH=$((H / 16))
 
 TEXTENC_CKPT="${H3_TEXTENC_CKPT:-D:/code/Wan2GP/ckpts/Qwen3-VL-32B-Instruct/Qwen3-VL-32B-Instruct-layer50_quanto_bf16_int8.safetensors}"
 MANIFEST32="build/qwen3vl32.manifest.json"
-DIT_CKPT="${H3_DIT_CKPT:-D:/models/h3_ref/minimax_h3_pi2step_f16_ref.safetensors}"
+DIT_CKPT="${H3_DIT_CKPT:-C:/HOT/models/minimax_h3_pi2step_f16_ref.safetensors}"
 VAE_CKPT="${H3_VAE_CKPT:-D:/models/h3_refs/MiniMax-H3-video_vae_fp16.safetensors}"
 export QWEN_TAP=50   # 32B checkpoint is truncated at layer 50; tap = last hidden, unnormalized
 
@@ -178,7 +178,7 @@ fi
 echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
 warmup "$DIT_CKPT"
 cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
-export H3_RESIDENT_IMAGE="${H3_RESIDENT_IMAGE:-1}"  # whole checkpoint into committed RAM at open (memcpy-speed serving; mmap trimming cost ~18s/block @720p). Needs LOW WS pin (45GB pin + 37GB commit = alloc blowup, measured segfault).
+export H3_RESIDENT_IMAGE="${H3_RESIDENT_IMAGE:-0}"  # whole checkpoint into committed RAM at open (memcpy-speed serving; needs LOW WS pin). OFF by default: 37GB commit + 720p staging allocs blew the commit limit (measured segfault). Arena+pin below is the safe 720p path.
 if [ "$H3_RESIDENT_IMAGE" = "1" ]; then export H3_WS_MIN_MB="${H3_WS_MIN_MB:-8000}"; else export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"; export H3_ST_ARENA="${H3_ST_ARENA:-1}"; fi
 export H3_R2X="${H3_R2X:-0}"        # hive-staged weight uploads; OPT-IN: intermittent livelock observed
                                       # (native480gtr step2 blk28: worker/main ready-flag race, 300s fence
@@ -193,14 +193,14 @@ OUTDIR_WIN=$(cygpath -m "$OUTDIR" 2>/dev/null || echo "$OUTDIR")
 # and dump final-norm features for the Sol-head decoder in section 3. Verified end-to-end
 # @256p (DWD vs FCN cos 0.958 on the folded latent; head vs torch oracle cos 0.999999983).
 if [ "${H3_DWD:-0}" = "1" ]; then
-  export H3_DWD_ADAPTER="${H3_DWD_ADAPTER:-D:/models/h3_refs/dwd/pi_h3_2step_dwd_adapter.safetensors}"
+  export H3_DWD_ADAPTER="${H3_DWD_ADAPTER:-C:/HOT/models/pi_h3_2step_dwd_adapter.safetensors}"
   export H3_PI3_ADAPTER="$H3_DWD_ADAPTER" H3_PI3_SCALE="${H3_PI3_SCALE:-1.0}"
   export H3_PI3_GPU_FOLD="${H3_PI3_GPU_FOLD:-1}"   # Vulkan delta fold (127s vs 203s @256p, cos-verified vs numpy)
   # Folded i4 pack cache (DRAFT tier, H3_PI3_PACK=1): first run folds+packs fc1/fc2 to disk,
   # later runs load packs (fast) but i4 quant degrades quality vs the f16 fold (measured
   # @256p: face smear). Production DWD takes use the GPU f16 fold above; packs are QC-only.
   if [ "${H3_PI3_PACK:-0}" = "1" ]; then
-    export H3_PI3_PACK_DIR="${H3_PI3_PACK_DIR:-D:/models/h3_refs/dwd/packcache}"
+    export H3_PI3_PACK_DIR="${H3_PI3_PACK_DIR:-C:/HOT/models/packcache}"
     mkdir -p "$(cygpath -u "$H3_PI3_PACK_DIR" 2>/dev/null || echo "$H3_PI3_PACK_DIR")"
     export H3_I4_CACHE="$H3_PI3_PACK_DIR" H3_GEMM_I4G=1
     _adpsz=$(stat -c%s "$H3_DWD_ADAPTER" 2>/dev/null || echo 0)
