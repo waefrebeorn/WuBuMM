@@ -6622,6 +6622,44 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             tstamp("pre final-layer GEMM");
             if (velocity) {
                 const float *vx = audio_x + (size_t)video_start * H;
+                /* DWD feature dump (env-gated, no-op otherwise): post-dwd_norm_out video
+                 * tokens for the SolH3DWDHead. Spec (LakonLab MiniMaxH3DWDAdaLayerNormOut):
+                 * RMSNorm WITHOUT weight, modulated by [scale;shift] =
+                 * dwd_norm_out.linear(silu(emb)) -- scale-first chunk, inverse of the pruned
+                 * norm_out order above. Written every step; last step's file is the input. */
+                static float *dwd_lin_w = NULL, *dwd_lin_b = NULL;
+                static int dwd_lin_loaded = 0;
+                float *dwd_feat = NULL, *fm_dwd = NULL;
+                const char *dwd_out = getenv("H3_DWD_FEATURES_OUT");
+                if (dwd_out && !dwd_lin_loaded) {
+                    dwd_lin_loaded = 1;
+                    const char *adp = getenv("H3_DWD_ADAPTER");
+                    if (adp) {
+                        wubumm_st_t *ast = wubumm_st_open(adp);
+                        if (ast) {
+                            static const char *wnames[] = { "dwd_norm_out.linear.weight", "transformer.dwd_norm_out.linear.weight", "model.dwd_norm_out.linear.weight", NULL };
+                            static const char *bnames[] = { "dwd_norm_out.linear.bias", "transformer.dwd_norm_out.linear.bias", "model.dwd_norm_out.linear.bias", NULL };
+                            int64_t wc = 0;
+                            for (int i = 0; wnames[i] && !dwd_lin_w; i++) dwd_lin_w = wubumm_st_get_f32(ast, wnames[i], &wc);
+                            if (dwd_lin_w && wc != (int64_t)2 * H * TE) { free(dwd_lin_w); dwd_lin_w = NULL; fprintf(stderr, "DWD: linear weight count %lld != 2H*TE %d\n", (long long)wc, 2 * H * TE); }
+                            for (int i = 0; bnames[i] && !dwd_lin_b; i++) { int64_t bc = 0; dwd_lin_b = wubumm_st_get_f32(ast, bnames[i], &bc); if (dwd_lin_b && bc != (int64_t)2 * H) { free(dwd_lin_b); dwd_lin_b = NULL; } }
+                            wubumm_st_close(ast);
+                        }
+                    }
+                    fprintf(stderr, "DWD: norm linear %s from %s\n", dwd_lin_w ? "loaded" : "MISSING", adp ? adp : "(H3_DWD_ADAPTER unset)");
+                }
+                if (dwd_out && dwd_lin_w && dwd_lin_b) {
+                    fm_dwd = (float*)malloc((size_t)2 * H * sizeof(float));
+                    float semb[TE];
+                    for (int t2 = 0; t2 < TE; t2++) { float e2 = emb[t2]; semb[t2] = e2 / (1.0f + expf(-e2)); }
+                    for (int j2 = 0; j2 < 2 * H; j2++) {
+                        double acc = dwd_lin_b[j2];
+                        for (int t2 = 0; t2 < TE; t2++) acc += (double)semb[t2] * dwd_lin_w[(size_t)j2 * TE + t2];
+                        fm_dwd[j2] = (float)acc;
+                    }
+                    dwd_feat = (float*)malloc((size_t)NUM_PATCHES * H * sizeof(float));
+                    if (!dwd_feat) { free(fm_dwd); fm_dwd = NULL; }
+                }
                 int q;
                 #pragma omp parallel for schedule(static)
                 for (q = 0; q < NUM_PATCHES; q++) {
@@ -6631,6 +6669,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                     float inv = (float)(1.0 / sqrt(ss / (double)H + 1e-5));
                     for (int i = 0; i < H; i++)
                         vhn[i] = xi[i] * inv * fl_norm_w[i] * (1.0f + fm[H + i]) + fm[i];
+                    if (dwd_feat) { float *fr = dwd_feat + (size_t)q * H; for (int i = 0; i < H; i++) fr[i] = xi[i] * inv * (1.0f + fm_dwd[i]) + fm_dwd[H + i]; }
                     for (int j = 0; j < VIDEO_CH; j++) {
                         double acc = final_layer_bias[j];
                         for (int i = 0; i < H; i++) acc += (double)final_layer_weight[(size_t)j * H + i] * vhn[i];
@@ -6640,6 +6679,13 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                     if (q == NUM_PATCHES - 1) { FILE *f4=fopen("build/c_xi_last.bin","wb"); if(f4){ fwrite(xi,sizeof(float),H,f4); fclose(f4);} }
                     free(vhn);
                 }
+                if (dwd_feat) {
+                    FILE *fdf = fopen(dwd_out, "wb");
+                    if (fdf) { fwrite(dwd_feat, sizeof(float), (size_t)NUM_PATCHES * H, fdf); fclose(fdf); fprintf(stderr, "DWD: features dumped -> %s (step %d)\n", dwd_out, step); }
+                    else fprintf(stderr, "DWD: FATAL cannot open %s for feature dump\n", dwd_out);
+                    free(dwd_feat);
+                }
+                free(fm_dwd);
                 tstamp("final-layer GEMM (CPU, OMP)");
                 { double vr = 0, vm = 0; size_t nv = (size_t)NUM_PATCHES * VIDEO_CH;
                   for (size_t i = 0; i < nv; i++) { vr += (double)velocity[i] * velocity[i]; vm += velocity[i]; }
