@@ -100,6 +100,13 @@ def block(x, g, sd, pfx, shifted):
     rope_emb = rope(T, H, W, s, st)
     rotate_(q[:N].view(B, -1, HEADS, DH), rope_emb)
     rotate_(k[:N].view(B, -1, HEADS, DH), rope_emb)
+    import os as _os
+    if _os.environ.get('H3_ORACLE_DUMP') and not shifted and _os.environ.get('_ORACLE_QDUMPED') is None:
+        _os.environ['_ORACLE_QDUMPED'] = '1'
+        _p = _os.environ['H3_ORACLE_DUMP']
+        q[:N].numpy().astype(np.float32).tofile(f'{_p}_l0_q.f32')
+        q[N:].numpy().astype(np.float32).tofile(f'{_p}_l0_gq.f32')
+        k[:N].numpy().astype(np.float32).tofile(f'{_p}_l0_k.f32')
     scale = DH ** -0.5
     # global attention (padded)
     rows, kmask = global_rows_padded(B, T, H, W, nb, S)
@@ -107,15 +114,33 @@ def block(x, g, sd, pfx, shifted):
         q[N:].unflatten(0, (B * nb, S)).transpose(1, 2),
         k[rows].view(-1, rows.size(1), HEADS, DH).transpose(1, 2),
         v[rows].view(-1, rows.size(1), HEADS, DH).transpose(1, 2),
-        attn_mask=kmask.view(-1, 1, 1, kmask.size(1)).expand(-1, HEADS, -1, -1) if False else kmask.float().view(-1, 1, 1, kmask.size(1)) * -1e30,
+        attn_mask=kmask.view(-1, 1, 1, kmask.size(1)).expand(-1, HEADS, -1, -1) if False else (1.0 - kmask.float().view(-1, 1, 1, kmask.size(1))) * -1e30,
         scale=scale)
     og = og.transpose(1, 2).flatten(0, 1)
     # window attention (padded)
     q_rows, k_rows, key_valid, output_rows = window_rows(B, T, H, W, nb, S, s, st)
+    import os as _os2
+    if _os2.environ.get('H3_ORACLE_DUMP') and not shifted and _os2.environ.get('_ORACLE_WDUMPED') is None:
+        _os2.environ['_ORACLE_WDUMPED'] = '1'
+        _p2 = _os2.environ['H3_ORACLE_DUMP']
+        qq = q[q_rows].reshape(-1, HEADS, DH); kk = k[k_rows].reshape(-1, HEADS, DH)
+        print('dump shapes', tuple(qq.shape), tuple(kk.shape), flush=True)
+        qq[:1280, 0].numpy().astype(np.float32).tofile(f'{_p2}_w0_qw.f32')
+        kk[:1290, 0].numpy().astype(np.float32).tofile(f'{_p2}_w0_kw.f32')
+        sc = (qq[:1280, 0].float() @ kk[:1290, 0].float().transpose(0, 1)) * (DH ** -0.5)
+        sc.numpy().astype(np.float32).tofile(f'{_p2}_w0_sc.f32')
     o = F.scaled_dot_product_attention(
-        q[q_rows].transpose(1, 2), k[k_rows].transpose(1, 2), v[k_rows].transpose(1, 2),
-        attn_mask=key_valid.float().view(-1, 1, 1, key_valid.size(1)) * -1e30, scale=scale)
+        q[q_rows].view(-1, q_rows.size(1) if q_rows.dim() > 1 else 1280, HEADS, DH).transpose(1, 2),
+        k[k_rows].view(-1, k_rows.size(1) if k_rows.dim() > 1 else 1290, HEADS, DH).transpose(1, 2),
+        v[k_rows].view(-1, k_rows.size(1) if k_rows.dim() > 1 else 1290, HEADS, DH).transpose(1, 2),
+        attn_mask=(1.0 - key_valid.float().view(-1, 1, 1, key_valid.size(1))) * -1e30, scale=scale)
     o = o.transpose(1, 2).flatten(0, 1)[output_rows]
+    import os as _os3
+    if _os3.environ.get('H3_ORACLE_DUMP') and not shifted and _os3.environ.get('_ORACLE_ODUMPED') is None:
+        _os3.environ['_ORACLE_ODUMPED'] = '1'
+        _p3 = _os3.environ['H3_ORACLE_DUMP']
+        o.numpy().astype(np.float32).tofile(f'{_p3}_l0_attnout.f32')
+        v[:N].numpy().astype(np.float32).tofile(f'{_p3}_l0_v.f32')
     x = x + F.linear(o.flatten(1), sd[pfx + 'attn.to_out.weight'], sd[pfx + 'attn.to_out.bias']).view_as(x) * sd[pfx + 'scale1']
     g = g + F.linear(og.flatten(1), sd[pfx + 'attn.to_out.weight'], sd[pfx + 'attn.to_out.bias']).view_as(g) * sd[pfx + 'scale1']
     def ff(y):
@@ -138,6 +163,9 @@ def main():
     x = F.linear(feat, sd[P + 'feature_expand.weight'], sd[P + 'feature_expand.bias'])
     x = x.view(B, t, h, w, e_h, e_w, DIM).permute(0, 1, 2, 4, 3, 5, 6).reshape(B, t, h * e_h, w * e_w, DIM)
     T, H, W = t, h * e_h, w * e_w
+    import os
+    _dump = os.environ.get('H3_ORACLE_DUMP')
+    if _dump: x.numpy().astype(np.float32).tofile(f'{_dump}_embed.f32')
     nb = (T + BLOCK - 1) // BLOCK
     S = 5
     g = torch.cat([sd[P + 'register_tokens'].expand(B, -1, -1), torch.zeros(B, 1, DIM)], 1)
@@ -146,7 +174,11 @@ def main():
         abs_idx = NUM_LAYERS - 8 + i
         x, g = block(x, g, sd, f'{P}blocks.{i}.', shifted=(abs_idx % 2 == 1))
         print(f'block {i} (abs {abs_idx}) done, x rms {x.float().pow(2).mean().sqrt():.4f}')
+        if _dump and i == 0:
+            x.numpy().astype(np.float32).tofile(f'{_dump}_l0_attn.f32')
+            g.numpy().astype(np.float32).tofile(f'{_dump}_l0_g.f32')
     x = F.layer_norm(x, (DIM,), sd[P + 'norm_out.weight'], sd[P + 'norm_out.bias'], EPS)
+    if _dump: x.numpy().astype(np.float32).tofile(f'{_dump}_normout.f32')
     # _project_pixels per 5-latent chunk
     def proj_chunk(xc):  # (B, tchunk, H, W, D)
         Bb, tc, Hc, Wc, _ = xc.shape
@@ -154,7 +186,7 @@ def main():
         first = first.view(Bb, 1, Hc, Wc, OUT_CH, PATCH_T - TRIM, 16, 16).permute(0, 1, 5, 4, 2, 6, 3, 7).reshape(Bb, 1, PATCH_T - TRIM, OUT_CH, Hc * 16, Wc * 16)
         if tc > 1:
             rest = F.linear(xc[:, 1:], sd[P + 'proj_out.weight'], sd[P + 'proj_out.bias'])
-            rest = rest.view(Bb, tc - 1, Hc, Wc, OUT_CH, PATCH_T, 16, 16).permute(0, 1, 2, 5, 6, 4, 3, 7, 8).reshape(Bb, 1, (tc - 1) * PATCH_T, OUT_CH, Hc * 16, Wc * 16)
+            rest = rest.view(Bb, tc - 1, Hc, Wc, OUT_CH, PATCH_T, 16, 16).permute(0, 1, 5, 4, 2, 6, 3, 7).reshape(Bb, 1, (tc - 1) * PATCH_T, OUT_CH, Hc * 16, Wc * 16)
             return torch.cat([first, rest], dim=2)
         return first
     outs = []
