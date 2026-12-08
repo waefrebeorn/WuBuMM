@@ -1,0 +1,129 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+/* f32-ACCUMULATOR variant (engine parity needs float accumulation). Ported from jeffbolznv/vk_cooperative_matrix_perf shaders/shmem.comp (MIT, NVIDIA) - the reference
+ * kernel written by the author of VK_KHR_cooperative_matrix. The five things the naive version lacked:
+ *  1. shared staging declared as uvec4 and handed to coopMatLoad with offsets in 16-byte units, so
+ *     every global and shared access is a 128-bit vector op (GLSL has no pointers, so this is the
+ *     legal way to get vector loads),
+ *  2. a per-row 16-byte skew (PAD) to kill shared-memory bank conflicts,
+ *  3. REGISTER prefetch: the next K-chunk is loaded into registers BEFORE the math loop, so the
+ *     global loads overlap the tensor-core work instead of stalling in front of it,
+ *  4. register blocking: C_ROWS accumulators per subgroup, so each loaded A tile is reused,
+ *  5. [[unroll]] with compile-time tile dims so the compiler sees constants. */
+#define TILE_M 64
+#define TILE_N 64
+#define TILE_K 32
+#define LM 16
+#define LN 16
+#define LK 16
+#define WG_W 4
+#define WG_H 2
+#define NSUB (WG_W * WG_H)
+#define TG 256
+#define C_ROWS (TILE_M / WG_H / LM)
+#define C_COLS (TILE_N / WG_W / LN)
+#define EPV4 8
+#define PAD 8
+
+layout(local_size_x = TG) in;
+layout(push_constant) uniform PC { uint M; uint N; uint K; uint pad; } pc;
+layout(set = 0, binding = 0) readonly buffer AB { uvec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BB { uvec4 B4[]; };
+layout(set = 0, binding = 2) buffer CB { float C[]; };
+shared uvec4 Ash[(TILE_M * (TILE_K + PAD)) / EPV4];
+shared uvec4 Bsh[(TILE_N * (TILE_K + PAD)) / EPV4];
+
+void main() {
+    /* Band swizzle (GROUP_M M-tiles walked column-major, as v10s): keeps the B strip
+     * for GROUP_M tile rows L2-resident instead of streaming all of B per M-tile row.
+     * At M=32256 unswizzled row-major walks thrash B (measured 28 s/block pre-swizzle). */
+    const uint tiles_n = gl_NumWorkGroups.x;
+    const uint tiles_m = gl_NumWorkGroups.y;
+    const uint GROUP_M = 4u;
+    uint linear = gl_WorkGroupID.y * tiles_n + gl_WorkGroupID.x;
+    uint band = linear / (GROUP_M * tiles_n);
+    uint rem = linear - band * (GROUP_M * tiles_n);
+    uint band_rows = min(GROUP_M, tiles_m - band * GROUP_M);
+    uint tn_ = rem / band_rows;
+    uint tm_ = band * GROUP_M + (rem - tn_ * band_rows);
+    uvec2 tileID = uvec2(tn_, tm_);
+    uvec2 warpInTile = uvec2(gl_SubgroupID % WG_W, gl_SubgroupID / WG_W);
+    const uint tid = gl_LocalInvocationID.x;
+
+    coopmat<float, gl_ScopeSubgroup, LM, LN, gl_MatrixUseAccumulator> res[C_ROWS][C_COLS];
+    [[unroll]] for (uint i = 0; i < C_ROWS; ++i)
+        [[unroll]] for (uint j = 0; j < C_COLS; ++j)
+            res[i][j] = coopmat<float, gl_ScopeSubgroup, LM, LN, gl_MatrixUseAccumulator>(float(0.0));
+
+    const uint INVS_A = TILE_K / EPV4;          /* invocations feeding one A row  */
+    const uint INVS_B = TILE_K / EPV4;          /* invocations feeding one B row (along K) */
+    const uint ROWS_A = TG / INVS_A;            /* A rows filled per pass         */
+    const uint ROWS_B = TG / INVS_B;
+    const uint atilek = EPV4 * (tid % INVS_A);
+    const uint btilek = EPV4 * (tid % INVS_B);
+    const uint asub = tid / INVS_A;
+    const uint bsub = tid / INVS_B;
+    const uint SA_SH = TILE_K + PAD;
+    const uint SB_SH = TILE_K + PAD;
+
+    uvec4 tA, tB;
+    uint ga = pc.K * (TILE_M * tileID.y);
+    uint gb = pc.K * (TILE_N * tileID.x);
+    tA = A4[(ga + pc.K * (asub)+atilek) / EPV4];
+    tB = B4[(gb + pc.K * bsub + btilek) / EPV4];
+
+    for (uint k0 = 0; k0 < pc.K; k0 += TILE_K) {
+        bool last = (k0 + TILE_K) >= pc.K;
+        barrier();
+        [[unroll]] for (uint i = 0; i < TILE_M; i += ROWS_A) {
+            uint si = i + asub;
+            Ash[(SA_SH * si + atilek) / EPV4] = tA;
+        }
+        [[unroll]] for (uint k = 0; k < TILE_N; k += ROWS_B) {
+            uint sn = k + bsub;
+            Bsh[(SB_SH * sn + btilek) / EPV4] = tB;
+        }
+        barrier();
+        /* prefetch the next chunk into registers while the math below runs */
+        uint ga2 = pc.K * (TILE_M * tileID.y) + k0 + TILE_K;
+        uint gb2 = pc.K * (TILE_N * tileID.x) + k0 + TILE_K;
+        if (!last) {
+            [[unroll]] for (uint i = 0; i < TILE_M; i += ROWS_A) {
+                uint i2 = i + asub;
+                tA = A4[(ga2 + pc.K * i2 + atilek) / EPV4];
+            }
+            [[unroll]] for (uint k = 0; k < TILE_N; k += ROWS_B) {
+                uint k2 = k + bsub;
+                tB = B4[(gb2 + pc.K * k2 + btilek) / EPV4];
+            }
+        }
+        [[unroll]] for (uint kk = 0; kk < TILE_K / LK; ++kk) {
+            uint sk = LK * kk;
+            coopmat<float16_t, gl_ScopeSubgroup, LM, LK, gl_MatrixUseA> matA[C_ROWS];
+            [[unroll]] for (uint i = 0; i < C_ROWS; ++i) {
+                uint si = LM * (C_ROWS * warpInTile.y + i);
+                coopMatLoad(matA[i], Ash, (SA_SH * si + sk) / EPV4, SA_SH / EPV4,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            }
+            coopmat<float16_t, gl_ScopeSubgroup, LK, LN, gl_MatrixUseB> matB;
+            [[unroll]] for (uint j = 0; j < C_COLS; ++j) {
+                uint sj = LN * (C_COLS * warpInTile.x + j);
+                coopMatLoad(matB, Bsh, (SB_SH * sj + sk) / EPV4, SB_SH / EPV4,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0; i < C_ROWS; ++i)
+                    res[i][j] = coopMatMulAdd(matA[i], matB, res[i][j]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < C_ROWS; ++i) {
+        uint gi = TILE_M * tileID.y + LM * (C_ROWS * warpInTile.y + i);
+        [[unroll]] for (uint j = 0; j < C_COLS; ++j) {
+            uint gj = TILE_N * tileID.x + LN * (C_COLS * warpInTile.x + j);
+            coopMatStore(res[i][j], C, gi * pc.N + gj, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

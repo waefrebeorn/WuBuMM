@@ -99,6 +99,10 @@ float *wubumm_st_get_f32(wubumm_st_t *st, const char *name, int64_t *out_count);
 int wubumm_st_get_i8_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count);
 
 /* Convenience: get raw f16 data + convert to f32 */
+/* Page-fault-parallel copy (striped memcpy across threads): serial reads of the mapping
+ * fault one page at a time; disjoint-range threads fault independently and reach
+ * multiple GB/s. Destination byte-identical. H3_WLOAD_PF=<n> stripes (default 4). */
+void wubumm_st_copy_pf(void *dst, const void *src, size_t bytes);
 int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int64_t count);
 
 /* Convenience: get raw bf16 data + convert to f32 */

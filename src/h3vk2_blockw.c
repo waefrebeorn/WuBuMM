@@ -81,7 +81,7 @@ static int pi3_fold_widen(const uint16_t **viewp, float *arr, const char *lname,
         fprintf(stderr, "FAIL: pi3 fold alloc for %s (%zu MB)\n", lname, n * 2 / 1048576);
         return -1;
     }
-    memcpy(copy, *viewp, n * sizeof(uint16_t));
+    wubumm_st_copy_pf(copy, *viewp, n * sizeof(uint16_t));  /* fault-parallel (see wubumm_st_copy_pf) */
     if (swap_halves) {
         size_t half = n / 2;
         for (size_t i = 0; i < half; i++) { uint16_t t = copy[i]; copy[i] = copy[i + half]; copy[i + half] = t; }

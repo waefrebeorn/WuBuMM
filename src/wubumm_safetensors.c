@@ -644,6 +644,29 @@ static float f16_to_f32_val(uint16_t h) {
     return f;
 }
 
+/* Stripe count for page-fault-parallel loads (H3_WLOAD_PF, default 4; 1 = serial). */
+static int wubumm_st_pf_threads(void) {
+    static int nt = -1;
+    if (nt < 0) {
+        const char *e = getenv("H3_WLOAD_PF");
+        nt = e ? atoi(e) : 4;
+        if (nt < 1) nt = 1;
+    }
+    return nt;
+}
+
+void wubumm_st_copy_pf(void *dst, const void *src, size_t bytes) {
+    int nt = wubumm_st_pf_threads();
+    if (nt <= 1 || bytes < (1u << 20)) { memcpy(dst, src, bytes); return; }
+    int c;
+    #pragma omp parallel for schedule(static) num_threads(nt)
+    for (c = 0; c < nt; c++) {
+        size_t lo = bytes * (size_t)c / (size_t)nt;
+        size_t hi = bytes * (size_t)(c + 1) / (size_t)nt;
+        if (hi > lo) memcpy((char *)dst + lo, (const char *)src + lo, hi - lo);
+    }
+}
+
 int wubumm_st_get_f32_direct(wubumm_st_t *st, const char *name, float *out, int64_t count) {
     const st_tensor_info_t *ti = wubumm_st_find(st, name);
     if (!ti) return -1;
@@ -651,7 +674,7 @@ int wubumm_st_get_f32_direct(wubumm_st_t *st, const char *name, float *out, int6
     int64_t n = ti->size / 4;
     if (n < count) return -3;
     const float *src = (const float *)(st->data + st->data_offset + ti->offset);
-    memcpy(out, src, (size_t)count * sizeof(float));
+    wubumm_st_copy_pf(out, src, (size_t)count * sizeof(float));
     return 0;
 }
 
@@ -662,7 +685,9 @@ int wubumm_st_get_i8_as_f32(wubumm_st_t *st, const char *name, float *out, int64
     int64_t n = ti->size;
     if (n < count) return -3;
     const int8_t *src = (const int8_t *)(st->data + st->data_offset + ti->offset);
-    for (int64_t i = 0; i < count; i++)
+    int64_t i;
+    #pragma omp parallel for schedule(static) num_threads(wubumm_st_pf_threads()) if (count > (1 << 20))
+    for (i = 0; i < count; i++)
         out[i] = (float)src[i];  /* RAW conversion, no scale */
     return 0;
 }
@@ -684,11 +709,18 @@ int wubumm_st_get_f16_as_f32(wubumm_st_t *st, const char *name, float *out, int6
     wubu_prefetch_range(src, (size_t)count * 2);
     int64_t i = 0;
 #if defined(WUBU_HAVE_F16C)
-    /* F16C: 8 lanes per instruction, bit-exact vs the scalar helper. */
-    for (; i + 8 <= count; i += 8) {
-        __m128i h = _mm_loadu_si128((const __m128i *)(src + i));
-        __m256 v = _mm256_cvtph_ps(h);
-        _mm256_storeu_ps(out + i, v);
+    /* F16C: 8 lanes per instruction, bit-exact vs the scalar helper. Ranges are striped
+     * across threads so mapping page faults overlap (see wubumm_st_copy_pf). */
+    {
+        const int64_t n8 = count & ~(int64_t)7;
+        int64_t b;
+        #pragma omp parallel for schedule(static) num_threads(wubumm_st_pf_threads()) if (count > (1 << 20))
+        for (b = 0; b < n8; b += 8) {
+            __m128i h = _mm_loadu_si128((const __m128i *)(src + b));
+            __m256 v = _mm256_cvtph_ps(h);
+            _mm256_storeu_ps(out + b, v);
+        }
+        i = n8;
     }
 #endif
     for (; i < count; i++)
@@ -712,10 +744,16 @@ void wubumm_bf16_to_f32_bulk(const uint16_t *src, float *out, int64_t count) {
      * perfectly correct and, per the note above, bit-identical for every input. Guarding it keeps
      * the module buildable in every configuration instead of silently requiring one flag. */
 #if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
-    for (; i + 8 <= count; i += 8) {
-        const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
-        const __m256i w = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
-        _mm256_storeu_ps(out + i, _mm256_castsi256_ps(w));
+    {
+        const int64_t n8 = count & ~(int64_t)7;
+        int64_t b;
+        #pragma omp parallel for schedule(static) num_threads(wubumm_st_pf_threads()) if (count > (1 << 20))
+        for (b = 0; b < n8; b += 8) {
+            const __m128i h = _mm_loadu_si128((const __m128i *)(const void *)(src + b));
+            const __m256i w = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+            _mm256_storeu_ps(out + b, _mm256_castsi256_ps(w));
+        }
+        i = n8;
     }
 #endif
     for (; i < count; i++) out[i] = bf16_to_f32_val(src[i]);

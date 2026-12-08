@@ -96,6 +96,8 @@ int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/gemm_coopmat_v10s_shader.h"
 #include "vulkan/gemm_coopmat_v16_shader.h"
 #include "vulkan/gemm_coopmat_v17_shader.h"
+#include "vulkan/gemm_coopmat_v18_shader.h"
+#include "vulkan/gemm_coopmat_v19_shader.h"
 #include "vulkan/gemm_coopmat_i8raw_shader.h"
 #include "vulkan/gemm_coopmat_i4raw_shader.h"   /* int4 sibling: same tiling, nibbles expanded in shared */
 #include "vulkan/gemm_coopmat_i4g_shader.h"     /* int4 + group-wise scales (4.5 bits/weight) */
@@ -107,6 +109,7 @@ int wubumm_vk_add_rows_seg_id = -1;
 #include "vulkan/flash_attn_cm1_shader.h"
 #include "vulkan/qknorm_rope_v1_shader.h"
 #include "vulkan/flash_attn_cm2_shader.h"
+#include "vulkan/flash_attn_cm4_shader.h"
 #include "vulkan/flash_attn_cm2b32_shader.h"
 #include "vulkan/flash_attn_cm2h_shader.h"
 #include "vulkan/h3_pack_f16_shader.h"
@@ -830,6 +833,7 @@ static __declspec(thread) int up_flight[UP_RING] = {0};  /* region has an outsta
 static __declspec(thread) size_t up_cap = 0;             /* bytes per region (0 disables pipelining) */
 static size_t up_base[UP_RING] = {0}; /* byte offset of each region within staging */
 static int up_pending = 0;            /* copies recorded into the current region */
+static __declspec(thread) int up_recording = 0;  /* current slot's cmd buffer is in recording state (survives block boundaries; fences waited lazily on reuse) */
 
 /* Drain only THIS thread's in-flight copies. vkDeviceWaitIdle / vkQueueWaitIdle require external
  * synchronisation of every queue created from the device, so calling either from the prefetch thread
@@ -1692,6 +1696,8 @@ static VkCommandPool up_pool_get(wubumm_vk_ctx_t *ctx) {
     return upload_pool;
 }
 
+static void up_wait_slot(int sl);  /* defined below with the ring machinery */
+
 void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
     if (wubumm_vk_r2x_mode != 0) return;   /* stage: no Vulkan; replay: nothing to record */
     (void)up_pool_get(ctx);   /* this thread's own pool, created once */
@@ -1705,19 +1711,25 @@ void wubumm_vk_upload_begin(wubumm_vk_ctx_t *ctx) {
             pcai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             pcai.commandBufferCount = UP_RING;
             vkAllocateCommandBuffers(ctx->device, &pcai, up_cmd);
+            up_slot = 0;
         }
-        up_slot = 0;
-        up_pending = 0;
-        upload_cmd = up_cmd[0];
-        VkCommandBufferBeginInfo pbbi = {0};
-        pbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        pbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        /* Reset before Begin: a buffer left in the recording state by an early-returning up_flush()
-         * (up_pending == 0) is NOT in the initial state, and vkBeginCommandBuffer on it is UB -
-         * validation reports "Cannot be called ... while it is still recording". Reset is legal here
-         * because this slot has either never been submitted or has been fence-waited. */
-        vkResetCommandBuffer(up_cmd[0], 0);
-        vkBeginCommandBuffer(up_cmd[0], &pbbi);
+        upload_stg_used = 0;
+        upload_count = 0;
+        if (!up_recording) {
+            /* Entering a slot that was submitted on an earlier flush: wait only THIS
+             * slot's fence (submitted two flushes ago; long complete in steady state),
+             * then Reset+Begin is legal (see the note in up_flush). The ring walks
+             * continuously across blocks — upload_end no longer drains it. */
+            up_wait_slot(up_slot);
+            vkResetCommandBuffer(up_cmd[up_slot], 0);
+            VkCommandBufferBeginInfo pbbi = {0};
+            pbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            pbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(up_cmd[up_slot], &pbbi);
+            up_recording = 1;
+            up_pending = 0;
+        }
+        upload_cmd = up_cmd[up_slot];
         return;
     }
     if (!upload_cmd) {
@@ -1845,6 +1857,7 @@ static void up_flush(wubumm_vk_ctx_t *ctx) {
     vkResetCommandBuffer(up_cmd[up_slot], 0);   /* see the note at the first Begin: up_flush() can
                                                  * return with the buffer still recording */
     vkBeginCommandBuffer(up_cmd[up_slot], &bbi);
+    up_recording = 1;
     upload_cmd = up_cmd[up_slot];
     upload_stg_used = 0;
 }
@@ -2098,6 +2111,8 @@ static int s_gemm_v10_id = -1;
 static int s_gemm_v10s_id = -1;    /* v10 math, L2 band-swizzled tile assignment */
 static int s_gemm_v16_id = -1;     /* v10s + double-buffered mainloop (latency hiding), env H3_CMAT_V16 */
 static int s_gemm_v17_id = -1;     /* v16 at 128x256 tile, env H3_CMAT_V17 */
+static int s_gemm_v18_id = -1;     /* v16 with FP16 accumulate (89T ceiling, draft numerics), env H3_CMAT_V18 */
+static int s_gemm_v19_id = -1;     /* spike_gemm6 port: 64x64 tile, uvec4 staging + skew + reg-prefetch (19.4T measured), env H3_CMAT_V19 */
 static int s_gemm_i8cm_id = -1;     /* 16 warps, 128x128 tile: re-reads halved on both operands */
 static int s_gemm_i8cm_probe_id = -1;
 static int s_gemm_f16cm_id = -1;   /* source-built f16 coopmat kernel */
@@ -2732,6 +2747,26 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
      * where it matters -- 720p step1 595s vs v13 748s vs v10 ~870s (est). H3_NO_CMAT_V10S=1
      * restores the v13-first order below. */
     if (use_v10s < 0) use_v10s = getenv("H3_NO_CMAT_V10S") ? 0 : 1;
+    {   /* v19: spike_gemm6 port (64x64 tile, uvec4 staging, PAD skew, register prefetch;
+         * measured 19.4 TFLOPS at fc shapes on this card vs v16 ~3.5-4). Env H3_CMAT_V19. */
+        static int use_v19 = -1;
+        if (use_v19 < 0) use_v19 = (getenv("H3_CMAT_V19") && getenv("H3_CMAT_V19")[0] != '0') ? 1 : 0;
+        if (use_v19 && s_gemm_v19_id >= 0 && !(M % 64u) && !(N % 64u) && !(K % 32u)) {
+            uint32_t p19[4] = { M, N, K, 0 };
+            wubumm_vk_buf_t *b19[3] = { a_f16, w_f16, c_f32 };
+            return wubumm_vk_dispatch(ctx, s_gemm_v19_id, b19, 3, p19, 4, N / 64u, M / 64u, 1);
+        }
+    }
+    {   /* v18: v16 + FP16 accumulate (env H3_CMAT_V18; wins over v17/v16 when on).
+         * Draft-tier numerics: accumulation in f16 (max 65504, rel err ~1e-3/step). */
+        static int use_v18 = -1;
+        if (use_v18 < 0) use_v18 = (getenv("H3_CMAT_V18") && getenv("H3_CMAT_V18")[0] != '0') ? 1 : 0;
+        if (use_v18 && s_gemm_v18_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
+            uint32_t p18[4] = { M, N, K, 0 };
+            wubumm_vk_buf_t *b18[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+            return wubumm_vk_dispatch(ctx, s_gemm_v18_id, b18, 5, p18, 4, N / 128u, M / 128u, 1);
+        }
+    }
     {   /* v17: 128x256 tile + double-buffer (env H3_CMAT_V17; wins over v16 when on). */
         static int use_v17 = -1;
         if (use_v17 < 0) use_v17 = (getenv("H3_CMAT_V17") && getenv("H3_CMAT_V17")[0] != '0') ? 1 : 0;
@@ -3031,11 +3066,10 @@ void wubumm_vk_upload_end(wubumm_vk_ctx_t *ctx) {
         return;
     }
     if (up_pipe_on() && up_cap > 0) {
-        if (upload_count) {
-            up_flush(ctx);            /* ship the last region */
-            up_wait_slot(0);          /* then drain both */
-            up_wait_slot(1);
-        }
+        if (upload_count) up_flush(ctx);   /* ship the tail region; do NOT drain the ring here:
+             * slot fences are waited lazily on reuse (upload_begin/up_flush). Draining queued
+             * behind the previous block's compute in this same queue and cost ~a full block
+             * of compute per block at 720p (PHASE weights ~11 s paced by GPU completion). */
         if (getenv("H3_UPLOAD_SPLIT"))
             fprintf(stderr, "VK-UPLOAD-PIPE: cpu memcpy %.1fms, submit+wait %.1fms (cumulative)\n",
                     up_cpu_ms, up_gpu_ms);
@@ -4574,6 +4608,10 @@ wubumm_vk_ctx_t *wubumm_vk2_create(void) {
                                             gemm_coopmat_v16_shader_size, 5, 4);
             s_gemm_v17_id = register_shader(ctx, gemm_coopmat_v17_shader,
                                             gemm_coopmat_v17_shader_size, 5, 4);
+            s_gemm_v18_id = register_shader(ctx, gemm_coopmat_v18_shader,
+                                            gemm_coopmat_v18_shader_size, 5, 4);
+            s_gemm_v19_id = register_shader(ctx, gemm_coopmat_v19_shader,
+                                            gemm_coopmat_v19_shader_size, 3, 4);
             /* 6 bindings (A f16, W int8 words, C, A uvec4, unused, scale) and a 5-word push that
              * carries scale_row_offset: the per-row scale table is sliced for q/k/v, so the row base
              * cannot be assumed 0. rot is the 5th word and must stay 0 for a non-ConvRot checkpoint. */
@@ -4692,6 +4730,8 @@ wubumm_vk_add_rows_id = register_shader(ctx, elementwise_add_rows_shader,
                                                 flash_attn_cm2_shader_size, 4, 4);
     register_shader_named(ctx, "flash_attn_cm2b32_shader", flash_attn_cm2b32_shader,
                           flash_attn_cm2b32_shader_size, 4, 4);   /* BC=32 variant; select via H3_ATTN_CM_NAME */
+    register_shader_named(ctx, "flash_attn_cm4_shader", flash_attn_cm4_shader,
+                          flash_attn_cm4_shader_size, 4, 4);   /* register-Q + double-buffered KV; select via H3_ATTN_CM_NAME */
     fprintf(stderr, "VK: flash_attn_cm2 id=%d (vulkan coopmat attention, 2 wg/SM)\n", s_flash_attn_cm2_id);
     /* Same kernel, K/V bound as packed f16 (-DKV_HALF=1 in attn_kv_decl.glsl). Half the bytes for
      * bit-identical maths: the staging tiles are float16_t in both builds.

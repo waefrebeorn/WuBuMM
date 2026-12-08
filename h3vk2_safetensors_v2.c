@@ -2215,6 +2215,26 @@ static int dispatch_attn_cm_vk_named(wubumm_vk_ctx_t *vk, const char *cm_name, i
         return -1;
     }
     const float scale = 1.0f / sqrtf((float)n_dim);
+    /* cm4 reads Q as packed f16 from global (register fragments per K-step; no qs stage).
+     * Convert once per dispatch into a cached grow-only buffer. Same rounding as cm2's
+     * shared staging cast (f32->f16 RNE), so Q values are bit-identical. */
+    if (!strcmp(cm_name, "flash_attn_cm4_shader") || !strcmp(cm_name, "flash_attn_cm5_shader")) {
+        static wubumm_vk_buf_t *s_q16 = NULL;
+        static size_t s_q16_bytes = 0;
+        static const void *s_q16_vk = NULL;
+        size_t need = (size_t)n_tok * (size_t)row_stride * sizeof(uint16_t);
+        if (!s_q16 || s_q16_vk != (const void *)vk || need > s_q16_bytes) {
+            if (s_q16) wubumm_vk_buf_destroy(vk, s_q16);
+            s_q16 = wubumm_vk_buf_create(vk, need, 0);
+            s_q16_bytes = need;
+            s_q16_vk = (const void *)vk;
+            if (!s_q16) { fprintf(stderr, "ATTN-VK cm4: Q f16 buffer alloc failed\n"); return -2; }
+        }
+        if (wubumm_vk_f32_to_f16(vk, s_q16, gq, (uint32_t)((size_t)n_tok * (size_t)row_stride)) != 0) {
+            fprintf(stderr, "ATTN-VK cm4: Q f32->f16 convert failed\n"); return -3;
+        }
+        gq = s_q16;
+    }
     uint32_t p[4];
     p[0] = (uint32_t)n_tok;
     p[1] = (uint32_t)row_stride;              /* heads * n_dim */
