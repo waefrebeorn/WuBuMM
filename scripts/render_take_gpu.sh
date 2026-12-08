@@ -80,9 +80,19 @@ if [ -n "${H3_REF_PIXELS:-}" ]; then
     export H3_REF_MASK="$OUTDIR/ref_mask.u8"
   fi
   LT=$(( 1 + (H3_REF_PIXELS_T - 1 + 3) / 4 )); LH2=$(( H3_REF_PIXELS_H / 16 )); LW2=$(( H3_REF_PIXELS_W / 16 ))
-  timeout 1800 ./build/h3_vae_enc_gpu.exe "$VAE_CKPT" "$H3_REF_PIXELS" "$OUTDIR/ref_latent.f32" \
-    "$H3_REF_PIXELS_T" "$H3_REF_PIXELS_H" "$H3_REF_PIXELS_W" > "$OUTDIR/ref_encode.log" 2>&1 \
-    || { echo "[take-gpu] FAIL: ref encode (see $OUTDIR/ref_encode.log)" >&2; exit 4; }
+  # RefPacks-style encode cache: keyed by pixel content + geometry + encoder build + ckpt path.
+  mkdir -p build/ref_cache
+  RKEY=$( { md5sum "$H3_REF_PIXELS" | cut -d' ' -f1; echo "${H3_REF_PIXELS_T}x${H3_REF_PIXELS_H}x${H3_REF_PIXELS_W}"; md5sum ./build/h3_vae_enc_gpu.exe 2>/dev/null | cut -c1-12; echo "$VAE_CKPT"; } | sha256sum | cut -c1-24)
+  RCACHE="build/ref_cache/ref_${RKEY}.f32"
+  if [ -f "$RCACHE" ]; then
+    cp "$RCACHE" "$OUTDIR/ref_latent.f32"
+    echo "[take-gpu] 0/4 ref encode CACHED (${RKEY})"
+  else
+    timeout 1800 ./build/h3_vae_enc_gpu.exe "$VAE_CKPT" "$H3_REF_PIXELS" "$RCACHE" \
+      "$H3_REF_PIXELS_T" "$H3_REF_PIXELS_H" "$H3_REF_PIXELS_W" > "$OUTDIR/ref_encode.log" 2>&1 \
+      || { echo "[take-gpu] FAIL: ref encode (see $OUTDIR/ref_encode.log)" >&2; exit 4; }
+    cp "$RCACHE" "$OUTDIR/ref_latent.f32"
+  fi
   export H3_REF_LATENT="$OUTDIR/ref_latent.f32" H3_REF_KIND="$KIND" H3_REF_DIMS="${LT}x${LH2}x${LW2}"
   echo "[take-gpu] 0/4 ref conditioning: kind=$KIND latent ${LT}x${LH2}x${LW2} mask=${H3_REF_MASK:-none}"
 fi
@@ -90,9 +100,18 @@ if [ -n "${H3_COND_PIXELS:-}" ]; then
   build_enc_tools
   : "${H3_COND_PIXELS_DIMS:?H3_COND_PIXELS requires H3_COND_PIXELS_DIMS=HxW}"
   CH=${H3_COND_PIXELS_DIMS%x*}; CW=${H3_COND_PIXELS_DIMS##*x}
-  timeout 600 ./build/h3_vae_enc_gpu.exe "$VAE_CKPT" "$H3_COND_PIXELS" "$OUTDIR/cond_latent.f32" \
-    1 "$CH" "$CW" > "$OUTDIR/cond_encode.log" 2>&1 \
-    || { echo "[take-gpu] FAIL: cond encode (see $OUTDIR/cond_encode.log)" >&2; exit 4; }
+  mkdir -p build/ref_cache
+  CKEY=$( { md5sum "$H3_COND_PIXELS" | cut -d' ' -f1; echo "cond ${CH}x${CW}"; md5sum ./build/h3_vae_enc_gpu.exe 2>/dev/null | cut -c1-12; echo "$VAE_CKPT"; } | sha256sum | cut -c1-24)
+  CCACHE="build/ref_cache/cond_${CKEY}.f32"
+  if [ -f "$CCACHE" ]; then
+    cp "$CCACHE" "$OUTDIR/cond_latent.f32"
+    echo "[take-gpu] 0/4 keyframe encode CACHED (${CKEY})"
+  else
+    timeout 600 ./build/h3_vae_enc_gpu.exe "$VAE_CKPT" "$H3_COND_PIXELS" "$CCACHE" \
+      1 "$CH" "$CW" > "$OUTDIR/cond_encode.log" 2>&1 \
+      || { echo "[take-gpu] FAIL: cond encode (see $OUTDIR/cond_encode.log)" >&2; exit 4; }
+    cp "$CCACHE" "$OUTDIR/cond_latent.f32"
+  fi
   export H3_COND_LATENT="$OUTDIR/cond_latent.f32"
   echo "[take-gpu] 0/4 keyframe conditioning: frame ${H3_COND_FRAME:-0} (${CH}x${CW})"
 fi
