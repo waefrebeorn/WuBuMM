@@ -783,6 +783,9 @@ static wubumm_vk_buf_t *c_norm1_w_p1, *c_norm2_w_p1, *c_sc_qkv_p1, *c_sc_out_p1,
                        *c_sc_fc1_p1, *c_sc_fc2_p1;
 static wubumm_vk_buf_t *sh_i8_qkv, *sh_sc_qkv, *sh_i8_out, *sh_sc_out,
                        *sh_i8_fc1, *sh_sc_fc1, *sh_i8_fc2, *sh_sc_fc2;
+/* i4g pack buffers (created on main thread when H3_GEMM_I4G; bound per-thread in
+ * h3_bind_block_tls so the prefetch worker's pack_upload is not silently skipped). */
+static wubumm_vk_buf_t *sh_i4_fc1, *sh_scg_fc1, *sh_i4_fc2, *sh_scg_fc2;
 /* Shared copies of the remaining TLS weight pointers. prepare_block_weights repoints its
  * thread-local bq..bf2 from sh_* (line ~1418) but FORGOT scratch_f16/gpu_qkw/norm1_w/
  * norm2_w/fg16/f1_16/f2_16: a prefetch WORKER thread therefore staged uploads into a NULL
@@ -1165,6 +1168,9 @@ static void h3_bind_block_tls(int bl) {
     i8_out  = par ? i8_out_p1 : sh_i8_out;
     i8_fc1  = sh_i8_fc1;
     i8_fc2  = sh_i8_fc2;
+    /* i4g pack buffers: created on the init (main) thread; without this bind the prefetch
+     * worker's TLS copies stay NULL and pack_upload is silently skipped there (stale VRAM). */
+    i4_fc1 = sh_i4_fc1; scg_fc1 = sh_scg_fc1; i4_fc2 = sh_i4_fc2; scg_fc2 = sh_scg_fc2;
 }
 
 /* Weight preparation for one block: INT8+GPU-dequant branch, or the F16/F32 branch plus
@@ -1392,6 +1398,55 @@ static void pi3_h2f32(const uint16_t *src, float *dst, size_t n) {
     for (size_t i = 0; i < n; i++) dst[i] = pi3_h2f1(src[i]);
 #endif
 }
+/* Folded-pack cache (H3_PI3_PACK_DIR + H3_I4_CACHE_STAMP): after the GPU fold, fc1/fc2
+ * copies are quantized to int8+row scales so h3_i4g_pack_upload packs AND writes the
+ * folded packs; later runs hit i4_skip and load 150MB/block packs instead of re-folding
+ * f16 views. Stamp must distinguish adapter+scale (script derives it). */
+static int pi3_pack_have(int bi, int N, int K) {
+    const char *dir = getenv("H3_PI3_PACK_DIR");
+    if (!dir || !*dir) return 0;
+    const char *stamp = getenv("H3_I4_CACHE_STAMP");
+    char p[700];
+    unsigned G = h3_i4g_group();
+    snprintf(p, sizeof p, "%s/i4_%s_bl%03d_N%d_K%d_G%u.bin", dir,
+             (stamp && *stamp) ? stamp : "nostamp", bi, N, K, G);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    size_t expect = (size_t)N * (size_t)(K / 2) + (size_t)N * (size_t)(K / (int)G) * sizeof(float);
+    int ok = 0;
+    if (fseek(f, 0, SEEK_END) == 0) { long sz = ftell(f); ok = (sz >= 0 && (size_t)sz == expect); }
+    fclose(f);
+    return ok;
+}
+static void pi3_quant_i8(const float *w, int8_t *q, float *row_scale, int N, int K) {
+    int n;
+    #pragma omp parallel for schedule(static)
+    for (n = 0; n < N; n++) {
+        const float *wr = w + (size_t)n * K;
+        float amax = 0.0f;
+        for (int k = 0; k < K; k++) { float a = wr[k] < 0 ? -wr[k] : wr[k]; if (a > amax) amax = a; }
+        float s = amax > 0.0f ? amax / 127.0f : 1.0f;
+        row_scale[n] = s;
+        int8_t *qr = q + (size_t)n * K;
+        int k = 0;
+#if defined(_M_X64)
+        __m256 vs = _mm256_set1_ps(s);
+        __m256i vlo = _mm256_set1_epi32(-127), vhi = _mm256_set1_epi32(127);
+        for (; k + 8 <= K; k += 8) {
+            __m256i iv = _mm256_cvtps_epi32(_mm256_div_ps(_mm256_loadu_ps(wr + k), vs));
+            iv = _mm256_min_epi32(_mm256_max_epi32(iv, vlo), vhi);
+            __m128i pk = _mm_packs_epi16(_mm256_castsi256_si128(iv), _mm256_extracti128_si256(iv, 1));
+            pk = _mm_packs_epi16(pk, pk);
+            _mm_storel_epi64((__m128i *)(qr + k), pk);
+        }
+#endif
+        for (; k < K; k++) {
+            int v = _mm_cvtss_si32(_mm_set_ss(wr[k] / s));
+            qr[k] = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+        }
+    }
+}
+
 static void pi3_f32h(const float *src, uint16_t *dst, size_t n) {
 #if defined(_M_X64)
     size_t i = 0;
@@ -1425,9 +1480,28 @@ static void pi3_fold_block_gpu(wubumm_vk_ctx_t *vk, int bi, BlockWeights *bw) {
         char lname[256], nm[256], kb[256];
         snprintf(lname, sizeof lname, "blocks.%d.%s", bi, jobs[j].sfx);
         if (only && *only && !strstr(lname, only)) continue;
+        if (j > 0 && getenv("H3_PI3_PACK_DIR") && pi3_pack_have(bi, jobs[j].out, jobs[j].in))
+            continue; /* folded pack on disk: i4g upload reads it, nothing to fold */
         snprintf(nm, sizeof nm, "%s.lora_A.weight", lname);
         const char *ka = pi3_key(nm, kb, sizeof kb);
-        if (!ka) continue; /* blocks 46-49: full weights, already loaded/swapped by blockw */
+        if (!ka) {
+            /* Blocks 46-49 carry full weights (already loaded/swapped by blockw): no delta
+             * to fold, but the pack cache still needs their quantized copies. */
+            if (j > 0 && getenv("H3_PI3_PACK_DIR") && *jobs[j].view) {
+                size_t n = (size_t)jobs[j].out * jobs[j].in;
+                float *tmp = (float *)malloc(n * sizeof(float));
+                int8_t **qp = (j == 1) ? &bw->fc1_i8 : &bw->fc2_i8;
+                float **sp = (j == 1) ? &bw->fc1_scale : &bw->fc2_scale;
+                if (!tmp) { fprintf(stderr, "FATAL: pi3 pack temp alloc\n"); exit(2); }
+                pi3_h2f32((const uint16_t *)*jobs[j].view, tmp, n);
+                free(*qp); free(*sp);
+                *qp = (int8_t *)malloc(n); *sp = (float *)malloc((size_t)jobs[j].out * sizeof(float));
+                if (!*qp || !*sp) { fprintf(stderr, "FATAL: pi3 pack alloc\n"); exit(2); }
+                pi3_quant_i8(tmp, *qp, *sp, jobs[j].out, jobs[j].in);
+                free(tmp);
+            }
+            continue;
+        }
         int64_t ca = 0; float *A = wubumm_st_get_f32(pi3_adapter, ka, &ca);
         snprintf(nm, sizeof nm, "%s.lora_B.weight", lname);
         const char *kbb = pi3_key(nm, kb, sizeof kb);
@@ -1461,9 +1535,26 @@ static void pi3_fold_block_gpu(wubumm_vk_ctx_t *vk, int bi, BlockWeights *bw) {
                   FILE *df = fopen(dp2, "wb");
                   if (df) { fwrite(*jobs[j].view, sizeof(uint16_t), (size_t)64 * jobs[j].in, df); fclose(df); }
               } }
+            if (j > 0 && getenv("H3_PI3_PACK_DIR")) {
+                int8_t **qp = (j == 1) ? &bw->fc1_i8 : &bw->fc2_i8;
+                float **sp = (j == 1) ? &bw->fc1_scale : &bw->fc2_scale;
+                free(*qp); free(*sp);
+                *qp = (int8_t *)malloc(n); *sp = (float *)malloc((size_t)jobs[j].out * sizeof(float));
+                if (!*qp || !*sp) { fprintf(stderr, "FATAL: pi3 pack alloc\n"); exit(2); }
+                pi3_quant_i8(tmp, *qp, *sp, jobs[j].out, jobs[j].in);
+            }
             free(tmp);
         } else {
             h3_lora_add_cm(vk, A, B, jobs[j].W, jobs[j].out, jobs[j].in, rank, pi3_get_scale());
+            if (j > 0 && getenv("H3_PI3_PACK_DIR")) {
+                size_t n = (size_t)jobs[j].out * jobs[j].in;
+                int8_t **qp = (j == 1) ? &bw->fc1_i8 : &bw->fc2_i8;
+                float **sp = (j == 1) ? &bw->fc1_scale : &bw->fc2_scale;
+                free(*qp); free(*sp);
+                *qp = (int8_t *)malloc(n); *sp = (float *)malloc((size_t)jobs[j].out * sizeof(float));
+                if (!*qp || !*sp) { fprintf(stderr, "FATAL: pi3 pack alloc\n"); exit(2); }
+                pi3_quant_i8(jobs[j].W, *qp, *sp, jobs[j].out, jobs[j].in);
+            }
         }
         free(A); free(B);
     }
@@ -1863,10 +1954,10 @@ uint32_t sc_elem = 0;
         h3vk2_ub_add_off(ub, vk, scratch_f16, PAR_BY(bl) + (size_t)fc1_src * sizeof(uint16_t),
                    bw->fc1_f16, (size_t)2 * FD * H * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)2 * FD * H);
-    } else {
+    } else if (!i4_fc1) {
         h3vk2_ub_add(ub, vk, bfg, bw->fc1, fc1_bytes);
     }
-    if (!bw->fc1_f16) h3vk2_ub_add(ub, vk, bf1, bw->fc1 + (size_t)FD * H, fc1_bytes);
+    if (!bw->fc1_f16 && !i4_fc1) h3vk2_ub_add(ub, vk, bf1, bw->fc1 + (size_t)FD * H, fc1_bytes);
 }
 /* FFN fc2: [H, FD] */
 {   size_t fc2_bytes = (size_t)H * FD * sizeof(float);
@@ -1877,10 +1968,17 @@ uint32_t sc_elem = 0;
         h3vk2_ub_add_off(ub, vk, scratch_f16, PAR_BY(bl) + (size_t)fc2_src * sizeof(uint16_t),
                    bw->fc2_f16, (size_t)H * FD * sizeof(uint16_t));
         sc_elem += (uint32_t)((size_t)H * FD);
-    } else {
+    } else if (!i4_fc1) {
         h3vk2_ub_add(ub, vk, bf2, bw->fc2, fc2_bytes);
     }
 }
+    /* Folded-pack cache (pi3): the dequant branch above packs fc1/fc2 into i4 buffers;
+     * the F16 branch must do the same or the i4g GEMM reads stale VRAM. bw->fc*_i8 are
+     * the quantized folded copies (pi3_fold_block_gpu) or NULL on a pack-cache hit. */
+    if (i4_fc1) {
+        h3_i4g_pack_upload(ub, vk, i4_fc1, scg_fc1, bw->fc1_i8, bw->fc1_scale, 2 * FD, H, (unsigned)(bl & 1), bl, 0);
+        h3_i4g_pack_upload(ub, vk, i4_fc2, scg_fc2, bw->fc2_i8, bw->fc2_scale, H, FD, (unsigned)(bl & 1), bl, 1);
+    }
     _ub_t1 = getenv("H3_WLOAD_SPLIT") ? h3_now_s() : 0.0;
 h3vk2_ub_end(ub, vk);
     if (getenv("H3_WLOAD_SPLIT"))
@@ -4281,6 +4379,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "H3_GEMM_I4G: buffer alloc failed - staying on the int8/f16 path\n");
             i4_fc1 = NULL; scg_fc1 = NULL; i4_fc2 = NULL; scg_fc2 = NULL;
         } else {
+            sh_i4_fc1 = i4_fc1; sh_scg_fc1 = scg_fc1; sh_i4_fc2 = i4_fc2; sh_scg_fc2 = scg_fc2;
             fprintf(stderr, "H3_GEMM_I4G: W4A8 buffers ON (%.0f MB weights + %.0f MB group scales)\n",
                     (double)((long long)FD * H + ((long long)FD * H) / 2) / 1048576.0,
                     (double)((2LL * FD * (H / h3_i4g_group()) + (long long)H * (FD / h3_i4g_group())) * 4) / 1048576.0);

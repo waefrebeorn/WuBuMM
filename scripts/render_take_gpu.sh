@@ -195,8 +195,21 @@ if [ "${H3_DWD:-0}" = "1" ]; then
   export H3_DWD_ADAPTER="${H3_DWD_ADAPTER:-D:/models/h3_refs/dwd/pi_h3_2step_dwd_adapter.safetensors}"
   export H3_PI3_ADAPTER="$H3_DWD_ADAPTER" H3_PI3_SCALE="${H3_PI3_SCALE:-1.0}"
   export H3_PI3_GPU_FOLD="${H3_PI3_GPU_FOLD:-1}"   # Vulkan delta fold (127s vs 203s @256p, cos-verified vs numpy)
+  # Folded i4 pack cache (DRAFT tier, H3_PI3_PACK=1): first run folds+packs fc1/fc2 to disk,
+  # later runs load packs (fast) but i4 quant degrades quality vs the f16 fold (measured
+  # @256p: face smear). Production DWD takes use the GPU f16 fold above; packs are QC-only.
+  if [ "${H3_PI3_PACK:-0}" = "1" ]; then
+    export H3_PI3_PACK_DIR="${H3_PI3_PACK_DIR:-D:/models/h3_refs/dwd/packcache}"
+    mkdir -p "$(cygpath -u "$H3_PI3_PACK_DIR" 2>/dev/null || echo "$H3_PI3_PACK_DIR")"
+    export H3_I4_CACHE="$H3_PI3_PACK_DIR" H3_GEMM_I4G=1
+    _adpsz=$(stat -c%s "$H3_DWD_ADAPTER" 2>/dev/null || echo 0)
+    _adpmt=$(stat -c%Y "$H3_DWD_ADAPTER" 2>/dev/null || echo 0)
+    _scm=$(awk -v s="${H3_PI3_SCALE:-1.0}" 'BEGIN{printf "%d", s*1000}')
+    export H3_I4_CACHE_STAMP="pi3${_adpsz}_${_adpmt}_${_scm}"
+    echo "[take-gpu] DWD pack-cache DRAFT mode (i4 folded packs)"
+  fi
   export H3_DWD_FEATURES_OUT="$OUTDIR_WIN/dwd_feat.f32"
-  echo "[take-gpu] DWD mode: adapter fold on (f32 path; i4 packs bypassed)"
+  echo "[take-gpu] DWD mode: adapter fold on (GPU f16 fold; i4 packs bypassed unless H3_PI3_PACK=1)"
 fi
 if [ "${H3_LBH:-0}" = "1" ]; then
   # Two-stage LBH v2: FULL low-res sampling (step 1+2, clean x0) -> bilinear latent

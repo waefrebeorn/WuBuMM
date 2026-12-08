@@ -298,7 +298,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     int i4_skip = 0;
     /* H3_R2X stages weights on its prefetch thread and dereferences them there, so it cannot run
      * with the tensors skipped: force the read (and the pack cache stays warm for later runs). */
-    if (getenv("H3_GEMM_I4G") && getenv("H3_I4_CACHE") && !pi3_adapter
+    if (getenv("H3_GEMM_I4G") && getenv("H3_I4_CACHE") && !(pi3_adapter && !getenv("H3_PI3_PACK_DIR"))
         && (!getenv("H3_R2X") || getenv("H3_R2X_ALLOW_SKIP"))) {
         const char *cdir = getenv("H3_I4_CACHE");
         const char *ge = getenv("H3_I4G_G");
@@ -398,7 +398,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     if (!gpu_dequant) { free(tmp_out); free(tmp_fc1); free(tmp_fc2); }
     (void)0;
 
-    if (pi3_adapter) {
+    if (pi3_adapter && !i4_skip) {
         /* Fold LoRA into owned f16 copies when widen views exist (borrowed mmap is
          * read-only); fold the f32 arrays in place when there is no f16 view
          * (int8 dequant path). fc1 [up;gate] adapter rows swap to the base
