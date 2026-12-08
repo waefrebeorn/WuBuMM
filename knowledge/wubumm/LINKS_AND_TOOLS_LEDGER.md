@@ -64,6 +64,13 @@ amplification through 100 block-steps, same class as f32-vs-i4 rel 5e-2; frame q
 Widen-compatible owned-f16 fold copies (lora_owned_mask) keep the coopmat path at 720p (f32 path
 thrashed ~90s/block). pi-H3 1.5 DWD adapter = drop-in (identical 456-tensor inventory/metadata,
 retrained values; downloaded, E2E A/B pending).
+**Folded i4 pack cache = DRAFT tier (2026-12-08)**: fold-once→quantize→i4 packs on disk
+(H3_PI3_PACK_DIR + H3_I4_CACHE_STAMP; pi3_quant_i8 per-row sym int8 → h3_i4g_pack_upload writes
+[scales][codes]). Hit run @256p: 67s (vs 203s host fold) and bit-identical hit-vs-miss, BUT i4
+quant of folded weights visibly degrades (face smear @256p f53; latent cos vs hostfold 0.844).
+Script: packs opt-in via H3_PI3_PACK=1 (QC drafts); production DWD = GPU f16 fold. Two latent
+bugs fixed en route: i4_fc* TLS never bound on prefetch worker (shared sh_i4_* + bind), and
+pack_upload existed only in the INT8-dequant branch (duplicated into F16 branch).
 **DWD-adapter fold investigation (2026-12-08, open)**: end-to-end folded DiT latent is rainbow-fringed
 (structure coherent) at every constant scale; decoders agree (DWD vs FCN cos 0.958) so fault is DiT-side.
 Matrix (256p, vision): base unfolded COHERENT; overrides-only (scale0/ONLY=zzz) corrupt pre-swap-fix;
