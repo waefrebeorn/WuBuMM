@@ -10,6 +10,7 @@
  *
  * usage: bench_i8cm [M N K]      (defaults: 2048 5376 14336 — H3 fc2's orientation)
  */
+#define _GNU_SOURCE 1
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,9 +23,11 @@
 #include "wubumm_vk2.h"
 
 static double now_ms(void) {
-    struct timespec t;
-    timespec_get(&t, TIME_UTC);
-    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER c;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
 static uint32_t rs = 0x9E3779B9u;
 static uint32_t ur(void) {
