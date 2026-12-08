@@ -53,6 +53,17 @@ kernel: `delta *= mask[token]`. For multi-character MV frames it means one model
 model swap and no weight mutation.
 **Status:** SPEC'D — high priority. Kernel shape: for each token in the patch grid, look up a box id, scale the
 per-box LoRA delta. Costs one extra multiply in the LoRA applicator, nothing in storage.
+**DWD-adapter fold investigation CLOSED (2026-12-08)**: the "rainbow fringe" was intrinsic π-model
+output at 256p (identical in base/i4/f32/folded frames incl. gtr32_f53 — my early "clean" reads
+were wrong). Real faults found+fixed: (1) adapter fc1 [up;gate] vs base [gate;up] (cos −0.001→0.9993
+swapped, tela swap=true agrees); (2) canonical-name loads against adapter store (resolved pi3_key);
+(3) blocks 46-49 full weights corruptor pre-swap-fix. Fold paths now: host F16C+OpenMP ikj (203s
+@256p, bit-identical to scalar) and GPU Vulkan delta via h3_lora_add_cm (127s @256p; per-tensor vs
+float64 numpy cos 0.999999979 — MORE accurate than host; E2E latent cos 0.900 vs host = ULP
+amplification through 100 block-steps, same class as f32-vs-i4 rel 5e-2; frame quality equivalent).
+Widen-compatible owned-f16 fold copies (lora_owned_mask) keep the coopmat path at 720p (f32 path
+thrashed ~90s/block). pi-H3 1.5 DWD adapter = drop-in (identical 456-tensor inventory/metadata,
+retrained values; downloaded, E2E A/B pending).
 **DWD-adapter fold investigation (2026-12-08, open)**: end-to-end folded DiT latent is rainbow-fringed
 (structure coherent) at every constant scale; decoders agree (DWD vs FCN cos 0.958) so fault is DiT-side.
 Matrix (256p, vision): base unfolded COHERENT; overrides-only (scale0/ONLY=zzz) corrupt pre-swap-fix;
