@@ -41,6 +41,58 @@ static int i4_cache_have(const char *dir, int bi, int N, int K, unsigned G) {
     return ok;
 }
 
+static float bw_h2f(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    int exp = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (!mant) return sign ? -0.0f : 0.0f;
+        exp = 1;
+        while (!(mant & 0x400u)) { mant <<= 1; exp--; }
+        mant &= 0x3ffu;
+        bits = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+    }
+    float f; memcpy(&f, &bits, 4); return f;
+}
+
+/* Fold one pi3 LoRA into a weight tensor. With a widen f16 view present (*viewp
+ * borrowed from the mmap, read-only): make an owned f16 copy, apply the delta via
+ * an f32 temp, cast back, and hand ownership to the caller via lora_owned_mask bit.
+ * swap_halves swaps the copy's row halves first (fc1 [up;gate] adapter layout).
+ * Without a view (int8 dequant path): fold the f32 array in place. Returns
+ * pi3_apply_lora's code (1 applied, 0 absent, -1 fatal). */
+static int pi3_fold_widen(const uint16_t **viewp, float *arr, const char *lname,
+                          int out_dim, int in_dim, int swap_halves, uint32_t bit, BlockWeights *bw) {
+    if (!*viewp)
+        return pi3_apply_lora(lname, arr, out_dim, in_dim, 0);
+    size_t n = (size_t)out_dim * (size_t)in_dim;
+    uint16_t *copy = (uint16_t *)malloc(n * sizeof(uint16_t));
+    float *tmp = (float *)malloc(n * sizeof(float));
+    if (!copy || !tmp) {
+        fprintf(stderr, "FAIL: pi3 fold alloc for %s (%zu MB)\n", lname, n * 6 / 1048576);
+        free(copy); free(tmp); return -1;
+    }
+    memcpy(copy, *viewp, n * sizeof(uint16_t));
+    if (swap_halves) {
+        size_t half = n / 2;
+        for (size_t i = 0; i < half; i++) { uint16_t t = copy[i]; copy[i] = copy[i + half]; copy[i + half] = t; }
+    }
+    for (size_t i = 0; i < n; i++) tmp[i] = bw_h2f(copy[i]);
+    int rc = pi3_apply_lora(lname, tmp, out_dim, in_dim, 0);
+    if (rc < 0) { free(copy); free(tmp); return -1; }
+    if (rc == 0 && !swap_halves) { free(copy); free(tmp); return 0; }
+    for (size_t i = 0; i < n; i++) copy[i] = f2h(tmp[i]);
+    free(tmp);
+    *viewp = copy;
+    bw->lora_owned_mask |= bit;
+    return 1;
+}
+
 int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
                       const h3vk2_bwdims *d, int gpu_dequant, int gpu_widen, BlockWeights *bw) {
     char name[256];
@@ -200,7 +252,7 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     int i4_skip = 0;
     /* H3_R2X stages weights on its prefetch thread and dereferences them there, so it cannot run
      * with the tensors skipped: force the read (and the pack cache stays warm for later runs). */
-    if (getenv("H3_GEMM_I4G") && getenv("H3_I4_CACHE")
+    if (getenv("H3_GEMM_I4G") && getenv("H3_I4_CACHE") && !pi3_adapter
         && (!getenv("H3_R2X") || getenv("H3_R2X_ALLOW_SKIP"))) {
         const char *cdir = getenv("H3_I4_CACHE");
         const char *ge = getenv("H3_I4G_G");
@@ -301,14 +353,21 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     (void)0;
 
     if (pi3_adapter) {
-        /* rank 0 = derive from the adapter; a shape that cannot fit is fatal, never a skipped adapter. */
+        /* Fold LoRA into owned f16 copies when widen views exist (borrowed mmap is
+         * read-only); fold the f32 arrays in place when there is no f16 view
+         * (int8 dequant path). fc1 [up;gate] adapter rows swap to the base
+         * [gate;up] layout on the owned copy when the load used the alt key. */
         char lname[256];
         snprintf(lname, sizeof(lname), "blocks.%d.attn.out_proj", bi);
-        if (pi3_apply_lora(lname, bw->out, d->H, d->IH, 0) < 0) return -1;
+        if (pi3_fold_widen(&bw->out_f16, bw->out, lname, d->H, d->IH, 0, 2u, bw) < 0) return -1;
         snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc1", bi);
-        if (pi3_apply_lora(lname, bw->fc1, 2*d->FD, d->H, 0) < 0) return -1;
+        { char wnm[256], kbw[256];
+          snprintf(wnm, sizeof(wnm), "blocks.%d.mlp.fc1.weight", bi);
+          const char *kw = pi3_key(wnm, kbw, sizeof kbw);
+          int swp = (kw && strcmp(kw, wnm)) ? 1 : 0;
+          if (pi3_fold_widen(&bw->fc1_f16, bw->fc1, lname, 2*d->FD, d->H, swp, 4u, bw) < 0) return -1; }
         snprintf(lname, sizeof(lname), "blocks.%d.mlp.fc2", bi);
-        if (pi3_apply_lora(lname, bw->fc2, d->H, d->FD, 0) < 0) return -1;
+        if (pi3_fold_widen(&bw->fc2_f16, bw->fc2, lname, d->H, d->FD, 0, 8u, bw) < 0) return -1;
     }
 
     snprintf(name, 256, "blocks.%d.adaln_proj.linear.weight", bi);

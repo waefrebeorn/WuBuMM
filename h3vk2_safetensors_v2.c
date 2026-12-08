@@ -2232,8 +2232,8 @@ int main(int argc, char **argv) {
           else fprintf(stderr, "WARN: cannot open pi3 adapter %s\n", ap);
       }
     }
-    gpu_dequant = !getenv("H3_NO_GPU_DEQUANT") && !pi3_adapter;
-    gpu_widen = !getenv("H3_NO_GPU_WIDEN") && !pi3_adapter;
+    gpu_dequant = !getenv("H3_NO_GPU_DEQUANT");
+    gpu_widen = !getenv("H3_NO_GPU_WIDEN");
     /* Read the option, do not infer it from the marker's existence.
      *
      * This line used to be convrot = wubumm_st_find(st, "...comfy_quant") ? 1 : 0; and that
