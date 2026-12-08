@@ -270,6 +270,13 @@ confirms their own zero-VAE pi-H3 DWD: 3090 4-step 33.1s. Extension workflow car
 in 17-frame units (latent carry, no VAE roundtrip — matches our chaining design). AGPL-3.0: reference
 only unless license accepted. Our Lakonik-adapter fringe is latent-side (fold), not head-side.
 **CodecOPSD measured** (X @hiwise_aigc 2129932629839622295; repo HikariDawn/CodecOPSD-H3-Ref2VA): end-to-end numbers — heavy multi-ref 230k→24k tokens after prune, 1013s→121s (8.4×), near-lossless; stacks with pi-H3 (INT8 + 4-step pi + CodecOPSD ≈31s for 5s@480p on 5090). ComfyUI-supported (2-node swap). Official floor 12GB VRAM + 32GB RAM. Validates our prune+fold path direction (ours: host x264 luma prune + LoRA fold, quality-neutral on pi base — learned scorer is the upgrade).
+**CodecOPSD on 8 GB (X @hiwise_aigc 2129974866900320510, 2026-12-07)**: RTX 5060 8 GB + 32 GB RAM,
+zero OOM, peak 7.6 GB — ComfyUI + H3 int8 + Qwen3-VL-32B nvfp4 + CodecOPSD LoRA +
+MiniMaxChunkFeedForward(4) + sol-attn. 2-step ~75 s draft (close-up faces cyan-grey cast);
+6-step flex6 2m40s final (stable quality, push-in noise gone). Pitfall: 243-frame single-pass
+ref-video hangs (26 min at step 0/6, uninterruptible); two chained 5 s segments via last-frame
+relay = 10.3 s near-seamless. Confirms: 8 GB feasibility with offload (user directive), draft/final
+step tiers, and last-frame-relay chaining (our G2/G3 design) over single-pass long takes.
 **Geiru Context Suite** (X @lufei1997hb 2129878511452369288): long-video chaining node — 50 segments ≈5m20s tested by author, reduced quality decay/color drift, overlapping-window continuous generation, per-segment redo without regenerating neighbors, no retraining. Another ContextWindows-class reference for our chaining design (overlap windows + seam QC).
 **ComfyUI-H3-Edit** (X @javawock7618 2129956721703760018; github javawock7618/ComfyUI-H3-Edit, v0.1.6): masked H3 editing — SAM3.1 mask manual editing, generation composited OVER excluded regions (edit stays on top, not hidden beneath). Reference for our masked-edit/inpaint gap (G1 cond segments + mask plumbing exist; SAM-driven mask authoring is host-side tooling).
 **H3 multi-person swap workflow** (X @VFXDESK 2130029554366619894): 4 ref images + source video, SAM3 per-person masks (×4), inverted color masks carry original expressions through — group-scene character replacement in ComfyUI. Masked-edit workflow reference (cf. H3-Edit above).
@@ -423,8 +430,19 @@ foundation-first; each item lands gated (md5/cosine vs reference) and Vulkan-onl
 - **G20 Textenc residency**: per-encode 26 GB stream (110 s warm). --serve loop: weights host-resident after
   first load, per-prompt layer-stream from RAM (page cache). Raw-byte upload landed (no CPU pack).
 - **G2 Long-take context windows** (PR #17993): >157 frames needs sequential windows (4+2 steps,
-  carry_frames=5 video, full audio overlap, 81.5%->96.1% sharpness retention). VAE side already chunk-matches
-  (5+2 latents); DiT side missing.
+  carry_frames=5 video / full audio overlap, 81.5%->96.1% sharpness retention). VAE side already
+  chunk-matches (5+2 latents); DiT side missing.
+  **BUILD SPEC (2026-12-08)**: sequential latent-carry chaining (matlowai-measured superior to
+  re-encode: sat drift 1.58->1.16 over 8 segs/~28-31s per seg @480p vs re-encode colour creep +
+  ~40s). Machinery exists: H3_DIT_STATE_OUT/H3_DIT_RESUME_STATE (bit-exact identity gate) carries
+  the CLEAN x0 latent between segments; each segment = T=37 (124f) at target res, resumed at
+  step 0 with tail latents locked (PrefixStream: prev clean tail 12 latent-T/65 audio ticks as
+  frozen prefix rows, own noise masks per modality). Keystone re-anchor every 3rd segment
+  (clip-1 keyframe+capstone refs, fresh audio at re-anchors — audio carry causes harmonic drone
+  6-9/24 segs). Seam QC: boundary-frame Lab/cos metric at joins (loud fail). Orchestrator:
+  tools/h3_chain.sh driving render_take_gpu.sh per segment with H3_DIT_RESUME_STATE chaining.
+  Note hiwise 8GB data point: two chained 5s segments beat one 243f pass (hangs) — chaining is
+  REQUIRED over ~15s, not optional.
 - **G3 Motion-Context chaining**: latent-tail slicing continuation (bit-exact, no pixel roundtrip),
   backward audio window, masked-hold. Reference cloned (GPL, read-only). Shares G2 plumbing.
 - **G1 Ref2VA/I2VA/FL2VA conditioning**: reference image/video condition tokens in DiT pack; first-frame
