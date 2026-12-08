@@ -178,7 +178,8 @@ fi
 echo "[take-gpu] 2/4 DiT 2-step pi (geometry ${T}x${LH}x${LW})"
 warmup "$DIT_CKPT"
 cat build/tmp/i4_*.bin > /dev/null 2>&1 || true   # warm the i4 pack cache too when present
-export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"  # pin working set against balance-set trim (8192 was not enough: measured 1183s thrash vs 82s at 45000; H3_STAGE_MT removed: measured velocity corruption)
+export H3_RESIDENT_IMAGE="${H3_RESIDENT_IMAGE:-1}"  # whole checkpoint into committed RAM at open (memcpy-speed serving; mmap trimming cost ~18s/block @720p). Needs LOW WS pin (45GB pin + 37GB commit = alloc blowup, measured segfault).
+if [ "$H3_RESIDENT_IMAGE" = "1" ]; then export H3_WS_MIN_MB="${H3_WS_MIN_MB:-8000}"; else export H3_WS_MIN_MB="${H3_WS_MIN_MB:-45000}"; export H3_ST_ARENA="${H3_ST_ARENA:-1}"; fi
 export H3_R2X="${H3_R2X:-0}"        # hive-staged weight uploads; OPT-IN: intermittent livelock observed
                                       # (native480gtr step2 blk28: worker/main ready-flag race, 300s fence
                                       # waits stack -> 1500s timeout). Bit-identical when it completes.
