@@ -194,6 +194,7 @@ OUTDIR_WIN=$(cygpath -m "$OUTDIR" 2>/dev/null || echo "$OUTDIR")
 if [ "${H3_DWD:-0}" = "1" ]; then
   export H3_DWD_ADAPTER="${H3_DWD_ADAPTER:-D:/models/h3_refs/dwd/pi_h3_2step_dwd_adapter.safetensors}"
   export H3_PI3_ADAPTER="$H3_DWD_ADAPTER" H3_PI3_SCALE="${H3_PI3_SCALE:-1.0}"
+  export H3_PI3_GPU_FOLD="${H3_PI3_GPU_FOLD:-1}"   # Vulkan delta fold (127s vs 203s @256p, cos-verified vs numpy)
   export H3_DWD_FEATURES_OUT="$OUTDIR_WIN/dwd_feat.f32"
   echo "[take-gpu] DWD mode: adapter fold on (f32 path; i4 packs bypassed)"
 fi

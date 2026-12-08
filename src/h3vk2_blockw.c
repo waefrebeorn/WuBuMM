@@ -71,19 +71,34 @@ static float bw_h2f(uint16_t h) {
  * pi3_apply_lora's code (1 applied, 0 absent, -1 fatal). */
 static int pi3_fold_widen(const uint16_t **viewp, float *arr, const char *lname,
                           int out_dim, int in_dim, int swap_halves, uint32_t bit, BlockWeights *bw) {
-    if (!*viewp)
+    if (!*viewp) {
+        if (getenv("H3_PI3_GPU_FOLD")) return 0; /* upload-section GPU fold targets arr */
         return pi3_apply_lora(lname, arr, out_dim, in_dim, 0);
+    }
     size_t n = (size_t)out_dim * (size_t)in_dim;
     uint16_t *copy = (uint16_t *)malloc(n * sizeof(uint16_t));
-    float *tmp = (float *)malloc(n * sizeof(float));
-    if (!copy || !tmp) {
-        fprintf(stderr, "FAIL: pi3 fold alloc for %s (%zu MB)\n", lname, n * 6 / 1048576);
-        free(copy); free(tmp); return -1;
+    if (!copy) {
+        fprintf(stderr, "FAIL: pi3 fold alloc for %s (%zu MB)\n", lname, n * 2 / 1048576);
+        return -1;
     }
     memcpy(copy, *viewp, n * sizeof(uint16_t));
     if (swap_halves) {
         size_t half = n / 2;
         for (size_t i = 0; i < half; i++) { uint16_t t = copy[i]; copy[i] = copy[i + half]; copy[i + half] = t; }
+    }
+    if (getenv("H3_PI3_GPU_FOLD")) {
+        /* Copy (+swap) only: pi3_fold_block_gpu applies the delta on Vulkan at upload. */
+        char nm[300], kb[256];
+        snprintf(nm, sizeof nm, "%s.lora_A.weight", lname);
+        if (!swap_halves && !pi3_key(nm, kb, sizeof kb)) { free(copy); return 0; }
+        *viewp = copy;
+        bw->lora_owned_mask |= bit;
+        return 2;
+    }
+    float *tmp = (float *)malloc(n * sizeof(float));
+    if (!tmp) {
+        fprintf(stderr, "FAIL: pi3 fold alloc for %s (%zu MB)\n", lname, n * 6 / 1048576);
+        free(copy); return -1;
     }
 #if defined(_M_X64)
     { size_t i = 0;
@@ -111,6 +126,14 @@ static int pi3_fold_widen(const uint16_t **viewp, float *arr, const char *lname,
     for (size_t i = 0; i < n; i++) copy[i] = f2h(tmp[i]);
 #endif
     free(tmp);
+    { const char *dp = getenv("H3_PI3_FOLD_DUMP");
+      if (dp) {
+          int bi2 = atoi(lname + 7);
+          char tag = strstr(lname, "fc1") ? '1' : (strstr(lname, "fc2") ? '2' : 'o');
+          char dp2[600]; snprintf(dp2, sizeof dp2, "%s_%d_%c", dp, bi2, tag);
+          FILE *df = fopen(dp2, "wb");
+          if (df) { fwrite(copy, sizeof(uint16_t), (size_t)64 * in_dim, df); fclose(df); }
+      } }
     *viewp = copy;
     bw->lora_owned_mask |= bit;
     return 1;

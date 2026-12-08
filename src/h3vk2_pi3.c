@@ -13,6 +13,8 @@ void pi3_set_adapter(wubumm_st_t *adapter, float scale) {
     pi3_scale = scale;
 }
 
+float pi3_get_scale(void) { return pi3_scale; }
+
 int pi3_adapter_tensors(void) {
     return pi3_adapter ? pi3_adapter->num_tensors : 0;
 }

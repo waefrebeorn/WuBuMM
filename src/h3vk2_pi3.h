@@ -23,6 +23,9 @@ extern wubumm_st_t *pi3_adapter;
 /* Install the adapter and its LoRA scale. Pass NULL to unload. */
 void pi3_set_adapter(wubumm_st_t *adapter, float scale);
 
+/* The installed LoRA scale (1.0 default). */
+float pi3_get_scale(void);
+
 /* Number of tensors in the adapter (0 when none). */
 int pi3_adapter_tensors(void);
 

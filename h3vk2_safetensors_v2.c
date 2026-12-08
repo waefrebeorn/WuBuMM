@@ -1361,12 +1361,127 @@ static void h3_lora_fold_block(wubumm_vk_ctx_t *vk, wubumm_st_t *st, int bi, Blo
     LeaveCriticalSection(&g_lora_lock);
 }
 
+#if defined(_M_X64)
+#include <immintrin.h> /* F16C converts in pi3_fold_block_gpu */
+#endif
+static float pi3_h2f1(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    int exp = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (!mant) return sign ? -0.0f : 0.0f;
+        exp = 1;
+        while (!(mant & 0x400u)) { mant <<= 1; exp--; }
+        mant &= 0x3ffu;
+        bits = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+    }
+    float f; memcpy(&f, &bits, 4); return f;
+}
+static void pi3_h2f32(const uint16_t *src, float *dst, size_t n) {
+#if defined(_M_X64)
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + i))));
+    for (; i < n; i++) dst[i] = pi3_h2f1(src[i]);
+#else
+    for (size_t i = 0; i < n; i++) dst[i] = pi3_h2f1(src[i]);
+#endif
+}
+static void pi3_f32h(const float *src, uint16_t *dst, size_t n) {
+#if defined(_M_X64)
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm_storeu_si128((__m128i *)(dst + i),
+                         _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
+    for (; i < n; i++) dst[i] = f2h(src[i]);
+#else
+    for (size_t i = 0; i < n; i++) dst[i] = f2h(src[i]);
+#endif
+}
+
+/* GPU pi3 fold (H3_PI3_GPU_FOLD=1): the LoRA delta GEMM runs on Vulkan via
+ * h3_lora_add_cm; host work is only the f16<->f32 casts of the owned weight copy.
+ * blockw_load made the owned copy (and fc1 swap) in copy-only mode. Serialized like
+ * h3_lora_fold_block: prefetch worker and main thread prepare blocks concurrently. */
+static void pi3_fold_block_gpu(wubumm_vk_ctx_t *vk, int bi, BlockWeights *bw) {
+    if (bw->lora_folded) return; /* prepare may run twice (worker stage + main consume) */
+    static volatile long pi3_lock_init = 0;
+    static CRITICAL_SECTION pi3_lock;
+    if (InterlockedCompareExchange(&pi3_lock_init, 1, 0) == 0) InitializeCriticalSection(&pi3_lock);
+    EnterCriticalSection(&pi3_lock);
+    wubumm_vk_batch_suspend(1);
+    const char *only = getenv("H3_PI3_ONLY");
+    struct { const char *sfx; const uint16_t **view; float *W; int out, in, is_fc1; } jobs[3] = {
+        { "attn.out_proj", &bw->out_f16, bw->out, H, IH, 0 },
+        { "mlp.fc1", &bw->fc1_f16, bw->fc1, 2 * FD, H, 1 },
+        { "mlp.fc2", &bw->fc2_f16, bw->fc2, H, FD, 0 },
+    };
+    for (int j = 0; j < 3; j++) {
+        char lname[256], nm[256], kb[256];
+        snprintf(lname, sizeof lname, "blocks.%d.%s", bi, jobs[j].sfx);
+        if (only && *only && !strstr(lname, only)) continue;
+        snprintf(nm, sizeof nm, "%s.lora_A.weight", lname);
+        const char *ka = pi3_key(nm, kb, sizeof kb);
+        if (!ka) continue; /* blocks 46-49: full weights, already loaded/swapped by blockw */
+        int64_t ca = 0; float *A = wubumm_st_get_f32(pi3_adapter, ka, &ca);
+        snprintf(nm, sizeof nm, "%s.lora_B.weight", lname);
+        const char *kbb = pi3_key(nm, kb, sizeof kb);
+        int64_t cb = 0; float *B = kbb ? wubumm_st_get_f32(pi3_adapter, kbb, &cb) : NULL;
+        if (!A || !B || jobs[j].in <= 0 || ca % jobs[j].in != 0 ||
+            cb != (int64_t)jobs[j].out * (ca / jobs[j].in)) {
+            fprintf(stderr, "FATAL: pi3 GPU fold %s: A/B shape mismatch (ca=%lld cb=%lld)\n",
+                    lname, (long long)ca, (long long)cb);
+            exit(2);
+        }
+        int rank = (int)(ca / jobs[j].in);
+        if (jobs[j].is_fc1 && jobs[j].out % 2 == 0) { /* B row-halves swap: [up;gate] -> [gate;up] */
+            int half = jobs[j].out / 2;
+            for (int r = 0; r < rank; r++)
+                for (int o = 0; o < half; o++) {
+                    float t = B[(size_t)o * rank + r];
+                    B[(size_t)o * rank + r] = B[(size_t)(o + half) * rank + r];
+                    B[(size_t)(o + half) * rank + r] = t;
+                }
+        }
+        if (*jobs[j].view) {
+            size_t n = (size_t)jobs[j].out * jobs[j].in;
+            float *tmp = (float *)malloc(n * sizeof(float));
+            if (!tmp) { fprintf(stderr, "FATAL: pi3 GPU fold temp alloc (%zu MB)\n", n * 4 / 1048576); exit(2); }
+            pi3_h2f32((const uint16_t *)*jobs[j].view, tmp, n);
+            h3_lora_add_cm(vk, A, B, tmp, jobs[j].out, jobs[j].in, rank, pi3_get_scale());
+            pi3_f32h(tmp, (uint16_t *)*jobs[j].view, n);
+            { const char *dp = getenv("H3_PI3_FOLD_DUMP");
+              if (dp) {
+                  char dp2[600]; snprintf(dp2, sizeof dp2, "%s_%d_%c", dp, bi, "o12"[j]);
+                  FILE *df = fopen(dp2, "wb");
+                  if (df) { fwrite(*jobs[j].view, sizeof(uint16_t), (size_t)64 * jobs[j].in, df); fclose(df); }
+              } }
+            free(tmp);
+        } else {
+            h3_lora_add_cm(vk, A, B, jobs[j].W, jobs[j].out, jobs[j].in, rank, pi3_get_scale());
+        }
+        free(A); free(B);
+    }
+    wubumm_vk_batch_suspend(0);
+    bw->lora_folded = 1; /* shared folded bit (reset per blockw_load); guards re-prepare */
+    LeaveCriticalSection(&pi3_lock);
+}
+
 static void prepare_block_weights(wubumm_vk_ctx_t *vk, wubumm_st_t *st, const BlockWeights *bw,
                                   int bl, const int *phys, int h3_f16) {
     double _ub_t0 = 0.0, _ub_t1 = 0.0;   /* H3_WLOAD_SPLIT: split the weight phase */
     if (getenv("H3_LORA")) {
         /* bw is const here; the fold mutates the host dequantized arrays the uploads below read. */
         h3_lora_fold_block(vk, st, phys[bl], (BlockWeights *)bw);
+    }
+    if (pi3_adapter && getenv("H3_PI3_GPU_FOLD")) {
+        /* Vulkan delta fold into the owned f16 copies / f32 arrays (blockw copy-only mode). */
+        pi3_fold_block_gpu(vk, phys[bl], (BlockWeights *)bw);
     }
     /* Per-thread arena: the setup path creates the main thread's one; a prefetch worker calls this
      * first on its own thread and must get its own. */
