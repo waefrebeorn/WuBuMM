@@ -293,6 +293,9 @@ feeds Wan 2.2 VACE / LTX 2.5 / Minimax H3. Relevant if we build pose-conditioned
 removal/matting models as single bf16 safetensors (DIS5K general, lite-DIS5K ~2x faster,
 COD/HRSOD camouflaged/high-res subject cutout) for ComfyUI/models/background_removal/. Host-side
 tooling candidate for ref-image matting / masked-edit mask authoring (cf. H3-Edit SAM masks).
+**News roundup** (X @purzbeats 2129988863326105603, 2026-12-07): HappyWan 45s@1080p in ComfyUI;
+SANA-Video 2.5 15s with synced sound; pi-H3 1.5 2-4 step I2V (same thread as vfxdesk read);
+H3 Turbo LoRA + Sulphur-3; Comfy Agent in ComfyUI Desktop. Adjacent trackers only.
 **Spark-H3 sparse attention (arXiv 2611.24256)**: training-free block-sparse attention for H3 — Spark-Reblock (recursive attention-preference grouping) + Spark-Reweight (global-mean-query anchored weighted KV + logit bias for compressed blocks). 10% exact density: 2.49× DiT speedup, 24.81dB PSNR vs dense (20-step 345f 1344×768); 20%: 2.26×, 26.76dB. NOT bit-identical (draft-tier lever only under ONE-TO-ONE doctrine; candidate for draft@720p mode). tela dense attn: occupancy-targeted min_ctas (2 CTA/SM), block_rows=warps×16, multi-stage pipelines, L2 Evict::first streaming policies (Vulkan analogue = our v10s swizzle).
 **DnA (arXiv 2612.06310)**: source/target asymmetry — source (reference) tokens more redundant across steps+frames; role-aware feature caching + temporal token reduction, up to 10× FLOPs at preserved fidelity (editing). For our 2-step pi: ref-row KV caching saves step-2 ref compute (draft-tier accuracy tradeoff).
 **Conv optimization refs**: ncnn PR#7308 (Vulkan Convolution3D: direct/1×1×1/in-shader im2col GEMM/Winograd F(2,3)³ + coopmat paths) and ggml direct conv (implicit GEMM, on-chip tile build, no im2col materialization: 2× vs im2col+GEMM on RTX 2060, +40% on Turing large). Our VAE conv3d upgrade path = implicit-GEMM coopmat conv (est. 1.5-2.5× on conv share).
