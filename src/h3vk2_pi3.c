@@ -100,11 +100,32 @@ int pi3_apply_lora(const char *base_name, float *w, int out_dim, int in_dim, int
         free(a); free(b);
         return -1;
     }
+    /* Diffusers MiniMaxH3 FFN stores fc1 as [up; gate] (gate_first=False in their
+     * SwiGLU) while our checkpoint is [gate; up]. Measured: adapter fc1 vs base
+     * cos=-0.001 as-is, 0.9993 with halves swapped. Swap B's row halves so the
+     * delta lands on the matching base rows. */
+    { size_t blen = strlen(base_name);
+      if (blen >= 7 && !strcmp(base_name + blen - 7, ".mlp.fc1") && out_dim % 2 == 0) {
+          int half = out_dim / 2;
+          for (int r = 0; r < rank; r++) {
+              float tmp;
+              for (int o = 0; o < half; o++) {
+                  tmp = b[(size_t)o * rank + r];
+                  b[(size_t)o * rank + r] = b[(size_t)(o + half) * rank + r];
+                  b[(size_t)(o + half) * rank + r] = tmp;
+              }
+          }
+      } }
+    /* ikj order: w[o][:] += scale * b[o][r] * a[r][:] -- sequential in both operands
+     * (vec8: o,i,r order strides a by in_dim per r step and measured ~40 s/block). */
     for (int o = 0; o < out_dim; o++) {
-        for (int i = 0; i < in_dim; i++) {
-            double d = 0.0;
-            for (int r = 0; r < rank; r++) d += (double)b[(size_t)o*rank+r] * a[(size_t)r*in_dim+i];
-            w[(size_t)o*in_dim+i] += (float)(d * pi3_scale);
+        float *wr = w + (size_t)o * in_dim;
+        const float *br = b + (size_t)o * rank;
+        for (int r = 0; r < rank; r++) {
+            float s = (float)(br[r] * pi3_scale);
+            if (s == 0.f) continue;
+            const float *ar = a + (size_t)r * in_dim;
+            for (int i = 0; i < in_dim; i++) wr[i] += s * ar[i];
         }
     }
     free(a); free(b);

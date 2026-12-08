@@ -169,19 +169,22 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     /* Output projection: load INT8, dequantize to FP32 */
     int8_t *tmp_out = malloc(wq_bytes);
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight", bi);
-    wubumm_st_t *st_out = h3vk2_wload_pick(wl, pi3_has(name) ? pi3_adapter : st, name);
-    if (!h3vk2_wload_is_i8(st_out, name)) {
-        if (gpu_widen) bw->out_f16 = (const uint16_t *)wubumm_st_get_raw(st_out, name, ST_DTYPE_F16);
-        if (!bw->out_f16 && h3vk2_wload_float_matrix(st_out, name, bw->out, d->H, d->IH) < 0) return -1;
+    char kb_o[256]; const char *k_o = pi3_key(name, kb_o, sizeof kb_o);
+    const char *nm_o = k_o ? k_o : name;
+    wubumm_st_t *st_out = h3vk2_wload_pick(wl, k_o ? pi3_adapter : st, nm_o);
+    if (!h3vk2_wload_is_i8(st_out, nm_o)) {
+        if (gpu_widen) bw->out_f16 = (const uint16_t *)wubumm_st_get_raw(st_out, nm_o, ST_DTYPE_F16);
+        if (!bw->out_f16 && h3vk2_wload_float_matrix(st_out, nm_o, bw->out, d->H, d->IH) < 0) return -1;
         if (getenv("H3_SIM_I8") && bw->out_f16) {
             uint16_t *so = sim_i8_roundtrip_f16(bw->out_f16, d->H, d->IH);
             if (so) bw->out_f16 = so;
         }
         free(tmp_out); tmp_out = NULL;
     } else {
-    { double _t = wl_now(); h3vk2_wload_i8(st_out, name, tmp_out, wq_bytes); g_wl_ms[1] += wl_now() - _t; }
+    { double _t = wl_now(); h3vk2_wload_i8(st_out, nm_o, tmp_out, wq_bytes); g_wl_ms[1] += wl_now() - _t; }
     snprintf(name, 256, "blocks.%d.attn.out_proj.weight_scale", bi);
-    wubumm_st_get_f32_direct(st_out, name, bw->out_scale, d->H);
+    { char kb_s[256]; const char *k_s = pi3_key(name, kb_s, sizeof kb_s);
+      wubumm_st_get_f32_direct(st_out, k_s ? k_s : name, bw->out_scale, d->H); }
     if (gpu_dequant) bw->out_i8 = tmp_out;
     else { h3vk2_wload_dequant_rows(wl, bw->out, (const int8_t *)tmp_out, bw->out_scale, d->H, d->IH);
         if (getenv("H3_DUMP_W0") && bi == 0) {
@@ -209,10 +212,18 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     /* FFN fc1: load INT8, dequantize to FP32 */
     int8_t *tmp_fc1 = malloc(2 * wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight", bi);
-    wubumm_st_t *st_fc1 = h3vk2_wload_pick(wl, pi3_has(name) ? pi3_adapter : st, name);
-    if (!h3vk2_wload_is_i8(st_fc1, name)) {
-        if (gpu_widen) bw->fc1_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc1, name, ST_DTYPE_F16);
-        if (!bw->fc1_f16 && h3vk2_wload_float_matrix(st_fc1, name, bw->fc1, 2 * d->FD, d->H) < 0) return -1;
+    char kb_1[256]; const char *k_1 = pi3_key(name, kb_1, sizeof kb_1);
+    const char *nm_1 = k_1 ? k_1 : name;
+    wubumm_st_t *st_fc1 = h3vk2_wload_pick(wl, k_1 ? pi3_adapter : st, nm_1);
+    if (!h3vk2_wload_is_i8(st_fc1, nm_1)) {
+        if (gpu_widen) bw->fc1_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc1, nm_1, ST_DTYPE_F16);
+        if (!bw->fc1_f16 && h3vk2_wload_float_matrix(st_fc1, nm_1, bw->fc1, 2 * d->FD, d->H) < 0) return -1;
+        /* Adapter fc1 is [up; gate] (diffusers gate_first=False); base is [gate; up].
+         * Swap halves when the weights came from the adapter under its alt name. */
+        if (!bw->fc1_f16 && k_1 && strcmp(k_1, name)) {
+            float *f1 = bw->fc1;
+            for (int64_t i = 0; i < (int64_t)d->FD * d->H; i++) { float t = f1[i]; f1[i] = f1[i + (size_t)d->FD * d->H]; f1[i + (size_t)d->FD * d->H] = t; }
+        }
         if (getenv("H3_SIM_I8") && bw->fc1_f16) {
             uint16_t *s1 = sim_i8_roundtrip_f16(bw->fc1_f16, 2 * d->FD, d->H);
             if (s1) bw->fc1_f16 = s1;
@@ -220,9 +231,10 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         free(tmp_fc1); tmp_fc1 = NULL;
     } else {
     if (bw->fc1_i8 == NULL && i4_skip) { /* codes come from H3_I4_CACHE: no int8 read */ }
-    else { double _t = wl_now(); h3vk2_wload_i8(st_fc1, name, tmp_fc1, 2 * wf_bytes); g_wl_ms[2] += wl_now() - _t; }
+    else { double _t = wl_now(); h3vk2_wload_i8(st_fc1, nm_1, tmp_fc1, 2 * wf_bytes); g_wl_ms[2] += wl_now() - _t; }
     snprintf(name, 256, "blocks.%d.mlp.fc1.weight_scale", bi);
-    wubumm_st_get_f32_direct(st_fc1, name, bw->fc1_scale, 2 * d->FD);
+    { char kb_s[256]; const char *k_s = pi3_key(name, kb_s, sizeof kb_s);
+      wubumm_st_get_f32_direct(st_fc1, k_s ? k_s : name, bw->fc1_scale, 2 * d->FD); }
     if (gpu_dequant) bw->fc1_i8 = tmp_fc1;
     else { h3vk2_wload_dequant_rows(wl, bw->fc1, (const int8_t *)tmp_fc1, bw->fc1_scale, 2 * d->FD, d->H);
         if (getenv("H3_DUMP_W0") && bi == 0) {
@@ -237,10 +249,12 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
     /* FFN fc2: load INT8, dequantize to FP32 */
     int8_t *tmp_fc2 = malloc(wf_bytes);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight", bi);
-    wubumm_st_t *st_fc2 = h3vk2_wload_pick(wl, pi3_has(name) ? pi3_adapter : st, name);
-    if (!h3vk2_wload_is_i8(st_fc2, name)) {
-        if (gpu_widen) bw->fc2_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc2, name, ST_DTYPE_F16);
-        if (!bw->fc2_f16 && h3vk2_wload_float_matrix(st_fc2, name, bw->fc2, d->H, d->FD) < 0) return -1;
+    char kb_2[256]; const char *k_2 = pi3_key(name, kb_2, sizeof kb_2);
+    const char *nm_2 = k_2 ? k_2 : name;
+    wubumm_st_t *st_fc2 = h3vk2_wload_pick(wl, k_2 ? pi3_adapter : st, nm_2);
+    if (!h3vk2_wload_is_i8(st_fc2, nm_2)) {
+        if (gpu_widen) bw->fc2_f16 = (const uint16_t *)wubumm_st_get_raw(st_fc2, nm_2, ST_DTYPE_F16);
+        if (!bw->fc2_f16 && h3vk2_wload_float_matrix(st_fc2, nm_2, bw->fc2, d->H, d->FD) < 0) return -1;
         if (getenv("H3_SIM_I8") && bw->fc2_f16) {
             uint16_t *s2 = sim_i8_roundtrip_f16(bw->fc2_f16, d->H, d->FD);
             if (s2) bw->fc2_f16 = s2;
@@ -248,13 +262,14 @@ int h3vk2_blockw_load(h3vk2_wload *wl, wubumm_st_t *st, int bi,
         free(tmp_fc2); tmp_fc2 = NULL;
     } else {
     if (bw->fc2_i8 == NULL && i4_skip) { /* codes come from H3_I4_CACHE: no int8 read */ }
-    else { double _t = wl_now(); h3vk2_wload_i8(st_fc2, name, tmp_fc2, wf_bytes); g_wl_ms[3] += wl_now() - _t; }
+    else { double _t = wl_now(); h3vk2_wload_i8(st_fc2, nm_2, tmp_fc2, wf_bytes); g_wl_ms[3] += wl_now() - _t; }
     if (getenv("H3_WLOAD_DEEP"))
         fprintf(stderr, "WDEEP blk=%d qkv %.1f out %.1f fc1 %.1f fc2 %.1f | copies %.1f ms\n",
                 g_wl_blk, g_wl_ms[0], g_wl_ms[1], g_wl_ms[2], g_wl_ms[3],
                 g_wl_ms[0] + g_wl_ms[1] + g_wl_ms[2] + g_wl_ms[3]);
     snprintf(name, 256, "blocks.%d.mlp.fc2.weight_scale", bi);
-    wubumm_st_get_f32_direct(st_fc2, name, bw->fc2_scale, d->H);
+    { char kb_s[256]; const char *k_s = pi3_key(name, kb_s, sizeof kb_s);
+      wubumm_st_get_f32_direct(st_fc2, k_s ? k_s : name, bw->fc2_scale, d->H); }
     if (gpu_dequant) bw->fc2_i8 = tmp_fc2;
     else { h3vk2_wload_dequant_rows(wl, bw->fc2, (const int8_t *)tmp_fc2, bw->fc2_scale, d->H, d->FD);
         if (getenv("H3_DUMP_W0") && bi == 0) {
