@@ -3497,13 +3497,15 @@ int main(int argc, char **argv) {
      * which cost 1-2 GB of vkAllocateMemory per block, pinned VRAM at 7.6 of 8.2 GB, and drove
      * block upload from 124 ms to 24,000 ms (measured: TIMING block 19 load+upload=22856 ms).
      * Allocate once for the run and reuse for every block. */
+    int ffn_chunk_env = 0;
+    { const char *_e = getenv("H3_FFN_CHUNK"); int _c = _e ? atoi(_e) : 0; ffn_chunk_env = (_c > 0) ? (_c & ~127) : 0; }
     static wubumm_vk_buf_t *s_gpu_temp = NULL, *s_gpu_gate = NULL, *s_gpu_up = NULL, *s_gpu_ff = NULL;
     static size_t s_buf_tokens = 0; static const void *s_buf_vk = NULL;
     if (s_buf_vk != (const void *)vk || s_buf_tokens != (size_t)total_tokens) {
         s_gpu_temp = wubumm_vk_buf_create(vk, x_bytes, 0);
-        s_gpu_gate = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
-        s_gpu_up   = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
-        s_gpu_ff   = wubumm_vk_buf_create(vk, (size_t)total_tokens * FD * sizeof(float), 0);
+        s_gpu_gate = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : total_tokens) * FD * sizeof(float), 0);
+        s_gpu_up   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : total_tokens) * FD * sizeof(float), 0);
+        s_gpu_ff   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : total_tokens) * FD * sizeof(float), 0);
         s_buf_tokens = (size_t)total_tokens; s_buf_vk = (const void *)vk;
     }
     wubumm_vk_buf_t *gpu_temp = s_gpu_temp;
@@ -3650,10 +3652,10 @@ int main(int argc, char **argv) {
         static wubumm_vk_buf_t *s_x16 = NULL, *s_ff16 = NULL, *s_gate_p = NULL, *s_up_p = NULL, *s_o_p = NULL;
         static size_t s_pad_rows = 0; static const void *s_p16_vk = NULL;
         if (s_p16_vk != (const void *)vk || s_pad_rows != (size_t)pad_rows) {
-            s_x16    = wubumm_vk_buf_create(vk, (size_t)pad_rows * IH * sizeof(uint16_t), 0);
-            s_ff16   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(uint16_t), 0);
-            s_gate_p = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
-            s_up_p   = wubumm_vk_buf_create(vk, (size_t)pad_rows * FD * sizeof(float), 0);
+            s_x16    = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * IH * sizeof(uint16_t), 0);
+            s_ff16   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * FD * sizeof(uint16_t), 0);
+            s_gate_p = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * FD * sizeof(float), 0);
+            s_up_p   = wubumm_vk_buf_create(vk, (size_t)(ffn_chunk_env > 0 ? ffn_chunk_env : pad_rows) * FD * sizeof(float), 0);
             s_o_p    = wubumm_vk_buf_create(vk, (size_t)pad_rows * H  * sizeof(float), 0);
             s_pad_rows = (size_t)pad_rows; s_p16_vk = (const void *)vk;
         }
@@ -6220,6 +6222,38 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
              * condition fell through to the shader-33 path, which binds bfg/bf1 - buffers that
              * also do not exist - and segfaulted on the null handle. A mode defined by the
              * ABSENCE of a tensor cannot be gated on the presence of that tensor. */
+            /* FFN token chunking (H3_FFN_CHUNK rows, 128-multiple): the staging buffers
+             * (x16/ff16/gate_p/up_p/gpu_ff) are sized by chunk rows at alloc; sweep row
+             * chunks with offset views so 720p staging drops 5.8 GB -> ~2 GB. All FFN
+             * math is row-local, so results are bit-identical per row. do_debug/H3_CANARY
+             * force a single chunk (their full-buffer dump/poison paths assume whole rows). */
+            const uint32_t ffn_chunk = (ffn_chunk_env > 0 && !do_debug && !getenv("H3_CANARY"))
+                                       ? (uint32_t)ffn_chunk_env : (uint32_t)pad_rows;
+            double ff1 = 0, ff2 = 0;  /* declared here: TIMING reads them after the loop */
+            for (uint32_t r0 = 0; r0 < (uint32_t)pad_rows; r0 += ffn_chunk) {
+                uint32_t rows_c = ffn_chunk;
+                if (r0 + rows_c > (uint32_t)pad_rows) rows_c = (uint32_t)pad_rows - r0;
+                uint32_t real_c = 0;
+                if (r0 < (uint32_t)total_tokens) {
+                    real_c = rows_c;
+                    if (r0 + real_c > (uint32_t)total_tokens) real_c = (uint32_t)total_tokens - r0;
+                }
+                /* Chunk staging buffers (x16/ff16/gate_p/up_p/gpu_ff) are chunk-SIZED:
+                 * offset 0, reused every chunk. Only gpu_o_p and gpu_x are full-size. */
+                wubumm_vk_buf_t x16v = *x16;
+                wubumm_vk_buf_t ff16v = *ff16;
+                wubumm_vk_buf_t gatev = *gpu_gate_p;
+                wubumm_vk_buf_t upv = *gpu_up_p;
+                wubumm_vk_buf_t ffv = *gpu_ff;
+                wubumm_vk_buf_t ov = *gpu_o_p;     ov.offset += r0 * (uint32_t)H * 4u;
+                wubumm_vk_buf_t xxv = *gpu_x;      xxv.offset += r0 * (uint32_t)H * 4u;
+                wubumm_vk_buf_t *x16 = &x16v;
+                wubumm_vk_buf_t *ff16 = &ff16v;
+                wubumm_vk_buf_t *gpu_gate = &gatev;
+                wubumm_vk_buf_t *gpu_up = &upv;
+                wubumm_vk_buf_t *gpu_ff = &ffv;
+                wubumm_vk_buf_t *gpu_o = &ov;
+                wubumm_vk_buf_t *gpu_x = &xxv;
             const int i8raw_on = getenv("H3_GEMM_I8RAW") != NULL;
             if ((bw.fc1_f16 || g_i8_f16_ready || i8raw_on) && h3_f16) {
                 if (getenv("H3_FFNSEL") || getenv("H3_TIMING"))
@@ -6227,18 +6261,14 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                             bl, h3_f16, (void *)bw.fc1_f16, g_i8_f16_ready, i8raw_on);
                 /* tensor-core f16: one activation cast serves both gate and up.
                  * v6 zero-initialises the accumulator in-register, so no C clear is needed. */
-                wubumm_vk_f32_to_f16(vk, x16, gpu_x, (uint32_t)((size_t)total_tokens * H));
-                if (pad_rows > total_tokens && x16) {
-                    /* x16 holds only total_tokens*H f16 - the 128-row pad is still DISPATCHED by the
-                     * CM/int4 GEMMs, which then read rows nobody wrote. Vulkan calls that poison and
-                     * consuming it is undefined behaviour, so the pad tail is zeroed explicitly
-                     * instead of being whatever the arena last held. */
+                wubumm_vk_f32_to_f16(vk, x16, gpu_x, real_c * (uint32_t)H);
+                if (rows_c > real_c) {
+                    /* pad tail of this chunk (GEMMs run at rows_c incl. pad): zero the
+                     * unwritten rows explicitly (same contract as the unchunked path). */
                     wubumm_vk_buf_t xt = *x16;
-                    xt.offset += (uint32_t)((size_t)total_tokens * H * sizeof(uint16_t));
-                    wubumm_vk_buf_zero(vk, &xt, (size_t)(pad_rows - total_tokens) * H * sizeof(uint16_t));
+                    xt.offset += real_c * (uint32_t)H * sizeof(uint16_t);
+                    wubumm_vk_buf_zero(vk, &xt, (size_t)(rows_c - real_c) * H * sizeof(uint16_t));
                 }
-                gpu_gate = gpu_gate_p;
-                gpu_up   = gpu_up_p;
                 if (getenv("H3_DUMP_RT") && bl < 6)
                     fprintf(stderr, "GEMM bl=%d slot_of=%llu FG_BY=%llu fg16off=%llu -> %llu\n", bl,
                             (unsigned long long)slot_of((unsigned long long)bl),
@@ -6298,7 +6328,7 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                       }
                       fprintf(stderr, "PARG bl=%d slot=%u ", bl, (unsigned)(bl & 1));
                       r_i8 = wubumm_vk_gemm_cmat_i4g(vk, gpu_gate, x16, &w4g, &s4g,
-                                                     (uint32_t)pad_rows, FD, H, 0u, h3_i4g_group());
+                                                     rows_c, FD, H, 0u, h3_i4g_group());
                       fprintf(stderr, "GTRC gate=%d ", r_i8);
                       if (getenv("H3_I4G_IMMDUMP") && do_debug) {   /* do_debug == bl_logical == start_bl, so this is the SAME block the c_ffn_gate.bin dump uses */
                           /* does the dispatch land AT ALL? wait the queue and read the buffer back right
@@ -6325,13 +6355,13 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                   }
                   else if (getenv("H3_GEMM_I8RAW"))
                       r_i8 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_gate, x16, i8_fc1, sc_fc1,
-                                                       (uint32_t)pad_rows, FD, H, 0u);
+                                                       rows_c, FD, H, 0u);
                   if (getenv("H3_FFNSEL") || getenv("H3_TIMING"))
                       fprintf(stderr, "GATER r_i8=%d i4_fc1=%p\n", r_i8, (void *)i4_fc1);
                   if (r_i8 != 0) {
                       if (getenv("H3_GEMM_I8RAW"))
                           fprintf(stderr, "I8RAW gate rc=%d - falling back to v6\n", r_i8);
-                      wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, (uint32_t)pad_rows, FD, H);
+                      wubumm_vk_gemm_coopmat_v6(vk, gpu_gate, x16, &fg_par, rows_c, FD, H);
                   } }
                 if (getenv("H3_BFG_DUMP") && do_debug) {
                 /* The tensor-core FFN binds bfg/bf1 (widened f16), NOT fg16. Dump the real store. */
@@ -6397,30 +6427,30 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                           s4u.offset += (uint32_t)((size_t)(2 * FD) * ng1 * sizeof(float));
                       }
                       r_i8u = wubumm_vk_gemm_cmat_i4g(vk, gpu_up, x16, &w4u, &s4u,
-                                                      (uint32_t)pad_rows, FD, H, (uint32_t)FD, h3_i4g_group());
+                                                      rows_c, FD, H, (uint32_t)FD, h3_i4g_group());
                       fprintf(stderr, "GTRC up=%d ", r_i8u);
                   } else if (getenv("H3_GEMM_I8RAW"))
                       r_i8u = wubumm_vk_gemm_cmat_i8raw(vk, gpu_up, x16, &w8u, sc_fc1,
-                                                        (uint32_t)pad_rows, FD, H, (uint32_t)FD);
+                                                        rows_c, FD, H, (uint32_t)FD);
                   if (r_i8u != 0) {
                       if (getenv("H3_GEMM_I8RAW"))
                           fprintf(stderr, "I8RAW up rc=%d - falling back to v6\n", r_i8u);
-                      wubumm_vk_gemm_coopmat_v6(vk, gpu_up, x16, &f1_par, (uint32_t)pad_rows, FD, H);
+                      wubumm_vk_gemm_coopmat_v6(vk, gpu_up, x16, &f1_par, rows_c, FD, H);
                   } }
                 if (getenv("H3_GEMM_T"))
                     fprintf(stderr, "GT bl=%d fc1=%.1fms\n", bl, (h3_now_s() - tf0) * 1000.0);
             } else {
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
+            { uint32_t p[] = {real_c, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bfg, gpu_gate};
               fprintf(stderr, "ELSE33 bl=%d ", bl);
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (real_c + 63) / 64, 1); }
+            { uint32_t p[] = {real_c, (uint32_t)FD, (uint32_t)H, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_x, bf1, gpu_up};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (FD + 63) / 64, (real_c + 63) / 64, 1); }
             }
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
-            double ff1 = h3_now_s();
+            ff1 = h3_now_s();
             /* Debug: after FFN gate/up */
             if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
@@ -6440,12 +6470,12 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
             }
 
             /* 8. SwiGLU */
-            { uint32_t p[] = {(uint32_t)(total_tokens * FD), 0, 0, 0};
+            { uint32_t p[] = {(uint32_t)((size_t)real_c * FD), 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_gate, gpu_up, gpu_ff};
-              wubumm_vk_dispatch(vk, SHADER_SWIGLU, bufs, 3, p, 4, (total_tokens*FD+255)/256, 1, 1); }
+              wubumm_vk_dispatch(vk, SHADER_SWIGLU, bufs, 3, p, 4, ((size_t)real_c*FD+255)/256, 1, 1); }
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
-            double ff2 = h3_now_s();
+            ff2 = h3_now_s();
             /* Debug: after SwiGLU */
             if (do_debug) {
                 float *dbg = malloc((size_t)total_tokens * FD * sizeof(float));
@@ -6460,8 +6490,8 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
 
             /* 9. FFN down */
             if ((bw.fc2_f16 || g_i8_f16_ready) && h3_f16) {
-                wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, (uint32_t)((size_t)total_tokens * FD));
-                gpu_o = gpu_o_p;
+                wubumm_vk_f32_to_f16(vk, ff16, gpu_ff, real_c * (uint32_t)FD);
+                /* gpu_o is the chunk-loop shadow (ov, offset into full gpu_o_p) */
                 const double t2f0 = h3_now_s();
                 { /* Level 2 reads fc2 straight from int8, so f2_16 does not exist and must never be
                    * dereferenced - take the branch before touching the view. */
@@ -6478,14 +6508,14 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                           s4f.offset += (uint32_t)((size_t)H * ng2 * sizeof(float));
                       }
                       r_fc2 = wubumm_vk_gemm_cmat_i4g(vk, gpu_o, ff16, &w4f, &s4f,
-                                                      (uint32_t)pad_rows, H, FD, 0u, h3_i4g_group());
+                                          rows_c, H, FD, 0u, h3_i4g_group());
                   } else if (g_h3_lv2 || getenv("H3_FC2_I8RAW")) {
                       r_fc2 = wubumm_vk_gemm_cmat_i8raw(vk, gpu_o, ff16, i8_fc2, sc_fc2,
-                                                        (uint32_t)pad_rows, H, FD, 0u);
+                                          rows_c, H, FD, 0u);
                   } else {
                       wubumm_vk_buf_t f2_par = *f2_16; f2_par.offset += (uint32_t)F2_BY(bl);
                       r_fc2 = wubumm_vk_gemm_coopmat_v6(vk, gpu_o, ff16, &f2_par,
-                                                        (uint32_t)pad_rows, H, FD);
+                                                        rows_c, H, FD);
                   }
                   if (r_fc2 != 0) {
                       fprintf(stderr, "FFN fc2 GEMM failed rc=%d (lv2=%d)\n", r_fc2, g_h3_lv2);
@@ -6494,10 +6524,12 @@ extern int cuda_h3_attn_device_flash_bn16(const void *, const void *, const void
                 if (getenv("H3_GEMM_T"))
                     fprintf(stderr, "GT bl=%d fc2=%.1fms\n", bl, (h3_now_s() - t2f0) * 1000.0);
             } else {
-            { uint32_t p[] = {(uint32_t)total_tokens, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
+            { uint32_t p[] = {real_c, (uint32_t)H, (uint32_t)FD, 0, 0, 0};
               wubumm_vk_buf_t *bufs[] = {gpu_ff, bf2, gpu_o};
-              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (total_tokens + 63) / 64, 1); }
+              wubumm_vk_dispatch(vk, 33, bufs, 3, p, 6, (H + 63) / 64, (real_c + 63) / 64, 1); }
             }
+            } /* FFN token chunk loop */
+            gpu_o = gpu_o_p; gpu_gate = gpu_gate_p; gpu_up = gpu_up_p;  /* residual/debug read the outer aliases */
 
             if (getenv("H3_SYNC_STAGES")) wubumm_vk_queue_wait(vk);
             double ff3 = h3_now_s();

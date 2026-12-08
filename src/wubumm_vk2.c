@@ -2728,6 +2728,27 @@ int wubumm_vk_gemm_coopmat_v6(wubumm_vk_ctx_t *ctx, wubumm_vk_buf_t *c_f32,
      * where it matters -- 720p step1 595s vs v13 748s vs v10 ~870s (est). H3_NO_CMAT_V10S=1
      * restores the v13-first order below. */
     if (use_v10s < 0) use_v10s = getenv("H3_NO_CMAT_V10S") ? 0 : 1;
+    {   /* M-Chunk experiment (H3_GEMM_MCHUNK=<rows>): split large-M GEMMs into row chunks.
+         * Hypothesis: the 720p tile collapse (11 -> 2.3 TFLOPS eff.) is large-M occupancy/L2
+         * behaviour; @480p-sized chunks may restore per-tile efficiency. Off by default. */
+        static int gemm_mchunk = -1;
+        if (gemm_mchunk < 0) { const char *e = getenv("H3_GEMM_MCHUNK"); gemm_mchunk = e ? atoi(e) : 0; }
+        if (gemm_mchunk > 0 && use_v10s && s_gemm_v10s_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)
+            && (int)M > gemm_mchunk && ((int)M % gemm_mchunk) == 0 && (gemm_mchunk % 128) == 0) {
+            uint32_t ao0 = a_f16->offset, co0 = c_f32->offset;
+            int rc = 0;
+            for (uint32_t m0 = 0; m0 < M; m0 += (uint32_t)gemm_mchunk) {
+                uint32_t p10s[4] = { (uint32_t)gemm_mchunk, N, K, 0 };
+                wubumm_vk_buf_t *b10s[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };
+                a_f16->offset = ao0 + m0 * K * 2u;
+                c_f32->offset = co0 + m0 * N * 4u;
+                rc = wubumm_vk_dispatch(ctx, s_gemm_v10s_id, b10s, 5, p10s, 4, N / 128u, (uint32_t)gemm_mchunk / 128u, 1);
+                if (rc) break;
+            }
+            a_f16->offset = ao0; c_f32->offset = co0;
+            return rc;
+        }
+    }
     if (use_v10s && s_gemm_v10s_id >= 0 && !(M % 128u) && !(N % 128u) && !(K % 32u)) {
         uint32_t p10s[4] = { M, N, K, 0 };
         wubumm_vk_buf_t *b10s[5] = { a_f16, w_f16, c_f32, a_f16, w_f16 };

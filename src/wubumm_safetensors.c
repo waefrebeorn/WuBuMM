@@ -310,6 +310,23 @@ static int mmap_file_win32(wubumm_st_t *st, const char *path) {
                 ok ? "OK" : "FAILED", (double)st->file_size / 1073741824.0, dt,
                 dt > 0 ? (double)st->file_size / dt / 1e9 : 0.0);
     }
+    /* H3_ST_LOCK=1: pin the mapping's pages so serving is memcpy-speed without the
+     * commit charge of a resident malloc arena (which blew allocations at 720p).
+     * Locked file pages count against the working set, not the commit limit.
+     * Chunked 1 GiB locks; partial success is fine (locked prefix serves hot). */
+    if (st->data && getenv("H3_ST_LOCK")) {
+        SIZE_T locked = 0;
+        const SIZE_T chunk = (SIZE_T)1 << 30;
+        while (locked < (SIZE_T)st->file_size) {
+            SIZE_T n = chunk;
+            if (locked + n > (SIZE_T)st->file_size) n = (SIZE_T)st->file_size - locked;
+            if (!VirtualLock(st->data + locked, n)) break;
+            locked += n;
+        }
+        fprintf(stderr, "ST-LOCK: locked %.2f of %.2f GB (err=%lu)\r\n",
+                (double)locked / 1073741824.0, (double)st->file_size / 1073741824.0,
+                locked < (SIZE_T)st->file_size ? GetLastError() : 0);
+    }
     if (!st->data) {
         CloseHandle(st->h_map);
         CloseHandle(st->h_file);
