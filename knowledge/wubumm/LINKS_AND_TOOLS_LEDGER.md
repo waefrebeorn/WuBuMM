@@ -53,6 +53,15 @@ kernel: `delta *= mask[token]`. For multi-character MV frames it means one model
 model swap and no weight mutation.
 **Status:** SPEC'D — high priority. Kernel shape: for each token in the patch grid, look up a box id, scale the
 per-box LoRA delta. Costs one extra multiply in the LoRA applicator, nothing in storage.
+**Deep-research (2026-12-08):** tela ref_branch.cu alpha = metadata lora_alpha else rank (scale 1.0) else
+per-tensor `.alpha` — confirms H3_PI3_SCALE=1.0 for Lakonik adapters (metadata has no lora_alpha).
+**ncnn PR#7308 deep-read (2026-12-08)**: Convolution3D Vulkan branch selection (mirrors Conv2D):
+padding -> 1x1x1 -> Winograd F(2,3)^3 s1d1 (cin>=16,cout>=16) -> in-shader im2col GEMM (local-mem tiling)
+-> direct (2x2x2 tile/invocation); coopmat paths for 1x1x1/GEMM/Winograd; fp32/fp16/bf16 auto. Perf on
+RTX4060L: 1x1x1 cm 4.6-6.5us, direct/gemm 7.5-34us, winograd222 14-21us. For our FCN VAE convs:
+in-shader im2col GEMM = encoder-proven path (generalize to decoder); Winograd F(2,3)^3 = draft-tier only
+(transform rounding breaks ONE-TO-ONE). Many boundary-lane masking fixes in PR (odd dims, pack4 tails) —
+our conv3d shader spatMode2 zero-pad covers encoder TAE case; decoder uses replicate pad1.
 
 ### Kandinsky ImageSR 2.0 (lightweight) — the 2K stage
 `https://x.com/mapte_fireball/status/2127174973479583928`

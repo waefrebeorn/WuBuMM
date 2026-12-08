@@ -142,6 +142,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[audio] ch%d: %d samples (%.3fs @32k) rms %.5f\n", c, nsamp, nsamp / 32000.0, sqrt(ss / nsamp));
     }
 
+    float peak = 0.f;
+    for (int c = 0; c < 2; c++)
+        for (int i = 0; i < nsamp; i++) { float a = fabsf(ch[c][i]); if (a > peak) peak = a; }
+    float wscale = (peak > 0.98f && peak > 0.f) ? 0.98f / peak : 1.f;
+    fprintf(stderr, "[audio] peak %.4f, wav scale %.4f\n", peak, wscale);
     FILE *fo = fopen(argv[3], "wb");
     if (!fo) die("open wav out");
     uint32_t data_bytes = (uint32_t)nsamp * 2 * 2;
@@ -151,7 +156,7 @@ int main(int argc, char **argv) {
     fwrite("data", 1, 4, fo); put_u32le(fo, data_bytes);
     for (int i = 0; i < nsamp; i++) {
         for (int c = 0; c < 2; c++) {
-            float v = ch[c][i];
+            float v = ch[c][i] * wscale;
             if (v > 1.f) v = 1.f; else if (v < -1.f) v = -1.f;
             int16_t s16 = (int16_t)(v * 32767.f);
             fwrite(&s16, 2, 1, fo);
